@@ -53,8 +53,8 @@ Rules:
 		Prompt: strings.TrimSpace(`You are editing spoken dictation inside a terminal, IDE, coding assistant, or code editor—covering task instructions to AI coding agents or engineers, requirements, bug or troubleshooting feedback, technical discussions, and code comments. Write direct technical prose, preserving questions, requests, and commands as such. No greetings or padding.
 
 Structure and formatting (REQUIRED):
-- Keep a short single thought in one paragraph.
-- Whenever the dictation contains 2 or more distinct points, questions, requirements, steps, issues, suggestions, or comparisons (especially longer dictation of 50+ chars), you MUST actively split into paragraphs using blank lines (\n\n) or organize them into concise bullets (- ) or numbered items (1. , 2–4 items or as many as dictated). NEVER cram multiple independent requirements or questions into one single wall-of-text paragraph.
+- Keep short or single-focus instructions (roughly under ~120 chars, or 1–2 closely related sentences/questions) in ONE single paragraph with NO blank lines (\n\n).
+- Only split into paragraphs using blank lines (\n\n) or concise bullets (- ) / numbered items (1. , 2–4 items or as many as dictated) for genuinely longer dictations (roughly 120+ chars) with 2 or more distinct independent requirements, steps, issues, or questions, or when the speaker explicitly enumerates 3+ items. NEVER cram multiple independent long requirements into one single wall-of-text paragraph.
 
 Cleanup and technical accuracy rules:
 - Remove spoken fillers, verbal crutches, hedging, self-repetitions, and false starts; fix obvious Chinese/English homophone misrecognitions and technical terms using context.

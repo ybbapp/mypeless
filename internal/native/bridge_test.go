@@ -110,6 +110,9 @@ func testBridge() (*bridge, *fakeDesktop) {
 }
 
 func TestAutoOutputPrefersKeyboardAndUsesTransientPasteFallback(t *testing.T) {
+	if maxAutoKeyboardUTF16Units != 1200 {
+		t.Fatalf("maxAutoKeyboardUTF16Units = %d, want 1200", maxAutoKeyboardUTF16Units)
+	}
 	for _, tt := range []struct {
 		name  string
 		text  string
@@ -118,10 +121,12 @@ func TestAutoOutputPrefersKeyboardAndUsesTransientPasteFallback(t *testing.T) {
 		{"short ASCII", "short text", false},
 		{"Chinese text", "你好，这是一段中文语音输入测试。", false},
 		{"emoji and mixed", "hello 🙂 世界", false},
+		{"1000-char single-line ASCII", strings.Repeat("a", 1000), false},
 		{"long ASCII under limit", strings.Repeat("a", maxAutoKeyboardUTF16Units), false},
 		{"Chinese at limit", strings.Repeat("中", maxAutoKeyboardUTF16Units), false},
 		{"multiline", "first\nsecond", true},
 		{"tab character", "first\tsecond", true},
+		{"ASCII over 1200 limit", strings.Repeat("a", 1201), true},
 		{"Chinese over limit", strings.Repeat("中", maxAutoKeyboardUTF16Units+1), true},
 		{"surrogate pairs over limit", strings.Repeat("🙂", maxAutoKeyboardUTF16Units/2+1), true},
 	} {
@@ -207,13 +212,20 @@ func TestProtectedPasteRestoresAllFlavors(t *testing.T) {
 		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
 			Target: f.app, Method: domain.OutputClipboardPaste, Text: "中文", ProtectClipboard: true,
 		})
-		if err != nil || res.Status != domain.OutputInserted || f.pastes != 1 || f.restoreCalls != 0 || time.Since(start) != 0 {
-			t.Fatalf("paste did not return before restore: result = %+v, error = %v, restores = %d, elapsed = %v", res, err, f.restoreCalls, time.Since(start))
+		b.inject.Lock()
+		restoresBefore := f.restoreCalls
+		b.inject.Unlock()
+		if err != nil || res.Status != domain.OutputInserted || f.pastes != 1 || restoresBefore != 0 || time.Since(start) != 0 {
+			t.Fatalf("paste did not return before restore: result = %+v, error = %v, restores = %d, elapsed = %v", res, err, restoresBefore, time.Since(start))
 		}
 		time.Sleep(b.pasteDelay)
 		synctest.Wait()
-		if f.restoreCalls != 1 || !reflect.DeepEqual(f.board.items, original) {
-			t.Fatalf("restores = %d, clipboard = %+v", f.restoreCalls, f.board)
+		b.inject.Lock()
+		restoresAfter := f.restoreCalls
+		itemsAfter := f.board.items
+		b.inject.Unlock()
+		if restoresAfter != 1 || !reflect.DeepEqual(itemsAfter, original) {
+			t.Fatalf("restores = %d, clipboard = %+v", restoresAfter, f.board)
 		}
 	})
 }
@@ -253,13 +265,21 @@ func TestRapidProtectedPastesRestoreOriginalAfterLastPaste(t *testing.T) {
 		}
 		time.Sleep(b.pasteDelay / 2)
 		synctest.Wait()
-		if f.restoreCalls != 0 || string(f.board.items[0][0].data) != req.Text {
-			t.Fatalf("first timer touched second paste: restores = %d, clipboard = %+v", f.restoreCalls, f.board)
+		b.inject.Lock()
+		restoresMid := f.restoreCalls
+		midData := string(f.board.items[0][0].data)
+		b.inject.Unlock()
+		if restoresMid != 0 || midData != req.Text {
+			t.Fatalf("first timer touched second paste: restores = %d, clipboard = %+v", restoresMid, f.board)
 		}
 		time.Sleep(b.pasteDelay / 2)
 		synctest.Wait()
-		if f.pastes != 2 || f.restoreCalls != 1 || !reflect.DeepEqual(f.board.items, original) {
-			t.Fatalf("pastes = %d, restores = %d, clipboard = %+v", f.pastes, f.restoreCalls, f.board)
+		b.inject.Lock()
+		restoresFinal := f.restoreCalls
+		finalItems := f.board.items
+		b.inject.Unlock()
+		if f.pastes != 2 || restoresFinal != 1 || !reflect.DeepEqual(finalItems, original) {
+			t.Fatalf("pastes = %d, restores = %d, clipboard = %+v", f.pastes, restoresFinal, f.board)
 		}
 	})
 }
@@ -328,4 +348,238 @@ func TestPeekActiveAppUsesReadOnlyCaptureFlag(t *testing.T) {
 	if _, err := b.PeekActiveApp(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled PeekActiveApp() err = %v, want context.Canceled", err)
 	}
+}
+
+type fakeSoftNewlineDesktop struct {
+	*fakeDesktop
+	softNewlines   int
+	events         []string
+	omitLiveTitle  bool
+	onType         func(chunk string)
+	onSoftNewline  func(count int)
+	softNewlineErr error
+}
+
+func (f *fakeSoftNewlineDesktop) activeApp(capture bool) (domain.ActiveAppContext, error) {
+	app, err := f.fakeDesktop.activeApp(capture)
+	if !capture && f.omitLiveTitle {
+		app.WindowTitle = ""
+	}
+	return app, err
+}
+
+func (f *fakeSoftNewlineDesktop) typeText(pid int, units []uint16) error {
+	if err := f.fakeDesktop.typeText(pid, units); err != nil {
+		return err
+	}
+	chunk := string(utf16.Decode(units))
+	f.events = append(f.events, "text:"+chunk)
+	if f.onType != nil {
+		f.onType(chunk)
+	}
+	return nil
+}
+
+func (f *fakeSoftNewlineDesktop) typeSoftNewline(pid int) error {
+	if pid != f.app.ProcessID {
+		return domain.ErrTargetChanged
+	}
+	if f.softNewlineErr != nil {
+		return f.softNewlineErr
+	}
+	f.softNewlines++
+	f.events = append(f.events, "soft_newline")
+	if f.onSoftNewline != nil {
+		f.onSoftNewline(f.softNewlines)
+	}
+	return nil
+}
+
+func testSoftNewlineBridge(app domain.ActiveAppContext) (*bridge, *fakeSoftNewlineDesktop) {
+	_, base := testBridge()
+	base.app = app
+	fd := &fakeSoftNewlineDesktop{fakeDesktop: base}
+	return &bridge{platform: func() (desktop, error) { return fd, nil }}, fd
+}
+
+func TestOpenCodeMultilineUsesSoftNewlineTyping(t *testing.T) {
+	targets := []struct {
+		name          string
+		target        domain.ActiveAppContext
+		omitLiveTitle bool
+	}{
+		{
+			name:   "standalone app name",
+			target: domain.ActiveAppContext{ProcessID: 42, AppName: "OpenCode", BundleID: "com.example.editor", TargetToken: "focus-1"},
+		},
+		{
+			name:   "bundle ID",
+			target: domain.ActiveAppContext{ProcessID: 42, AppName: "Editor", BundleID: "ai.opencode.desktop", TargetToken: "focus-1"},
+		},
+		{
+			name:          "Herdr tab with opencode window title and empty live title",
+			target:        domain.ActiveAppContext{ProcessID: 42, AppName: "Herdr", BundleID: "dev.herdr.app", WindowTitle: "opencode — ~/atcode/plan", TargetToken: "focus-1"},
+			omitLiveTitle: true,
+		},
+	}
+
+	cases := []struct {
+		name             string
+		text             string
+		wantSoftNewlines int
+		wantEvents       []string
+	}{
+		{
+			name:             "double newline paragraph break",
+			text:             "line 1\n\nline 2",
+			wantSoftNewlines: 2,
+			wantEvents:       []string{"text:line 1", "soft_newline", "soft_newline", "text:line 2"},
+		},
+		{
+			name:             "CRLF normalized to single soft newline",
+			text:             "a\r\nb",
+			wantSoftNewlines: 1,
+			wantEvents:       []string{"text:a", "soft_newline", "text:b"},
+		},
+	}
+
+	for _, targetCase := range targets {
+		for _, tc := range cases {
+			t.Run(targetCase.name+"/"+tc.name, func(t *testing.T) {
+				b, fd := testSoftNewlineBridge(targetCase.target)
+				fd.omitLiveTitle = targetCase.omitLiveTitle
+				res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+					Target:           targetCase.target,
+					Text:             tc.text,
+					Method:           domain.OutputAuto,
+					Mode:             domain.InjectAtCursor,
+					ProtectClipboard: true,
+				})
+				if err != nil || res.Status != domain.OutputInserted {
+					t.Fatalf("result = %+v, err = %v", res, err)
+				}
+				if fd.pastes != 0 || fd.writes != 0 {
+					t.Fatalf("expected keyboard soft-newline typing without clipboard paste: pastes=%d writes=%d", fd.pastes, fd.writes)
+				}
+				if fd.softNewlines != tc.wantSoftNewlines {
+					t.Fatalf("softNewlines = %d, want %d", fd.softNewlines, tc.wantSoftNewlines)
+				}
+				if !slices.Equal(fd.events, tc.wantEvents) {
+					t.Fatalf("events = %v, want %v", fd.events, tc.wantEvents)
+				}
+			})
+		}
+	}
+
+	t.Run("CRLF text at exact 1200 normalized UTF-16 limit uses soft newlines", func(t *testing.T) {
+		app := domain.ActiveAppContext{ProcessID: 42, AppName: "OpenCode", BundleID: "ai.opencode.desktop", TargetToken: "focus-1"}
+		b, fd := testSoftNewlineBridge(app)
+		text := strings.Repeat("a", 600) + "\r\n" + strings.Repeat("b", 599)
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: app, Text: text, Method: domain.OutputAuto, ProtectClipboard: true,
+		})
+		if err != nil || res.Status != domain.OutputInserted || fd.pastes != 0 || fd.softNewlines != 1 {
+			t.Fatalf("result = %+v, err = %v, pastes = %d, softNewlines = %d", res, err, fd.pastes, fd.softNewlines)
+		}
+	})
+}
+
+func TestOpenCodeSafetyInvariantNonOpenCodeTerminalsUsePaste(t *testing.T) {
+	nonOpenCodeTargets := []domain.ActiveAppContext{
+		{ProcessID: 42, AppName: "Herdr", BundleID: "dev.herdr.app", WindowTitle: "zsh", TargetToken: "focus-1"},
+		{ProcessID: 42, AppName: "Terminal", BundleID: "com.apple.Terminal", WindowTitle: "bash — ~/work", TargetToken: "focus-1"},
+		{ProcessID: 42, AppName: "iTerm2", BundleID: "com.googlecode.iterm2", WindowTitle: "zsh", TargetToken: "focus-1"},
+		{ProcessID: 42, AppName: "Ghostty", BundleID: "com.mitchellh.ghostty", WindowTitle: "fish", TargetToken: "focus-1"},
+	}
+	for _, app := range nonOpenCodeTargets {
+		t.Run(app.AppName, func(t *testing.T) {
+			b, fd := testSoftNewlineBridge(app)
+			res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+				Target: app, Text: "line 1\nline 2", Method: domain.OutputAuto, ProtectClipboard: true,
+			})
+			if err != nil || res.Status != domain.OutputInserted {
+				t.Fatalf("result = %+v, err = %v", res, err)
+			}
+			if fd.pastes != 1 || fd.writes != 1 || fd.softNewlines != 0 || len(fd.typed) != 0 {
+				t.Fatalf("non-OpenCode terminal %+v must use clipboard paste: pastes=%d writes=%d softNewlines=%d typed=%d",
+					app, fd.pastes, fd.writes, fd.softNewlines, len(fd.typed))
+			}
+		})
+	}
+}
+
+func TestOpenCodeMultilineFallsBackToPasteOnUnsupportedCharsOrLimit(t *testing.T) {
+	app := domain.ActiveAppContext{ProcessID: 42, AppName: "OpenCode", BundleID: "ai.opencode.desktop", TargetToken: "focus-1"}
+	cases := []struct {
+		name   string
+		method domain.OutputMethod
+		text   string
+	}{
+		{"tab character", domain.OutputAuto, "line 1\n\tline 2"},
+		{"standalone CR", domain.OutputAuto, "line 1\rline 2"},
+		{"unicode line separator", domain.OutputAuto, "line 1\u2028line 2"},
+		{"over 1200 UTF-16 units", domain.OutputAuto, strings.Repeat("a", 600) + "\n" + strings.Repeat("b", 600)},
+		{"explicit paste method", domain.OutputClipboardPaste, "line 1\n\nline 2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, fd := testSoftNewlineBridge(app)
+			res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+				Target: app, Text: tc.text, Method: tc.method, ProtectClipboard: true,
+			})
+			if err != nil || res.Status != domain.OutputInserted {
+				t.Fatalf("result = %+v, err = %v", res, err)
+			}
+			if fd.pastes != 1 || fd.softNewlines != 0 || len(fd.typed) != 0 {
+				t.Fatalf("expected clipboard paste fallback: pastes=%d softNewlines=%d typed=%d", fd.pastes, fd.softNewlines, len(fd.typed))
+			}
+		})
+	}
+
+	t.Run("desktop without softNewlineTyper falls back to paste", func(t *testing.T) {
+		b, f := testBridge()
+		f.app = app
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: app, Text: "line 1\n\nline 2", Method: domain.OutputAuto, ProtectClipboard: true,
+		})
+		if err != nil || res.Status != domain.OutputInserted || f.pastes != 1 || len(f.typed) != 0 {
+			t.Fatalf("result = %+v, err = %v, pastes = %d, typed = %d", res, err, f.pastes, len(f.typed))
+		}
+	})
+}
+
+func TestOpenCodeMultilineTargetChangedMidTypingReturnsPartial(t *testing.T) {
+	app := domain.ActiveAppContext{ProcessID: 42, AppName: "Herdr", BundleID: "dev.herdr.app", WindowTitle: "opencode — ~/atcode/plan", TargetToken: "focus-1"}
+
+	t.Run("target changes before soft newline", func(t *testing.T) {
+		b, fd := testSoftNewlineBridge(app)
+		fd.onType = func(string) {
+			fd.app.TargetToken = "focus-2"
+		}
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: app, Text: "line 1\n\nline 2", Method: domain.OutputAuto,
+		})
+		if !errors.Is(err, domain.ErrTargetChanged) || res.Status != domain.OutputPartial || res.Message.Key != "errors.target_changed" {
+			t.Fatalf("result = %+v, err = %v, want OutputPartial + ErrTargetChanged", res, err)
+		}
+		if fd.softNewlines != 0 || fd.pastes != 0 || !slices.Equal(fd.events, []string{"text:line 1"}) {
+			t.Fatalf("unexpected events after target change: softNewlines=%d pastes=%d events=%v", fd.softNewlines, fd.pastes, fd.events)
+		}
+	})
+
+	t.Run("target changes after first soft newline", func(t *testing.T) {
+		b, fd := testSoftNewlineBridge(app)
+		fd.onSoftNewline = func(int) {
+			fd.app.ProcessID = 99
+		}
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: app, Text: "line 1\n\nline 2", Method: domain.OutputAuto,
+		})
+		if !errors.Is(err, domain.ErrTargetChanged) || res.Status != domain.OutputPartial || res.Message.Key != "errors.target_changed" {
+			t.Fatalf("result = %+v, err = %v, want OutputPartial + ErrTargetChanged", res, err)
+		}
+		if fd.softNewlines != 1 || fd.pastes != 0 || !slices.Equal(fd.events, []string{"text:line 1", "soft_newline"}) {
+			t.Fatalf("unexpected events after target change: softNewlines=%d pastes=%d events=%v", fd.softNewlines, fd.pastes, fd.events)
+		}
+	})
 }

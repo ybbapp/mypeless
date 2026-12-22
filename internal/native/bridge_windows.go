@@ -21,7 +21,10 @@ type winDesktop struct {
 	recent    winRecent
 }
 
-var _ domain.NativeBridge = (*bridge)(nil)
+var (
+	_ domain.NativeBridge = (*bridge)(nil)
+	_ softNewlineTyper    = (*winDesktop)(nil)
+)
 
 func newDesktop() (desktop, error) { return &winDesktop{pointer: winPointer{send: winMouse}}, nil }
 
@@ -123,6 +126,8 @@ func (desk *winDesktop) prepare(req domain.InjectionRequest) error {
 	_, err := liveTarget(desk, req.Target)
 	return err
 }
+
+func (*winDesktop) typeSoftNewline(int) error { return sendKeys(0x10, 0x0D) }
 
 func (*winDesktop) paste(int) error { return sendKeys(0x11, 'V') }
 

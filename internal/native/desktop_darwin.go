@@ -438,8 +438,16 @@ func (d *macDesktop) prepare(req domain.InjectionRequest) error {
 	return d.postKey(f.pid, 124, 0, nil)
 }
 
+var _ softNewlineTyper = (*macDesktop)(nil)
+
 func (d *macDesktop) typeText(pid int, units []uint16) error {
 	return d.postKey(pid, 0, 0, units)
+}
+
+func (d *macDesktop) typeSoftNewline(pid int) error {
+	const keyReturn = 36
+	const cgEventFlagMaskShift = 1 << 17
+	return d.postKey(pid, keyReturn, cgEventFlagMaskShift, nil)
 }
 
 func (d *macDesktop) paste(pid int) error {
