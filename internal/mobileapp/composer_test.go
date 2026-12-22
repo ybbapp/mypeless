@@ -119,6 +119,124 @@ func TestComposerContinuousInput(t *testing.T) {
 	check("草稿！", 15)
 }
 
+func TestComposerIMETransientBlurDebounce(t *testing.T) {
+	v := render(t, nil)
+	a := v.remote
+	if a.keyboardBlurDebounce != defaultKeyboardBlurDebounce {
+		t.Fatalf("expected default blur debounce %v, got %v", defaultKeyboardBlurDebounce, a.keyboardBlurDebounce)
+	}
+
+	// 1. Third-party IME switch: focus true -> false -> 40ms later true.
+	// Must NOT flicker, collapse to voice, or destroy/recreate the editor.
+	v.click("展开键盘")
+	editor := a.editor
+	if editor == nil || !v.Focused("文字") || a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() {
+		t.Fatalf("keyboard did not open cleanly: editor=%p focus=%v mode=%s open=%v", editor, v.Focused("文字"), a.composerModeValue(), a.keyboardOpen.Peek())
+	}
+	v.Type("你好")
+	v.Frame()
+
+	v.SetFocused(false)
+	v.Advance(40 * time.Millisecond)
+	if a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() || a.editor != editor {
+		t.Fatalf("40ms transient blur collapsed or rebuilt keyboard: mode=%s open=%v editor=%p want=%p",
+			a.composerModeValue(), a.keyboardOpen.Peek(), a.editor, editor)
+	}
+
+	v.SetFocused(true)
+	v.Advance(200 * time.Millisecond)
+	if a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() || !v.Focused("文字") || a.editor != editor {
+		t.Fatalf("focus recovery within 120ms must keep exact editor mounted: mode=%s open=%v focus=%v editor=%p want=%p",
+			a.composerModeValue(), a.keyboardOpen.Peek(), v.Focused("文字"), a.editor, editor)
+	}
+	v.Type("世界")
+	v.Frame()
+	if a.text.Peek() != "你好世界" || a.editor != editor {
+		t.Fatalf("expected continuous typing after IME switch without rebuild: text=%q editor=%p want=%p", a.text.Peek(), a.editor, editor)
+	}
+
+	// 2. Sustained external blur exceeding 120ms cleanly returns to voice and retains draft.
+	v.SetFocused(false)
+	v.Advance(80 * time.Millisecond)
+	if a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() || a.editor != editor {
+		t.Fatalf("blur should not collapse before 120ms: mode=%s open=%v editor=%p want=%p",
+			a.composerModeValue(), a.keyboardOpen.Peek(), a.editor, editor)
+	}
+	v.Advance(50 * time.Millisecond)
+	if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || v.Focused("文字") || a.text.Peek() != "你好世界" {
+		t.Fatalf("sustained blur >120ms must collapse cleanly to voice: mode=%s open=%v focus=%v text=%q",
+			a.composerModeValue(), a.keyboardOpen.Peek(), v.Focused("文字"), a.text.Peek())
+	}
+	v.SetFocused(true)
+	v.Frame()
+
+	// 3. Window OnBlur transient recovery (<120ms) keeps editor alive; sustained (>120ms) collapses.
+	v.click("展开键盘")
+	editor = a.editor
+	a.handleWindowBlur()
+	v.Advance(40 * time.Millisecond)
+	if a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() || a.editor != editor {
+		t.Fatalf("transient window blur collapsed prematurely: mode=%s open=%v editor=%p want=%p",
+			a.composerModeValue(), a.keyboardOpen.Peek(), a.editor, editor)
+	}
+	a.handleWindowFocus()
+	v.Advance(200 * time.Millisecond)
+	if a.composerModeValue() != "keyboard" || !a.keyboardOpen.Peek() || a.editor != editor {
+		t.Fatalf("window focus recovery must cancel blur dismissal: mode=%s open=%v editor=%p want=%p",
+			a.composerModeValue(), a.keyboardOpen.Peek(), a.editor, editor)
+	}
+	a.handleWindowBlur()
+	v.Advance(defaultKeyboardBlurDebounce + 10*time.Millisecond)
+	if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || a.text.Peek() != "你好世界" {
+		t.Fatalf("sustained window blur >120ms must dismiss keyboard: mode=%s open=%v text=%q",
+			a.composerModeValue(), a.keyboardOpen.Peek(), a.text.Peek())
+	}
+
+	// 4. Explicit user actions still dismiss in 0ms with zero delay.
+	v.click("展开键盘")
+	v.click("切换语音")
+	if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || v.Focused("文字") {
+		t.Fatalf("切换语音 must collapse in 0ms: mode=%s open=%v focus=%v",
+			a.composerModeValue(), a.keyboardOpen.Peek(), v.Focused("文字"))
+	}
+
+	v.click("展开键盘")
+	v.click("收起键盘")
+	if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || v.Focused("文字") {
+		t.Fatalf("收起键盘 must collapse in 0ms: mode=%s open=%v focus=%v",
+			a.composerModeValue(), a.keyboardOpen.Peek(), v.Focused("文字"))
+	}
+
+	// Explicit dismiss during an active debounce window also collapses in 0ms.
+	v.click("展开键盘")
+	v.SetFocused(false)
+	v.Advance(30 * time.Millisecond)
+	v.click("收起键盘")
+	if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || v.Focused("文字") {
+		t.Fatalf("explicit dismiss during debounce must collapse in 0ms: mode=%s open=%v focus=%v",
+			a.composerModeValue(), a.keyboardOpen.Peek(), v.Focused("文字"))
+	}
+	v.SetFocused(true)
+	v.Frame()
+
+	// 5. Keyboard activity (key input & paste) refreshes lastActivity.
+	v.click("展开键盘")
+	v.Advance(10 * time.Second)
+	beforePaste := a.lastActivity
+	v.SetClipboard("！")
+	v.click("粘贴")
+	if !a.lastActivity.After(beforePaste) {
+		t.Fatalf("paste must refresh lastActivity: before=%v after=%v", beforePaste, a.lastActivity)
+	}
+	v.Advance(10 * time.Second)
+	beforeKey := a.lastActivity
+	v.Key(0, ui.KeyLeft)
+	v.Frame()
+	if !a.lastActivity.After(beforeKey) {
+		t.Fatalf("OnTextKey must refresh lastActivity: before=%v after=%v", beforeKey, a.lastActivity)
+	}
+}
+
 func TestComposerKeyboardPressAcrossFrames(t *testing.T) {
 	v := render(t, nil)
 	v.click("展开键盘")
@@ -509,7 +627,7 @@ func TestVoiceDraftBadgeAndModeSwitch(t *testing.T) {
 		t.Fatalf("expected blue draft dot at (%d,%d): without=%+v with=%+v", dotX, dotY, withoutDraft, withDraft)
 	}
 
-	// Reopen keyboard and simulate external blur (system focus loss without safeArea change).
+	// Reopen keyboard and simulate sustained external blur (system focus loss without safeArea change).
 	v.click("展开键盘")
 	if !v.Focused("文字") || v.remote.composerModeValue() != "keyboard" || v.remote.text.Peek() != "未发草稿" {
 		t.Fatalf("展开键盘 should reopen keyboard with draft: mode=%s focus=%v text=%q",
@@ -517,6 +635,11 @@ func TestVoiceDraftBadgeAndModeSwitch(t *testing.T) {
 	}
 	v.SetFocused(false)
 	v.Frame()
+	if v.remote.composerModeValue() != "keyboard" || !v.remote.keyboardOpen.Peek() {
+		t.Fatalf("transient blur within debounce window must keep keyboard mounted: mode=%s open=%v",
+			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek())
+	}
+	v.Advance(defaultKeyboardBlurDebounce + 10*time.Millisecond)
 	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.text.Peek() != "未发草稿" {
 		t.Fatalf("external blur should return directly to voice and keep draft: mode=%s open=%v focus=%v text=%q",
 			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.Focused("文字"), v.remote.text.Peek())

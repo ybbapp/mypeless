@@ -21,96 +21,100 @@ import (
 )
 
 type app struct {
-	packJobs                              chan packJob
-	packStatus                            string
-	handset                               *handsetMode
-	desktop                               desktopView
-	window                                *mygo.Window
-	link, text                            *ui.Signal[string]
-	revision                              *ui.Signal[int]
-	toolsSig                              *ui.Signal[string]
-	composerMode                          *ui.Signal[string]
-	voiceLevel                            *ui.Signal[float32]
-	voiceLevelAt                          time.Time
-	pendingKeyboardFocus                  bool
-	keyboardOpen                          *ui.Signal[bool]
-	editor                                *ui.TextAreaElement
-	pad                                   pad
-	motion                                pointing
-	stopSensors                           func()
-	info, cluster                         event
-	clusterRevision                       int
-	versions                              requirements
-	transition                            time.Time
-	impact                                bool
-	edge                                  string
-	status, tools                         string
-	dark, settings                        bool
-	systemBarSynced, systemBarDark        bool
-	manualPair, hostMenuOpen              bool
-	lan                                   lanDiscoveryState
-	routes                                *ui.Signal[int]
-	found                                 map[string]hostRoute
-	lastAutoRaw                           string
-	connected, connecting                 bool
-	pendingStart, pendingStop, starting   bool
-	localVoice                            bool // Only cancel locally initiated recordings on backgrounding.
-	micLive, micOpening, micAuthorized    bool
-	micReason                             string
-	recent                                []string
-	hostsMeta                             map[string]recentHost
-	ime                                   imeState
-	scanner                               *camera.Camera
-	scanPending                           bool
-	cancel                                context.CancelFunc
-	peer                                  *client
-	generation                            int
-	micDone                               <-chan struct{}
-	backgrounded                          bool
-	micCancel                             context.CancelFunc
-	padLoop                               *ui.FrameLoop
-	suppressUntil, deadline, lastActivity time.Time
-	control                               event
-	caption                               event
-	captionAnim                           captionState
-	captionTick                           *ui.Signal[int]
-	captionLoop                           *ui.FrameLoop
-	prefs                                 preferences
-	room                                  pairing
+	packJobs                               chan packJob
+	packStatus                             string
+	handset                                *handsetMode
+	desktop                                desktopView
+	window                                 *mygo.Window
+	link, text                             *ui.Signal[string]
+	revision                               *ui.Signal[int]
+	toolsSig                               *ui.Signal[string]
+	composerMode                           *ui.Signal[string]
+	voiceLevel                             *ui.Signal[float32]
+	voiceLevelAt                           time.Time
+	pendingKeyboardFocus                   bool
+	keyboardOpen                           *ui.Signal[bool]
+	keyboardBlurDebounce                   time.Duration
+	blurDismissCancel                      func()
+	windowBlurred                          bool
+	editor                                 *ui.TextAreaElement
+	pad                                    pad
+	motion                                 pointing
+	stopSensors                            func()
+	info, cluster                          event
+	clusterRevision                        int
+	versions                               requirements
+	transition                             time.Time
+	impact                                 bool
+	edge                                   string
+	status, tools                          string
+	dark, settings                         bool
+	systemBarSynced, systemBarDark         bool
+	manualPair, hostMenuOpen               bool
+	lan                                    lanDiscoveryState
+	routes                                 *ui.Signal[int]
+	found                                  map[string]hostRoute
+	lastAutoRaw                            string
+	connected, connecting                  bool
+	pendingStart, pendingStop, starting    bool
+	localVoice                             bool // Only cancel locally initiated recordings on backgrounding.
+	micLive, micOpening, micAuthorized     bool
+	micReason                              string
+	recent                                 []string
+	hostsMeta                              map[string]recentHost
+	ime                                    imeState
+	scanner                                *camera.Camera
+	scanPending                            bool
+	cancel                                 context.CancelFunc
+	peer                                   *client
+	generation                             int
+	micDone                                <-chan struct{}
+	backgrounded                           bool
+	micCancel                              context.CancelFunc
+	padLoop                                *ui.FrameLoop
+	suppressUntil, deadline, lastActivity  time.Time
+	control                                event
+	caption                                event
+	captionAnim                            captionState
+	captionTick                            *ui.Signal[int]
+	captionLoop                            *ui.FrameLoop
+	prefs                                  preferences
+	room                                   pairing
 	directHint, discoveredHint, lastDirect directTarget
-	retry                                 *time.Timer
-	backoff                               time.Duration
-	reconnecting, muted, blackout         bool
-	transferID                            string
-	stopTransfer                          context.CancelFunc
-	dropQueue                             []droppedEntry
-	dropHover                             bool
-	power                                 chan powerState
-	powerFailed                           bool
-	now                                   func() time.Time
-	driver                                HapticDriver
-	backspace                             keyRepeater
-	repeatPointer                         string
-	modStates                             map[string]string
-	modLastTap                            map[string]time.Time
-	modLease                              *modifierLease
-	audioProfile                          string
-	micModeSupported                      bool
-	micModePreferred                      string
-	keyboardKnown                         bool
-	keyboardEnabled                       bool
-	keyboardPlatform                      string
-	openSettingsAction                    func(picker bool)
-	showMicModesAction                    func()
-	remoteEnabled                         bool
-	remoteAccessibility                   bool
-	appSwitcher                           bool
-	volumeControlSynced                   bool
-	volumeControlActive                   bool
-	setVolumeControlFn                    func(bool)
-	volumeHUD                             volumeHUDState
-	volumeHUDTick                         *ui.Signal[int]
-	volumeHUDLoop                         *ui.FrameLoop
+	retry                                  *time.Timer
+	backoff                                time.Duration
+	reconnecting, muted, blackout          bool
+	transferID                             string
+	stopTransfer                           context.CancelFunc
+	dropQueue                              []droppedEntry
+	dropHover                              bool
+	power                                  chan powerState
+	powerFailed                            bool
+	now                                    func() time.Time
+	after                                  func(time.Duration, func()) func()
+	driver                                 HapticDriver
+	backspace                              keyRepeater
+	repeatPointer                          string
+	modStates                              map[string]string
+	modLastTap                             map[string]time.Time
+	modLease                               *modifierLease
+	audioProfile                           string
+	micModeSupported                       bool
+	micModePreferred                       string
+	keyboardKnown                          bool
+	keyboardEnabled                        bool
+	keyboardPlatform                       string
+	openSettingsAction                     func(picker bool)
+	showMicModesAction                     func()
+	remoteEnabled                          bool
+	remoteAccessibility                    bool
+	appSwitcher                            bool
+	volumeControlSynced                    bool
+	volumeControlActive                    bool
+	setVolumeControlFn                     func(bool)
+	volumeHUD                              volumeHUDState
+	volumeHUDTick                          *ui.Signal[int]
+	volumeHUDLoop                          *ui.FrameLoop
 }
 
 func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
@@ -147,15 +151,16 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 	a := &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
-		routes:       ui.NewSignal(0),
-		toolsSig:     ui.NewSignal(""),
-		composerMode: ui.NewSignal("voice"),
-		voiceLevel:   ui.NewSignal[float32](0),
-		keyboardOpen:  ui.NewSignal(false),
-		captionTick:   ui.NewSignal(0),
-		volumeHUDTick: ui.NewSignal(0),
-		modLease:      new(modifierLease),
-		pad:          pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
+		routes:               ui.NewSignal(0),
+		toolsSig:             ui.NewSignal(""),
+		composerMode:         ui.NewSignal("voice"),
+		voiceLevel:           ui.NewSignal[float32](0),
+		keyboardOpen:         ui.NewSignal(false),
+		keyboardBlurDebounce: defaultKeyboardBlurDebounce,
+		captionTick:          ui.NewSignal(0),
+		volumeHUDTick:        ui.NewSignal(0),
+		modLease:             new(modifierLease),
+		pad:                  pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 	if send != nil {
 		a.pad.send = func(message command) bool {
@@ -191,7 +196,8 @@ func Open() {
 	remote.ime.selected = string(selected)
 	remote.handset = newHandsetMode(remote)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
-	remote.window.OnBlur(remote.dismissKeyboard)
+	remote.window.OnBlur(remote.handleWindowBlur)
+	remote.window.OnFocus(remote.handleWindowFocus)
 	remote.packJobs = make(chan packJob, 64)
 	go remote.runPacks()
 	remote.ime.updates = make(chan imeUpdate, 1)
@@ -333,6 +339,7 @@ func Open() {
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
+		remote.handleWindowFocus()
 		remote.syncModifierLease(false)
 		remote.syncVolumeControl()
 		remote.packRefresh(false)
@@ -903,6 +910,7 @@ func (remote *app) receive(message event) {
 		remote.updateScreen(message.screenState)
 	case "control-state":
 		if !message.IsController {
+			remote.dismissKeyboard()
 			remote.closeScreen()
 			remote.desktop = desktopView{}
 		}

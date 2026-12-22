@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	voiceHoldDelay     = 260 * time.Millisecond
-	voiceCancelDragMin = float32(56)
+	voiceHoldDelay              = 260 * time.Millisecond
+	voiceCancelDragMin          = float32(56)
+	defaultKeyboardBlurDebounce = 120 * time.Millisecond
 )
 
 var voiceWaveWeights = [5]float32{0.45, 0.85, 1.0, 0.78, 0.42}
@@ -120,6 +121,134 @@ func (a *app) composerModeValue() string {
 	return "voice"
 }
 
+func (a *app) composerModePeek() string {
+	if a.composerMode == nil {
+		return "voice"
+	}
+	if a.composerMode.Peek() == "keyboard" {
+		return "keyboard"
+	}
+	return "voice"
+}
+
+func (a *app) keyboardActive() bool {
+	return (a.keyboardOpen != nil && a.keyboardOpen.Peek()) || a.composerModePeek() == "keyboard"
+}
+
+func (a *app) touchActivity() {
+	if a.now != nil {
+		a.lastActivity = a.now()
+		return
+	}
+	a.lastActivity = time.Now()
+}
+
+func (a *app) cancelPendingBlurDismiss() {
+	if a.blurDismissCancel != nil {
+		a.blurDismissCancel()
+		a.blurDismissCancel = nil
+	}
+}
+
+func (a *app) blurAfterFn(fallback func(time.Duration, func()) func()) func(time.Duration, func()) func() {
+	if fallback != nil {
+		return fallback
+	}
+	if a.after != nil {
+		return a.after
+	}
+	if a.window != nil {
+		return func(d time.Duration, fn func()) func() {
+			t := time.AfterFunc(d, func() {
+				if a.window != nil {
+					a.window.Update(fn)
+				}
+			})
+			return func() { t.Stop() }
+		}
+	}
+	return nil
+}
+
+func (a *app) scheduleBlurDismiss(after func(time.Duration, func()) func(), editor *ui.TextAreaElement, focus *ui.Signal[bool]) {
+	a.cancelPendingBlurDismiss()
+	delay := a.keyboardBlurDebounce
+	schedule := a.blurAfterFn(after)
+	finish := func() {
+		if editor != nil {
+			if a.editor != editor || (focus != nil && focus.Peek()) {
+				return
+			}
+		} else if !a.windowBlurred && a.editor != nil && a.editor.Focused() {
+			return
+		}
+		if a.keyboardActive() {
+			a.dismissKeyboard()
+		}
+	}
+	if delay <= 0 || schedule == nil {
+		finish()
+		return
+	}
+	a.blurDismissCancel = schedule(delay, func() {
+		a.blurDismissCancel = nil
+		finish()
+	})
+}
+
+func (a *app) handleWindowBlur() {
+	if !a.keyboardActive() {
+		return
+	}
+	a.windowBlurred = true
+	a.scheduleBlurDismiss(nil, nil, nil)
+}
+
+func (a *app) handleWindowFocus() {
+	a.windowBlurred = false
+	a.cancelPendingBlurDismiss()
+}
+
+func (a *app) bindKeyboardFocus(ctx *ui.Context, editor *ui.TextAreaElement, focus *ui.Signal[bool]) {
+	ui.Watch(focus.Get, func(open, wasOpen bool) {
+		if a.editor != editor {
+			return
+		}
+		if open {
+			a.windowBlurred = false
+			a.cancelPendingBlurDismiss()
+			a.keyboardOpen.Set(true)
+			a.lastActivity = ctx.Now()
+			return
+		}
+		if wasOpen && a.composerModePeek() == "keyboard" {
+			if a.keyboardBlurDebounce > 0 {
+				a.scheduleBlurDismiss(ctx.After, editor, focus)
+				return
+			}
+			a.keyboardOpen.Set(false)
+			a.dismissKeyboard()
+			return
+		}
+		a.cancelPendingBlurDismiss()
+		a.keyboardOpen.Set(false)
+	})
+	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
+		if !open && a.editor == editor {
+			focus.Set(false)
+		}
+	})
+	ui.OnCleanup(func() {
+		if a.editor == editor {
+			a.cancelPendingBlurDismiss()
+			a.editor = nil
+			if a.keyboardOpen.Peek() || a.composerModePeek() == "keyboard" {
+				a.dismissKeyboard()
+			}
+		}
+	})
+}
+
 func (a *app) setComposerMode(mode string, focusInput bool) {
 	if mode != "keyboard" {
 		mode = "voice"
@@ -134,6 +263,9 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 		}
 		return
 	}
+	a.cancelPendingBlurDismiss()
+	a.windowBlurred = false
+	a.touchActivity()
 	a.pendingKeyboardFocus = focusInput
 	if a.composerMode != nil {
 		a.composerMode.Set("keyboard")
@@ -141,12 +273,18 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 }
 
 func (a *app) dismissKeyboard() {
+	a.cancelPendingBlurDismiss()
+	a.windowBlurred = false
+	wasActive := a.keyboardActive()
 	a.pendingKeyboardFocus = false
 	a.keyboardOpen.Set(false)
 	a.closeHostMenu()
 	a.setTools("")
 	if a.composerMode != nil && a.composerMode.Peek() != "voice" {
 		a.composerMode.Set("voice")
+	}
+	if wasActive {
+		a.touchActivity()
 	}
 }
 
@@ -241,6 +379,7 @@ func (a *app) shortcut(previous string) {
 }
 
 func (a *app) sendKeyboard(lost string) {
+	a.touchActivity()
 	if a.editor != nil && a.editor.Composing() {
 		return
 	}
@@ -799,33 +938,26 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 		end := utf8.RuneCountInString(a.text.Peek())
 		editor.SetTextSelection(end, end)
 	}
-	ui.Watch(focus.Get, func(open, wasOpen bool) {
-		if a.editor == editor {
-			a.keyboardOpen.Set(open)
-			if wasOpen && !open && a.composerMode != nil && a.composerMode.Peek() == "keyboard" {
-				a.dismissKeyboard()
-			}
-		}
-	})
-	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
-		if !open && a.editor == editor {
-			focus.Set(false)
-		}
-	})
-	ui.OnCleanup(func() {
-		if a.editor == editor {
-			a.editor = nil
-		}
-	})
+	a.bindKeyboardFocus(ctx, editor, focus)
 	pasting := false
 	previous := a.text.Peek()
-	ui.Watch(a.text.Get, func(text, _ string) { previous = text })
+	ui.Watch(a.text.Get, func(text, _ string) {
+		previous = text
+		a.lastActivity = ctx.Now()
+	})
 	editor.OnChange(func() {
 		a.lastActivity = ctx.Now()
 		if !pasting {
 			a.shortcut(previous)
 		}
-	}).OnSubmit(send).OnTextKey(func(key ui.TextKey) bool {
+	}).OnPaste(func(string) bool {
+		a.lastActivity = ctx.Now()
+		return false
+	}).OnSubmit(func() {
+		a.lastActivity = ctx.Now()
+		send()
+	}).OnTextKey(func(key ui.TextKey) bool {
+		a.lastActivity = ctx.Now()
 		if key.Key == ui.KeyEnter && key.Mods&ui.Ctrl != 0 {
 			send()
 			return true
@@ -852,6 +984,7 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 		}
 	})
 	paste := func() {
+		a.lastActivity = ctx.Now()
 		if editor.Composing() {
 			return
 		}
@@ -885,6 +1018,7 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 			}
 			return t("show")
 		}).OnClick(func() {
+			a.lastActivity = ctx.Now()
 			if a.keyboardOpen.Peek() {
 				a.dismissKeyboard()
 			} else {

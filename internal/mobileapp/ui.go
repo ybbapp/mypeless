@@ -52,6 +52,7 @@ func (remote *app) dynamic(render func()) { ui.DynamicOn(remote.revision.Get, fu
 func (remote *app) view() {
 	context := ui.Current()
 	remote.now = context.Now
+	remote.after = context.After
 	remote.applyTheme(context)
 	ui.Watch(func() bool { return context.Theme().Dark }, func(dark, _ bool) {
 		remote.dark = dark
@@ -345,7 +346,9 @@ func (remote *app) content() {
 					})
 				}
 
-				watch(remote, func() [2]bool { return [2]bool{remote.connected && remote.hasControl() && !remote.reconnecting, remote.muted} }, func() {
+				watch(remote, func() [2]bool {
+					return [2]bool{remote.connected && remote.hasControl() && !remote.reconnecting, remote.muted}
+				}, func() {
 					if !remote.connected || !remote.hasControl() || remote.reconnecting {
 						return
 					}
@@ -1141,7 +1144,13 @@ func (remote *app) autoBlackout() {
 	var cancel func()
 	var check func()
 	check = func() {
-		wait := 30*time.Second - context.Now().Sub(remote.lastActivity)
+		now := context.Now()
+		if remote.keyboardActive() {
+			remote.lastActivity = now
+			cancel = context.After(30*time.Second, check)
+			return
+		}
+		wait := 30*time.Second - now.Sub(remote.lastActivity)
 		if wait <= 0 && !remote.desktop.open && !remote.pad.down && remote.stopTransfer == nil {
 			remote.black()
 			return
@@ -1149,7 +1158,11 @@ func (remote *app) autoBlackout() {
 		cancel = context.After(max(time.Second, wait), check)
 	}
 	check()
-	ui.OnCleanup(func() { cancel() })
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
 }
 
 func (remote *app) statusPosition(top float32) s.Attr {
@@ -2328,7 +2341,7 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 		}
 	} else {
 		// System Cmd+Tab dynamic 5-dot step rail (starting at center dot) with directional step arrows.
-		activeDot := ((2 + st.steps) % 5 + 5) % 5
+		activeDot := ((2+st.steps)%5 + 5) % 5
 		cx := card.X + card.W/2
 		leftCol := th.TextMuted.Alpha(.72)
 		rightCol := th.TextMuted.Alpha(.72)
@@ -3907,33 +3920,26 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 		end := utf8.RuneCountInString(a.text.Peek())
 		editor.SetTextSelection(end, end)
 	}
-	ui.Watch(focus.Get, func(open, wasOpen bool) {
-		if a.editor == editor {
-			a.keyboardOpen.Set(open)
-			if wasOpen && !open && a.composerMode != nil && a.composerMode.Peek() == "keyboard" {
-				a.dismissKeyboard()
-			}
-		}
-	})
-	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
-		if !open && a.editor == editor {
-			focus.Set(false)
-		}
-	})
-	ui.OnCleanup(func() {
-		if a.editor == editor {
-			a.editor = nil
-		}
-	})
+	a.bindKeyboardFocus(ctx, editor, focus)
 	pasting := false
 	previous := a.text.Peek()
-	ui.Watch(a.text.Get, func(text, _ string) { previous = text })
+	ui.Watch(a.text.Get, func(text, _ string) {
+		previous = text
+		a.lastActivity = ctx.Now()
+	})
 	editor.OnChange(func() {
 		a.lastActivity = ctx.Now()
 		if !pasting {
 			a.shortcut(previous)
 		}
-	}).OnSubmit(send).OnTextKey(func(key ui.TextKey) bool {
+	}).OnPaste(func(string) bool {
+		a.lastActivity = ctx.Now()
+		return false
+	}).OnSubmit(func() {
+		a.lastActivity = ctx.Now()
+		send()
+	}).OnTextKey(func(key ui.TextKey) bool {
+		a.lastActivity = ctx.Now()
 		if key.Key == ui.KeyEnter && key.Mods&ui.Ctrl != 0 {
 			send()
 			return true
@@ -3958,6 +3964,7 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 		}
 	})
 	paste := func() {
+		a.lastActivity = ctx.Now()
 		if editor.Composing() {
 			return
 		}
@@ -3990,6 +3997,7 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 			}
 			return t("show")
 		}).OnClick(func() {
+			a.lastActivity = ctx.Now()
 			if a.keyboardOpen.Peek() {
 				a.dismissKeyboard()
 			} else {
