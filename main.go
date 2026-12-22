@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -480,12 +481,25 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			log.Printf("start global hotkeys: %v", err)
 		}
 	}
+	var activeRefreshInFlight atomic.Bool
 	app.OnDidBecomeActive(func() {
-		if quitting {
+		if quitting || !activeRefreshInFlight.CompareAndSwap(false, true) {
 			return
 		}
-		startHotkeys()
-		_, _ = ctrl.CheckPermissions(ctx)
+		go func() {
+			defer activeRefreshInFlight.Store(false)
+			if ctx.Err() != nil {
+				return
+			}
+			err := ctrl.Start(ctx)
+			if err != nil && !errors.Is(err, domain.ErrBusy) && !errors.Is(err, domain.ErrPermissionRequired) {
+				log.Printf("start global hotkeys: %v", err)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			_, _ = ctrl.CheckPermissions(ctx)
+		}()
 	})
 	app.OnActivate(func(bool) { showMain() })
 	app.OnSecondInstance(func([]string, string) { showMain() })

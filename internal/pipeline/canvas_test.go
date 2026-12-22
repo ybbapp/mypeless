@@ -123,6 +123,7 @@ func canvasTestFixture(
 			default:
 			}
 			return &fakeStreamSession{
+				push:   func(domain.AudioChunk) error { return nil },
 				cancel: func() {},
 				finish: func(context.Context) (domain.Transcription, error) {
 					mu.Lock()
@@ -1898,5 +1899,420 @@ func TestLivePaperEditThroughInjection(t *testing.T) {
 				t.Fatal("wrong input to polish")
 			}
 		})
+	}
+}
+
+func TestLiveCanvasNoSpeechSecondRecordingDoesNotDeadlock(t *testing.T) {
+	runCase := func(t *testing.T, emitRound1LiveTurn bool) {
+		t.Helper()
+
+		var mu sync.Mutex
+		var round int
+		var currentPartial func(domain.PartialTranscript)
+		streamReady := make(chan struct{}, 4)
+		liveTurnDone := make(chan struct{}, 2)
+
+		engine := &fakeStreamEngine{
+			fakeSTTEngine: &fakeSTTEngine{
+				id: domain.STTAppleSpeech,
+				fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+					mu.Lock()
+					r := round
+					mu.Unlock()
+					if r == 1 {
+						return domain.Transcription{}, domain.ErrNoSpeech
+					}
+					return domain.Transcription{Text: "第二轮正常语音转写。", Language: "zh-CN"}, nil
+				},
+			},
+			start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+				mu.Lock()
+				round++
+				r := round
+				currentPartial = partial
+				mu.Unlock()
+				select {
+				case streamReady <- struct{}{}:
+				default:
+				}
+				return &fakeStreamSession{
+					push:   func(domain.AudioChunk) error { return nil },
+					cancel: func() {},
+					finish: func(context.Context) (domain.Transcription, error) {
+						if r == 1 {
+							return domain.Transcription{}, domain.ErrNoSpeech
+						}
+						return domain.Transcription{Text: "第二轮正常语音转写。", Language: "zh-CN"}, nil
+					},
+				}, nil
+			},
+		}
+
+		var factoryCalls atomic.Int32
+		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			factoryCalls.Add(1)
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					ops := make([]canvas.PatchOp, 0, len(turn.Segments))
+					for _, seg := range turn.Segments {
+						revised := strings.ReplaceAll(seg.RawText, "语音转写", "Live Canvas 上屏")
+						ops = append(ops, canvas.PatchOp{
+							Op:          "replace",
+							SegID:       seg.ID,
+							DisplayText: &revised,
+							Kind:        "polish",
+						})
+					}
+					args, _ := json.Marshal(map[string]any{"ops": ops})
+					onTool(ctx, "subtitle_patch", args)
+					if !turn.Final {
+						select {
+						case liveTurnDone <- struct{}{}:
+						default:
+						}
+					}
+					return canvas.TurnMeta{Driver: "codex", Model: "gpt-5.4-mini"}, nil
+				},
+			}, nil
+		}
+
+		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:                   &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}},
+			Native:                  native,
+			CanvasDriverFactory:     factory,
+			CanvasFinalFlushTimeout: 200 * time.Millisecond,
+			CanvasTickInterval:      15 * time.Millisecond,
+			CanvasFeedConfig: canvas.FeedConfig{
+				PauseTimeout:    40 * time.Millisecond,
+				PunctTimeout:    25 * time.Millisecond,
+				MaxSegmentRunes: 45,
+			},
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = true
+			s.LiveCanvas = true
+			s.CodexContextPolicy = domain.CodexContextReuse
+			s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
+		})
+
+		// Round 1: StartRecording -> (optional live turn) -> StopRecording -> ErrNoSpeech -> CapsuleError.
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatalf("round 1 StartRecording: %v", err)
+		}
+		awaitValue(t, streamReady)
+
+		ctrl.canvasMu.Lock()
+		firstRT := ctrl.canvasRT
+		var firstOrch *canvas.Orchestrator
+		if firstRT != nil {
+			firstOrch = firstRT.orch
+		}
+		firstActive := ctrl.activeCanvas
+		ctrl.canvasMu.Unlock()
+		if firstOrch == nil || firstActive == nil {
+			t.Fatalf("expected active live canvas in round 1, orch=%v active=%v", firstOrch, firstActive)
+		}
+		firstEpoch := firstActive.epoch
+
+		if emitRound1LiveTurn {
+			mu.Lock()
+			p := currentPartial
+			mu.Unlock()
+			p(domain.PartialTranscript{Text: "第一轮有杂音。", Language: "zh-CN"})
+			awaitValue(t, liveTurnDone)
+		}
+
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatalf("round 1 StopRecording: %v", err)
+		}
+		awaitPhase(t, sub, domain.CapsuleError)
+
+		// No activeCanvas leak after ErrNoSpeech failure.
+		ctrl.canvasMu.Lock()
+		leaked := ctrl.activeCanvas
+		ctrl.canvasMu.Unlock()
+		if leaked != nil {
+			t.Fatalf("expected activeCanvas cleared after ErrNoSpeech, still have epoch=%d", leaked.epoch)
+		}
+
+		// Round 2: Immediately trigger StartRecording reusing the same warm Orchestrator.
+		// Previously this self-deadlocked on Controller.mu inside ResetDocument -> Interrupt -> SetAgentStatus -> onCanvasSnapshot.
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- ctrl.StartRecording(t.Context(), domain.HotkeyPTT)
+		}()
+		select {
+		case err := <-startErrCh:
+			if err != nil {
+				t.Fatalf("round 2 StartRecording failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("round 2 StartRecording deadlocked after round 1 ErrNoSpeech")
+		}
+
+		// Controller.Snapshot() must stay completely responsive (Controller.mu not deadlocked).
+		snapCh := make(chan domain.AppSnapshot, 1)
+		go func() {
+			snapCh <- ctrl.Snapshot()
+		}()
+		var snap domain.AppSnapshot
+		select {
+		case snap = <-snapCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ctrl.Snapshot() deadlocked after round 2 StartRecording")
+		}
+		if snap.Capsule.Phase != domain.CapsuleListening {
+			t.Fatalf("round 2 phase = %v, want CapsuleListening", snap.Capsule.Phase)
+		}
+
+		awaitValue(t, streamReady)
+
+		ctrl.canvasMu.Lock()
+		secondOrch := ctrl.canvasRT.orch
+		secondActive := ctrl.activeCanvas
+		ctrl.canvasMu.Unlock()
+		if secondOrch != firstOrch {
+			t.Fatal("expected round 2 to reuse warm Orchestrator")
+		}
+		if secondActive == nil || secondActive.epoch <= firstEpoch {
+			t.Fatalf("expected round 2 epoch > %d, got %+v", firstEpoch, secondActive)
+		}
+
+		mu.Lock()
+		p := currentPartial
+		mu.Unlock()
+		p(domain.PartialTranscript{Text: "第二轮正常语音转写。", Language: "zh-CN"})
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatalf("round 2 StopRecording: %v", err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if len(native.injections) != 1 || native.injections[0].Text != "第二轮正常Live Canvas 上屏。" {
+			t.Fatalf("unexpected round 2 injections: %+v", native.injections)
+		}
+		if emitRound1LiveTurn && factoryCalls.Load() != 1 {
+			t.Fatalf("expected single warm driver session reused across rounds, got %d", factoryCalls.Load())
+		}
+	}
+
+	t.Run("cold_no_speech_then_reuse_orchestrator", func(t *testing.T) {
+		runCase(t, false)
+	})
+
+	t.Run("warm_live_turn_then_no_speech_then_reuse_orchestrator", func(t *testing.T) {
+		runCase(t, true)
+	})
+
+	t.Run("prepare_live_canvas_runs_outside_controller_mutex", func(t *testing.T) {
+		var ctrl *Controller
+		providerChecked := make(chan struct{}, 1)
+		engine := &fakeStreamEngine{
+			fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech},
+			start: func(_ context.Context, _ domain.TranscribeOptions, _ func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+				return &fakeStreamSession{cancel: func() {}}, nil
+			},
+		}
+		var sub <-chan domain.AppSnapshot
+		ctrl, sub = dictationFixture(t, Deps{
+			Audio:  &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}},
+			Native: &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}},
+			CanvasDriverProvider: func(domain.LLMConfig) canvas.DriverFactory {
+				// Calling ctrl.Snapshot() synchronously here would self-deadlock if StartRecording held ctrl.mu.
+				_ = ctrl.Snapshot()
+				select {
+				case providerChecked <- struct{}{}:
+				default:
+				}
+				return func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+					return &fakeCanvasDriverSession{name: "codex"}, nil
+				}
+			},
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = true
+			s.LiveCanvas = true
+			s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
+		})
+		_ = sub
+
+		done := make(chan error, 1)
+		go func() {
+			done <- ctrl.StartRecording(t.Context(), domain.HotkeyPTT)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("StartRecording: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartRecording deadlocked while CanvasDriverProvider called ctrl.Snapshot()")
+		}
+		awaitValue(t, providerChecked)
+		if err := ctrl.CancelRecording(t.Context()); err != nil {
+			t.Fatalf("CancelRecording: %v", err)
+		}
+	})
+}
+
+func TestRemoteStreamLiveCanvasNoSpeechSecondRoundDoesNotDeadlock(t *testing.T) {
+	var mu sync.Mutex
+	var round int
+
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				mu.Lock()
+				r := round
+				mu.Unlock()
+				if r == 1 {
+					return domain.Transcription{}, domain.ErrNoSpeech
+				}
+				return domain.Transcription{Text: "手表第二轮正常上屏。", Language: "zh-CN"}, nil
+			},
+		},
+		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			mu.Lock()
+			round++
+			r := round
+			mu.Unlock()
+			return &fakeStreamSession{
+				push:   func(domain.AudioChunk) error { return nil },
+				cancel: func() {},
+				finish: func(context.Context) (domain.Transcription, error) {
+					if r == 1 {
+						return domain.Transcription{}, domain.ErrNoSpeech
+					}
+					partial(domain.PartialTranscript{Text: "手表第二轮正常上屏。", Language: "zh-CN"})
+					return domain.Transcription{Text: "手表第二轮正常上屏。", Language: "zh-CN"}, nil
+				},
+			}, nil
+		},
+	}
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				ops := make([]canvas.PatchOp, 0, len(turn.Segments))
+				for _, seg := range turn.Segments {
+					revised := seg.RawText
+					ops = append(ops, canvas.PatchOp{
+						Op:          "replace",
+						SegID:       seg.ID,
+						DisplayText: &revised,
+						Kind:        "polish",
+					})
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return canvas.TurnMeta{Driver: "codex", Model: "gpt-5.4-mini"}, nil
+			},
+		}, nil
+	}
+
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 88}}
+	ctrl, _ := dictationFixture(t, Deps{
+		Audio:                   &fakeAudio{},
+		Native:                  native,
+		CanvasDriverFactory:     factory,
+		CanvasFinalFlushTimeout: 200 * time.Millisecond,
+		CanvasTickInterval:      15 * time.Millisecond,
+		CanvasFeedConfig: canvas.FeedConfig{
+			PauseTimeout:    40 * time.Millisecond,
+			PunctTimeout:    25 * time.Millisecond,
+			MaxSegmentRunes: 45,
+		},
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = true
+		s.LiveCanvas = true
+		s.CodexContextPolicy = domain.CodexContextReuse
+		s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
+	})
+
+	pcm := makeSinePCM16(16000, 1920, 0.25)
+
+	// Round 1: RunRemoteStream with ErrNoSpeech -> CapsuleError & clean activeCanvas.
+	chunks1 := make(chan []byte, 2)
+	chunks1 <- pcm
+	close(chunks1)
+	_, _, err := ctrl.RunRemoteStream(
+		t.Context(),
+		domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "ws-no-speech-1"},
+		domain.AudioFormat{SampleRate: 16000, Channels: 1},
+		chunks1,
+		nil,
+		func(context.Context, string) (domain.InjectionResult, error) {
+			return domain.InjectionResult{Status: domain.OutputInserted}, nil
+		},
+	)
+	if !errors.Is(err, domain.ErrNoSpeech) {
+		t.Fatalf("round 1 RunRemoteStream err = %v, want ErrNoSpeech", err)
+	}
+	ctrl.canvasMu.Lock()
+	firstOrch := ctrl.canvasRT.orch
+	leaked := ctrl.activeCanvas
+	ctrl.canvasMu.Unlock()
+	if firstOrch == nil {
+		t.Fatal("expected live canvas orchestrator initialized in round 1")
+	}
+	if leaked != nil {
+		t.Fatalf("expected activeCanvas cleared after round 1 ErrNoSpeech, got epoch=%d", leaked.epoch)
+	}
+
+	// Round 2: Immediately run RunRemoteStream reusing warm Orchestrator — must not deadlock!
+	type streamResult struct {
+		res     domain.ComputeResult
+		outcome domain.RemoteInjectOutcome
+		err     error
+	}
+	done := make(chan streamResult, 1)
+	var injectedText string
+	go func() {
+		chunks2 := make(chan []byte, 2)
+		chunks2 <- pcm
+		close(chunks2)
+		res, out, rErr := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "ws-no-speech-2"},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks2,
+			nil,
+			func(_ context.Context, text string) (domain.InjectionResult, error) {
+				injectedText = text
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			},
+		)
+		done <- streamResult{res: res, outcome: out, err: rErr}
+	}()
+
+	var r2 streamResult
+	select {
+	case r2 = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("round 2 RunRemoteStream deadlocked after round 1 ErrNoSpeech")
+	}
+	if r2.err != nil || !r2.outcome.Injected || r2.res.FinalText != "手表第二轮正常上屏。" || injectedText != "手表第二轮正常上屏。" {
+		t.Fatalf("unexpected round 2 RunRemoteStream result: res=%+v outcome=%+v err=%v injected=%q", r2.res, r2.outcome, r2.err, injectedText)
+	}
+
+	snapCh := make(chan domain.AppSnapshot, 1)
+	go func() {
+		snapCh <- ctrl.Snapshot()
+	}()
+	select {
+	case snap := <-snapCh:
+		if snap.Capsule.Phase != domain.CapsuleSuccess {
+			t.Fatalf("round 2 final capsule phase = %v, want CapsuleSuccess", snap.Capsule.Phase)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctrl.Snapshot() deadlocked after round 2 RunRemoteStream")
+	}
+
+	ctrl.canvasMu.Lock()
+	secondOrch := ctrl.canvasRT.orch
+	ctrl.canvasMu.Unlock()
+	if secondOrch != firstOrch {
+		t.Fatal("expected round 2 RunRemoteStream to reuse warm Orchestrator")
 	}
 }
