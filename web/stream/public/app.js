@@ -207,6 +207,8 @@ const trackpadEl = el('trackpad');
 const trackpadHintTextEl = el('trackpad-hint-text');
 const trackpadDragBadge = el('trackpad-drag-badge');
 const trackpadScrollBadge = el('trackpad-scroll-badge');
+const trackpadModPill = el('trackpad-mod-pill');
+const trackpadModText = el('trackpad-mod-text');
 const trackpadAppSwitcher = el('trackpad-app-switcher');
 const appSwitchTitleEl = el('appswitch-title');
 const appSwitchCounterEl = el('appswitch-counter');
@@ -226,12 +228,12 @@ const microSpacesEl = el('micro-spaces');
 const microNavEl = el('micro-nav');
 const microDeleteEl = el('micro-delete');
 const microSystemEl = el('micro-system');
-const microEditEl = el('micro-edit');
+const microCmdEl = el('micro-cmd');
 const microEnterEl = el('micro-enter');
 const navToggleBtn = el('nav-toggle');
 const backspaceBtn = el('key-backspace');
 const escapeBtn = el('key-escape');
-const undoBtn = el('key-undo');
+const voiceCmdBtn = el('key-cmd');
 const enterBtn = el('key-enter');
 const composerCard = el('composer-card');
 const voiceGuidePill = el('voice-guide-pill');
@@ -795,7 +797,11 @@ const remoteAppSwitch = createRemoteAppSwitchController({
     appSwitchSnapshot = [];
     appSwitchIndex = 0;
     renderAppSwitchOverlay();
-    showTrackpadHud(err?.reason === 'permission_required' ? '请在电脑授予辅助功能权限' : '系统切应用暂不可用');
+    showTrackpadHud(
+      err?.reason === 'permission_required'
+        ? '请在电脑授予辅助功能权限'
+        : (err?.reason === 'busy' ? '应用切换正忙，请稍后再试' : '系统切应用暂不可用'),
+    );
     haptics.edgeBump();
   },
 });
@@ -1178,6 +1184,24 @@ function sendDraft({ withEnter = false } = {}) {
   }
 }
 
+function renderTrackpadModifierPill() {
+  if (typeof trackpadModPill === 'undefined' || !trackpadModPill) return;
+  const activeMods = modifierController.getActiveModifiers();
+  const cmdExpanded = typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'cmd';
+  const visible = composerMode !== 'keyboard'
+    && phase === 'connected'
+    && Boolean(controlState?.isController)
+    && activeMods.length > 0
+    && !cmdExpanded;
+  trackpadModPill.hidden = !visible;
+  if (visible && typeof trackpadModText !== 'undefined' && trackpadModText) {
+    const glyphs = activeMods.map(mod => MOD_SYMBOLS[mod] ?? mod).join('');
+    const label = `${glyphs} 已按下 · 点此松开`;
+    trackpadModText.textContent = label;
+    trackpadModPill.setAttribute?.('aria-label', label);
+  }
+}
+
 function renderModifiers() {
   const states = modifierController.getStates();
   for (const btn of kbdModButtons) {
@@ -1186,7 +1210,51 @@ function renderModifiers() {
     btn.dataset.state = state;
     btn.setAttribute('aria-pressed', String(state !== 'off'));
   }
+  if (typeof voiceCmdBtn !== 'undefined' && voiceCmdBtn) {
+    const cmdState = states.cmd ?? 'off';
+    voiceCmdBtn.dataset.state = cmdState;
+    voiceCmdBtn.setAttribute?.('aria-pressed', String(cmdState !== 'off'));
+    voiceCmdBtn.textContent = cmdState === 'locked' ? '⌘·' : '⌘';
+    if (cmdState === 'off'
+      && typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'cmd'
+      && typeof setMicroPanel === 'function') {
+      setMicroPanel('none');
+    }
+  }
+  renderTrackpadModifierPill();
   syncComposer();
+}
+
+function tapModifierKey(mod, { openVoiceCmdPanel = false } = {}) {
+  if (!controlState.isController) {
+    requireControl();
+    return false;
+  }
+  if (phase !== 'connected') return false;
+  const prevStates = modifierController.getStates();
+  modifierController.tap(mod, Date.now());
+  if (!syncModifiersToHost()) {
+    modifierController.restore(prevStates);
+    renderModifiers();
+    syncModifierLeaseTimers({ resetIdle: false });
+    return false;
+  }
+  const nextState = modifierController.getStates()[mod] ?? 'off';
+  if (openVoiceCmdPanel && mod === 'cmd' && typeof setMicroPanel === 'function') {
+    if (nextState !== 'off') {
+      setMicroPanel('cmd');
+    } else if (typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'cmd') {
+      setMicroPanel('none');
+    }
+  }
+  haptics.selectionTick();
+  renderModifiers();
+  syncModifierLeaseTimers({ resetIdle: true });
+  noteRemoteActivity();
+  if (keyboardOpen) {
+    kbdInput.focus?.({ preventScroll: true });
+  }
+  return true;
 }
 
 function applyComposerModeUI(mode) {
@@ -1257,12 +1325,17 @@ function setKeyboardOpen(open) {
       kbdInput.blur?.();
     }
     composing = false;
-    stopModifierTimers();
-    const hadMods = modifierController.hasAnyModifier();
-    modifierController.clearAll();
-    renderModifiers();
-    if (hadMods && phase === 'connected' && controlState.isController) {
-      sendModifierLeaseControl(buildModifiersMessage([]));
+    const mustRelease = phase !== 'connected' || !controlState?.isController || oledActive || !settingsDrawer.hidden;
+    if (mustRelease) {
+      stopModifierTimers();
+      const hadMods = modifierController.hasAnyModifier();
+      modifierController.clearAll();
+      renderModifiers();
+      if (hadMods && phase === 'connected' && controlState.isController) {
+        sendModifierLeaseControl(buildModifiersMessage([]));
+      }
+    } else {
+      renderModifiers();
     }
   }
   if (typeof syncDictationAndCaptionSkip === 'function') {
@@ -1519,7 +1592,7 @@ function resetScreenState() {
   syncScreenZoomUi();
 }
 
-const MICRO_PANELS = new Set(['media', 'spaces', 'nav', 'delete', 'system', 'edit', 'enter']);
+const MICRO_PANELS = new Set(['media', 'spaces', 'nav', 'delete', 'system', 'cmd', 'enter']);
 
 function setMicroPanel(panel = 'none') {
   const next = MICRO_PANELS.has(panel) ? panel : 'none';
@@ -1530,18 +1603,20 @@ function setMicroPanel(panel = 'none') {
   if (microNavEl) microNavEl.hidden = next !== 'nav';
   if (microDeleteEl) microDeleteEl.hidden = next !== 'delete';
   if (microSystemEl) microSystemEl.hidden = next !== 'system';
-  if (microEditEl) microEditEl.hidden = next !== 'edit';
+  if (microCmdEl) microCmdEl.hidden = next !== 'cmd';
   if (microEnterEl) microEnterEl.hidden = next !== 'enter';
   navToggleBtn?.setAttribute('aria-expanded', String(next === 'nav'));
   backspaceBtn?.setAttribute('aria-expanded', String(next === 'delete'));
   escapeBtn?.setAttribute('aria-expanded', String(next === 'system' || next === 'media' || next === 'spaces'));
-  undoBtn?.setAttribute('aria-expanded', String(next === 'edit'));
+  voiceCmdBtn?.setAttribute('aria-expanded', String(next === 'cmd'));
   enterBtn?.setAttribute('aria-expanded', String(next === 'enter'));
   if (navToggleBtn) navToggleBtn.dataset.active = next === 'nav' ? 'true' : 'false';
   if (backspaceBtn) backspaceBtn.dataset.active = next === 'delete' ? 'true' : 'false';
   if (escapeBtn) escapeBtn.dataset.active = (next === 'system' || next === 'media' || next === 'spaces') ? 'true' : 'false';
-  if (undoBtn) undoBtn.dataset.active = next === 'edit' ? 'true' : 'false';
   if (enterBtn) enterBtn.dataset.active = next === 'enter' ? 'true' : 'false';
+  if (typeof renderTrackpadModifierPill === 'function') {
+    renderTrackpadModifierPill();
+  }
 }
 
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
@@ -2329,8 +2404,8 @@ function syncTrackpadDpadUI() {
   }
   if (trackpadHintTextEl) {
     trackpadHintTextEl.textContent = cardinalDpadEnabled
-      ? '中间滑动移鼠标 · 静置轻点四边方向键 · 长按切 App · 右缘单指滚动'
-      : '滑动移鼠标 · 轻点左键 · 长按切 App · 右缘单指滚动';
+      ? '轻点四边方向键 · 双击拖拽 · 长按切应用 · 右缘单指滚动'
+      : '轻点左键 · 双击拖拽 · 长按切应用 · 右缘单指滚动';
   }
 }
 
@@ -4067,6 +4142,7 @@ if (typeof ResizeObserver === 'function') {
 }
 
 trackpadEl.addEventListener('pointerdown', event => {
+  if (event.target?.closest?.('#trackpad-mod-pill')) return;
   if (!requireControl()) return;
   if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
   voiceGuide?.dismiss?.();
@@ -4122,6 +4198,13 @@ trackpadEl.addEventListener('lostpointercapture', event => {
     y: event.clientY,
     time: event.timeStamp,
   });
+});
+
+trackpadModPill?.addEventListener('click', event => {
+  event.stopPropagation();
+  releaseModifiersImmediately({ send: true });
+  haptics.selectionTick();
+  noteRemoteActivity();
 });
 
 appsListEl.addEventListener('click', event => {
@@ -4330,6 +4413,36 @@ window.addEventListener('blur', () => {
 });
 
 remoteWorkspaceEl.addEventListener('click', event => {
+  const voiceModBtn = event.target.closest('[data-voice-mod]');
+  if (voiceModBtn) {
+    const mod = voiceModBtn.dataset.voiceMod;
+    if (typeof tapModifierKey === 'function') {
+      tapModifierKey(mod, { openVoiceCmdPanel: true });
+    } else if (typeof modifierController !== 'undefined' && modifierController) {
+      const prevStates = modifierController.getStates();
+      modifierController.tap(mod, Date.now());
+      const mods = modifierController.getActiveModifiers();
+      const mode = modifierController.getMode?.() ?? '';
+      if (!sendControl(buildModifiersMessage(mods, mods.length > 0 ? { mode, lease: true } : {}))) {
+        modifierController.restore(prevStates);
+        renderModifiers();
+        return;
+      }
+      const nextState = modifierController.getStates()[mod] ?? 'off';
+      if (mod === 'cmd') {
+        if (nextState !== 'off') {
+          setMicroPanel('cmd');
+        } else if (microStripEl.dataset.expanded === 'cmd') {
+          setMicroPanel('none');
+        }
+      }
+      haptics.selectionTick();
+      renderModifiers();
+      noteRemoteActivity();
+    }
+    return;
+  }
+
   const toggleBtn = event.target.closest('[data-micro-toggle]');
   if (toggleBtn) {
     const target = toggleBtn.dataset.microToggle;
@@ -4373,13 +4486,14 @@ remoteWorkspaceEl.addEventListener('click', event => {
     }
     const key = keyBtn.dataset.remoteKey;
     const { mods, applyModifiers } = readRepeatPayload(keyBtn);
+    const isCmdSubkey = keyBtn.dataset.cmdSubkey === 'true';
     if (sendControl(buildKeyMessage(key, mods))) {
       if (key === 'enter') {
         haptics.impactMedium();
       } else {
         haptics.selectionTick();
       }
-      if (applyModifiers) {
+      if (applyModifiers || isCmdSubkey) {
         if (typeof consumeOnceModifiersAndSync === 'function') {
           if (!consumeOnceModifiersAndSync()) {
             noteModifierInputActivity();
@@ -4683,27 +4797,7 @@ kbdSendBtn.addEventListener('click', () => {
 
 for (const modBtn of kbdModButtons) {
   modBtn.addEventListener('click', () => {
-    if (!controlState.isController) {
-      requireControl();
-      return;
-    }
-    if (phase !== 'connected') return;
-    const mod = modBtn.dataset.mod;
-    const prevStates = modifierController.getStates();
-    modifierController.tap(mod, Date.now());
-    if (!syncModifiersToHost()) {
-      modifierController.restore(prevStates);
-      renderModifiers();
-      syncModifierLeaseTimers({ resetIdle: false });
-      return;
-    }
-    haptics.selectionTick();
-    renderModifiers();
-    syncModifierLeaseTimers({ resetIdle: true });
-    noteRemoteActivity();
-    if (keyboardOpen) {
-      kbdInput.focus?.({ preventScroll: true });
-    }
+    tapModifierKey(modBtn.dataset.mod);
   });
 }
 

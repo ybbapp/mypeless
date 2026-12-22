@@ -806,7 +806,7 @@ func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
 	remote.tapModifier("cmd")
 	center := view.bounds("触控板").Center()
 	view.tap(center)
-	view.Advance(320 * time.Millisecond)
+	view.Advance(370 * time.Millisecond)
 	if n := len(view.messages); n < 3 ||
 		view.messages[0].Type != "modifiers" || !slices.Equal(view.messages[0].Modifiers, []string{"cmd"}) ||
 		view.messages[1].Type != "mouse-click" || view.messages[1].Button != "left" ||
@@ -861,9 +861,9 @@ func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
 	}
 	view.messages = nil
 	view.tap(center)
-	view.Advance(320 * time.Millisecond)
+	view.Advance(370 * time.Millisecond)
 	view.tap(center)
-	view.Advance(320 * time.Millisecond)
+	view.Advance(370 * time.Millisecond)
 	if remote.modifierState("cmd") != "locked" {
 		t.Fatalf("locked cmd must survive multiple clicks, got %q", remote.modifierState("cmd"))
 	}
@@ -890,6 +890,37 @@ func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
 	remote.updateControl(event{Type: "control-state", IsController: false}, remote.now())
 	if len(remote.activeModifiers()) != 0 || len(view.messages) != 0 {
 		t.Fatalf("control loss must clear local modifiers without sending, active=%v msgs=%+v", remote.activeModifiers(), view.messages)
+	}
+
+	// 6. Voice 5th key Command subrow stays 100% synced with trackpad consumption, background release, and modifiers-state [].
+	remote.connected = true
+	remote.backgrounded = false
+	remote.control = event{Type: "control-state", IsController: true}
+	view.messages = nil
+	remote.tapVoiceCommandKey()
+	if remote.modifierState("cmd") != "once" || remote.tools != "命令" {
+		t.Fatalf("expected cmd=once and 命令 subrow open, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	}
+	view.tap(center)
+	view.Advance(370 * time.Millisecond)
+	if remote.modifierState("cmd") != "" || remote.tools != "" {
+		t.Fatalf("trackpad click consuming once cmd must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	}
+	remote.tapVoiceCommandKey()
+	view.Advance(100 * time.Millisecond)
+	remote.tapVoiceCommandKey()
+	if remote.modifierState("cmd") != "locked" || remote.tools != "命令" {
+		t.Fatalf("expected cmd=locked and 命令 subrow open, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	}
+	remote.releaseModifiersOnBackground()
+	if remote.modifierState("cmd") != "" || remote.tools != "" {
+		t.Fatalf("background release must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	}
+	remote.backgrounded = false
+	remote.tapVoiceCommandKey()
+	view.message(`{"type":"modifiers-state","modifiers":[]}`)
+	if remote.modifierState("cmd") != "" || remote.tools != "" {
+		t.Fatalf("modifiers-state [] must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
 	}
 }
 

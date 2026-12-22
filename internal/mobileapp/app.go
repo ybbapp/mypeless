@@ -997,8 +997,18 @@ func (remote *app) receive(message event) {
 		}
 	case "app-switch-state":
 		wasActive := remote.pad.SystemSwitcherActive || remote.pad.switching
-		remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)
-		if wasActive && !remote.pad.SystemSwitcherActive && remote.padLoop != nil {
+		ended := remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)
+		if message.SwitchState == "error" && (ended || wasActive) {
+			switch message.Reason {
+			case "busy":
+				remote.status = "应用切换正忙，请稍后再试"
+			case "permission_required":
+				remote.status = "请在电脑授予辅助功能权限"
+			default:
+				remote.status = "系统切应用暂不可用"
+			}
+		}
+		if (wasActive || ended) && !remote.pad.SystemSwitcherActive && remote.padLoop != nil {
 			remote.padLoop.Start()
 		}
 	case "modifiers-state":

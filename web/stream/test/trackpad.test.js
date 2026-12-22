@@ -1024,3 +1024,68 @@ test('app-switch gesture uses 360ms hold / 46px step / 56px slide-up cancel and 
     ['end', { cancelled: true, steps: 0 }],
   ]);
 });
+
+test('double-tap drag succeeds after low-speed coasting decay, within 350ms/36px tolerance, and in edge D-pad cooldown', () => {
+  assert.equal(DEFAULT_DOUBLE_TAP_WINDOW_MS, 350);
+
+  let fakeNow = 0;
+  const sched = createFakeScheduler();
+  const frames = [];
+  const events = [];
+  const ctrl = createTrackpadController({
+    edgeArrowsEnabled: true,
+    onMove: (dx, dy) => events.push(['m', dx, dy]),
+    onMouseDown: btn => events.push(['down', btn]),
+    onMouseUp: btn => events.push(['up', btn]),
+    onClick: (btn, count) => events.push(['click', btn, count]),
+    onArrowKey: dir => events.push(['arrow', dir]),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    requestFrame: fn => { frames.push(fn); return frames.length; },
+    cancelFrame: () => {},
+    now: () => fakeNow,
+  });
+
+  // 1. Flick then let coasting decay below 120px/s (< 2px/frame) while STILL coasting, then immediately double-tap & drag.
+  fakeNow = 100;
+  ctrl.pointerDown({ id: 1, x: 140, y: 200, time: 100, bounds: BOUNDS });
+  fakeNow = 116;
+  ctrl.pointerMove({ id: 1, x: 152, y: 200, time: 116 });
+  fakeNow = 132;
+  ctrl.pointerMove({ id: 1, x: 164, y: 200, time: 132 });
+  fakeNow = 140;
+  ctrl.pointerUp({ id: 1, x: 164, y: 200, time: 140 });
+  assert.equal(ctrl.isCoasting(), true);
+  // Step frames until per-frame coast displacement drops below 2px (<120px/s) while still coasting.
+  while (ctrl.isCoasting() && frames.length > 0) {
+    const beforeLen = events.length;
+    fakeNow += 16;
+    const fn = frames.shift();
+    fn();
+    const last = events.length > beforeLen ? events.at(-1) : null;
+    if (last && last[0] === 'm' && Math.hypot(last[1], last[2]) <= 2) {
+      break;
+    }
+  }
+  assert.equal(ctrl.isCoasting(), true, 'expected residual low-speed coasting still active');
+  events.length = 0;
+
+  // Double-tap with 320ms gap and 32px thumb drift (within 350ms / 36px tolerance) inside top edge zone during cooldown.
+  fakeNow += 20;
+  ctrl.pointerDown({ id: 2, x: 166, y: 30, time: fakeNow, bounds: BOUNDS });
+  fakeNow += 40;
+  ctrl.pointerUp({ id: 2, x: 166, y: 30, time: fakeNow });
+
+  fakeNow += 320;
+  ctrl.pointerDown({ id: 3, x: 198, y: 30, time: fakeNow, bounds: BOUNDS });
+  fakeNow += 50;
+  ctrl.pointerMove({ id: 3, x: 198, y: 70, time: fakeNow });
+  fakeNow += 50;
+  ctrl.pointerUp({ id: 3, x: 198, y: 70, time: fakeNow });
+
+  assert.equal(events[0][0], 'down');
+  assert.equal(events[0][1], 'left');
+  assert.ok(events.some(e => e[0] === 'm'), 'expected move events during drag');
+  assert.deepEqual(events.at(-1), ['up', 'left']);
+  assert.equal(events.some(e => e[0] === 'arrow'), false);
+});

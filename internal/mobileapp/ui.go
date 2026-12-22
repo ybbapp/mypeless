@@ -1776,6 +1776,9 @@ func (remote *app) trackpadModifierCapsule() {
 		if remote.composerModeValue() == "keyboard" || remote.reconnecting || !remote.hasControl() {
 			return ""
 		}
+		if remote.toolsSig.Get() == "命令" {
+			return ""
+		}
 		return remote.activeModifierGlyphs()
 	}, func(glyphs string) {
 		if glyphs == "" {
@@ -2505,6 +2508,17 @@ func (a *app) remoteKeyboardToggleButton() ui.Element {
 	return kbdBtn
 }
 
+func drawDpadIcon(painter *ui.Painter, rect ui.Rect, color s.Color) {
+	cx := rect.X + rect.W/2
+	cy := rect.Y + rect.H/2
+	strokeLine(painter, cx, cy-6.8, cx, cy+6.8, 1.75, color)
+	strokeLine(painter, cx-6.8, cy, cx+6.8, cy, 1.75, color)
+	painter.StrokePath(new(ui.Path).MoveTo(cx-2.7, cy-4.1).LineTo(cx, cy-6.8).LineTo(cx+2.7, cy-4.1), 1.75, color)
+	painter.StrokePath(new(ui.Path).MoveTo(cx-2.7, cy+4.1).LineTo(cx, cy+6.8).LineTo(cx+2.7, cy+4.1), 1.75, color)
+	painter.StrokePath(new(ui.Path).MoveTo(cx-4.1, cy-2.7).LineTo(cx-6.8, cy).LineTo(cx-4.1, cy+2.7), 1.75, color)
+	painter.StrokePath(new(ui.Path).MoveTo(cx+4.1, cy-2.7).LineTo(cx+6.8, cy).LineTo(cx+4.1, cy+2.7), 1.75, color)
+}
+
 func (remote *app) remoteActions() {
 	ctx := ui.Current()
 	t := composerStrings(ctx)
@@ -2615,7 +2629,7 @@ func (remote *app) remoteActions() {
 			if remote.tools == "导航" {
 				fg = th.AccentText
 			}
-			drawIcon(p, r, "nav", fg)
+			drawDpadIcon(p, r, fg)
 		})
 		ui.Watch(remote.toolsSig.Get, func(_, _ string) { btn.Repaint() })
 		return btn
@@ -2743,7 +2757,7 @@ func (remote *app) remoteActions() {
 				})
 				return
 			}
-			// Voice mode high-frequency 5-key row: [ ⌨ ] [ ⇅ ] [ ⌫· ] [ Esc· ] [ ⌘Z· ]
+			// Voice mode high-frequency 5-key row: [ ⌨ ] [ ✛ ] [ ⌫· ] [ Esc· ] [ ⌘ ]
 			ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(5), s.Align(s.Center)).Children(func() {
 				remote.remoteKeyboardToggleButton()
 				toggleNav()
@@ -2753,8 +2767,36 @@ func (remote *app) remoteActions() {
 				holdKeyButton("Esc", "", "退出", func(tool string) bool { return tool == "退出" || tool == "音量" || tool == "桌面" }, func() {
 					sendKey("escape")
 				})
-				holdKeyButton("⌘Z", "", "撤销", func(tool string) bool { return tool == "撤销" }, func() {
-					sendKey("z", "cmd")
+				ui.Box().KeepFocus().Role(ui.RoleButton).Label("⌘").OnClick(func() {
+					remote.lastActivity = ctx.Now()
+					remote.tapVoiceCommandKey()
+				}).Style(
+					s.Height(34), s.Grow(1), s.Basis(0),
+					s.Radius(radiusControl), s.BorderWidth(1),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.FontSize(14), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.1),
+					s.Pressed(s.Scale(.94)),
+					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					s.Dynamic(func() s.Attr {
+						remote.revision.Get()
+						th := remotePalette(ctx.Theme().Dark)
+						switch remote.modifierState("cmd") {
+						case "locked":
+							return s.Of(s.Background(th.Accent), s.BorderWidth(0), s.TextColor(th.White))
+						case "once":
+							return s.Of(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.45)), s.TextColor(th.AccentText))
+						default:
+							return s.Of(s.Background(th.ControlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text))
+						}
+					}),
+				).Children(func() {
+					watch(remote, func() string { return remote.modifierState("cmd") }, func() {
+						title := "⌘"
+						if remote.modifierState("cmd") == "locked" {
+							title = "⌘·"
+						}
+						ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
+					})
 				})
 			})
 		})
@@ -2827,12 +2869,21 @@ func (remote *app) remoteActions() {
 						})
 						subClose()
 					})
-				case "撤销":
+				case "命令":
+					sendCmdSubKey := func(name string, modifiers ...string) {
+						remote.lastActivity = ctx.Now()
+						if remote.pad.send(command{Type: "key", Key: name, Modifiers: modifiers}) {
+							remote.pad.haptic.Light()
+							remote.consumeOnceModifiers()
+						}
+					}
 					subRow(func() {
-						subKey("⇧⌘Z", func() { sendKey("z", "shift", "cmd") }).Style(s.FontSize(12.5))
-						subKey("⌘C", func() { sendKey("c", "cmd") })
-						subKey("⌘V", func() { sendKey("v", "cmd") })
-						subKey("⌘A", func() { sendKey("a", "cmd") })
+						subKey("⌘C", func() { sendCmdSubKey("c", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
+						subKey("⌘V", func() { sendCmdSubKey("v", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
+						subKey("⌘A", func() { sendCmdSubKey("a", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
+						subKey("⌘Z", func() { sendCmdSubKey("z", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
+						subKey("⇧⌘Z", func() { sendCmdSubKey("z", "shift", "cmd") }).Style(s.Grow(1.22), s.FontSize(12), s.Padding(0, 2))
+						subKey("⌘W", func() { sendCmdSubKey("w", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
 						subClose()
 					})
 				case "回车":

@@ -23,6 +23,9 @@ const (
 	moveCooldown         = 750 * time.Millisecond
 	scrollCooldown       = 600 * time.Millisecond
 	brakeCooldown        = 350 * time.Millisecond
+	brakeMinSpeed        = 120.0
+	doubleTapWindow      = 350 * time.Millisecond
+	doubleTapRadius      = 36.0
 	arrowBurst            = 1200 * time.Millisecond
 	padEdgeWidth          = 28
 	padEdgeExpandedWidth  = 72
@@ -359,6 +362,13 @@ func (c *appSwitchClient) isActive() bool {
 	return active
 }
 
+func (c *appSwitchClient) currentID() uint32 {
+	c.mu.Lock()
+	id := c.id
+	c.mu.Unlock()
+	return id
+}
+
 type pad struct {
 	size, screen, start, last, residual, velocity           point
 	scrollVelocity                                          point
@@ -451,11 +461,11 @@ func (pad *pad) movePixels(delta point) {
 }
 
 func (pad *pad) press(pos point, now time.Time) {
-	pad.braking = pad.velocity.length() > 0 || pad.scrollVelocity.length() > 0
+	pad.braking = pad.velocity.length() >= brakeMinSpeed || pad.scrollVelocity.length() >= brakeMinSpeed
 	pad.velocity = point{}
 	pad.scrollVelocity = point{}
 	pad.effectiveSpeed = 0
-	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < 300*time.Millisecond && pos.sub(pad.tap).length() < 22
+	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < doubleTapWindow && pos.sub(pad.tap).length() < doubleTapRadius
 	if !pad.second {
 		pad.flushTap()
 	}
@@ -555,21 +565,22 @@ func (pad *pad) cancelSystemSwitch(sendWire bool) {
 	}
 }
 
-func (pad *pad) handleSwitchState(id uint32, state, _ string) {
+func (pad *pad) handleSwitchState(id uint32, state, _ string) bool {
 	if state != "ended" && state != "error" {
-		return
+		return false
 	}
-	if pad.switcher != nil && pad.switcher.onRemoteEnded(id) {
-		pad.SystemSwitcherActive = false
-		pad.switching = false
-		if pad.down {
-			pad.switchCanceled = true
-		}
-		pad.SwitchCancelActive = false
-		pad.SwitchCancelProgress = 0
-		pad.SwitchDirection = 0
-		pad.SwitchSteps = 0
+	ended := pad.switcher != nil && pad.switcher.onRemoteEnded(id)
+	if !ended && !(pad.SystemSwitcherActive && (id == 0 || (pad.switcher != nil && pad.switcher.currentID() == id))) {
+		return false
 	}
+	pad.SystemSwitcherActive = false
+	pad.switching = false
+	pad.switchCanceled = pad.down
+	pad.SwitchCancelActive = false
+	pad.SwitchCancelProgress = 0
+	pad.SwitchDirection = 0
+	pad.SwitchSteps = 0
+	return true
 }
 
 func absInt(v int) int {
@@ -785,11 +796,6 @@ func (pad *pad) release(now time.Time, cancel bool) {
 				pad.notifyMouseAction()
 			}
 			pad.haptic.Medium()
-		} else if pad.directions && pad.pressed.Before(pad.coolUntil) && pad.direction(pad.start) != "" {
-			if pad.send(command{Type: "mouse-click", Button: "left", Count: 1}) {
-				pad.notifyMouseAction()
-			}
-			pad.haptic.Light()
 		} else {
 			pad.tap, pad.released = pad.start, now
 			pad.haptic.Light()
@@ -872,7 +878,7 @@ func (pad *pad) frame(now time.Time) bool {
 		}
 	}
 	if !pad.released.IsZero() {
-		if now.Sub(pad.released) < 300*time.Millisecond {
+		if now.Sub(pad.released) < doubleTapWindow {
 			return true
 		}
 		pad.flushTap()

@@ -453,6 +453,11 @@
               <span id="trackpad-scroll-badge" class="trackpad-pill trackpad-pill-scroll" hidden>双指滚动</span>
             </div>
 
+            <button id="trackpad-mod-pill" type="button" class="trackpad-mod-pill" data-keep-kbd="true" aria-label="松开已按住的修饰键" hidden>
+              <span class="trackpad-mod-dot" aria-hidden="true"></span>
+              <span id="trackpad-mod-text"></span>
+            </button>
+
             <div id="trackpad-app-switcher" class="trackpad-app-switcher" data-visible="false" data-mode="local" data-cancel-armed="false" data-dir="0" aria-hidden="true">
               <div class="appswitch-head">
                 <span id="appswitch-title" class="appswitch-title">切换应用</span>
@@ -473,7 +478,7 @@
             </div>
 
             <div class="trackpad-hint" aria-hidden="true">
-              <span id="trackpad-hint-text">轻点左键 · 长按滑切应用 · 右缘单指滚动</span>
+              <span id="trackpad-hint-text">轻点左键 · 双击拖拽 · 长按切应用 · 右缘单指滚动</span>
             </div>
           </div>
         </section>
@@ -594,20 +599,14 @@
               </button>
             </div>
 
-            <div class="micro-row micro-row-sub micro-row-edit" id="micro-edit" role="group" aria-label="编辑快捷键" hidden>
-              <button type="button" class="micro-btn micro-btn-labeled" data-remote-key="z" data-remote-mods="shift,cmd" aria-label="⇧⌘Z 重做" title="重做">
-                <span class="micro-keycap">⇧⌘Z</span><span class="micro-sub-label">重做</span>
-              </button>
-              <button type="button" class="micro-btn micro-btn-labeled" data-remote-key="c" data-remote-mods="cmd" aria-label="⌘C 复制" title="复制">
-                <span class="micro-keycap">⌘C</span><span class="micro-sub-label">复制</span>
-              </button>
-              <button type="button" class="micro-btn micro-btn-labeled" data-remote-key="v" data-remote-mods="cmd" aria-label="⌘V 粘贴" title="粘贴">
-                <span class="micro-keycap">⌘V</span><span class="micro-sub-label">粘贴</span>
-              </button>
-              <button type="button" class="micro-btn micro-btn-labeled" data-remote-key="a" data-remote-mods="cmd" aria-label="⌘A 全选" title="全选">
-                <span class="micro-keycap">⌘A</span><span class="micro-sub-label">全选</span>
-              </button>
-              <button type="button" class="micro-btn micro-close-btn" data-micro-close aria-label="收起编辑快捷键" title="收起">
+            <div class="micro-row micro-row-sub micro-row-cmd" id="micro-cmd" role="group" aria-label="常用 Command 快捷键" hidden>
+              <button type="button" class="micro-btn micro-cmd-sub-btn" data-remote-key="c" data-remote-mods="cmd" data-cmd-subkey="true" aria-label="⌘C 复制" title="复制">⌘C</button>
+              <button type="button" class="micro-btn micro-cmd-sub-btn" data-remote-key="v" data-remote-mods="cmd" data-cmd-subkey="true" aria-label="⌘V 粘贴" title="粘贴">⌘V</button>
+              <button type="button" class="micro-btn micro-cmd-sub-btn" data-remote-key="a" data-remote-mods="cmd" data-cmd-subkey="true" aria-label="⌘A 全选" title="全选">⌘A</button>
+              <button type="button" class="micro-btn micro-cmd-sub-btn" data-remote-key="z" data-remote-mods="cmd" data-cmd-subkey="true" aria-label="⌘Z 撤销" title="撤销">⌘Z</button>
+              <button type="button" class="micro-btn micro-cmd-sub-btn micro-cmd-sub-wide" data-remote-key="z" data-remote-mods="shift,cmd" data-cmd-subkey="true" aria-label="⇧⌘Z 重做" title="重做">⇧⌘Z</button>
+              <button type="button" class="micro-btn micro-cmd-sub-btn" data-remote-key="w" data-remote-mods="cmd" data-cmd-subkey="true" aria-label="⌘W 关闭窗口或标签页" title="关闭窗口/标签">⌘W</button>
+              <button type="button" class="micro-btn micro-close-btn" data-micro-close aria-label="收起 Command 快捷键" title="收起">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="18" y1="6" x2="6" y2="18"/>
                   <line x1="6" y1="6" x2="18" y2="18"/>
@@ -646,11 +645,13 @@
                 <span class="voice-draft-dot" aria-hidden="true"></span>
               </button>
               <button id="nav-toggle" type="button" class="micro-btn micro-group-btn" data-micro-toggle="nav" aria-expanded="false" aria-controls="micro-nav" aria-label="展开方向导航快捷键" title="方向导航">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M8 19V5"/>
-                  <path d="m4.5 8.5 3.5-3.5 3.5 3.5"/>
-                  <path d="M16 5v14"/>
-                  <path d="m12.5 15.5 3.5 3.5 3.5-3.5"/>
+                <svg class="icon-dpad" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v18"/>
+                  <path d="M3 12h18"/>
+                  <path d="m9 6 3-3 3 3"/>
+                  <path d="m9 18 3 3 3-3"/>
+                  <path d="m6 9-3 3 3 3"/>
+                  <path d="m18 9 3 3-3 3"/>
                 </svg>
               </button>
               <button id="key-backspace" type="button" class="micro-btn micro-has-sub" data-remote-key="backspace" data-long-press-panel="delete" aria-expanded="false" aria-controls="micro-delete" aria-label="退格（长按展开删除快捷键）" title="退格 · 长按更多">
@@ -661,7 +662,7 @@
                 </svg>
               </button>
               <button id="key-escape" type="button" class="micro-btn micro-btn-key micro-has-sub" data-remote-key="escape" data-long-press-panel="system" aria-expanded="false" aria-controls="micro-system" aria-label="Esc（长按展开系统与切换）" title="Esc · 长按更多">Esc</button>
-              <button id="key-undo" type="button" class="micro-btn micro-btn-key micro-has-sub" data-remote-key="z" data-remote-mods="cmd" data-long-press-panel="edit" aria-expanded="false" aria-controls="micro-edit" aria-label="撤销（长按展开编辑快捷键）" title="⌘Z 撤销 · 长按更多">⌘Z</button>
+              <button id="key-cmd" type="button" class="micro-btn micro-btn-key micro-cmd-btn" data-voice-mod="cmd" data-state="off" aria-pressed="false" aria-expanded="false" aria-controls="micro-cmd" aria-label="Command 修饰键（单击按住并展开常用快捷键，双击锁定）" title="⌘ 实时修饰键 · 双击锁定">⌘</button>
             </div>
           </div>
 
