@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
+	"sync"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -13,12 +15,16 @@ import (
 )
 
 var (
-	user32                               = syscall.NewLazyDLL("user32.dll")
-	kernel32                             = syscall.NewLazyDLL("kernel32.dll")
-	sendInput                            = user32.NewProc("SendInput")
-	monitorCallback                      = syscall.NewCallback(collectMonitor)
-	threadDPI                            = user32.NewProc("SetThreadDpiAwarenessContext")
-	_               domain.RemoteDesktop = (*bridge)(nil)
+	user32                                         = syscall.NewLazyDLL("user32.dll")
+	kernel32                                       = syscall.NewLazyDLL("kernel32.dll")
+	sendInput                                      = user32.NewProc("SendInput")
+	monitorCallback                                = syscall.NewCallback(collectMonitor)
+	threadDPI                                      = user32.NewProc("SetThreadDpiAwarenessContext")
+	_               domain.RemoteDesktop           = (*bridge)(nil)
+	_               domain.RemoteModifierController = (*bridge)(nil)
+
+	winHeldModsMu sync.Mutex
+	winHeldMods   = map[*bridge][]domain.RemoteModifier{}
 )
 
 type winInput struct {
@@ -85,6 +91,124 @@ func (*winDesktop) typeText(_ int, units []uint16) error {
 	return sendWinInput(events)
 }
 
+var winModifierOrder = [...]struct {
+	mod domain.RemoteModifier
+	vk  uint16
+}{
+	{mod: domain.RemoteCmd, vk: 0x11},
+	{mod: domain.RemoteOpt, vk: 0x12},
+	{mod: domain.RemoteCtrl, vk: 0x11},
+	{mod: domain.RemoteShift, vk: 0x10},
+}
+
+func normalizeWinModifiers(mods []domain.RemoteModifier) ([]domain.RemoteModifier, error) {
+	seen := make(map[domain.RemoteModifier]bool, len(mods))
+	for _, mod := range mods {
+		switch mod {
+		case domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift:
+			seen[mod] = true
+		default:
+			return nil, domain.ErrInvalidConfig
+		}
+	}
+	ordered := make([]domain.RemoteModifier, 0, len(seen))
+	for _, spec := range winModifierOrder {
+		if seen[spec.mod] {
+			ordered = append(ordered, spec.mod)
+		}
+	}
+	return ordered, nil
+}
+
+func winModifierVKs(mods []domain.RemoteModifier) []uint16 {
+	vks := make([]uint16, 0, len(mods))
+	for _, mod := range mods {
+		var vk uint16
+		switch mod {
+		case domain.RemoteCmd, domain.RemoteCtrl:
+			// Matches winChord mapping: phone Command and Ctrl both map to VK_CONTROL (0x11).
+			vk = 0x11
+		case domain.RemoteOpt:
+			vk = 0x12
+		case domain.RemoteShift:
+			vk = 0x10
+		}
+		if vk != 0 && !slices.Contains(vks, vk) {
+			vks = append(vks, vk)
+		}
+	}
+	return vks
+}
+
+func (host *bridge) getWinHeldMods() []domain.RemoteModifier {
+	winHeldModsMu.Lock()
+	held := slices.Clone(winHeldMods[host])
+	winHeldModsMu.Unlock()
+	return held
+}
+
+func (host *bridge) setWinHeldMods(mods []domain.RemoteModifier) {
+	winHeldModsMu.Lock()
+	if len(mods) == 0 {
+		delete(winHeldMods, host)
+	} else {
+		winHeldMods[host] = slices.Clone(mods)
+	}
+	winHeldModsMu.Unlock()
+}
+
+func (host *bridge) SetRemoteModifiers(ctx context.Context, mods []domain.RemoteModifier) ([]domain.RemoteModifier, error) {
+	ordered, err := normalizeWinModifiers(mods)
+	if err != nil {
+		return nil, err
+	}
+	host.inject.Lock()
+	defer host.inject.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prev := host.getWinHeldMods()
+	prevVKs := winModifierVKs(prev)
+	nextVKs := winModifierVKs(ordered)
+
+	events := make([]winInput, 0, len(prevVKs)+len(nextVKs))
+	for i := len(prevVKs) - 1; i >= 0; i-- {
+		if !slices.Contains(nextVKs, prevVKs[i]) {
+			events = append(events, keyboardEvent(prevVKs[i], 0, 2))
+		}
+	}
+	for _, vk := range nextVKs {
+		if !slices.Contains(prevVKs, vk) {
+			events = append(events, keyboardEvent(vk, 0, 0))
+		}
+	}
+	if err := sendWinInput(events); err != nil {
+		if prev == nil {
+			prev = []domain.RemoteModifier{}
+		}
+		return prev, err
+	}
+	host.setWinHeldMods(ordered)
+	return slices.Clone(ordered), nil
+}
+
+func (host *bridge) ReleaseRemoteModifiers(_ context.Context) error {
+	host.inject.Lock()
+	defer host.inject.Unlock()
+	prev := host.getWinHeldMods()
+	if len(prev) == 0 {
+		return nil
+	}
+	prevVKs := winModifierVKs(prev)
+	events := make([]winInput, 0, len(prevVKs))
+	for i := len(prevVKs) - 1; i >= 0; i-- {
+		events = append(events, keyboardEvent(prevVKs[i], 0, 2))
+	}
+	err := sendWinInput(events)
+	host.setWinHeldMods(nil)
+	return err
+}
+
 func (host *bridge) PressKey(ctx context.Context, key string, mods []domain.RemoteModifier) error {
 	keys, err := winChord(key, mods)
 	if err != nil {
@@ -94,6 +218,16 @@ func (host *bridge) PressKey(ctx context.Context, key string, mods []domain.Remo
 	defer host.inject.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if heldVKs := winModifierVKs(host.getWinHeldMods()); len(heldVKs) > 0 && len(keys) > 1 {
+		mainKey := keys[len(keys)-1]
+		filtered := make([]uint16, 0, len(keys))
+		for _, vk := range keys[:len(keys)-1] {
+			if !slices.Contains(heldVKs, vk) {
+				filtered = append(filtered, vk)
+			}
+		}
+		keys = append(filtered, mainKey)
 	}
 	return sendKeys(keys...)
 }

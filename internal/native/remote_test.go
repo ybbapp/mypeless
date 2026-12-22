@@ -3,6 +3,7 @@
 package native
 
 import (
+	"context"
 	"errors"
 	"math"
 	"slices"
@@ -274,5 +275,256 @@ func TestWindowZOrderBindings(t *testing.T) {
 		if pid <= 0 || rank < 0 {
 			t.Fatalf("invalid window z-order entry: pid=%d rank=%d", pid, rank)
 		}
+	}
+}
+
+func TestRemoteModifiers(t *testing.T) {
+	ctx := t.Context()
+
+	type postedEvent struct {
+		tap       uint32
+		kind      string // "key", "mouse", "scroll"
+		mouseKind uint32
+		keyCode   uint16
+		down      bool
+		evType    uint32
+		flags     uint64
+		userData  int64
+	}
+
+	nextRef := uintptr(100)
+	live := map[uintptr]*postedEvent{}
+	var posted []postedEvent
+	var physicalFlags uint64
+	trusted := true
+	sourceRef := uintptr(999)
+	sourceReleased := 0
+
+	desk := &macDesktop{api: &macAPI{
+		axTrusted: func() bool { return trusted },
+		createSource: func(stateID int32) uintptr {
+			if stateID == cgEventSourceStateCombinedSession {
+				return sourceRef
+			}
+			return 0
+		},
+		sourceFlagsState: func(int32) uint64 { return physicalFlags },
+		createKey: func(_ uintptr, code uint16, down bool) uintptr {
+			nextRef++
+			live[nextRef] = &postedEvent{kind: "key", keyCode: code, down: down}
+			return nextRef
+		},
+		setEventType: func(ev uintptr, kind uint32) {
+			if e := live[ev]; e != nil {
+				e.evType = kind
+			}
+		},
+		setFlags: func(ev uintptr, flags uint64) {
+			if e := live[ev]; e != nil {
+				e.flags = flags
+			}
+		},
+		setInt: func(ev uintptr, field uint32, value int64) {
+			if e := live[ev]; e != nil && field == cgEventSourceUserData {
+				e.userData = value
+			}
+		},
+		postEvent: func(tap uint32, ev uintptr) {
+			if e := live[ev]; e != nil {
+				cp := *e
+				cp.tap = tap
+				posted = append(posted, cp)
+			}
+		},
+		release: func(ref uintptr) {
+			if ref == sourceRef {
+				sourceReleased++
+			}
+			delete(live, ref)
+		},
+	}}
+	desk.mouse.api = &mouseAPI{
+		create: func(uintptr) uintptr { return 1 }, location: func(uintptr) point { return point{50, 50} },
+		displays: func(_ uint32, _ *uint32, count *uint32) int32 { *count = 1; return 0 },
+		bounds:   func(uint32) displayRect { return displayRect{0, 0, 200, 100} },
+		mouse: func(_ uintptr, kind uint32, _ point, _ uint32) uintptr {
+			nextRef++
+			live[nextRef] = &postedEvent{kind: "mouse", mouseKind: kind}
+			return nextRef
+		},
+		setInt: func(ev uintptr, field uint32, value int64) {
+			if e := live[ev]; e != nil && field == cgEventSourceUserData {
+				e.userData = value
+			}
+		},
+		scroll: func(_ uintptr, _, _ uint32, _, _, _ int32) uintptr {
+			nextRef++
+			live[nextRef] = &postedEvent{kind: "scroll"}
+			return nextRef
+		},
+	}
+
+	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
+	const (
+		capsLockFlag uint64 = 1 << 16
+		cmdMask             = cgFlagMaskCommand | cgFlagMaskDeviceLeftCmd
+		optMask             = cgFlagMaskOption | cgFlagMaskDeviceLeftOpt
+		ctrlMask            = cgFlagMaskControl | cgFlagMaskDeviceLeftCtrl
+		shiftMask           = cgFlagMaskShift | cgFlagMaskDeviceLeftShift
+	)
+
+	// 1. Single modifier press (cmd) preserves non-managed physical flags (e.g. CapsLock).
+	physicalFlags = capsLockFlag
+	got, err := b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteCmd})
+	if err != nil || !slices.Equal(got, []domain.RemoteModifier{domain.RemoteCmd}) {
+		t.Fatalf("SetRemoteModifiers([cmd]) = %v, %v", got, err)
+	}
+	if len(posted) != 1 {
+		t.Fatalf("expected 1 event, got %d: %+v", len(posted), posted)
+	}
+	ev := posted[0]
+	if ev.tap != cgEventTapHID || ev.keyCode != keyCodeLeftCmd || !ev.down ||
+		ev.evType != cgEventFlagsChanged || ev.flags != (capsLockFlag|cmdMask) ||
+		ev.userData != domain.InjectedEventMarker {
+		t.Fatalf("unexpected cmd down event: %+v", ev)
+	}
+	if sourceReleased == 0 {
+		t.Fatal("event source was not released")
+	}
+
+	// 2. Mouse click, drag, and scroll wheel inject held modifiers + physical flags.
+	posted = nil
+	physicalFlags = capsLockFlag | cmdMask
+	if err := b.MouseClick(ctx, domain.RemoteLeft, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MouseDown(ctx, domain.RemoteLeft); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MoveMouse(ctx, 10, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MouseUp(ctx, domain.RemoteLeft); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ScrollWheel(ctx, 0, -10); err != nil {
+		t.Fatal(err)
+	}
+	if len(posted) != 6 {
+		t.Fatalf("expected 6 mouse/scroll events, got %d: %+v", len(posted), posted)
+	}
+	for i, e := range posted {
+		if e.flags != (capsLockFlag | cmdMask) {
+			t.Fatalf("event %d (%s) flags = %#x, want %#x", i, e.kind, e.flags, capsLockFlag|cmdMask)
+		}
+	}
+
+	// 3. PressKey merges explicit mods with held mods without duplicate error.
+	posted = nil
+	if err := b.PressKey(ctx, "c", nil); err != nil {
+		t.Fatalf("PressKey(c, nil) with cmd held: %v", err)
+	}
+	if err := b.PressKey(ctx, "c", []domain.RemoteModifier{domain.RemoteCmd}); err != nil {
+		t.Fatalf("PressKey(c, [cmd]) with cmd held: %v", err)
+	}
+	if err := b.PressKey(ctx, "c", []domain.RemoteModifier{domain.RemoteShift}); err != nil {
+		t.Fatalf("PressKey(c, [shift]) with cmd held: %v", err)
+	}
+	if err := b.PressKey(ctx, "c", []domain.RemoteModifier{domain.RemoteShift, domain.RemoteShift}); err == nil {
+		t.Fatal("PressKey accepted explicit duplicate modifier")
+	}
+	if len(posted) != 6 {
+		t.Fatalf("expected 6 key events, got %d", len(posted))
+	}
+	if posted[0].flags != cmdMask || posted[2].flags != cmdMask || posted[4].flags != (cgFlagMaskShift|cmdMask) {
+		t.Fatalf("unexpected PressKey merged flags: %#x, %#x, %#x", posted[0].flags, posted[2].flags, posted[4].flags)
+	}
+
+	// 4. Multi-key combo + deduplication & canonical order (cmd, opt, ctrl, shift).
+	posted = nil
+	physicalFlags = cmdMask // simulate HID state reflecting previous synthetic cmd
+	got, err = b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteShift, domain.RemoteCtrl, domain.RemoteCmd, domain.RemoteShift})
+	if err != nil || !slices.Equal(got, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteCtrl, domain.RemoteShift}) {
+		t.Fatalf("SetRemoteModifiers combo = %v, %v", got, err)
+	}
+	if len(posted) != 2 {
+		t.Fatalf("expected 2 incremental press events (ctrl, shift), got %d: %+v", len(posted), posted)
+	}
+	if posted[0].keyCode != keyCodeLeftCtrl || !posted[0].down || posted[0].flags != (cmdMask|ctrlMask) {
+		t.Fatalf("unexpected ctrl press event: %+v", posted[0])
+	}
+	if posted[1].keyCode != keyCodeLeftShift || !posted[1].down || posted[1].flags != (cmdMask|ctrlMask|shiftMask) {
+		t.Fatalf("unexpected shift press event: %+v", posted[1])
+	}
+
+	// Idempotent call emits no events.
+	posted = nil
+	got, err = b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteShift, domain.RemoteCmd, domain.RemoteCtrl})
+	if err != nil || !slices.Equal(got, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteCtrl, domain.RemoteShift}) || len(posted) != 0 {
+		t.Fatalf("idempotent SetRemoteModifiers = %v, %v, events=%d", got, err, len(posted))
+	}
+
+	// Invalid modifier rejected without modifying state.
+	if _, err := b.SetRemoteModifiers(ctx, []domain.RemoteModifier{"meta"}); err == nil {
+		t.Fatal("accepted invalid modifier")
+	}
+
+	// Transition from [cmd, ctrl, shift] -> [opt] releases shift, ctrl, cmd then presses opt.
+	posted = nil
+	physicalFlags = cmdMask | ctrlMask | shiftMask
+	got, err = b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteOpt})
+	if err != nil || !slices.Equal(got, []domain.RemoteModifier{domain.RemoteOpt}) {
+		t.Fatalf("transition to [opt] = %v, %v", got, err)
+	}
+	if len(posted) != 4 {
+		t.Fatalf("expected 4 transition events, got %d: %+v", len(posted), posted)
+	}
+	if posted[0].keyCode != keyCodeLeftShift || posted[0].down || posted[0].flags != (cmdMask|ctrlMask) ||
+		posted[1].keyCode != keyCodeLeftCtrl || posted[1].down || posted[1].flags != cmdMask ||
+		posted[2].keyCode != keyCodeLeftCmd || posted[2].down || posted[2].flags != 0 ||
+		posted[3].keyCode != keyCodeLeftOpt || !posted[3].down || posted[3].flags != optMask {
+		t.Fatalf("unexpected transition sequence: %+v", posted)
+	}
+
+	// 5. Idempotent ReleaseRemoteModifiers (even with cancelled ctx).
+	posted = nil
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := b.ReleaseRemoteModifiers(canceledCtx); err != nil {
+		t.Fatalf("ReleaseRemoteModifiers: %v", err)
+	}
+	if len(posted) != 1 || posted[0].keyCode != keyCodeLeftOpt || posted[0].down || posted[0].flags != 0 {
+		t.Fatalf("unexpected release event: %+v", posted)
+	}
+	posted = nil
+	if err := b.ReleaseRemoteModifiers(ctx); err != nil || len(posted) != 0 {
+		t.Fatalf("second ReleaseRemoteModifiers = %v, events=%d", err, len(posted))
+	}
+
+	// 6. Permission revocation clears held state on both SetRemoteModifiers and ReleaseRemoteModifiers.
+	if _, err := b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteCmd}); err != nil {
+		t.Fatal(err)
+	}
+	trusted = false
+	posted = nil
+	if got, err := b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteShift}); !errors.Is(err, domain.ErrPermissionRequired) || got != nil {
+		t.Fatalf("SetRemoteModifiers without AX = %v, %v", got, err)
+	}
+	if desk.heldModifiersMask() != 0 {
+		t.Fatalf("heldMods not cleared after AX revocation: %#x", desk.heldModifiersMask())
+	}
+
+	// Re-grant, hold cmd, revoke AX, verify ReleaseRemoteModifiers clears state without error or events.
+	trusted = true
+	if _, err := b.SetRemoteModifiers(ctx, []domain.RemoteModifier{domain.RemoteCmd}); err != nil {
+		t.Fatal(err)
+	}
+	trusted = false
+	posted = nil
+	if err := b.ReleaseRemoteModifiers(ctx); err != nil {
+		t.Fatalf("ReleaseRemoteModifiers without AX should not error, got %v", err)
+	}
+	if len(posted) != 0 || desk.heldModifiersMask() != 0 {
+		t.Fatalf("ReleaseRemoteModifiers without AX posted=%d held=%#x", len(posted), desk.heldModifiersMask())
 	}
 }

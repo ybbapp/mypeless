@@ -54,3 +54,10 @@ type RemoteDesktop interface {
 	ListRunningApps(context.Context) ([]RemoteAppInfo, error)
 	ActivateApp(context.Context, int, string) error
 }
+
+// RemoteModifierController is an optional narrow interface implemented by
+// desktop backends that support holding and releasing real OS modifier keys.
+type RemoteModifierController interface {
+	SetRemoteModifiers(ctx context.Context, mods []RemoteModifier) ([]RemoteModifier, error)
+	ReleaseRemoteModifiers(ctx context.Context) error
+}

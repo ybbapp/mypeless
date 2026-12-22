@@ -19,6 +19,27 @@ import (
 
 var errRemoteDisabled = domain.ErrRemoteDisabled
 
+const defaultModifierWatchdogTimeout = 60 * time.Second
+
+type modifiersStateMessage struct {
+	Type      string                  `json:"type"`
+	Modifiers []domain.RemoteModifier `json:"modifiers"`
+}
+
+func sendModifiersState(dc *webrtc.DataChannel, mods []domain.RemoteModifier) bool {
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	if mods == nil {
+		mods = []domain.RemoteModifier{}
+	}
+	data, err := json.Marshal(modifiersStateMessage{
+		Type:      "modifiers-state",
+		Modifiers: mods,
+	})
+	return err == nil && dc.SendText(string(data)) == nil
+}
+
 type textInjector interface {
 	InjectText(context.Context, domain.InjectionRequest) (domain.InjectionResult, error)
 }
@@ -101,6 +122,10 @@ type remoteSession struct {
 	enabled, accessibility bool
 	apps                   []domain.RemoteAppInfo
 	appRevision            uint64
+	heldMods               []domain.RemoteModifier
+	modWatchdog            *time.Timer
+	modWatchdogGen         uint64
+	modWatchdogDur         time.Duration
 }
 
 func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.Context, domain.RemoteDictationAction) error) {
@@ -136,8 +161,119 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 	s.syncRemoteLocked(true)
 }
 
+func (remote *remoteSession) modifierWatchdogTimeout() time.Duration {
+	if remote.modWatchdogDur > 0 {
+		return remote.modWatchdogDur
+	}
+	return defaultModifierWatchdogTimeout
+}
+
+func (remote *remoteSession) stopModifierWatchdogLocked() {
+	remote.modWatchdogGen++
+	if remote.modWatchdog != nil {
+		remote.modWatchdog.Stop()
+		remote.modWatchdog = nil
+	}
+}
+
+func (remote *remoteSession) armModifierWatchdogLocked() {
+	if len(remote.heldMods) == 0 {
+		remote.stopModifierWatchdogLocked()
+		return
+	}
+	remote.modWatchdogGen++
+	gen := remote.modWatchdogGen
+	if remote.modWatchdog != nil {
+		remote.modWatchdog.Stop()
+	}
+	remote.modWatchdog = time.AfterFunc(remote.modifierWatchdogTimeout(), func() {
+		remote.onModifierWatchdog(gen)
+	})
+}
+
+func (remote *remoteSession) renewModifierWatchdogLocked() {
+	if len(remote.heldMods) > 0 {
+		remote.armModifierWatchdogLocked()
+	}
+}
+
+func (remote *remoteSession) onModifierWatchdog(gen uint64) {
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if remote.modWatchdogGen != gen || len(remote.heldMods) == 0 {
+		return
+	}
+	remote.modWatchdog = nil
+	remote.modWatchdogGen++
+	remote.heldMods = nil
+	if remote.desktop != nil {
+		if mc, ok := remote.desktop.(domain.RemoteModifierController); ok {
+			_ = mc.ReleaseRemoteModifiers(context.Background())
+		}
+	}
+	sendModifiersState(remote.control, nil)
+}
+
+func (remote *remoteSession) releaseModifiersLocked(forceDesktop, notify bool) {
+	hadMods := len(remote.heldMods) > 0
+	remote.stopModifierWatchdogLocked()
+	remote.heldMods = nil
+	if (hadMods || forceDesktop) && remote.desktop != nil {
+		if mc, ok := remote.desktop.(domain.RemoteModifierController); ok {
+			_ = mc.ReleaseRemoteModifiers(context.Background())
+		}
+	}
+	if notify && (hadMods || forceDesktop) && remote.control != nil {
+		sendModifiersState(remote.control, nil)
+	}
+}
+
+func (remote *remoteSession) handleModifiersLocked(ctx context.Context, dc *webrtc.DataChannel, mods []domain.RemoteModifier) {
+	if !remote.accessibility {
+		remote.releaseModifiersLocked(false, false)
+		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+		sendModifiersState(dc, nil)
+		return
+	}
+	mc, ok := remote.desktop.(domain.RemoteModifierController)
+	if !ok {
+		remote.stopModifierWatchdogLocked()
+		remote.heldMods = nil
+		sendModifiersState(dc, nil)
+		return
+	}
+	active, err := mc.SetRemoteModifiers(ctx, mods)
+	if err != nil {
+		if errors.Is(err, domain.ErrPermissionRequired) {
+			remote.stopModifierWatchdogLocked()
+			remote.heldMods = nil
+			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+			sendModifiersState(dc, nil)
+			return
+		}
+		if len(active) > 0 {
+			remote.heldMods = slices.Clone(active)
+			remote.armModifierWatchdogLocked()
+		} else {
+			remote.stopModifierWatchdogLocked()
+			remote.heldMods = nil
+		}
+		sendModifiersState(dc, remote.heldMods)
+		return
+	}
+	if len(active) > 0 {
+		remote.heldMods = slices.Clone(active)
+		remote.armModifierWatchdogLocked()
+	} else {
+		remote.stopModifierWatchdogLocked()
+		remote.heldMods = nil
+	}
+	sendModifiersState(dc, remote.heldMods)
+}
+
 func (remote *remoteSession) release() {
 	remote.appSwitch.cancelAndNotify("released", false)
+	remote.releaseModifiersLocked(false, true)
 	if remote.desktop != nil && remote.control != nil {
 		_ = remote.desktop.ReleaseMouseButtons(context.Background())
 	}
@@ -180,10 +316,15 @@ func (s *Service) syncRemoteLocked(changed bool) {
 		remote.reset()
 		return
 	}
+	takeover := false
 	if remote.control != current.control {
 		remote.reset()
 		remote.control = current.control
 		changed = true
+		takeover = true
+	}
+	if takeover {
+		remote.releaseModifiersLocked(true, false)
 	}
 	if remote.input && !input {
 		remote.release()
@@ -196,6 +337,9 @@ func (s *Service) syncRemoteLocked(changed bool) {
 			"accessibility": remote.accessibility,
 			"appSwitcher":   remote.appSwitch.available(remote.enabled, remote.accessibility),
 		})
+		if takeover {
+			sendModifiersState(remote.control, nil)
+		}
 		s.refreshAppsLocked(current.ctx)
 		s.mu.Lock()
 		snapFn := s.clusterSnapshot
@@ -372,17 +516,12 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	case "key":
 		valid = values.take("key", &msg.Key) && validKey(msg.Key)
 		if _, exists := values["modifiers"]; exists {
-			valid = valid && values.take("modifiers", &msg.Modifiers) && len(msg.Modifiers) <= 4
+			valid = valid && values.take("modifiers", &msg.Modifiers) && validModifiers(msg.Modifiers)
 		}
-		for index, mod := range msg.Modifiers {
-			switch mod {
-			case domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift:
-			default:
-				return msg, false
-			}
-			if slices.Contains(msg.Modifiers[:index], mod) {
-				return msg, false
-			}
+	case "modifiers":
+		valid = true
+		if _, exists := values["modifiers"]; exists {
+			valid = values.take("modifiers", &msg.Modifiers) && validModifiers(msg.Modifiers)
 		}
 	case "text":
 		valid = values.take("text", &msg.Text) && domain.ValidRemoteText(msg.Text)
@@ -429,6 +568,23 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		}
 	}
 	return msg, valid && len(values) == 0
+}
+
+func validModifiers(mods []domain.RemoteModifier) bool {
+	if len(mods) > 4 {
+		return false
+	}
+	for index, mod := range mods {
+		switch mod {
+		case domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift:
+		default:
+			return false
+		}
+		if slices.Contains(mods[:index], mod) {
+			return false
+		}
+	}
+	return true
 }
 
 func validKey(key string) bool {
@@ -478,6 +634,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 			sendAppSwitchState(dc, msg.SwitchID, "error", "stale")
 			return
 		}
+		if msg.Action == "begin" {
+			remote.releaseModifiersLocked(false, true)
+		}
 		desk, enabled, accessibility := remote.desktop, remote.enabled, remote.accessibility
 		remote.mu.Unlock()
 		committed := remote.appSwitch.handle(sender.ctx, sender, dc, msg.ControlEpoch, enabled, accessibility, msg, func() {
@@ -500,6 +659,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	}
 	if !remote.enabled {
 		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
+		if msg.Type == "modifiers" {
+			sendModifiersState(control, nil)
+		}
 		if msg.Type == "dictation" {
 			s.replayCaption(dc, msg.Action)
 		}
@@ -507,6 +669,7 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	}
 	if msg.Type == "switch-host" {
 		remote.appSwitch.cancelAndNotify("host_switched", false)
+		remote.releaseModifiersLocked(false, true)
 		s.mu.Lock()
 		handler := s.onSwitchHost
 		s.mu.Unlock()
@@ -521,7 +684,20 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	if msg.Type != "dictation" && remote.appSwitch.isActive() {
+		if msg.Type == "modifiers" {
+			sendModifiersState(control, nil)
+		}
 		return
+	}
+	if msg.Type == "modifiers" {
+		remote.handleModifiersLocked(sender.ctx, control, msg.Modifiers)
+		return
+	}
+	switch msg.Type {
+	case "m", "s", "mouse-down", "mouse-up", "mouse-click", "key", "text", "media":
+		if remote.accessibility {
+			remote.renewModifierWatchdogLocked()
+		}
 	}
 	err := remote.execute(sender.ctx, msg)
 	if err != nil && msg.Type == "dictation" {
@@ -534,6 +710,7 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	if errors.Is(err, domain.ErrPermissionRequired) {
+		remote.releaseModifiersLocked(false, true)
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
 	} else if err == nil && msg.Type == "activate-app" {
 		for _, delay := range []time.Duration{180 * time.Millisecond, 500 * time.Millisecond} {
