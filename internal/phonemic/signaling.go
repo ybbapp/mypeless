@@ -120,6 +120,7 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 				return
 			case <-network.C:
 				s.refreshInterfaces(room)
+				s.pruneExpiredPairRequests()
 			case now := <-ticker.C:
 				s.refreshMedia(room, now)
 			}
@@ -661,6 +662,7 @@ func (s *Service) refreshInterfaces(room *pairing) {
 		return
 	}
 	s.state.HostName, s.state.LocalIPs = name, ips
+	s.refreshQRLocked()
 	s.notifyLocked()
 	s.mu.Unlock()
 	s.refreshHostInfo()

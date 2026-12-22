@@ -50,19 +50,164 @@ func TestLocalHostInfo(t *testing.T) {
 		return result, nil
 	}
 	name, ips := readHostInfo(hostname, interfaces, addrs)
-	want := []string{"10.1.2.3", "169.254.1.2", "172.31.0.2", "192.168.1.10"}
+	// Preferred Tier 0 private IPv4s sorted by interface name ("ethernet" < "wifi") then IP;
+	// APIPA (169.254.1.2) and CGNAT (100.64.0.1) are excluded when real private NICs exist.
+	want := []string{"172.31.0.2", "192.168.1.10", "10.1.2.3"}
 	if name != "elm.local" || !slices.Equal(ips, want) {
 		t.Fatalf("host info = %q %v, want elm.local %v", name, ips, want)
 	}
 }
 
+func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
+	virtualNames := []string{
+		"bridge100", "bridge105", "utun4", "utun11", "awdl0", "llw0", "anpi0", "ap1",
+		"feth123", "vmenet0", "vmnet8", "gif0", "stf0", "lo0", "lo", "pktap0", "iptap0", "xhc20",
+		"docker0", "br-a1b2c3d4", "veth1234", "virbr0", "cni0", "flannel.1", "kube-ipvs0",
+		"podman0", "tailscale0", "wg0", "tun0", "tap0", "zt0",
+		"vEthernet (WSL)", "vEthernet (Default Switch)", "VMware Network Adapter VMnet8",
+		"VirtualBox Host-Only Ethernet Adapter", "Clash Meta TUN", "sing-box tun",
+		"Tailscale", "ZeroTier One", "Wintun Userspace Tunnel", "WireGuard Tunnel",
+		"TAP-Windows Adapter V9", "Npcap Loopback Adapter", "Teredo Tunneling Pseudo-Interface",
+		"Microsoft ISATAP Adapter", "Loopback Pseudo-Interface 1",
+	}
+	for _, name := range virtualNames {
+		if !isVirtualInterfaceName(name) {
+			t.Errorf("expected virtual interface %q to be filtered", name)
+		}
+	}
+
+	realNames := []string{
+		"en0", "en1", "en11", "eth0", "wlan0", "vlan0",
+		"Wi-Fi", "Ethernet", "Local Area Connection", "Apple USB Ethernet",
+	}
+	for _, name := range realNames {
+		if isVirtualInterfaceName(name) {
+			t.Errorf("expected physical interface %q not to be marked virtual", name)
+		}
+	}
+
+	// Simulate real macOS host with en0/en1/vlan0 mixed with OrbStack bridges, Clash Fake-IP, Tailscale CGNAT, and APIPA.
+	makeAddrs := func(cidrs ...string) []net.Addr {
+		out := make([]net.Addr, 0, len(cidrs))
+		for _, cidr := range cidrs {
+			ip, network, err := net.ParseCIDR(cidr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: network.Mask})
+		}
+		return out
+	}
+
+	hostname := func() (string, error) { return "elo", nil }
+	ifaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "vlan0", Flags: net.FlagUp},
+			{Name: "en1", Flags: net.FlagUp},
+			{Name: "en0", Flags: net.FlagUp},
+			{Name: "en11", Flags: net.FlagUp},
+			{Name: "bridge100", Flags: net.FlagUp},
+			{Name: "bridge101", Flags: net.FlagUp},
+			{Name: "bridge102", Flags: net.FlagUp},
+			{Name: "utun11", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "awdl0", Flags: net.FlagUp},
+		}, nil
+	}
+	addrs := func(iface *net.Interface) ([]net.Addr, error) {
+		switch iface.Name {
+		case "en0":
+			return makeAddrs("192.168.50.50/24", "fe80::1/64"), nil
+		case "en1":
+			return makeAddrs("192.168.50.81/24"), nil
+		case "vlan0":
+			return makeAddrs("10.10.0.5/24"), nil
+		case "en11":
+			return makeAddrs("169.254.60.8/16"), nil
+		case "bridge100":
+			return makeAddrs("192.168.139.3/24"), nil
+		case "bridge101":
+			return makeAddrs("192.168.215.0/24"), nil
+		case "bridge102":
+			return makeAddrs("172.23.0.0/16"), nil
+		case "utun11":
+			return makeAddrs("198.18.0.1/16"), nil
+		case "utun4":
+			return makeAddrs("100.64.0.251/10"), nil
+		case "awdl0":
+			return makeAddrs("192.168.99.1/24"), nil
+		default:
+			return nil, nil
+		}
+	}
+	name, ips := readHostInfo(hostname, ifaces, addrs)
+	want := []string{"192.168.50.50", "192.168.50.81", "10.10.0.5"}
+	if name != "elo" || !slices.Equal(ips, want) {
+		t.Fatalf("elo host info = %q %v, want elo %v", name, ips, want)
+	}
+
+	// Tier 1 fallback: only virtual/bridge private IPv4 + Fake-IP + APIPA + network-zero.
+	tier1Ifaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "bridge100", Flags: net.FlagUp},
+			{Name: "bridge101", Flags: net.FlagUp},
+			{Name: "utun11", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "en11", Flags: net.FlagUp},
+		}, nil
+	}
+	_, tier1IPs := readHostInfo(hostname, tier1Ifaces, addrs)
+	if !slices.Equal(tier1IPs, []string{"192.168.139.3"}) {
+		t.Fatalf("tier 1 fallback = %v, want [192.168.139.3]", tier1IPs)
+	}
+
+	// Tier 2 fallback: only APIPA + Fake-IP + CGNAT -> falls back to APIPA, still excludes Fake-IP & CGNAT.
+	tier2Ifaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "utun11", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint},
+			{Name: "en11", Flags: net.FlagUp},
+		}, nil
+	}
+	_, tier2IPs := readHostInfo(hostname, tier2Ifaces, addrs)
+	if !slices.Equal(tier2IPs, []string{"169.254.60.8"}) {
+		t.Fatalf("tier 2 fallback = %v, want [169.254.60.8]", tier2IPs)
+	}
+}
+
+func TestLANInterfaceFilter(t *testing.T) {
+	// Normal host with physical + virtual + loopback: allows loopback and physical, blocks virtual.
+	filter := lanInterfaceFilter([]net.Interface{
+		{Name: "lo0", Flags: net.FlagUp | net.FlagLoopback},
+		{Name: "en0", Flags: net.FlagUp},
+		{Name: "bridge100", Flags: net.FlagUp},
+		{Name: "utun11", Flags: net.FlagUp | net.FlagPointToPoint},
+	})
+	if !filter("lo0") || !filter("lo") || !filter("en0") || !filter("en1") {
+		t.Fatal("filter must allow loopback and physical interfaces")
+	}
+	if filter("bridge100") || filter("utun11") || filter("awdl0") || filter("docker0") {
+		t.Fatal("filter must exclude virtual interfaces when physical NIC exists")
+	}
+
+	// Container/VM with zero physical NICs: falls back to allowing interfaces instead of blocking ICE.
+	fallback := lanInterfaceFilter([]net.Interface{
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+		{Name: "docker0", Flags: net.FlagUp},
+		{Name: "utun0", Flags: net.FlagUp | net.FlagPointToPoint},
+	})
+	if !fallback("lo") || !fallback("docker0") || !fallback("utun0") {
+		t.Fatal("fallback filter must not block interfaces when no physical NIC is present")
+	}
+}
+
 func TestLANCandidates(t *testing.T) {
-	for _, address := range []string{"10.1.2.3", "172.16.0.1", "172.31.0.1", "192.168.0.1", "169.254.1.2", "127.0.0.1", "::1", "fe80::1", "fc00::1", "fd00::1", "::ffff:10.1.2.3", "phone-01.local"} {
+	for _, address := range []string{"10.1.2.3", "172.16.0.1", "172.31.0.1", "192.168.0.1", "169.254.1.2", "127.0.0.1", "::1", "fc00::1", "fd00::1", "::ffff:10.1.2.3", "phone-01.local"} {
 		if _, ok := candidateAddress(candidateLine(address, "host")); !ok {
 			t.Errorf("rejected LAN candidate %s", address)
 		}
 	}
-	for _, address := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "2606:4700::1", "::ffff:8.8.8.8", "100.64.0.1", "phone.example", "phone.local.example", "224.0.0.1", "0.0.0.0"} {
+	for _, address := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "198.18.0.1", "198.19.255.254", "fe80::1", "2606:4700::1", "::ffff:8.8.8.8", "100.64.0.1", "phone.example", "phone.local.example", "224.0.0.1", "0.0.0.0"} {
 		if _, ok := candidateAddress(candidateLine(address, "host")); ok {
 			t.Errorf("accepted non-LAN candidate %s", address)
 		}

@@ -41,6 +41,30 @@ type phoneDiscovery interface {
 	SetDiscoveryActive(bool)
 }
 
+type phonePairApprover interface {
+	PendingPairRequests() []phonemic.PendingPairRequest
+	ApprovePairRequest(string) error
+	RejectPairRequest(string) error
+}
+
+func pairRequestsEqual(a, b []phonemic.PendingPairRequest) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].RequestID != b[i].RequestID ||
+			a[i].DeviceID != b[i].DeviceID ||
+			a[i].DeviceName != b[i].DeviceName ||
+			a[i].Platform != b[i].Platform ||
+			a[i].IP != b[i].IP ||
+			!a[i].CreatedAt.Equal(b[i].CreatedAt) ||
+			!a[i].ExpiresAt.Equal(b[i].ExpiresAt) {
+			return false
+		}
+	}
+	return true
+}
+
 func nearbyDevicesEqual(a, b []phonemic.NearbyDevice) bool {
 	if len(a) != len(b) {
 		return false
@@ -267,6 +291,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 	msg := func(key string, args ...any) string { return t(s.tr, lang, "phoneMic."+key, args...) }
 	_, canRotate := s.phoneMicRotator()
 	discovery, hasDiscovery := s.opts.PhoneMic.(phoneDiscovery)
+	pairApprover, hasPairApprover := s.opts.PhoneMic.(phonePairApprover)
 
 	initialDiscoveryActive := false
 	var initialNearby []phonemic.NearbyDevice
@@ -274,13 +299,18 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 		initialDiscoveryActive = discovery.DiscoveryActive()
 		initialNearby = discovery.NearbyDevices()
 	}
+	var initialPairRequests []phonemic.PendingPairRequest
+	if hasPairApprover {
+		initialPairRequests = pairApprover.PendingPairRequests()
+	}
 	discoveryActive := mygoui.NewSignal(initialDiscoveryActive)
 	nearbyDevices := mygoui.NewSignalFunc(initialNearby, nearbyDevicesEqual)
-	if hasDiscovery {
+	pairRequests := mygoui.NewSignalFunc(initialPairRequests, pairRequestsEqual)
+	if hasDiscovery || hasPairApprover {
 		panelCtx, cancelPanel := context.WithCancel(s.ctx)
 		mygoui.OnCleanup(func() {
 			cancelPanel()
-			if discovery.DiscoveryActive() {
+			if hasDiscovery && discovery.DiscoveryActive() {
 				discovery.SetDiscoveryActive(false)
 			}
 		})
@@ -298,8 +328,13 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 							if panelCtx.Err() != nil {
 								return
 							}
-							discoveryActive.Set(discovery.DiscoveryActive())
-							nearbyDevices.Set(discovery.NearbyDevices())
+							if hasDiscovery {
+								discoveryActive.Set(discovery.DiscoveryActive())
+								nearbyDevices.Set(discovery.NearbyDevices())
+							}
+							if hasPairApprover {
+								pairRequests.Set(pairApprover.PendingPairRequests())
+							}
 						})
 					}
 				}
@@ -344,6 +379,9 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 
 	shouldShowBody := func() bool {
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() || discoveryActive.Get() {
+			return true
+		}
+		if hasPairApprover && len(pairRequests.Get()) > 0 {
 			return true
 		}
 		for _, device := range s.phoneDevices.Get() {
@@ -484,6 +522,10 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 		})
 
 		mygoui.Show(shouldShowBody, func() {
+			if hasPairApprover {
+				renderPhonePairRequests(s, msg, pairApprover, pairRequests)
+			}
+
 			mygoui.Show(func() bool { return s.phoneState.Get().ScreenSharing }, func() {
 				renderPhoneScreenSharingBanner(s, msg)
 			})
@@ -545,6 +587,143 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 						style.FontWeight(style.Medium),
 						style.TextColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
 					)
+				})
+			})
+		})
+	})
+}
+
+func renderPhonePairRequests(
+	s *appState,
+	msg func(string, ...any) string,
+	approver phonePairApprover,
+	pairRequests *mygoui.Signal[[]phonemic.PendingPairRequest],
+) {
+	icons := getIcons()
+
+	decide := func(req phonemic.PendingPairRequest, approve bool) {
+		if s.phoneBusy.Peek() {
+			return
+		}
+		name := strings.TrimSpace(req.DeviceName)
+		if name == "" {
+			name = req.DeviceID
+		}
+		s.phoneBusy.Set(true)
+		s.runAsync(func() {
+			var err error
+			if approve {
+				err = approver.ApprovePairRequest(req.RequestID)
+			} else {
+				err = approver.RejectPairRequest(req.RequestID)
+			}
+			next := approver.PendingPairRequests()
+			s.post(func() {
+				s.refreshPhoneState()
+				pairRequests.Set(next)
+				s.phoneBusy.Set(false)
+				if err != nil {
+					s.toastError(msg("pairRequestError"))
+					return
+				}
+				if approve {
+					s.toast(msg("pairRequestApproved", name))
+				} else {
+					s.toast(msg("pairRequestRejected", name))
+				}
+			})
+		})
+	}
+
+	mygoui.Show(func() bool { return len(pairRequests.Get()) > 0 }, func() {
+		mygoui.Column().Style(style.Gap(8)).Children(func() {
+			mygoui.For(pairRequests.Get, func(req phonemic.PendingPairRequest) string {
+				return req.RequestID + "|" + req.DeviceName + "|" + req.IP
+			}, func(req phonemic.PendingPairRequest) {
+				name := strings.TrimSpace(req.DeviceName)
+				if name == "" {
+					name = req.DeviceID
+				}
+				platformLabel, platformTone := nearbyPlatformBadge(req.Platform, msg)
+				source := strings.TrimSpace(req.IP)
+				if source == "" {
+					source = platformLabel
+				}
+
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Padding(12, 14),
+					style.Radius(10),
+					style.BorderWidth(1),
+					style.Gap(12),
+					style.Wrap(true),
+					style.Dynamic(func() style.Attr {
+						fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+						return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+					}),
+				).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(10),
+						style.Grow(1),
+						style.Width(0),
+					).Children(func() {
+						mygoui.Box().Style(
+							style.Width(30),
+							style.Height(30),
+							style.Radius(8),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.NoShrink(true),
+							style.Dynamic(func() style.Attr {
+								fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+								return style.Of(style.Background(bg), style.TextColor(fg))
+							}),
+						).Children(func() {
+							mygoui.Icon(icons.phone).Style(style.Width(15), style.Height(15))
+						})
+
+						mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
+							mygoui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Gap(6),
+								style.Wrap(true),
+							).Children(func() {
+								mygoui.Text(msg("pairRequestTitle", name, source)).Style(
+									style.FontSize(13),
+									style.FontWeight(style.Semibold),
+									style.TextColor(style.Palette.Text),
+								)
+								statusBadge(platformLabel, platformTone)
+							})
+							mygoui.Text(msg("pairRequestHint")).Style(
+								style.FontSize(11.5),
+								style.TextColor(style.Palette.TextMuted),
+							)
+						})
+					})
+
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(8),
+						style.NoShrink(true),
+					).Children(func() {
+						mygoui.PrimaryButton(msg("pairRequestAllow")).
+							Label(msg("pairRequestAllow")).
+							Style(style.Padding(5, 12)).
+							Disabled(s.phoneBusy.Get).
+							OnClick(func() { decide(req, true) })
+						mygoui.Button(msg("pairRequestDecline")).
+							Label(msg("pairRequestDecline")).
+							Style(style.Padding(5, 10)).
+							Disabled(s.phoneBusy.Get).
+							OnClick(func() { decide(req, false) })
+					})
 				})
 			})
 		})

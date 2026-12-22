@@ -20,7 +20,184 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
-var mdnsName = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$`)
+var (
+	mdnsName            = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$`)
+	fakeBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	cgnatPrefix         = netip.MustParsePrefix("100.64.0.0/10")
+
+	virtualInterfacePrefixes = []string{
+		// macOS / BSD virtual interfaces
+		"bridge", "utun", "awdl", "llw", "anpi", "feth", "vmenet", "vmnet",
+		"gif", "stf", "pktap", "iptap", "xhc",
+		// Linux / container / VPN interfaces
+		"docker", "br-", "veth", "virbr", "cni", "flannel", "kube",
+		"podman", "tailscale", "wg", "tun", "tap", "zt",
+	}
+
+	virtualInterfaceIndexedPrefixes = []string{
+		"lo", "ap",
+	}
+
+	virtualInterfaceSubstrings = []string{
+		// Windows virtual adapters & VPNs
+		"vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "vbox",
+		"docker", "tailscale", "zerotier", "wintun", "wireguard",
+		"clash", "sing-box", "tap-windows", "npcap", "teredo", "isatap", "loopback",
+	}
+)
+
+func hasIndexedPrefix(lower, prefix string) bool {
+	if !strings.HasPrefix(lower, prefix) {
+		return false
+	}
+	rest := lower[len(prefix):]
+	if rest == "" {
+		return true
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLoopbackInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return hasIndexedPrefix(lower, "lo") || strings.Contains(lower, "loopback")
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range virtualInterfaceIndexedPrefixes {
+		if hasIndexedPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range virtualInterfacePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, sub := range virtualInterfaceSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFakeOrBenchmarkIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() && ip.Is4() && fakeBenchmarkPrefix.Contains(ip)
+}
+
+func isCGNATIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() && ip.Is4() && cgnatPrefix.Contains(ip)
+}
+
+func isNetworkZeroIPv4(ip netip.Addr, mask net.IPMask) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || !ip.Is4() {
+		return false
+	}
+	if len(mask) == net.IPv6len {
+		mask = mask[12:]
+	}
+	if len(mask) != net.IPv4len {
+		return false
+	}
+	ones, bits := mask.Size()
+	if bits != 32 || ones <= 0 || ones >= 31 {
+		return false
+	}
+	a4 := ip.As4()
+	return (a4[0]&^mask[0])|(a4[1]&^mask[1])|(a4[2]&^mask[2])|(a4[3]&^mask[3]) == 0
+}
+
+func physicalNICRank(name string) int {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "en0", "en1", "eth0", "wlan0":
+		return 0
+	}
+	if strings.Contains(lower, "wi-fi") || strings.Contains(lower, "wifi") || strings.Contains(lower, "ethernet") {
+		return 0
+	}
+	return 1
+}
+
+func compareNatural(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ja, jb := ia, ib
+			for ja < len(a) && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			for jb < len(b) && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			na, errA := strconv.Atoi(a[ia:ja])
+			nb, errB := strconv.Atoi(b[ib:jb])
+			if errA == nil && errB == nil && na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(a[ia:ja], b[ib:jb]); c != 0 {
+				return c
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func parseInterfaceAddr(address net.Addr) (netip.Addr, net.IPMask, bool) {
+	if ipNet, ok := address.(*net.IPNet); ok && ipNet != nil {
+		ip, valid := netip.AddrFromSlice(ipNet.IP)
+		if !valid {
+			return netip.Addr{}, nil, false
+		}
+		return ip.Unmap(), ipNet.Mask, true
+	}
+	text, prefixLen, hasPrefix := strings.Cut(address.String(), "/")
+	ip, err := netip.ParseAddr(text)
+	if err != nil {
+		return netip.Addr{}, nil, false
+	}
+	ip = ip.Unmap()
+	var mask net.IPMask
+	if hasPrefix && ip.Is4() {
+		if ones, err := strconv.Atoi(prefixLen); err == nil && ones >= 0 && ones <= 32 {
+			mask = net.CIDRMask(ones, 32)
+		}
+	}
+	return ip, mask, true
+}
 
 func localHostInfo() (hostName string, ips []string) {
 	return readHostInfo(os.Hostname, net.Interfaces, (*net.Interface).Addrs)
@@ -31,8 +208,13 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 	if err != nil {
 		name = ""
 	}
-	ips := []string{}
-	seen := make(map[netip.Addr]struct{})
+	type hostCandidate struct {
+		nicRank   int
+		ifaceName string
+		ip        netip.Addr
+		ipText    string
+	}
+	var tiers [3][]hostCandidate
 	ifaces, err := interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
@@ -43,21 +225,66 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 			if err != nil {
 				continue
 			}
+			virtual := iface.Flags&net.FlagPointToPoint != 0 || isVirtualInterfaceName(iface.Name)
+			nicRank := physicalNICRank(iface.Name)
+			ifaceLower := strings.ToLower(strings.TrimSpace(iface.Name))
 			for _, address := range addresses {
-				text, _, _ := strings.Cut(address.String(), "/")
-				ip, err := netip.ParseAddr(text)
-				ip = ip.Unmap()
-				if err != nil || !ip.Is4() || !(ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+				ip, mask, ok := parseInterfaceAddr(address)
+				if !ok || !ip.Is4() || ip.IsLoopback() || isFakeOrBenchmarkIP(ip) || isCGNATIP(ip) {
 					continue
 				}
-				if _, exists := seen[ip]; !exists {
-					seen[ip] = struct{}{}
-					ips = append(ips, ip.String())
+				switch {
+				case ip.IsPrivate():
+					if isNetworkZeroIPv4(ip, mask) {
+						continue
+					}
+					tier := 0
+					if virtual {
+						tier = 1
+					}
+					tiers[tier] = append(tiers[tier], hostCandidate{
+						nicRank:   nicRank,
+						ifaceName: ifaceLower,
+						ip:        ip,
+						ipText:    ip.String(),
+					})
+				case ip.IsLinkLocalUnicast():
+					tiers[2] = append(tiers[2], hostCandidate{
+						nicRank:   nicRank,
+						ifaceName: ifaceLower,
+						ip:        ip,
+						ipText:    ip.String(),
+					})
 				}
 			}
 		}
 	}
-	slices.Sort(ips)
+
+	var chosen []hostCandidate
+	for i := range tiers {
+		if len(tiers[i]) > 0 {
+			chosen = tiers[i]
+			break
+		}
+	}
+	slices.SortFunc(chosen, func(a, b hostCandidate) int {
+		if a.nicRank != b.nicRank {
+			return a.nicRank - b.nicRank
+		}
+		if c := compareNatural(a.ifaceName, b.ifaceName); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ipText, b.ipText)
+	})
+	ips := make([]string, 0, len(chosen))
+	seen := make(map[netip.Addr]struct{}, len(chosen))
+	for _, cand := range chosen {
+		if _, dup := seen[cand.ip]; dup {
+			continue
+		}
+		seen[cand.ip] = struct{}{}
+		ips = append(ips, cand.ipText)
+	}
 	return strings.TrimSpace(name), ips
 }
 
@@ -65,12 +292,65 @@ func isMDNS(address string) bool { return mdnsName.MatchString(address) }
 
 func lanIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback()
+	if !ip.IsValid() || isFakeOrBenchmarkIP(ip) {
+		return false
+	}
+	if ip.IsPrivate() || ip.IsLoopback() {
+		return true
+	}
+	return ip.Is4() && ip.IsLinkLocalUnicast()
 }
 
 func lanAddress(address string) bool {
 	ip, err := netip.ParseAddr(address)
 	return err == nil && lanIP(ip)
+}
+
+func lanInterfaceFilter(ifaces []net.Interface) func(string) bool {
+	loopbackNames := make(map[string]struct{})
+	hasRealNIC := false
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			loopbackNames[strings.ToLower(strings.TrimSpace(iface.Name))] = struct{}{}
+			continue
+		}
+		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagPointToPoint == 0 && !isVirtualInterfaceName(iface.Name) {
+			hasRealNIC = true
+		}
+	}
+	if !hasRealNIC {
+		return func(string) bool { return true }
+	}
+	return func(name string) bool {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if _, ok := loopbackNames[lower]; ok || isLoopbackInterfaceName(lower) {
+			return true
+		}
+		return !isVirtualInterfaceName(lower)
+	}
+}
+
+func hostHasPrivateLAN(ifaces []net.Interface, addrs func(*net.Interface) ([]net.Addr, error)) bool {
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
+			iface.Flags&net.FlagPointToPoint != 0 || isVirtualInterfaceName(iface.Name) {
+			continue
+		}
+		list, err := addrs(&iface)
+		if err != nil {
+			continue
+		}
+		for _, address := range list {
+			ip, mask, ok := parseInterfaceAddr(address)
+			if !ok || isFakeOrBenchmarkIP(ip) || isCGNATIP(ip) {
+				continue
+			}
+			if ip.IsPrivate() && (!ip.Is4() || !isNetworkZeroIPv4(ip, mask)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func h264Level(fmtp string) int {
@@ -88,12 +368,28 @@ func h264Level(fmtp string) int {
 
 func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	var settings webrtc.SettingEngine
-	filter := func(ip net.IP) bool {
+	preferPrivate := false
+	if ifaces, err := net.Interfaces(); err == nil {
+		settings.SetInterfaceFilter(lanInterfaceFilter(ifaces))
+		preferPrivate = hostHasPrivateLAN(ifaces, (*net.Interface).Addrs)
+	}
+	localFilter := func(ip net.IP) bool {
+		address, ok := netip.AddrFromSlice(ip)
+		if !ok || !lanIP(address) {
+			return false
+		}
+		address = address.Unmap()
+		if preferPrivate && address.IsLinkLocalUnicast() {
+			return false
+		}
+		return true
+	}
+	remoteFilter := func(ip net.IP) bool {
 		address, ok := netip.AddrFromSlice(ip)
 		return ok && lanIP(address)
 	}
-	settings.SetIPFilter(filter)
-	settings.SetRemoteIPFilter(filter)
+	settings.SetIPFilter(localFilter)
+	settings.SetRemoteIPFilter(remoteFilter)
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
