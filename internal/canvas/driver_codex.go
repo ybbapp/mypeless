@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ybbapp/mypeless/internal/codexrpc"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 var (
@@ -106,10 +107,15 @@ func (s *CodexSession) Healthy() bool {
 func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
 	var raw strings.Builder
 	batchSet := make(map[string]bool, len(turn.Segments))
+	allAlreadyEdited := len(turn.Segments) > 0
 	for _, seg := range turn.Segments {
 		batchSet[seg.ID] = true
 		raw.WriteString(seg.RawText)
+		if seg.State != domain.SegmentEdited {
+			allAlreadyEdited = false
+		}
 	}
+	allowCleanNoOp := turn.Final && allAlreadyEdited
 	appliedSet := make(map[string]bool, len(turn.Segments))
 	requestFullASR := false
 
@@ -131,7 +137,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 					requestFullASR = true
 					return true
 				}
-				return shouldEarlyExitPatch(respJSON, batchSet, appliedSet)
+				return shouldEarlyExitPatch(respJSON, batchSet, appliedSet, allowCleanNoOp)
 			}
 			return false
 		},
@@ -147,9 +153,12 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		patched = append(patched, id)
 	}
 	return TurnMeta{
-		Driver:    "codex",
-		Model:     s.ModelDisplayName(),
-		EarlyExit: res.EarlyExit, ContextTokens: res.ContextTokens, CacheUnknown: res.CacheUnknown,
+		Driver:           "codex",
+		Model:            s.ModelDisplayName(),
+		EarlyExit:        res.EarlyExit,
+		ContextTokens:    res.ContextTokens,
+		CacheUnknown:     res.CacheUnknown,
+		EstimatedTokens:  res.EstimatedTokens,
 		InputTokens:      res.InputTokens,
 		CachedTokens:     res.CachedTokens,
 		CacheWriteTokens: res.CacheWriteTokens,
@@ -191,7 +200,7 @@ func recordAppliedSegs(respJSON json.RawMessage, applied map[string]bool) (Patch
 	return parsed, appliedCount, true
 }
 
-func shouldEarlyExitPatch(respJSON json.RawMessage, batchSet, appliedSet map[string]bool) bool {
+func shouldEarlyExitPatch(respJSON json.RawMessage, batchSet, appliedSet map[string]bool, allowCleanNoOp bool) bool {
 	parsed, appliedCount, ok := recordAppliedSegs(respJSON, appliedSet)
 	if !ok {
 		return false
@@ -200,6 +209,9 @@ func shouldEarlyExitPatch(respJSON json.RawMessage, batchSet, appliedSet map[str
 		return false
 	}
 	if parsed.RequestFullASR {
+		return true
+	}
+	if allowCleanNoOp && len(parsed.Results) == 0 {
 		return true
 	}
 	return allBatchSegsApplied(batchSet, appliedSet) || appliedCount > 0

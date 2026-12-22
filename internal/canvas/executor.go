@@ -13,6 +13,7 @@ type ToolExecutor struct {
 	epoch              uint64
 	batchSegIDs        []string
 	allowFullASRReplay bool
+	isFinal            bool
 }
 
 // NewToolExecutor creates a ToolExecutor scoped to doc.
@@ -31,6 +32,11 @@ func (e *ToolExecutor) WithBatch(epoch uint64, segIDs []string) {
 // WithReplayAllowed controls whether subtitle_patch may honor request_full_asr=true.
 func (e *ToolExecutor) WithReplayAllowed(allow bool) {
 	e.allowFullASRReplay = allow
+}
+
+// WithFinal marks whether the active turn is the whole-draft finalization pass.
+func (e *ToolExecutor) WithFinal(isFinal bool) {
+	e.isFinal = isFinal
 }
 
 type statusArgs struct {
@@ -82,6 +88,7 @@ func (e *ToolExecutor) Execute(_ context.Context, tool string, rawArgs json.RawM
 			Epoch:       e.epoch,
 			Ops:         args.Ops,
 			BatchSegIDs: e.batchSegIDs,
+			IsFinal:     e.isFinal,
 		})
 		return marshalToolJSON(resp), resp.OK
 

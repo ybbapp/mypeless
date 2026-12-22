@@ -78,6 +78,9 @@ func (h *turnHistory) finish(u turnUsage, prompt, output string, early bool, err
 	t.EarlyExit = early
 	t.DurationMS = time.Since(t.CreatedAt).Milliseconds()
 	t.InputTokens = u.delta.InputTokens
+	if t.InputTokens == 0 && u.estimatedInput > 0 {
+		t.InputTokens = u.estimatedInput
+	}
 	t.CachedTokens = u.delta.CachedInputTokens
 	t.OutputTokens = u.delta.OutputTokens
 	if err != nil {

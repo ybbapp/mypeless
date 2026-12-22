@@ -83,9 +83,14 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 
 	startedAt := time.Now()
 	batchSet := make(map[string]bool, len(turn.Segments))
+	allAlreadyEdited := len(turn.Segments) > 0
 	for _, seg := range turn.Segments {
 		batchSet[seg.ID] = true
+		if seg.State != domain.SegmentEdited {
+			allAlreadyEdited = false
+		}
 	}
+	allowCleanNoOp := turn.Final && allAlreadyEdited
 	appliedSet := make(map[string]bool, len(turn.Segments))
 
 	var totalIn, totalCached, totalCacheWrite, totalOut int64
@@ -156,7 +161,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 				} else if ok && parsed.OK && parsed.RequestFullASR {
 					requestFullASR = true
 					cleanPatch = true
-				} else if ok && parsed.OK && appliedCount > 0 {
+				} else if ok && parsed.OK && (appliedCount > 0 || (allowCleanNoOp && len(parsed.Results) == 0)) {
 					cleanPatch = true
 				}
 			}

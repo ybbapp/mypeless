@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,12 +38,12 @@ var (
 
 // PatchOp describes a single atomic operation in subtitle_patch.
 type PatchOp struct {
-	SegID           string                        `json:"seg_id"`
-	Op              string                        `json:"op"` // "replace"|"delete"|"merge"|"translate"|"annotate"
+	SegID           string                        `json:"seg_id,omitempty"`
+	Op              string                        `json:"op"` // "replace"|"replace_all"|"delete"|"merge"|"translate"|"annotate"
 	DisplayText     *string                       `json:"display_text,omitempty"`
 	TranslationText *string                       `json:"translation_text,omitempty"`
 	MergeIntoSegID  string                        `json:"merge_into_seg_id,omitempty"`
-	Kind            string                        `json:"kind,omitempty"` // "correction"|"term_fix"|"polish"|"delete"
+	Kind            string                        `json:"kind,omitempty"` // "correction"|"term_fix"|"polish"|"delete"|"self_edit"
 	ExpectedRev     *uint64                       `json:"expected_rev,omitempty"`
 	Reason          string                        `json:"reason,omitempty"`
 	Terms           []domain.CanvasTermAnnotation `json:"terms,omitempty"`
@@ -52,6 +54,7 @@ type PatchRequest struct {
 	Epoch       uint64
 	Ops         []PatchOp
 	BatchSegIDs []string
+	IsFinal     bool
 }
 
 // PatchResult reports the outcome of a single PatchOp.
@@ -533,8 +536,40 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 	mutated := false
 	allOK := true
 	nowMS := d.nowMS()
+	hasCrossSegOp := false
+	touchedSegs := make(map[string]bool, len(req.Ops))
+	var appliedReplaces []appliedReplaceRecord
 
 	for _, op := range req.Ops {
+		if op.SegID != "" {
+			touchedSegs[op.SegID] = true
+		}
+		if op.MergeIntoSegID != "" {
+			touchedSegs[op.MergeIntoSegID] = true
+		}
+
+		kind := op.Kind
+		if kind == "" {
+			if op.Op == "delete" {
+				kind = "delete"
+			} else {
+				kind = "polish"
+			}
+		}
+
+		if op.Op == "replace_all" {
+			hasCrossSegOp = true
+			res, opOK, opMutated := d.applyReplaceAllLocked(op, kind, nowMS)
+			results = append(results, res...)
+			if !opOK {
+				allOK = false
+			}
+			if opMutated {
+				mutated = true
+			}
+			continue
+		}
+
 		entry, ok := d.entries[op.SegID]
 		if !ok {
 			results = append(results, PatchResult{SegID: op.SegID, Applied: false, Error: ErrCodeSegmentNotFound})
@@ -569,15 +604,6 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 			isBackEdit = !batchSet[op.SegID]
 		} else if len(d.order) > 0 {
 			isBackEdit = op.SegID != d.order[len(d.order)-1]
-		}
-
-		kind := op.Kind
-		if kind == "" {
-			if op.Op == "delete" {
-				kind = "delete"
-			} else {
-				kind = "polish"
-			}
 		}
 
 		switch op.Op {
@@ -653,10 +679,16 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 			if kind == "self_edit" {
 				d.hasSelfEdit = true
 			}
+			appliedReplaces = append(appliedReplaces, appliedReplaceRecord{
+				segID:   op.SegID,
+				oldText: oldText,
+				newText: newText,
+			})
 			results = append(results, PatchResult{SegID: op.SegID, Applied: true, Rev: entry.seg.Revision})
 			mutated = true
 
 		case "delete":
+			hasCrossSegOp = true
 			oldText := entry.seg.DisplayText
 			d.opSeq++
 			d.docVersion++
@@ -680,6 +712,7 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 			mutated = true
 
 		case "merge":
+			hasCrossSegOp = true
 			target, ok := d.entries[op.MergeIntoSegID]
 			if !ok {
 				results = append(results, PatchResult{SegID: op.SegID, Applied: false, Error: ErrCodeMergeTargetMissing})
@@ -811,6 +844,12 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 		}
 	}
 
+	if req.IsFinal && allOK && mutated && !hasCrossSegOp && len(appliedReplaces) > 0 {
+		if dedup := d.deduplicateSubsumedTrailingLocked(appliedReplaces, touchedSegs, nowMS); len(dedup) > 0 {
+			results = append(results, dedup...)
+		}
+	}
+
 	resp := PatchResponse{
 		OK:         allOK,
 		Epoch:      d.epoch,
@@ -823,6 +862,348 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 		d.emitSnapshot()
 	}
 	return resp
+}
+
+type appliedReplaceRecord struct {
+	segID   string
+	oldText string
+	newText string
+}
+
+// applyReplaceAllLocked atomically merges and replaces all editable segments
+// (SegmentDraft / SegmentEdited) into a single edited segment while leaving any
+// locked user paper-edit (SegmentCommitted) or active listening (SegmentListening)
+// segments strictly untouched.
+func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, nowMS int64) ([]PatchResult, bool, bool) {
+	var editable []*docEntry
+	var lockedPrefix strings.Builder
+	hasLocked := false
+	seenEditable := false
+	for _, id := range d.order {
+		e := d.entries[id]
+		switch e.seg.State {
+		case domain.SegmentDraft, domain.SegmentEdited:
+			seenEditable = true
+			editable = append(editable, e)
+		case domain.SegmentCommitted:
+			hasLocked = true
+			if !seenEditable {
+				text := e.seg.DisplayText
+				if text == "" {
+					text = e.seg.RawText
+				}
+				lockedPrefix.WriteString(text)
+			}
+		case domain.SegmentListening:
+			hasLocked = true
+		}
+	}
+	if len(editable) == 0 {
+		errCode := ErrCodeSegmentNotFound
+		if hasLocked {
+			errCode = ErrCodeSegmentLiveLocked
+		}
+		return []PatchResult{{SegID: op.SegID, Applied: false, Error: errCode}}, false, false
+	}
+
+	var oldCombinedBuf, oldRawBuf strings.Builder
+	var existingTerms []domain.CanvasTermAnnotation
+	for _, e := range editable {
+		disp := e.seg.DisplayText
+		if disp == "" {
+			disp = e.seg.RawText
+		}
+		oldCombinedBuf.WriteString(disp)
+		oldRawBuf.WriteString(e.seg.RawText)
+		existingTerms = append(existingTerms, e.seg.Terms...)
+	}
+	oldCombined := oldCombinedBuf.String()
+	oldRawCombined := oldRawBuf.String()
+
+	newText := ""
+	if op.DisplayText != nil {
+		newText = *op.DisplayText
+	}
+	// If the model echoed a read-only user paper-edited prefix into replace_all's
+	// display_text even though the dictated tail did not start with it, strip that
+	// locked prefix so CommitText never duplicates the user's hand-edited text.
+	if lp := lockedPrefix.String(); lp != "" && !strings.HasPrefix(oldCombined, lp) && strings.HasPrefix(newText, lp) {
+		if trimmed := strings.TrimPrefix(newText, lp); strings.TrimSpace(trimmed) != "" {
+			newText = trimmed
+		}
+	}
+
+	target := editable[0]
+	if strings.TrimSpace(newText) == "" && strings.TrimSpace(oldCombined) != "" {
+		return []PatchResult{{
+			SegID:       target.seg.ID,
+			Applied:     false,
+			Error:       ErrCodeEmptyReplacement,
+			CurrentRev:  target.seg.Revision,
+			CurrentText: oldCombined,
+		}}, false, false
+	}
+	if isTruncatedDraft(oldCombined, newText, kind, op.Reason) {
+		return []PatchResult{{
+			SegID:       target.seg.ID,
+			Applied:     false,
+			Error:       ErrCodeTruncatedDraft,
+			CurrentRev:  target.seg.Revision,
+			CurrentText: oldCombined,
+		}}, false, false
+	}
+
+	d.opSeq++
+	d.docVersion++
+	seq := d.opSeq
+	_, diffHighlights := ComputeTokenDiff(oldCombined, newText)
+	for i := range diffHighlights {
+		diffHighlights[i].OpSeq = seq
+		diffHighlights[i].CreatedMS = nowMS
+		diffHighlights[i].Source = domain.TermSourceInferred
+	}
+	if len(editable) > 1 && oldRawCombined != "" {
+		target.seg.RawText = oldRawCombined
+	}
+	target.seg.DisplayText = newText
+	target.seg.State = domain.SegmentEdited
+	target.seg.Revision++
+	target.seg.UpdatedAtMS = nowMS
+	target.seg.Terms = d.mergeTerms(existingTerms, newText, append(d.vocab.Match(newText), op.Terms...))
+	for _, ann := range op.Terms {
+		if ann.Kind == domain.TermKindCorrection && strings.TrimSpace(ann.Text) != "" {
+			diffHighlights = append(diffHighlights, CorrectionHighlight{
+				Text:      strings.TrimSpace(ann.Text),
+				Original:  strings.TrimSpace(ann.Original),
+				Source:    ann.Source,
+				OpSeq:     seq,
+				CreatedMS: nowMS,
+			})
+		}
+	}
+	target.highlights = diffHighlights
+	target.seg.Spans = BuildSpans(target.seg, d.vocab, target.highlights)
+
+	results := make([]PatchResult, 0, len(editable))
+	results = append(results, PatchResult{
+		SegID:   target.seg.ID,
+		Applied: true,
+		Rev:     target.seg.Revision,
+	})
+	for _, absorbed := range editable[1:] {
+		absorbed.seg.State = domain.SegmentDeleted
+		absorbed.seg.Revision++
+		absorbed.seg.UpdatedAtMS = nowMS
+		results = append(results, PatchResult{
+			SegID:      absorbed.seg.ID,
+			MergedInto: target.seg.ID,
+			Applied:    true,
+			Rev:        target.seg.Revision,
+		})
+	}
+
+	d.appendDiffLocked(domain.CanvasDiffEvent{
+		OpSeq:       seq,
+		Epoch:       d.epoch,
+		SegID:       target.seg.ID,
+		Op:          "replace_all",
+		Kind:        kind,
+		OldText:     oldCombined,
+		NewText:     newText,
+		Reason:      op.Reason,
+		IsBackEdit:  len(editable) > 1,
+		TimestampMS: nowMS,
+	})
+	if kind == "self_edit" {
+		d.hasSelfEdit = true
+	}
+	return results, true, true
+}
+
+// deduplicateSubsumedTrailingLocked defends against the failure mode where a
+// final-pass model writes the whole polished draft into an earlier segment
+// (e.g. replace s1) while forgetting to delete/merge trailing segments s2..sN.
+func (d *SubtitleDocument) deduplicateSubsumedTrailingLocked(replaces []appliedReplaceRecord, touched map[string]bool, nowMS int64) []PatchResult {
+	editable := make([]*docEntry, 0, len(d.order))
+	for _, id := range d.order {
+		e := d.entries[id]
+		if e.seg.State == domain.SegmentDraft || e.seg.State == domain.SegmentEdited {
+			editable = append(editable, e)
+		}
+	}
+	if len(editable) < 2 {
+		return nil
+	}
+
+	repByID := make(map[string]appliedReplaceRecord, len(replaces))
+	for _, r := range replaces {
+		if prev, exists := repByID[r.segID]; exists {
+			r.oldText = prev.oldText
+		}
+		repByID[r.segID] = r
+	}
+
+	var dedupResults []PatchResult
+	for idx, src := range editable {
+		rec, ok := repByID[src.seg.ID]
+		if !ok || idx >= len(editable)-1 {
+			continue
+		}
+		var tail []*docEntry
+		for j := idx + 1; j < len(editable); j++ {
+			cand := editable[j]
+			if touched[cand.seg.ID] || cand.seg.State == domain.SegmentDeleted {
+				break
+			}
+			tail = append(tail, cand)
+		}
+		if len(tail) == 0 {
+			continue
+		}
+
+		subsumedCount := countSubsumedTrailing(rec.oldText, rec.newText, tail)
+		if subsumedCount <= 0 {
+			continue
+		}
+
+		removedIDs := make([]string, 0, subsumedCount)
+		for _, rem := range tail[:subsumedCount] {
+			oldRemText := rem.seg.DisplayText
+			if oldRemText == "" {
+				oldRemText = rem.seg.RawText
+			}
+			d.opSeq++
+			d.docVersion++
+			rem.seg.State = domain.SegmentDeleted
+			rem.seg.Revision++
+			rem.seg.UpdatedAtMS = nowMS
+			d.appendDiffLocked(domain.CanvasDiffEvent{
+				OpSeq:       d.opSeq,
+				Epoch:       d.epoch,
+				SegID:       rem.seg.ID,
+				Op:          "delete",
+				Kind:        "dedup",
+				OldText:     oldRemText,
+				NewText:     "",
+				Reason:      "subsumed_trailing_segment",
+				IsBackEdit:  true,
+				TimestampMS: nowMS,
+			})
+			removedIDs = append(removedIDs, rem.seg.ID)
+			dedupResults = append(dedupResults, PatchResult{
+				SegID:      rem.seg.ID,
+				MergedInto: src.seg.ID,
+				Applied:    true,
+				Rev:        rem.seg.Revision,
+			})
+		}
+		log.Printf("live canvas deduplicated subsumed trailing segments source=%s removed=%v", src.seg.ID, removedIDs)
+	}
+	return dedupResults
+}
+
+func countSubsumedTrailing(oldText, newText string, tail []*docEntry) int {
+	oldNorm := normalizeForAnchor([]rune(oldText)).norm
+	newNorm := normalizeForAnchor([]rune(newText)).norm
+	if len(newNorm) <= len(oldNorm) {
+		return 0
+	}
+
+	segNorms := make([][]rune, len(tail))
+	prefixLimit := 0
+	for i, e := range tail {
+		t := e.seg.DisplayText
+		if t == "" {
+			t = e.seg.RawText
+		}
+		sn := normalizeForAnchor([]rune(t)).norm
+		segNorms[i] = sn
+		if len(sn) == 0 {
+			prefixLimit = i + 1
+			continue
+		}
+		if !isSegmentSubsumed(oldNorm, newNorm, sn) {
+			break
+		}
+		prefixLimit = i + 1
+	}
+	for prefixLimit > 0 && len(segNorms[prefixLimit-1]) == 0 {
+		prefixLimit--
+	}
+	if prefixLimit == 0 {
+		return 0
+	}
+
+	for k := prefixLimit; k >= 1; k-- {
+		var combined []rune
+		for i := 0; i < k; i++ {
+			combined = append(combined, segNorms[i]...)
+		}
+		if len(combined) < 3 {
+			continue
+		}
+		if len(newNorm) < len(oldNorm)+(len(combined)+1)/2 {
+			continue
+		}
+		if isAggregateSubsumed(oldNorm, newNorm, combined) {
+			return k
+		}
+	}
+	return 0
+}
+
+func countSubstringRunes(haystack, needle []rune) int {
+	n := len(needle)
+	if n == 0 || len(haystack) < n {
+		return 0
+	}
+	count := 0
+	for i := 0; i+n <= len(haystack); {
+		if slices.Equal(haystack[i:i+n], needle) {
+			count++
+			i += n
+		} else {
+			i++
+		}
+	}
+	return count
+}
+
+func isSegmentSubsumed(oldNorm, newNorm, segNorm []rune) bool {
+	if len(segNorm) == 0 {
+		return false
+	}
+	if len(segNorm) < 4 {
+		if len(segNorm) < 2 {
+			return false
+		}
+		return countSubstringRunes(newNorm, segNorm) > countSubstringRunes(oldNorm, segNorm)
+	}
+	newBi := ngramOverlapRatio(newNorm, segNorm, 2)
+	oldBi := ngramOverlapRatio(oldNorm, segNorm, 2)
+	if newBi >= 0.45 && (newBi-oldBi >= 0.25 || (newBi >= 0.80 && countSubstringRunes(newNorm, segNorm) > countSubstringRunes(oldNorm, segNorm))) {
+		return true
+	}
+	newLCS := float64(lcsLength(newNorm, segNorm)) / float64(len(segNorm))
+	oldLCS := float64(lcsLength(oldNorm, segNorm)) / float64(len(segNorm))
+	return newBi >= 0.30 && newLCS >= 0.55 && newLCS-oldLCS >= 0.30
+}
+
+func isAggregateSubsumed(oldNorm, newNorm, combined []rune) bool {
+	if len(combined) < 3 {
+		return false
+	}
+	if len(combined) == 3 {
+		return countSubstringRunes(newNorm, combined) > countSubstringRunes(oldNorm, combined)
+	}
+	newBi := ngramOverlapRatio(newNorm, combined, 2)
+	oldBi := ngramOverlapRatio(oldNorm, combined, 2)
+	if newBi >= 0.45 && (newBi-oldBi >= 0.25 || (newBi >= 0.80 && countSubstringRunes(newNorm, combined) > countSubstringRunes(oldNorm, combined))) {
+		return true
+	}
+	newLCS := float64(lcsLength(newNorm, combined)) / float64(len(combined))
+	oldLCS := float64(lcsLength(oldNorm, combined)) / float64(len(combined))
+	return newBi >= 0.30 && newLCS >= 0.55 && newLCS-oldLCS >= 0.30
 }
 
 func isTruncatedDraft(prev, next, kind, reason string) bool {

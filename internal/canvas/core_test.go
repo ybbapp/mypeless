@@ -2,10 +2,12 @@ package canvas
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -1978,5 +1980,389 @@ func TestOrchestratorFinalRequestFullASRReplayAndEnvelope(t *testing.T) {
 	}
 	if got := doc.CommitText(); got != "完整重识别后的精准文本。" {
 		t.Fatalf("unexpected committed text: %q", got)
+	}
+}
+
+func TestReplaceAllAtomicAndPreservesPaperEditAndListening(t *testing.T) {
+	// Schema & prompt contract checks for replace_all and tail-only finish.
+	tools := DefaultTools()
+	schemaStr := string(tools[0].InputSchema)
+	if !strings.Contains(schemaStr, `"replace_all"`) {
+		t.Fatalf("DefaultTools schema missing replace_all: %s", schemaStr)
+	}
+	inst := BaseInstructions()
+	for _, want := range []string{`op: "replace_all"`, `Tail-only finish`, `ops: []`} {
+		if !strings.Contains(inst, want) {
+			t.Fatalf("BaseInstructions missing %q:\n%s", want, inst)
+		}
+	}
+
+	// 1. Atomic multi-segment replace_all without seg_id or expected_rev.
+	doc := NewSubtitleDocument("replace-all-1", NewVocabMatcherStrings([]string{"PR"}))
+	s1 := doc.AddDraft("还有补充的需求点", false)
+	s2 := doc.AddDraft("交给他在这个 PR 里实现", false)
+	s3 := doc.AddDraft("把之前的预估公式", false)
+	s4 := doc.AddDraft("统一更新到最新版本", false)
+	const polished = "还有补充的需求点：\n- 交给他在这个 PR 里实现\n- 把之前的预估公式统一更新到最新版本"
+	exec := NewToolExecutor(doc, "codex")
+	exec.WithBatch(doc.Epoch(), []string{s1.ID, s2.ID, s3.ID, s4.ID})
+	exec.WithFinal(true)
+	rawArgs, _ := json.Marshal(map[string]any{
+		"ops": []map[string]any{
+			{"op": "replace_all", "display_text": polished, "kind": "polish"},
+		},
+	})
+	respJSON, ok := exec.Execute(t.Context(), "subtitle_patch", rawArgs)
+	if !ok {
+		t.Fatalf("replace_all failed: %s", string(respJSON))
+	}
+	var resp PatchResponse
+	if err := json.Unmarshal(respJSON, &resp); err != nil || !resp.OK || len(resp.Results) != 4 {
+		t.Fatalf("unexpected replace_all response: err=%v resp=%+v", err, resp)
+	}
+	if got := doc.CommitText(); got != polished {
+		t.Fatalf("CommitText mismatch:\ngot:  %q\nwant: %q", got, polished)
+	}
+	for _, id := range []string{s2.ID, s3.ID, s4.ID} {
+		seg, exists := doc.Segment(id)
+		if !exists || seg.State != domain.SegmentDeleted {
+			t.Fatalf("expected %s deleted after replace_all, got %+v", id, seg)
+		}
+	}
+
+	// 2. Preserves locked user paper-edit prefix and active listening tail.
+	doc2 := NewSubtitleDocument("replace-all-paper", nil)
+	doc2.ApplyUserEdit("用户手改前缀。")
+	// When ONLY locked committed segment exists, replace_all must reject with segment_live_locked.
+	reject := doc2.ApplyPatch(PatchRequest{
+		Epoch:   doc2.Epoch(),
+		IsFinal: true,
+		Ops:     []PatchOp{{Op: "replace_all", DisplayText: strPtr("试图覆盖用户手改")}},
+	})
+	if reject.OK || len(reject.Results) != 1 || reject.Results[0].Error != ErrCodeSegmentLiveLocked {
+		t.Fatalf("expected segment_live_locked on locked-only doc, got %+v", reject)
+	}
+
+	// Add new editable segments + active listening tail after user paper edit.
+	doc2.AddDraft("补充第一点", false)
+	doc2.AddDraft("补充第二点", false)
+	doc2.AppendListening("正在说的话")
+
+	// Even if model accidentally echoes locked prefix at start of replace_all, it must not duplicate.
+	applied := doc2.ApplyPatch(PatchRequest{
+		Epoch:   doc2.Epoch(),
+		IsFinal: true,
+		Ops:     []PatchOp{{Op: "replace_all", DisplayText: strPtr("用户手改前缀。补充第一点与第二点。"), Kind: "polish"}},
+	})
+	if !applied.OK {
+		t.Fatalf("replace_all with paper prefix + listening tail failed: %+v", applied)
+	}
+	snap := doc2.Snapshot()
+	if snap.Segments[0].State != domain.SegmentCommitted || snap.Segments[0].DisplayText != "用户手改前缀。" {
+		t.Fatalf("locked paper edit was altered: %+v", snap.Segments[0])
+	}
+	lastSeg := snap.Segments[len(snap.Segments)-1]
+	if lastSeg.State != domain.SegmentListening || lastSeg.DisplayText != "正在说的话" {
+		t.Fatalf("listening tail was altered: %+v", lastSeg)
+	}
+	if got := doc2.CommitText(); got != "用户手改前缀。补充第一点与第二点。正在说的话" {
+		t.Fatalf("unexpected final CommitText: %q", got)
+	}
+}
+
+func TestFinalSubsumedTrailingDeduplication_Issue817AndPartial(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	// Exact #817 reproduction: 4 segments s1..s4, model in final=true sends ONLY
+	// replace s1 containing full polished text and forgets to delete/merge s2..s4.
+	doc := NewSubtitleDocument("issue-817", nil)
+	s1 := doc.AddDraft("还有补充的需求点", false)
+	s2 := doc.AddDraft("交给他在这个 PR 里实现", false)
+	s3 := doc.AddDraft("把之前的预估公式", false)
+	s4 := doc.AddDraft("统一更新到最新版本", false)
+
+	const fullPolished = "还有补充的需求点：交给他在这个 PR 里实现，把之前的预估公式统一更新到最新版本"
+	resp := doc.ApplyPatch(PatchRequest{
+		Epoch:       doc.Epoch(),
+		BatchSegIDs: []string{s1.ID, s2.ID, s3.ID, s4.ID},
+		IsFinal:     true,
+		Ops: []PatchOp{
+			{SegID: s1.ID, Op: "replace", DisplayText: strPtr(fullPolished), Kind: "polish"},
+		},
+	})
+	if !resp.OK {
+		t.Fatalf("ApplyPatch failed: %+v", resp)
+	}
+	if got := doc.CommitText(); got != fullPolished {
+		t.Fatalf("expected clean deduplicated text:\ngot:  %q\nwant: %q", got, fullPolished)
+	}
+	for _, id := range []string{s2.ID, s3.ID, s4.ID} {
+		seg, ok := doc.Segment(id)
+		if !ok || seg.State != domain.SegmentDeleted {
+			t.Fatalf("expected trailing subsumed segment %s deleted, got %+v", id, seg)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "live canvas deduplicated subsumed trailing segments") {
+		t.Fatalf("expected dedup log line, got %q", logBuf.String())
+	}
+
+	// Partial subsumption: s1 swallows s2 only, while s3 and s4 are distinct new sentences.
+	doc2 := NewSubtitleDocument("partial-subsumption", nil)
+	p1 := doc2.AddDraft("今天要改一下登录接口", false)
+	p2 := doc2.AddDraft("把 token 过期时间调长", false)
+	p3 := doc2.AddDraft("顺便加个单元测试", false)
+	p4 := doc2.AddDraft("明天早上发布", false)
+	resp2 := doc2.ApplyPatch(PatchRequest{
+		Epoch:       doc2.Epoch(),
+		BatchSegIDs: []string{p1.ID, p2.ID, p3.ID, p4.ID},
+		IsFinal:     true,
+		Ops: []PatchOp{
+			{SegID: p1.ID, Op: "replace", DisplayText: strPtr("今天要改一下登录接口，把 token 过期时间调长。"), Kind: "polish"},
+		},
+	})
+	if !resp2.OK {
+		t.Fatalf("partial subsumption ApplyPatch failed: %+v", resp2)
+	}
+	if got := doc2.CommitText(); got != "今天要改一下登录接口，把 token 过期时间调长。顺便加个单元测试明天早上发布" {
+		t.Fatalf("unexpected partial subsumption CommitText: %q", got)
+	}
+	if seg2, _ := doc2.Segment(p2.ID); seg2.State != domain.SegmentDeleted {
+		t.Fatalf("expected p2 deleted, got %+v", seg2)
+	}
+	for _, id := range []string{p3.ID, p4.ID} {
+		if seg, _ := doc2.Segment(id); seg.State == domain.SegmentDeleted {
+			t.Fatalf("distinct segment %s must NOT be deleted", id)
+		}
+	}
+}
+
+func TestFinalSubsumedTrailingDedup_NoFalsePositivePreservesTrailing(t *testing.T) {
+	// 1. Model only polishes s1 (even expanding it); s2..s4 are completely distinct sentences.
+	doc := NewSubtitleDocument("neg-1", nil)
+	s1 := doc.AddDraft("今天要改一下登录接口", false)
+	s2 := doc.AddDraft("把 token 过期时间调长", false)
+	s3 := doc.AddDraft("顺便加个单元测试", false)
+	s4 := doc.AddDraft("明天早上发布", false)
+
+	resp := doc.ApplyPatch(PatchRequest{
+		Epoch:       doc.Epoch(),
+		BatchSegIDs: []string{s1.ID, s2.ID, s3.ID, s4.ID},
+		IsFinal:     true,
+		Ops: []PatchOp{
+			{SegID: s1.ID, Op: "replace", DisplayText: strPtr("今天需要重构一下用户登录接口的鉴权流程。"), Kind: "polish"},
+		},
+	})
+	if !resp.OK {
+		t.Fatalf("ApplyPatch failed: %+v", resp)
+	}
+	for _, id := range []string{s2.ID, s3.ID, s4.ID} {
+		seg, _ := doc.Segment(id)
+		if seg.State == domain.SegmentDeleted {
+			t.Fatalf("false positive: segment %s must remain intact", id)
+		}
+	}
+	want := "今天需要重构一下用户登录接口的鉴权流程。把 token 过期时间调长顺便加个单元测试明天早上发布"
+	if got := doc.CommitText(); got != want {
+		t.Fatalf("CommitText mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	// 2. s1 and s2 share domain vocabulary BEFORE the edit; polishing/expanding s1 alone
+	// must NOT delete s2 because the newly added text does not cover s2's distinct content.
+	doc2 := NewSubtitleDocument("neg-shared-vocab", nil)
+	a1 := doc2.AddDraft("先排查一下 API 接口超时的原因", false)
+	a2 := doc2.AddDraft("再排查一下 API 接口报错的原因", false)
+	resp2 := doc2.ApplyPatch(PatchRequest{
+		Epoch:       doc2.Epoch(),
+		BatchSegIDs: []string{a1.ID, a2.ID},
+		IsFinal:     true,
+		Ops: []PatchOp{
+			{SegID: a1.ID, Op: "replace", DisplayText: strPtr("首先，先排查一下 API 接口出现超时的具体原因和日志。"), Kind: "polish"},
+		},
+	})
+	if !resp2.OK {
+		t.Fatalf("ApplyPatch failed: %+v", resp2)
+	}
+	if seg2, _ := doc2.Segment(a2.ID); seg2.State == domain.SegmentDeleted {
+		t.Fatalf("false positive: shared-vocab segment a2 must NOT be deleted")
+	}
+
+	// 3. Non-final live turn must NOT run final subsumption dedup.
+	doc3 := NewSubtitleDocument("neg-live", nil)
+	l1 := doc3.AddDraft("还有补充的需求点", false)
+	l2 := doc3.AddDraft("交给他在这个 PR 里实现", false)
+	resp3 := doc3.ApplyPatch(PatchRequest{
+		Epoch:   doc3.Epoch(),
+		IsFinal: false,
+		Ops: []PatchOp{
+			{SegID: l1.ID, Op: "replace", DisplayText: strPtr("还有补充的需求点：交给他在这个 PR 里实现"), Kind: "polish"},
+		},
+	})
+	if !resp3.OK {
+		t.Fatalf("live ApplyPatch failed: %+v", resp3)
+	}
+	if seg2, _ := doc3.Segment(l2.ID); seg2.State == domain.SegmentDeleted {
+		t.Fatalf("live turn must not run final-only subsumption dedup")
+	}
+}
+
+func TestOrchestratorEarlyExitTokenWatermarkCalibrationAndRotations(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	var reasons []string
+	var nextMeta func(turn DeltaTurn) TurnMeta
+
+	doc := NewSubtitleDocument("early-exit-watermark", nil)
+	orch := NewOrchestrator(doc, func(_ context.Context, init SessionInit) (DriverSession, error) {
+		mu.Lock()
+		reasons = append(reasons, init.RotationReason)
+		mu.Unlock()
+		return &scriptedFakeSession{
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				var ops []PatchOp
+				for _, seg := range turn.Segments {
+					edited := seg.RawText
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &edited, Kind: "polish"})
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return nextMeta(turn), nil
+			},
+		}, nil
+	}, WithOrchClock(func() time.Time { return now }))
+	defer orch.Close()
+
+	runOne := func(text string) domain.AgentCanvasStatus {
+		seg := doc.AddDraft(text, false)
+		orch.Enqueue(seg.ID)
+		if err := orch.Flush(t.Context(), time.Second); err != nil {
+			t.Fatalf("flush failed: %v", err)
+		}
+		return orch.AgentStatus()
+	}
+
+	// 1. Consecutive EarlyExit=true turns with InputTokens=0 must monotonically grow
+	// estimated ContextTokens while keeping CacheHitPct=-1 (never fabricated).
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{Driver: "codex", EarlyExit: true, InputTokens: 0, DurationMS: 1200}
+	}
+	st1 := runOne("第一轮早期退出测试")
+	st2 := runOne("第二轮早期退出测试，内容稍微多一点")
+	if st1.ContextTokens <= 0 || st2.ContextTokens <= st1.ContextTokens {
+		t.Fatalf("expected strictly monotonic estimated ContextTokens on EarlyExit=true, got st1=%d st2=%d", st1.ContextTokens, st2.ContextTokens)
+	}
+	if st1.CacheHitPct != -1 || st2.CacheHitPct != -1 {
+		t.Fatalf("CacheHitPct must stay -1 when usage is estimated, got st1=%d st2=%d", st1.CacheHitPct, st2.CacheHitPct)
+	}
+
+	// 2. Real usage turn immediately calibrates ContextTokens and computes real CacheHitPct.
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{
+			Driver:        "codex",
+			EarlyExit:     false,
+			InputTokens:   63800,
+			ContextTokens: 63800,
+			CachedTokens:  57420,
+			DurationMS:    1500,
+		}
+	}
+	stCal := runOne("真实用量校准轮")
+	if stCal.ContextTokens != 63800 || stCal.CacheHitPct != 90 {
+		t.Fatalf("expected calibrated ContextTokens=63800 CacheHitPct=90, got %+v", stCal)
+	}
+
+	// 3. Two consecutive slow EarlyExit=true turns (InputTokens=0) push estimated
+	// watermark past 64k and trigger slow_latency rotation!
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{Driver: "codex", EarlyExit: true, InputTokens: 0, DurationMS: 8500}
+	}
+	stSlow1 := runOne("慢轮一" + strings.Repeat("填充文本内容", 40))
+	if stSlow1.ContextTokens < codexrpc.SlowLatencyInputTokens || stSlow1.CacheHitPct != -1 {
+		t.Fatalf("expected estimated >=64k with CacheHitPct=-1, got %+v", stSlow1)
+	}
+	if orch.ShouldRotate(now) {
+		t.Fatal("single slow turn must not trigger rotation")
+	}
+	stSlow2 := runOne("慢轮二")
+	if stSlow2.ContextTokens <= stSlow1.ContextTokens || stSlow2.CacheHitPct != -1 {
+		t.Fatalf("expected monotonic growth on slow turn 2, got %+v", stSlow2)
+	}
+	if !orch.ShouldRotate(now) {
+		t.Fatal("expected slow_latency rotation after 2 consecutive >=8s EarlyExit turns at >=64k")
+	}
+
+	// Next turn rotates with slow_latency and calibrates to 159800 to test 160k token_limit via EarlyExit.
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{Driver: "codex", EarlyExit: false, InputTokens: 159800, ContextTokens: 159800, CachedTokens: 150000, DurationMS: 1000}
+	}
+	stNearLimit := runOne("轮换后接近上限")
+	mu.Lock()
+	if len(reasons) != 2 || reasons[1] != "slow_latency" {
+		mu.Unlock()
+		t.Fatalf("expected slow_latency rotation, got reasons=%v", reasons)
+	}
+	mu.Unlock()
+	if stNearLimit.ContextTokens != 159800 || orch.ShouldRotate(now) {
+		t.Fatalf("expected 159800 not yet rotating, got %+v rotate=%v", stNearLimit, orch.ShouldRotate(now))
+	}
+
+	// 4. An EarlyExit=true turn with InputTokens=0 pushes estimated watermark >= 160k -> token_limit!
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{Driver: "codex", EarlyExit: true, InputTokens: 0, DurationMS: 1000}
+	}
+	stOverLimit := runOne("早期退出突破十六万上限" + strings.Repeat("长上下文测试文本", 30))
+	if stOverLimit.ContextTokens < codexrpc.MaxSessionInputTokens {
+		t.Fatalf("expected estimated ContextTokens >= 160k, got %d", stOverLimit.ContextTokens)
+	}
+	if !orch.ShouldRotate(now) {
+		t.Fatal("expected token_limit rotation when EarlyExit estimate reaches 160k")
+	}
+	nextMeta = func(DeltaTurn) TurnMeta {
+		return TurnMeta{Driver: "codex", EarlyExit: false, InputTokens: 3000, ContextTokens: 3000, CachedTokens: 0, DurationMS: 500}
+	}
+	runOne("上限轮换后新会话")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reasons) != 3 || reasons[2] != "token_limit" {
+		t.Fatalf("expected token_limit rotation, got reasons=%v", reasons)
+	}
+}
+
+func TestOrchestratorFinalCleanNoOpWhenAlreadyEdited(t *testing.T) {
+	doc := NewSubtitleDocument("noop-final", nil)
+	s1 := doc.AddDraft("已经润色好的句子。", false)
+	// Mark s1 as already edited during live pass.
+	if resp := doc.ApplyPatch(PatchRequest{
+		Epoch: doc.Epoch(),
+		Ops:   []PatchOp{{SegID: s1.ID, Op: "replace", DisplayText: strPtr("已经润色好的句子。"), Kind: "polish"}},
+	}); !resp.OK {
+		t.Fatalf("live patch failed: %+v", resp)
+	}
+
+	orch := NewOrchestrator(doc, func(_ context.Context, _ SessionInit) (DriverSession, error) {
+		return &scriptedFakeSession{
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				resp, ok := onTool(ctx, "subtitle_patch", json.RawMessage(`{"ops":[]}`))
+				if !ok {
+					t.Errorf("expected empty ops ok, got %s", string(resp))
+				}
+				return TurnMeta{Driver: "codex", EarlyExit: true}, nil
+			},
+		}, nil
+	})
+	defer orch.Close()
+
+	orch.BeginFinal()
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+	if !orch.FinalApplied() {
+		t.Fatal("expected FinalApplied=true when final turn calls subtitle_patch(ops:[]) on all-edited segments")
+	}
+	if got := doc.CommitText(); got != "已经润色好的句子。" {
+		t.Fatalf("unexpected text: %q", got)
 	}
 }

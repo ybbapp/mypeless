@@ -374,6 +374,47 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 					})
 				}
 
+			case "early_exit_no_usage_then_real":
+				turnID := fmt.Sprintf("turn-%d", turnSeq)
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      7200 + turnSeq,
+					"method":  "item/tool/call",
+					"params": map[string]any{
+						"threadId": tid,
+						"turnId":   turnID,
+						"tool":     "subtitle_patch",
+						"arguments": map[string]any{
+							"ops": []map[string]any{{"seg_id": "s1", "op": "replace", "display_text": "润色文本"}},
+						},
+					},
+				})
+				_, _ = reader.ReadBytes('\n') // tool reply
+				if turnSeq == 3 {
+					// Turn 3 emits real server usage to calibrate watermark.
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "thread/tokenUsage/updated",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"tokenUsage": map[string]any{
+								"total": map[string]any{
+									"inputTokens":       30000,
+									"cachedInputTokens": 24000,
+									"outputTokens":      120,
+								},
+								"last": map[string]any{
+									"inputTokens":       12345,
+									"cachedInputTokens": 10000,
+									"outputTokens":      40,
+								},
+							},
+						},
+					})
+				}
+				// Wait for turn/interrupt to send turn/completed cleanly without usage on turns 1, 2, 4.
+
 			case "cancel_unsettled":
 				// Never sends turn/completed, even after turn/interrupt.
 			}
@@ -384,7 +425,7 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 			turnID, _ := params["turnId"].(string)
 			hasID := id != nil
 			recordEvent(fmt.Sprintf("turn_interrupt id=%t threadId=%s turnId=%s", hasID, tid, turnID))
-			if mode == "early_exit_settles" || mode == "early_exit_slow_settles" || mode == "interrupt_settles" {
+			if mode == "early_exit_settles" || mode == "early_exit_slow_settles" || mode == "interrupt_settles" || mode == "early_exit_no_usage_then_real" {
 				if hasID && tid != "" && turnID != "" {
 					if mode == "early_exit_slow_settles" {
 						time.Sleep(280 * time.Millisecond)
@@ -1029,5 +1070,119 @@ func TestStickySessionLimitsAndTrackSlowTurn(t *testing.T) {
 	h := th.beginHistoryLocked(t.Context())
 	if h.turn.RotationReason != "slow_latency" {
 		t.Fatalf("history RotationReason = %q, want slow_latency", h.turn.RotationReason)
+	}
+}
+
+type fakeHarnessHistoryStore struct {
+	domain.HarnessHistoryStore
+	mu    sync.Mutex
+	turns []domain.HarnessTurn
+}
+
+func (s *fakeHarnessHistoryStore) AppendHarnessTurn(_ context.Context, _ domain.HarnessSession, turn domain.HarnessTurn) error {
+	s.mu.Lock()
+	s.turns = append(s.turns, turn)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *fakeHarnessHistoryStore) LinkHarnessTurn(context.Context, string, int64) error { return nil }
+func (s *fakeHarnessHistoryStore) EndHarnessSession(context.Context, string, time.Time) error {
+	return nil
+}
+func (s *fakeHarnessHistoryStore) DeleteHarnessSession(context.Context, string) error { return nil }
+
+func TestEarlyExitTokenWatermarkEstimationCalibrationAndHistory(t *testing.T) {
+	pool, _ := newFakePool(t, "early_exit_no_usage_then_real")
+	defer pool.Close()
+
+	th, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions:      "You are Mypeless Subtitle Canvas Agent.",
+		DeveloperInstructions: "Polish dictated segments cleanly.",
+		Tools: []ToolSpec{
+			{Type: "function", Name: "subtitle_patch", Description: "Edit segments", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+
+	histStore := &fakeHarnessHistoryStore{}
+	var billed []domain.LLMCallUsage
+	ctx := WithHistory(t.Context(), histStore, "Herdr", domain.UsageFeatureLivePolish, nil)
+	ctx = domain.WithLLMUsageObserver(ctx, func(u domain.LLMCallUsage) {
+		billed = append(billed, u)
+	})
+
+	runTurn := func(input string) ToolTurnResult {
+		res, err := th.RunToolTurn(ctx, ToolTurnOptions{
+			Kind:        "live_canvas",
+			Input:       input,
+			RejectDirty: true,
+			EarlyExit:   func(string, json.RawMessage) bool { return true },
+		}, func(context.Context, string, json.RawMessage) (json.RawMessage, bool) {
+			return json.RawMessage(`{"ok":true,"results":[{"seg_id":"s1","applied":true}]}`), true
+		})
+		if err != nil {
+			t.Fatalf("RunToolTurn(%q) failed: %v", input, err)
+		}
+		return res
+	}
+
+	// Turn 1: EarlyExit without server usage -> conservative estimate > initPromptTokens, CacheUnknown=true, no fake billing.
+	r1 := runTurn("<canvas_delta><seg id=\"s1\">第一段语音内容</seg></canvas_delta>")
+	if !r1.EarlyExit || !r1.EstimatedTokens || !r1.CacheUnknown || r1.ContextTokens <= 0 || r1.InputTokens != r1.ContextTokens {
+		t.Fatalf("turn 1 unexpected estimated result: %+v", r1)
+	}
+	if len(billed) != 0 {
+		t.Fatalf("estimated early-exit turn must not emit billing usage, got %+v", billed)
+	}
+
+	// Turn 2: Second EarlyExit without server usage -> strictly monotonically increasing estimate.
+	r2 := runTurn("<canvas_delta><seg id=\"s2\">第二段更长一些的语音输入测试文本</seg></canvas_delta>")
+	if !r2.EarlyExit || !r2.EstimatedTokens || !r2.CacheUnknown || r2.ContextTokens <= r1.ContextTokens {
+		t.Fatalf("turn 2 expected monotonic growth over r1=%d, got %+v", r1.ContextTokens, r2)
+	}
+
+	// Turn 3: Real server usage arrives -> exact calibration to 12345, CacheUnknown=false, real billing emitted.
+	r3 := runTurn("<canvas_delta><seg id=\"s3\">第三段校准轮</seg></canvas_delta>")
+	if r3.EstimatedTokens || r3.CacheUnknown || r3.ContextTokens != 12345 || r3.CachedTokens != 10000 {
+		t.Fatalf("turn 3 expected exact calibration to 12345/10000, got %+v", r3)
+	}
+	if len(billed) != 1 || billed[0].InputTokens != 12345 || billed[0].CacheReadTokens != 10000 {
+		t.Fatalf("expected 1 real billing call on turn 3, got %+v", billed)
+	}
+
+	// Turn 4: Subsequent EarlyExit without server usage builds on calibrated 12345.
+	r4 := runTurn("<canvas_delta><seg id=\"s4\">第四段继续估算</seg></canvas_delta>")
+	if !r4.EarlyExit || !r4.EstimatedTokens || !r4.CacheUnknown || r4.ContextTokens <= 12345 {
+		t.Fatalf("turn 4 expected estimate growing above calibrated 12345, got %+v", r4)
+	}
+
+	// Close thread and wait for async harness history writes to flush.
+	_ = th.Close()
+	th.historyWrites.Wait()
+
+	histStore.mu.Lock()
+	turns := append([]domain.HarnessTurn(nil), histStore.turns...)
+	histStore.mu.Unlock()
+	if len(turns) != 4 {
+		t.Fatalf("expected 4 harness turns persisted, got %d", len(turns))
+	}
+	byIdx := make(map[int]domain.HarnessTurn, len(turns))
+	for _, ht := range turns {
+		byIdx[ht.TurnIndex] = ht
+	}
+	if byIdx[1].InputTokens != r1.ContextTokens || byIdx[1].CachedTokens != 0 {
+		t.Fatalf("harness turn 1 mismatch: got %+v want input=%d", byIdx[1], r1.ContextTokens)
+	}
+	if byIdx[2].InputTokens != r2.ContextTokens || byIdx[2].InputTokens <= byIdx[1].InputTokens {
+		t.Fatalf("harness turn 2 mismatch: got %+v want input=%d", byIdx[2], r2.ContextTokens)
+	}
+	if byIdx[3].InputTokens != 12345 || byIdx[3].CachedTokens != 10000 {
+		t.Fatalf("harness turn 3 mismatch: got %+v", byIdx[3])
+	}
+	if byIdx[4].InputTokens != r4.ContextTokens || byIdx[4].InputTokens <= 12345 || byIdx[4].CachedTokens != 0 {
+		t.Fatalf("harness turn 4 mismatch: got %+v want input=%d", byIdx[4], r4.ContextTokens)
 	}
 }
