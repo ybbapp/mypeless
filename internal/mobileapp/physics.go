@@ -42,8 +42,10 @@ const (
 	coastMinSpeedPtS      = 620.0
 	coastMinPixelVelPxS   = 650.0
 	coastMaxVelPxS        = 2800.0
-	coastLastFrameMaxAge  = 50 * time.Millisecond
-	threeFingerCoolDelay  = 200 * time.Millisecond
+	coastLastFrameMaxAge   = 50 * time.Millisecond
+	threeFingerCoolDelay   = 200 * time.Millisecond
+	threeFingerMaxStepPt   = 80.0
+	threeFingerCancelGrace = 120 * time.Millisecond
 )
 
 type appSwitchClient struct {
@@ -386,6 +388,8 @@ type pad struct {
 	directions, invertScroll                                bool
 	threeFingerDragDisabled, doubleTapDragDisabled          bool
 	threeFingerDragging, threeFingerMoved                   bool
+	threeFingerExpectCancel                                 bool
+	threeFingerBeganAt                                      time.Time
 	coolUntil, burstUntil, threeFingerCoolUntil             time.Time
 	down, moved, edge, second, dragging, switching, braking bool
 	activeDir, flashDir                                     string
@@ -649,6 +653,19 @@ func (pad *pad) move(pos point, now time.Time) {
 	if !pad.down {
 		return
 	}
+	// Guard against synthetic touch-cancel moves emitted by MyGo's mobile touch engine:
+	// surface.cancel() uses (-1e6, -1e6) and fingers.cancel() zeroes its touch state
+	// before calling cancelPress(), causing pointerUp to fire a PointerMove at window
+	// origin (0, 0) (which maps to (-rect.X, -rect.Y), i.e. pos.x <= 0 && pos.y <= 0).
+	if pos.x <= -1e4 || pos.y <= -1e4 {
+		return
+	}
+	if pos.x <= 0 && pos.y <= 0 && pos.sub(pad.last).length() > 24 {
+		return
+	}
+	if pos == (point{}) && pad.last.length() >= 4 {
+		return
+	}
 	if pad.switchCanceled {
 		pad.last = pos
 		return
@@ -765,6 +782,7 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 			return
 		}
 		alreadyDown := pad.dragging
+		wasSingleDown := pad.down
 		if pad.down {
 			if alreadyDown {
 				pad.down = false
@@ -777,6 +795,7 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		} else if pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive()) {
 			pad.cancelSystemSwitch(true)
 		}
+		pad.residual = point{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
 		pad.smoothVel = point{}
@@ -786,6 +805,8 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		pad.threeFingerDragging = true
 		pad.dragging = true
 		pad.threeFingerMoved = false
+		pad.threeFingerBeganAt = now
+		pad.threeFingerExpectCancel = wasSingleDown
 		pad.movedAt = now
 		if !alreadyDown {
 			if pad.send(command{Type: "mouse-down", Button: "left"}) {
@@ -803,6 +824,14 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		if !pad.threeFingerDragging {
 			return
 		}
+		if math.IsNaN(delta.x) || math.IsNaN(delta.y) || math.IsInf(delta.x, 0) || math.IsInf(delta.y, 0) || delta.length() > threeFingerMaxStepPt {
+			pad.movedAt = now
+			return
+		}
+		if delta == (point{}) {
+			pad.movedAt = now
+			return
+		}
 		seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 		firstMove := !pad.threeFingerMoved
 		pad.movedAt = now
@@ -817,6 +846,9 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		pad.threeFingerDragging = false
 		pad.dragging = false
 		pad.threeFingerMoved = false
+		pad.threeFingerExpectCancel = false
+		pad.threeFingerBeganAt = time.Time{}
+		pad.residual = point{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
 		pad.smoothVel = point{}
@@ -865,6 +897,10 @@ func (pad *pad) direction(pos point) string {
 func (pad *pad) release(now time.Time, cancel bool) {
 	if !pad.down {
 		if cancel && pad.threeFingerDragging {
+			if pad.threeFingerExpectCancel && now.Sub(pad.threeFingerBeganAt) <= threeFingerCancelGrace {
+				pad.threeFingerExpectCancel = false
+				return
+			}
 			pad.threeFingerDrag("end", point{}, now)
 		}
 		if cancel && (pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive())) {

@@ -930,4 +930,92 @@ func TestThreeFingerDragAndDragOptions(t *testing.T) {
 			t.Fatalf("doubleTapDrag=false must still allow left double-click, got %+v", got)
 		}
 	})
+
+	t.Run("staggered landing: PointerPress -> synthetic cancel move -> PointerCancel -> threeFingerDrag begin/move/end has zero top-left jump", func(t *testing.T) {
+		pad, record := setupPad()
+		now := time.Unix(83_000, 0)
+
+		// Finger 1 lands on pad; 15ms later native 3-finger recognizer cancels underlying touch.
+		// Simulate MyGo fingers.cancel() emitting a synthetic PointerMove to (-12, -120) (window origin 0,0)
+		// immediately before PointerCancel.
+		pad.press(point{200, 260}, now)
+		tCancel := now.Add(15 * time.Millisecond)
+		pad.move(point{-12, -120}, tCancel)
+		pad.move(point{-1e6, -1e6}, tCancel)
+		pad.release(tCancel, true)
+
+		if len(record.snapshot()) != 0 {
+			t.Fatalf("synthetic cancel moves must not emit any top-left jump: %+v", record.snapshot())
+		}
+		if pad.down {
+			t.Fatal("expected pad.down=false after PointerCancel")
+		}
+
+		// Native 3-finger begin arrives while pad.down==false; must cleanly send mouse-down(left).
+		tBegin := tCancel.Add(2 * time.Millisecond)
+		pad.residual = point{-0.7, -0.8}
+		pad.threeFingerDrag("begin", point{}, tBegin)
+		if !pad.threeFingerDragging || !pad.dragging {
+			t.Fatal("expected threeFingerDragging active even when pad.down==false")
+		}
+		if pad.residual != (point{}) {
+			t.Fatalf("expected residual cleared on begin, got %+v", pad.residual)
+		}
+		if got := record.snapshot(); len(got) != 1 || got[0].Type != "mouse-down" || got[0].Button != "left" {
+			t.Fatalf("expected clean mouse-down(left) on begin, got %+v", got)
+		}
+
+		// Single-frame outlier jump > 80pt (e.g. touch set churn) must be ignored.
+		pad.threeFingerDrag("move", point{-120, -95}, tBegin.Add(8*time.Millisecond))
+		if len(record.snapshot()) != 1 {
+			t.Fatalf("outlier >80pt three-finger step must be ignored, got %+v", record.snapshot())
+		}
+
+		// Normal rightward/downward drag emits positive m deltas, then end sends mouse-up(left).
+		pad.threeFingerDrag("move", point{18, 10}, tBegin.Add(24*time.Millisecond))
+		pad.threeFingerDrag("move", point{22, 12}, tBegin.Add(40*time.Millisecond))
+		pad.threeFingerDrag("end", point{}, tBegin.Add(56*time.Millisecond))
+
+		got := record.snapshot()
+		if len(got) < 4 {
+			t.Fatalf("expected mouse-down + moves + mouse-up, got %+v", got)
+		}
+		if got[0].Type != "mouse-down" || got[0].Button != "left" {
+			t.Fatalf("first command must be mouse-down left, got %+v", got[0])
+		}
+		if got[len(got)-1].Type != "mouse-up" || got[len(got)-1].Button != "left" {
+			t.Fatalf("last command must be mouse-up left, got %+v", got[len(got)-1])
+		}
+		for _, m := range got[1 : len(got)-1] {
+			if m.Type != "m" || m.DX < 0 || m.DY < 0 {
+				t.Fatalf("unexpected jump or non-move during rightward/downward drag: %+v", got)
+			}
+		}
+	})
+
+	t.Run("trailing PointerCancel arriving right after threeFingerDrag begin does not kill active drag", func(t *testing.T) {
+		pad, record := setupPad()
+		now := time.Unix(84_000, 0)
+
+		pad.press(point{180, 240}, now)
+		// threeFingerDrag begin arrives while pad.down==true.
+		tBegin := now.Add(12 * time.Millisecond)
+		pad.threeFingerDrag("begin", point{}, tBegin)
+		if !pad.threeFingerDragging {
+			t.Fatal("expected threeFingerDragging active")
+		}
+		// 5ms later the PointerCancel caused by cancelsTouchesInView arrives.
+		pad.release(tBegin.Add(5*time.Millisecond), true)
+		if !pad.threeFingerDragging || !pad.dragging {
+			t.Fatal("trailing PointerCancel from cancelsTouchesInView must not abort three-finger drag")
+		}
+		// Drag continues normally and ends cleanly.
+		pad.threeFingerDrag("move", point{20, 0}, tBegin.Add(20*time.Millisecond))
+		pad.threeFingerDrag("end", point{}, tBegin.Add(36*time.Millisecond))
+
+		got := record.snapshot()
+		if len(got) != 3 || got[0].Type != "mouse-down" || got[1].Type != "m" || got[1].DX <= 0 || got[2].Type != "mouse-up" {
+			t.Fatalf("expected mouse-down -> m(DX>0) -> mouse-up, got %+v", got)
+		}
+	})
 }
