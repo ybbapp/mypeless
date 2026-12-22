@@ -371,10 +371,42 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
 	}
 	levelsCh := c.deps.Audio.LevelsChannel()
+	streaming, isStreaming := engine.(domain.StreamingSTTEngine)
+	var samples <-chan domain.AudioChunk
+	if isStreaming {
+		samples = c.deps.Audio.Samples()
+	}
 
+	// Phase 1: sync latest CachedModel under c.mu, then prepare Live Canvas outside c.mu.
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
+		levelsCancel()
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.deps.Audio.Stop(cleanup)
+		return context.Canceled
+	}
+	skipCanvasPrep := start.cancel
+	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
+		settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
+		rec.settings.LLM.CachedModel = settings.LLM.CachedModel
+		if c.llmConfigured(settings.LLM) {
+			metadata.AIModel = effectiveLLMModel(settings.LLM)
+		}
+	}
+	c.mu.Unlock()
+
+	var preparedCanvas *canvasSession
+	if !skipCanvasPrep && isStreaming && samples != nil {
+		preparedCanvas = c.prepareLiveCanvas(levelsCtx, rec)
+	}
+
+	// Phase 2: bind recording & prepared Live Canvas under c.mu (pure memory updates).
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		preparedCanvas.cancelAndReset()
 		levelsCancel()
 		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -391,7 +423,9 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	// Esc wins over a queued release. Never send cancelled audio to a stream.
 	if start.cancel {
 		close(rec.levelsDone)
-		return c.cancelRecordingLocked()
+		err := c.cancelRecordingLocked()
+		preparedCanvas.cancelAndReset()
+		return err
 	}
 	pending := *start
 	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
@@ -414,19 +448,23 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		metadata.ReturnAppName = targetAppDisplayName(target)
 	}
 	c.snapshot.Capsule = metadata
-	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
-		if samples := c.deps.Audio.Samples(); samples != nil {
-			if !c.startLiveCanvas(levelsCtx, rec) {
-				liveCtx, stopLive := context.WithCancel(levelsCtx)
-				rec.stopLive = stopLive
-				c.startLivePolish(liveCtx, rec)
-			}
-			rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
+	if isStreaming && samples != nil {
+		if preparedCanvas != nil {
+			c.attachLiveCanvasLocked(preparedCanvas)
+		} else {
+			liveCtx, stopLive := context.WithCancel(levelsCtx)
+			rec.stopLive = stopLive
+			c.startLivePolish(liveCtx, rec)
 		}
+		rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
 	}
 	c.setRecordingCancelEnabled(true)
 	c.publishLocked()
 	c.mu.Unlock()
+
+	if preparedCanvas != nil {
+		preparedCanvas.startTickLoop(levelsCtx)
+	}
 	c.refreshModels(settings.LLM)
 
 	c.workersWg.Add(1)
@@ -594,6 +632,7 @@ func (c *Controller) cancelRecordingLocked() error {
 
 	var mode domain.HotkeyMode
 	var stopAudio bool
+	var procCanvas *canvasSession
 	if rec != nil {
 		stopAudio = !rec.stopping
 		rec.stopping = true
@@ -607,6 +646,9 @@ func (c *Controller) cancelRecordingLocked() error {
 	}
 	if procActive {
 		mode = c.snapshot.Capsule.Mode
+		if c.canvasProcRec != nil {
+			procCanvas = c.canvasProcRec.canvas
+		}
 		c.procActive = false
 		c.procTarget = domain.ActiveAppContext{}
 		c.canvasProcRec = nil
@@ -636,6 +678,8 @@ func (c *Controller) cancelRecordingLocked() error {
 		c.resetHotkeyActive()
 		rec.stream.cancel()
 		rec.canvas.cancelAndReset()
+	} else if procCanvas != nil {
+		procCanvas.cancelAndReset()
 	}
 	if stopAudio {
 		defer c.finishUsage(rec, 0)
@@ -863,6 +907,7 @@ func (c *Controller) runDictationPipeline(
 ) {
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	defer c.finishUsage(rec, 0)
+	defer rec.canvas.cancelAndReset()
 	focusWatchCtx, stopFocusWatch := context.WithCancel(procCtx)
 	defer stopFocusWatch()
 	if target.ProcessID > 0 && !isSelfApp(target, c.bufferSelfPID()) {
@@ -877,6 +922,7 @@ func (c *Controller) runDictationPipeline(
 	var trans domain.Transcription
 	fail := func(key string) {
 		stopFocusWatch()
+		rec.canvas.cancelAndReset()
 		saved := c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{RawText: trans.Text, OutputStatus: domain.OutputFailed, OutputMessage: domain.Message{Key: key}}, true)
 		if saved {
 			c.bumpLibraryRevision()
@@ -888,6 +934,8 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.procActive = false
 		c.procTarget = domain.ActiveAppContext{}
+		c.canvasProcRec = nil
+		c.canvasSkip = nil
 		c.procCancel = nil
 		if rec.bufferRound {
 			c.buf.CancelRecording()

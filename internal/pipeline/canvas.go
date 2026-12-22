@@ -70,14 +70,16 @@ type canvasSession struct {
 	epoch      uint64
 	driverName string
 	policy     domain.CodexContextPolicy
+	seedSnap   *domain.SubtitleCanvas
 
-	stateMu sync.Mutex
-	skipped bool
-	active  bool
-	reset   bool
-	lastErr error
-	driver  string
-	final   domain.SubtitleCanvas
+	stateMu     sync.Mutex
+	skipped     bool
+	active      bool
+	reset       bool
+	tickStopped bool
+	lastErr     error
+	driver      string
+	final       domain.SubtitleCanvas
 }
 
 func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration {
@@ -150,14 +152,31 @@ func (c *Controller) toolPromptInput(target domain.ActiveAppContext, settings do
 	}, matcher
 }
 
+// startLiveCanvas prepares, attaches, and starts a live canvas session.
+// Caller MUST NOT hold c.mu.
 func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession) bool {
-	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvasEnabled() {
+	cs := c.prepareLiveCanvas(ctx, rec)
+	if cs == nil {
 		return false
+	}
+	c.mu.Lock()
+	c.attachLiveCanvasLocked(cs)
+	c.mu.Unlock()
+	cs.startTickLoop(ctx)
+	return true
+}
+
+// prepareLiveCanvas performs all potentially blocking Live Canvas setup
+// (prompt resolution, waiting on any in-flight async reset, document/orchestrator
+// creation or reset, and closing any superseded orchestrator) strictly outside c.mu.
+func (c *Controller) prepareLiveCanvas(ctx context.Context, rec *recordingSession) *canvasSession {
+	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvasEnabled() {
+		return nil
 	}
 	activeLLM := c.activeLLMCandidate(rec.settings.LLM)
 	factory := c.canvasDriverFactoryForLLM(activeLLM)
 	if factory == nil {
-		return false
+		return nil
 	}
 
 	promptIn, matcher := c.toolPromptInput(rec.target, rec.settings)
@@ -178,6 +197,9 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		rt = &canvasRuntime{}
 		c.canvasRT = rt
 	}
+	// Clear any stale activeCanvas before resetting the runtime document so
+	// ResetDocument/doc.Reset cannot deliver synchronous snapshots for a prior session.
+	c.activeCanvas = nil
 	c.canvasMu.Unlock()
 
 	rt.lockAfterPendingReset()
@@ -254,6 +276,11 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	}
 	orch.SetPrompt(promptIn, reason)
 	orch.SetTurnContext(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish))
+	var seedSnap *domain.SubtitleCanvas
+	if st := orch.AgentStatus(); st.TurnCount > 0 || st.Model != "" {
+		snap := doc.Snapshot()
+		seedSnap = cloneSubtitleCanvas(&snap)
+	}
 	rt.mu.Unlock()
 
 	if oldOrch != nil {
@@ -273,6 +300,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		epoch:      epoch,
 		driverName: driverName,
 		policy:     policy,
+		seedSnap:   seedSnap,
 		active:     true,
 	}
 	cs.feed = canvas.NewFeedPolicy(doc, c.deps.CanvasFeedConfig, func(seg domain.SubtitleSegment) {
@@ -281,26 +309,44 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	cs.feed.SetCanUpdateDraft(func(segID string) bool {
 		return !orch.IsSegmentInFlight(segID)
 	})
+	return cs
+}
 
-	tickCtx, tickStop := context.WithCancel(ctx)
-	cs.tickStop = tickStop
-	cs.tickDone = make(chan struct{})
-
+// attachLiveCanvasLocked binds a prepared canvasSession to its recording and
+// controller snapshot without performing any blocking work. Caller must hold c.mu.
+func (c *Controller) attachLiveCanvasLocked(cs *canvasSession) {
+	if cs == nil {
+		return
+	}
 	// Track the currently active canvas session for document change callbacks.
 	c.canvasMu.Lock()
 	c.activeCanvas = cs
 	c.canvasMu.Unlock()
 
 	// Seed reused HUD metadata immediately so the capsule stays in sync once speech arrives.
-	if st := orch.AgentStatus(); st.TurnCount > 0 || st.Model != "" {
-		snap := doc.Snapshot()
-		c.snapshot.Capsule.Canvas = cloneSubtitleCanvas(&snap)
+	if cs.seedSnap != nil {
+		c.snapshot.Capsule.Canvas = cloneSubtitleCanvas(cs.seedSnap)
 	}
+	if cs.rec != nil {
+		cs.rec.canvas = cs
+	}
+}
 
-	rec.canvas = cs
-	c.workersWg.Add(1)
+func (cs *canvasSession) startTickLoop(ctx context.Context) {
+	if cs == nil {
+		return
+	}
+	cs.stateMu.Lock()
+	if !cs.active || cs.reset || cs.tickStopped || cs.tickDone != nil {
+		cs.stateMu.Unlock()
+		return
+	}
+	tickCtx, tickStop := context.WithCancel(ctx)
+	cs.tickStop = tickStop
+	cs.tickDone = make(chan struct{})
+	cs.ctrl.workersWg.Add(1)
+	cs.stateMu.Unlock()
 	go cs.runTickLoop(tickCtx)
-	return true
 }
 
 func (c *Controller) onCanvasSnapshot(snap domain.SubtitleCanvas) {
@@ -393,11 +439,16 @@ func (cs *canvasSession) stopTicker() {
 	if cs == nil {
 		return
 	}
-	if cs.tickStop != nil {
-		cs.tickStop()
+	cs.stateMu.Lock()
+	cs.tickStopped = true
+	tickStop := cs.tickStop
+	tickDone := cs.tickDone
+	cs.stateMu.Unlock()
+	if tickStop != nil {
+		tickStop()
 	}
-	if cs.tickDone != nil {
-		<-cs.tickDone
+	if tickDone != nil {
+		<-tickDone
 	}
 }
 
@@ -440,6 +491,32 @@ func (cs *canvasSession) shouldKeepWarm() bool {
 	return cs != nil && cs.orch != nil && cs.policy == domain.CodexContextReuse
 }
 
+func (cs *canvasSession) resetOrchestrator() {
+	if cs == nil || cs.orch == nil {
+		return
+	}
+	if cs.runtime != nil {
+		cs.runtime.lockAfterPendingReset()
+		// Only reset the shared runtime if it still belongs to this session;
+		// a newer recording may already have rotated or reset it.
+		stillOwner := cs.runtime.orch == cs.orch && cs.doc != nil && cs.doc.Epoch() == cs.epoch
+		if stillOwner {
+			if cs.shouldKeepWarm() {
+				cs.orch.ResetDocument("")
+			} else {
+				cs.orch.Reset("")
+			}
+		}
+		cs.runtime.mu.Unlock()
+		return
+	}
+	if cs.shouldKeepWarm() {
+		cs.orch.ResetDocument("")
+	} else {
+		cs.orch.Reset("")
+	}
+}
+
 func (cs *canvasSession) cancelAndReset() {
 	if cs == nil {
 		return
@@ -455,15 +532,11 @@ func (cs *canvasSession) cancelAndReset() {
 
 	cs.stopTicker()
 	cs.ctrl.clearActiveCanvas(cs)
-	if cs.orch != nil {
-		if cs.shouldKeepWarm() {
-			cs.orch.ResetDocument("")
-		} else {
-			cs.orch.Reset("")
-		}
-	}
+	cs.resetOrchestrator()
 	cs.feedMu.Lock()
-	cs.feed.Reset()
+	if cs.feed != nil {
+		cs.feed.Reset()
+	}
 	cs.feedMu.Unlock()
 }
 
@@ -806,13 +879,11 @@ func (cs *canvasSession) flushFinal(ctx context.Context, finalRaw string, allowF
 	cs.stateMu.Unlock()
 
 	cs.ctrl.clearActiveCanvas(cs)
-	if cs.shouldKeepWarm() {
-		cs.orch.ResetDocument("")
-	} else {
-		cs.orch.Reset("")
-	}
+	cs.resetOrchestrator()
 	cs.feedMu.Lock()
-	cs.feed.Reset()
+	if cs.feed != nil {
+		cs.feed.Reset()
+	}
 	cs.feedMu.Unlock()
 	return canvasCommitResult{
 		text:         text,

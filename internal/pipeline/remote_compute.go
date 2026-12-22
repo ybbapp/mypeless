@@ -1118,14 +1118,17 @@ func (c *Controller) RunRemoteStream(
 	}
 
 	var (
-		ownsDesktop  bool
-		rec          *recordingSession
-		levelsCtx    context.Context
-		levelsCancel context.CancelFunc
-		levelsCh     chan float32
-		samplesCh    chan domain.AudioChunk
+		ownsDesktop    bool
+		rec            *recordingSession
+		levelsCtx      context.Context
+		levelsCancel   context.CancelFunc
+		levelsCh       chan float32
+		samplesCh      chan domain.AudioChunk
+		preparedCanvas *canvasSession
+		start          *recordingStart
 	)
 
+	// Phase 1: check desktop ownership and reserve c.recStarting under c.mu.
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
@@ -1133,7 +1136,22 @@ func (c *Controller) RunRemoteStream(
 	}
 	if !c.isLocalBusyLocked() && !c.remoteCapsuleProc {
 		ownsDesktop = true
-		c.clearRemoteCapsuleLocked()
+		start = &recordingStart{}
+		c.recStarting = start
+		if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
+			settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
+		}
+	}
+	c.mu.Unlock()
+
+	if ownsDesktop {
+		defer func() {
+			c.mu.Lock()
+			if c.recStarting == start {
+				c.recStarting = nil
+			}
+			c.mu.Unlock()
+		}()
 
 		levelsCtx, levelsCancel = context.WithCancel(context.Background())
 		levelsCh = make(chan float32, 16)
@@ -1151,6 +1169,26 @@ func (c *Controller) RunRemoteStream(
 			rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
 		}
 
+		streaming, isStreaming := engine.(domain.StreamingSTTEngine)
+		if isStreaming && !req.SkipPolish {
+			preparedCanvas = c.prepareLiveCanvas(levelsCtx, rec)
+		}
+
+		// Phase 2: attach recording & prepared Live Canvas under c.mu (pure memory updates).
+		c.mu.Lock()
+		if c.recStarting == start {
+			c.recStarting = nil
+		}
+		if c.stopped || start.cancel || ctx.Err() != nil {
+			c.mu.Unlock()
+			preparedCanvas.cancelAndReset()
+			levelsCancel()
+			if err := ctx.Err(); err != nil {
+				return zeroRes, zeroOut, err
+			}
+			return zeroRes, zeroOut, context.Canceled
+		}
+		c.clearRemoteCapsuleLocked()
 		c.rec = rec
 		c.bufPinnedOnce = false
 		if settings.VoiceBufferMode || c.buf.Snapshot().Visible {
@@ -1181,12 +1219,16 @@ func (c *Controller) RunRemoteStream(
 		}
 		c.snapshot.Capsule = metadata
 
-		if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
+		if isStreaming {
 			samplesCh = make(chan domain.AudioChunk, 512)
-			if !req.SkipPolish && !c.startLiveCanvas(levelsCtx, rec) {
-				liveCtx, stopLive := context.WithCancel(levelsCtx)
-				rec.stopLive = stopLive
-				c.startLivePolish(liveCtx, rec)
+			if !req.SkipPolish {
+				if preparedCanvas != nil {
+					c.attachLiveCanvasLocked(preparedCanvas)
+				} else {
+					liveCtx, stopLive := context.WithCancel(levelsCtx)
+					rec.stopLive = stopLive
+					c.startLivePolish(liveCtx, rec)
+				}
 			}
 			rec.stream = c.startDictationStream(
 				rec,
@@ -1199,10 +1241,11 @@ func (c *Controller) RunRemoteStream(
 		}
 		c.setRecordingCancelEnabled(true)
 		c.publishLocked()
-	}
-	c.mu.Unlock()
+		c.mu.Unlock()
 
-	if ownsDesktop {
+		if preparedCanvas != nil {
+			preparedCanvas.startTickLoop(levelsCtx)
+		}
 		warmSTTEngine(engine, settings.STT)
 		c.refreshModels(settings.LLM)
 		c.workersWg.Add(1)
@@ -1390,6 +1433,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 	var outcome domain.RemoteInjectOutcome
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	defer c.finishUsage(rec, 0)
+	defer rec.canvas.cancelAndReset()
 
 	focusWatchCtx, stopFocusWatch := context.WithCancel(procCtx)
 	defer stopFocusWatch()
@@ -1406,6 +1450,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 	var trans domain.Transcription
 	fail := func(key string) {
 		stopFocusWatch()
+		rec.canvas.cancelAndReset()
 		saved := c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{
 			RawText:       trans.Text,
 			OutputStatus:  domain.OutputFailed,
