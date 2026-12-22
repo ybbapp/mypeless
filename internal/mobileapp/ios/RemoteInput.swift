@@ -106,6 +106,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     override init() {
         super.init()
+        ReturnAppSourceCapture.installIfNeeded()
         for event in [IMEStore.captureBegin, IMEStore.captureEnd] {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                 Unmanaged.passUnretained(self).toOpaque(), { _, observer, name, _, _ in
@@ -116,7 +117,6 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 }, event, nil, .deliverImmediately)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(sceneDidActivate(_:)), name: UIScene.didActivateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
@@ -128,13 +128,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         WatchSync.shared.activate()
     }
 
-    @objc private func sceneDidActivate(_ note: Notification) {
-        hostVoiceBridge.captureSystemNavigationAction(from: note.object as? UIWindowScene)
-    }
-
     @objc private func becameActive() {
         backgrounded = false
-        hostVoiceBridge.captureSystemNavigationAction(from: nil)
         syncProximityMonitoring()
         checkBridge()
         hostVoiceBridge.handleDidBecomeActive()
@@ -693,7 +688,6 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             }
             guard let request = IMEStore.take("request", within: 90) else { return }
             clearKeyboardCaptureForVoiceArm()
-            hostVoiceBridge.captureSystemNavigationAction(from: nil)
             let selected = resolveHostConfig(preferredToken: request["target"] as? String,
                                              expectedDeviceID: request["value"] as? String)
             let autoStart = request["autoStart"] as? Bool == true
@@ -968,7 +962,6 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "confirmDictation": confirmDictation()
             case "voiceArm":
                 clearKeyboardCaptureForVoiceArm()
-                hostVoiceBridge.captureSystemNavigationAction(from: nil)
                 let urlArg = args["url"] as? String ?? ""
                 let parsed = HostVoiceBridge.parseArmURL(urlArg)
                 let autoStart = (args["start"] as? Bool == true) || parsed.autoStart
@@ -1330,7 +1323,11 @@ private final class HostVoiceBridge {
     private var everArmed = false
     private(set) var armedUntil: TimeInterval = 0
     private var armedAt: TimeInterval = 0
-    private weak var cachedSystemNavAction: NSObject?
+    private var lastReturnSourceBundleID: String?
+    private var lastReturnTargetApp: String?
+    private var lastReturnSucceeded = false
+    private var pendingAutoReturnWork: DispatchWorkItem?
+    private var returningToPreviousApp = false
 
     private var recordingFlag = false
     private var pcmBuffer = Data()
@@ -1396,7 +1393,10 @@ private final class HostVoiceBridge {
         [
             "armed": isArmed,
             "armedUntil": armedUntil,
-            "recording": isRecording
+            "recording": isRecording,
+            "lastReturnSourceBundleID": lastReturnSourceBundleID ?? ReturnAppSourceCapture.lastSourceBundleIDSnapshot() ?? "",
+            "lastReturnTargetApp": lastReturnTargetApp ?? "",
+            "lastReturnSucceeded": lastReturnSucceeded
         ]
     }
 
@@ -1431,14 +1431,15 @@ private final class HostVoiceBridge {
     }
 
     func handleDidBecomeActive() {
-        captureSystemNavigationAction(from: nil)
         if isArmed {
             refreshCardUI()
         }
     }
 
     func handleDidEnterBackground() {
-        cachedSystemNavAction = nil
+        pendingAutoReturnWork?.cancel()
+        pendingAutoReturnWork = nil
+        returningToPreviousApp = false
         if isArmed {
             let now = Date().timeIntervalSince1970
             armedUntil = max(armedUntil, now + Self.idleTimeoutSeconds)
@@ -1497,111 +1498,34 @@ private final class HostVoiceBridge {
         persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
     }
 
-    func captureSystemNavigationAction(from scene: UIWindowScene?) {
-        if let found = findSystemNavigationAction(preferredScene: scene) {
-            cachedSystemNavAction = found
+    private func attemptReturnToPreviousApp(completion: @escaping (Bool) -> Void) {
+        guard !returningToPreviousApp else {
+            completion(false)
+            return
         }
-    }
-
-    private func extractSystemNavigationAction(from target: AnyObject, navClass: AnyClass) -> NSObject? {
-        if let nsObj = target as? NSObject, nsObj.isKind(of: navClass) {
-            return nsObj
+        let sourceBundleID = ReturnAppSourceCapture.recentSourceBundleID(maxAge: 30)
+        lastReturnSourceBundleID = sourceBundleID
+        guard let targetApp = ReturnAppRegistry.resolve(bundleID: sourceBundleID) else {
+            lastReturnTargetApp = nil
+            lastReturnSucceeded = false
+            completion(false)
+            return
         }
-        guard let obj = target as? NSObject else { return nil }
-        for selName in ["_systemNavigationAction", "systemNavigationAction"] {
-            let sel = NSSelectorFromString(selName)
-            if obj.responds(to: sel),
-               let value = obj.perform(sel)?.takeUnretainedValue() as? NSObject,
-               value.isKind(of: navClass) {
-                return value
+        lastReturnTargetApp = targetApp.rawValue
+        returningToPreviousApp = true
+        ReturnAppSourceCapture.openResolvedApp(targetApp) { [weak self] ok in
+            DispatchQueue.main.async {
+                self?.returningToPreviousApp = false
+                self?.lastReturnSucceeded = ok
+                completion(ok)
             }
         }
-        for setSelName in ["_actions", "actions"] {
-            let sel = NSSelectorFromString(setSelName)
-            guard obj.responds(to: sel),
-                  let raw = obj.perform(sel)?.takeUnretainedValue() else { continue }
-            if let set = raw as? NSSet {
-                for item in set {
-                    if let candidate = item as? NSObject, candidate.isKind(of: navClass) {
-                        return candidate
-                    }
-                }
-            } else if let array = raw as? NSArray {
-                for item in array {
-                    if let candidate = item as? NSObject, candidate.isKind(of: navClass) {
-                        return candidate
-                    }
-                }
-            }
-        }
-        return nil
-    }
-
-    private func findSystemNavigationAction(preferredScene: UIWindowScene? = nil) -> NSObject? {
-        guard let navClass: AnyClass = NSClassFromString("UISystemNavigationAction") else { return nil }
-        var scenes = [UIWindowScene]()
-        if let preferredScene { scenes.append(preferredScene) }
-        if let hostScene = PluginHost.window?.windowScene, !scenes.contains(where: { $0 === hostScene }) {
-            scenes.append(hostScene)
-        }
-        for connected in UIApplication.shared.connectedScenes {
-            if let ws = connected as? UIWindowScene, !scenes.contains(where: { $0 === ws }) {
-                scenes.append(ws)
-            }
-        }
-        for scene in scenes {
-            if let found = extractSystemNavigationAction(from: scene, navClass: navClass) {
-                return found
-            }
-        }
-        if let found = extractSystemNavigationAction(from: UIApplication.shared, navClass: navClass) {
-            return found
-        }
-        var responder: UIResponder? = PluginHost.window?.rootViewController ?? PluginHost.window
-        var depth = 0
-        while let current = responder, depth < 16 {
-            depth += 1
-            if let found = extractSystemNavigationAction(from: current, navClass: navClass) {
-                return found
-            }
-            responder = current.next
-        }
-        if let cached = cachedSystemNavAction, cached.isKind(of: navClass) {
-            return cached
-        }
-        return nil
-    }
-
-    @discardableResult
-    private func attemptReturnToPreviousApp() -> Bool {
-        guard let action = findSystemNavigationAction() else { return false }
-        let canSendSel = NSSelectorFromString("canSendResponse")
-        if action.responds(to: canSendSel), let canSendIMP = action.method(for: canSendSel) {
-            typealias CanSendFn = @convention(c) (AnyObject, Selector) -> ObjCBool
-            let canSend = unsafeBitCast(canSendIMP, to: CanSendFn.self)
-            guard canSend(action, canSendSel).boolValue else { return false }
-        }
-        let destSel = NSSelectorFromString("destinations")
-        guard action.responds(to: destSel),
-              let destinations = action.perform(destSel)?.takeUnretainedValue() as? [NSNumber],
-              !destinations.isEmpty else { return false }
-        let targetDest: UInt = destinations.contains(where: { $0.uintValue == 0 }) ? 0 : destinations[0].uintValue
-        let sendSel = NSSelectorFromString("sendResponseForDestination:")
-        guard action.responds(to: sendSel), let sendIMP = action.method(for: sendSel) else { return false }
-        typealias SendResponseFn = @convention(c) (AnyObject, Selector, UInt) -> ObjCBool
-        let sendResponse = unsafeBitCast(sendIMP, to: SendResponseFn.self)
-        let ok = sendResponse(action, sendSel, targetDest).boolValue
-        if ok {
-            cachedSystemNavAction = nil
-        }
-        return ok
     }
 
     func arm(config: [String: Any]?, autoStart: Bool, context: String) {
         if let config {
             defaultConfig = config
         }
-        captureSystemNavigationAction(from: nil)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1626,6 +1550,8 @@ private final class HostVoiceBridge {
                 self.persistArmedState(armed: true, armedAt: now, armedUntil: self.armedUntil, notify: true)
                 self.startHeartbeatTimer()
                 if autoStart {
+                    self.pendingAutoReturnWork?.cancel()
+                    self.pendingAutoReturnWork = nil
                     self.showStatusCard()
                     let sid = "fg-\(UUID().uuidString)"
                     self.beginSession(sessionID: sid,
@@ -1634,17 +1560,24 @@ private final class HostVoiceBridge {
                                       foregroundAutoStart: true)
                 } else {
                     // Wait ~180ms for AVAudioSession stabilization and Keychain armed state persistence,
-                    // then automatically bounce back to the previous app/keyboard if iOS provided a return action.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoReturnDelaySeconds) { [weak self] in
-                        guard let self, self.isArmed else { return }
-                        guard UIApplication.shared.applicationState == .active else { return }
-                        if self.attemptReturnToPreviousApp() {
-                            self.dismissStatusCard()
-                        } else {
-                            self.showStatusCard()
-                            self.refreshCardUI()
+                    // then automatically bounce back to the captured source app via its public URL scheme.
+                    self.pendingAutoReturnWork?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.pendingAutoReturnWork = nil
+                        guard self.isArmed, UIApplication.shared.applicationState == .active else { return }
+                        self.attemptReturnToPreviousApp { [weak self] ok in
+                            guard let self, self.isArmed else { return }
+                            if ok {
+                                self.dismissStatusCard()
+                            } else {
+                                self.showStatusCard()
+                                self.refreshCardUI()
+                            }
                         }
                     }
+                    self.pendingAutoReturnWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoReturnDelaySeconds, execute: work)
                 }
             }
         }
@@ -1653,6 +1586,9 @@ private final class HostVoiceBridge {
     func disarm(reason: String, notifyKeyboard: Bool = true) {
         let wasArmed = isArmed
         let activeSid = activeSessionID
+        pendingAutoReturnWork?.cancel()
+        pendingAutoReturnWork = nil
+        returningToPreviousApp = false
         isArmed = false
         armedUntil = 0
         armedAt = 0
