@@ -486,3 +486,89 @@ func TestHistoryAudioPathPersistenceAndCleanup(t *testing.T) {
 	assertExists(p3, false)
 	_ = e3
 }
+
+func TestPhoneTrackpadSettingsNormalizationAndPersistence(t *testing.T) {
+	ctx := t.Context()
+
+	// Domain defaults and normalization.
+	defaults := domain.DefaultSettings()
+	if defaults.PhoneTrackpad.DragMode != domain.TrackpadDragBoth ||
+		!defaults.PhoneTrackpad.ThreeFingerDragEnabled() ||
+		!defaults.PhoneTrackpad.DoubleTapDragEnabled() {
+		t.Fatalf("unexpected default PhoneTrackpad: %+v", defaults.PhoneTrackpad)
+	}
+	for _, tc := range []struct {
+		three, double bool
+		want          domain.RemoteTrackpadDragMode
+	}{
+		{true, true, domain.TrackpadDragBoth},
+		{true, false, domain.TrackpadDragThreeFinger},
+		{false, true, domain.TrackpadDragDoubleTap},
+		{false, false, domain.TrackpadDragOff},
+	} {
+		mode := domain.TrackpadDragModeFor(tc.three, tc.double)
+		if mode != tc.want {
+			t.Fatalf("TrackpadDragModeFor(%v,%v) = %q, want %q", tc.three, tc.double, mode, tc.want)
+		}
+		cfg := domain.RemoteTrackpadSettings{DragMode: mode}
+		if cfg.Normalized().DragMode != tc.want ||
+			cfg.ThreeFingerDragEnabled() != tc.three ||
+			cfg.DoubleTapDragEnabled() != tc.double {
+			t.Fatalf("unexpected normalized flags for %q: %+v", mode, cfg)
+		}
+	}
+	for _, raw := range []domain.RemoteTrackpadDragMode{"", "unknown", "  "} {
+		cfg := (domain.RemoteTrackpadSettings{DragMode: raw}).Normalized()
+		if cfg.DragMode != domain.TrackpadDragBoth || !cfg.ThreeFingerDragEnabled() || !cfg.DoubleTapDragEnabled() {
+			t.Fatalf("invalid/empty mode %q normalized to %+v, want both", raw, cfg)
+		}
+	}
+
+	// SQLite persistence and legacy JSON fallback.
+	store, err := NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	got, err := store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if got.PhoneTrackpad.DragMode != domain.TrackpadDragBoth {
+		t.Fatalf("new install PhoneTrackpad = %+v, want both", got.PhoneTrackpad)
+	}
+
+	for _, mode := range []domain.RemoteTrackpadDragMode{
+		domain.TrackpadDragThreeFinger,
+		domain.TrackpadDragDoubleTap,
+		domain.TrackpadDragOff,
+		domain.TrackpadDragBoth,
+	} {
+		got.PhoneTrackpad = domain.RemoteTrackpadSettings{DragMode: mode}
+		if err := store.SaveSettings(ctx, got); err != nil {
+			t.Fatalf("SaveSettings(%s): %v", mode, err)
+		}
+		loaded, err := store.LoadSettings(ctx)
+		if err != nil || loaded.PhoneTrackpad.DragMode != mode {
+			t.Fatalf("LoadSettings(%s) = %+v, err=%v", mode, loaded.PhoneTrackpad, err)
+		}
+	}
+
+	// Legacy or invalid stored JSON normalizes to TrackpadDragBoth.
+	for _, rawJSON := range []string{
+		`{"language":"zh"}`,
+		`{"language":"zh","phoneTrackpad":{"dragMode":"invalid_mode"}}`,
+	} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE settings SET data = ? WHERE id = 1`, rawJSON); err != nil {
+			t.Fatalf("update raw settings: %v", err)
+		}
+		loaded, err := store.LoadSettings(ctx)
+		if err != nil {
+			t.Fatalf("LoadSettings(%s): %v", rawJSON, err)
+		}
+		if loaded.PhoneTrackpad.DragMode != domain.TrackpadDragBoth {
+			t.Fatalf("LoadSettings(%s) PhoneTrackpad = %+v, want both", rawJSON, loaded.PhoneTrackpad)
+		}
+	}
+}

@@ -1644,6 +1644,52 @@ func (s *appState) setPhoneRemoteEnabled(enabled bool, onError func()) {
 	})
 }
 
+func (s *appState) setPhoneTrackpadDrag(threeFinger, doubleTap bool, revert func()) {
+	cfg := domain.RemoteTrackpadSettings{
+		DragMode: domain.TrackpadDragModeFor(threeFinger, doubleTap),
+	}.Normalized()
+	next := s.snap.Peek().Settings
+	if next.PhoneTrackpad.Normalized() == cfg {
+		return
+	}
+	next.PhoneTrackpad = cfg
+	if !s.settingsDirty.Peek() {
+		s.updateSettingsWithError(next, nil, revert)
+		return
+	}
+	// Preserve any unsaved settingsDraft edits and dirty flag while persisting PhoneTrackpad immediately.
+	if s.ctrl == nil {
+		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
+			sn.Settings.PhoneTrackpad = cfg
+			return sn
+		})
+		s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+			draft.PhoneTrackpad = cfg
+			return draft
+		})
+		return
+	}
+	s.runAsync(func() {
+		err := s.ctrl.UpdateSettings(s.ctx, next)
+		if err != nil {
+			log.Printf("update phone trackpad drag setting: %v", err)
+		}
+		s.post(func() {
+			if err != nil {
+				s.toastError(s.saveFailedMessage(err))
+				if revert != nil {
+					revert()
+				}
+				return
+			}
+			s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+				draft.PhoneTrackpad = cfg
+				return draft
+			})
+		})
+	})
+}
+
 func (s *appState) toggleRecording() {
 	if s.ctrl == nil {
 		return

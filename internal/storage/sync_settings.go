@@ -42,6 +42,7 @@ func portable(settings *domain.Settings) map[string]any {
 		"protectClipboard": &settings.ProtectClipboard, "defaultSceneId": &settings.DefaultSceneID, "polishInstructions": &settings.PolishInstructions,
 		"contextAdaptation": &settings.ContextAdaptation, "useSelectedText": &settings.UseSelectedText, "translationLanguage": &settings.TranslationLanguage,
 		"translationTargets": &settings.TranslationTargets, "bindings": &settings.Hotkeys.Bindings,
+		"phoneTrackpad": &settings.PhoneTrackpad,
 	}
 	if portableEndpoint(settings.STT.BaseURL, settings.STT.CredentialKey, "stt") {
 		fields["stt"] = &settings.STT
@@ -54,6 +55,8 @@ func portable(settings *domain.Settings) map[string]any {
 }
 
 func recordSettings(tx *sql.Tx, prev, next domain.Settings, base bool) error {
+	prev.Normalize()
+	next.Normalize()
 	before := portable(&prev)
 	after := portable(&next)
 	for _, key := range slices.Sorted(maps.Keys(after)) {
@@ -96,9 +99,14 @@ func applySetting(ctx context.Context, tx *sql.Tx, event Event) error {
 		settings.STT = domain.STTConfig{}
 	case "llm":
 		settings.LLM = domain.LLMConfig{}
+	case "phoneTrackpad":
+		settings.PhoneTrackpad = domain.RemoteTrackpadSettings{}
 	}
 	if err = json.Unmarshal(event.Data, target); err != nil {
 		return err
+	}
+	if event.Key == "phoneTrackpad" {
+		settings.PhoneTrackpad = settings.PhoneTrackpad.Normalized()
 	}
 	if portable(&settings)[event.Key] == nil {
 		return domain.ErrInvalidConfig

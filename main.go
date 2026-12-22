@@ -812,6 +812,7 @@ func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phon
 
 func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
 	phoneMic.SetRemoteState(!snapshot.Settings.DisablePhoneRemote, snapshot.Permissions.Accessibility == domain.PermissionGranted)
+	phoneMic.SetRemoteTrackpad(snapshot.Settings.PhoneTrackpad)
 	phoneMic.SetScreenPermission(snapshot.Permissions.ScreenRecording == domain.PermissionGranted)
 }
 
