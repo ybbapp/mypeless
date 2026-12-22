@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift SyncedClipboardStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -2848,3 +2848,148 @@ do {
     check(sp.send(.enter) == [.insert("github")])
 }
 print("Pinyin preedit syllable spacing tests passed")
+
+// MARK: - 24. SyncedClipboardStore, Capsule Formatting & Red-Line Checks
+
+do {
+    let clipDir = FileManager.default.temporaryDirectory.appendingPathComponent("synced-clip-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: clipDir) }
+
+    let store = SyncedClipboardStore(root: clipDir)
+    let t0: Int64 = 1_700_000_000_000
+    check(store.activeOffer(nowMs: t0) == nil)
+
+    // 24.1 Reject empty / whitespace-only / >64KB text
+    check(!store.save(.init(id: "e1", sha256: "s0", text: "", createdAtMs: t0), notify: false))
+    check(!store.save(.init(id: "e2", sha256: "s0", text: "   \n\t  ", createdAtMs: t0), notify: false))
+    let exact64K = String(repeating: "a", count: SyncedClipboardStore.maxTextBytes)
+    let over64K = exact64K + "b"
+    check(!store.save(.init(id: "big", sha256: "", text: over64K, createdAtMs: t0), notify: false))
+    check(store.activeOffer(nowMs: t0) == nil)
+
+    // Exact 64KB succeeds
+    check(store.save(.init(id: "ok64k", sha256: "", text: exact64K, originName: "MacBook Pro", createdAtMs: t0), notify: false))
+    let offer64k = store.activeOffer(nowMs: t0 + 1000)
+    check(offer64k != nil && offer64k?.text.utf8.count == SyncedClipboardStore.maxTextBytes)
+    check(offer64k?.sha256 == SyncedClipboardStore.sha256Hex(of: exact64K))
+
+    // Oversized write must NOT clobber existing valid offer
+    check(!store.save(.init(id: "over2", sha256: "", text: over64K, createdAtMs: t0 + 2000), notify: false))
+    check(store.activeOffer(nowMs: t0 + 2000)?.id == "ok64k")
+
+    // 24.2 JSON schema round-trip across store instances & multiline/unicode text
+    let sampleText = "第一行 \"quote\" \\ path\n第二行 🚀 https://example.com/a?b=1"
+    let sampleSha = SyncedClipboardStore.sha256Hex(of: sampleText)
+    check(store.save(.init(
+        id: "item-1",
+        sha256: sampleSha,
+        text: sampleText,
+        preview: "",
+        originName: "Evan's Mac",
+        createdAtMs: t0
+    ), notify: false))
+
+    let rawJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: store.fileURL)) as! [String: Any]
+    for key in ["id", "sha256", "text", "preview", "originName", "createdAtMs", "consumedSha256"] {
+        check(rawJSON[key] != nil)
+    }
+    check(rawJSON["id"] as? String == "item-1")
+    check(rawJSON["sha256"] as? String == sampleSha)
+    check(rawJSON["text"] as? String == sampleText)
+    check(rawJSON["originName"] as? String == "Evan's Mac")
+
+    // Fresh store instance simulates keyboard extension reading host-written file
+    let reader = SyncedClipboardStore(root: clipDir)
+    let active1 = reader.activeOffer(nowMs: t0 + 299_999)
+    check(active1?.id == "item-1" && active1?.text == sampleText && active1?.originName == "Evan's Mac")
+    check(active1?.remainingMs(nowMs: t0 + 299_999) == 1)
+
+    // 24.3 5-minute TTL (300_000ms) expiration
+    check(reader.activeOffer(nowMs: t0 + 300_000) == nil)
+    check(reader.activeOffer(nowMs: t0 + 300_001) == nil)
+    check(active1?.isExpired(nowMs: t0 + 299_999) == false)
+    check(active1?.isExpired(nowMs: t0 + 300_000) == true)
+
+    // 24.4 markConsumed persists across restarts & deduplicates repeated pushes of same sha256
+    reader.markConsumed(sampleSha, notify: false)
+    check(reader.activeOffer(nowMs: t0 + 1000) == nil)
+    check(SyncedClipboardStore(root: clipDir).activeOffer(nowMs: t0 + 1000) == nil)
+    // Re-saving same sha256 (duplicate sync from Mac) remains suppressed!
+    check(store.save(.init(
+        id: "item-1-dup",
+        sha256: sampleSha,
+        text: sampleText,
+        originName: "Evan's Mac",
+        createdAtMs: t0 + 5000
+    ), notify: false))
+    check(SyncedClipboardStore(root: clipDir).activeOffer(nowMs: t0 + 6000) == nil)
+
+    // New item with different sha256 immediately becomes active
+    let secondText = "验证码 839201"
+    let secondSha = SyncedClipboardStore.sha256Hex(of: secondText)
+    check(store.save(.init(
+        id: "item-2",
+        sha256: secondSha,
+        text: secondText,
+        originName: "Mac",
+        createdAtMs: t0 + 10_000
+    ), notify: false))
+    let active2 = SyncedClipboardStore(root: clipDir).activeOffer(nowMs: t0 + 11_000)
+    check(active2?.id == "item-2" && active2?.text == secondText)
+
+    // 24.5 UTF-8 safe capping never breaks multibyte scalar
+    let cappedCJK = SyncedClipboardStore.capUTF8("你好世界", maxBytes: 7)
+    check(cappedCJK == "你好" && cappedCJK.utf8.count == 6)
+
+    // 24.6 Concurrent atomic write stress test
+    let group = DispatchGroup()
+    let concQueue = DispatchQueue(label: "test.synced.clip.conc", attributes: .concurrent)
+    for i in 0..<24 {
+        group.enter()
+        concQueue.async {
+            let s = SyncedClipboardStore(root: clipDir)
+            let txt = "concurrent payload #\(i)"
+            _ = s.save(.init(id: "c-\(i)", sha256: "", text: txt, originName: "Mac", createdAtMs: t0 + Int64(i * 10)), notify: false)
+            _ = s.activeOffer(nowMs: t0 + 5000)
+            group.leave()
+        }
+    }
+    group.wait()
+    let finalAfterConc = SyncedClipboardStore(root: clipDir).activeOffer(nowMs: t0 + 5000)
+    check(finalAfterConc != nil && finalAfterConc!.text.hasPrefix("concurrent payload #"))
+
+    // 24.7 SyncedClipboardCapsuleSpec formatting
+    let fmtDefault = SyncedClipboardCapsuleSpec.format(originName: "", preview: "  hello\n\tworld  ")
+    check(fmtDefault.preferredTitles.first == "📋 Mac: hello world")
+    check(fmtDefault.compactTitles.last == "📋 Mac")
+    let fmtLong = SyncedClipboardCapsuleSpec.format(
+        originName: "Mac",
+        preview: "这是一段非常长非常长来自电脑剪贴板的同步文本预览内容用来测试单行截断效果"
+    )
+    check(fmtLong.preferredTitles.first?.hasPrefix("📋 Mac: ") == true)
+    check(fmtLong.preferredTitles.first?.hasSuffix("…") == true)
+    check(fmtLong.compactTitles.first?.hasSuffix("…") == true)
+
+    // 24.8 Red-line & host/keyboard wiring verification
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let remoteSrc = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: iosRoot.appendingPathComponent("SyncedClipboardStore.swift"), encoding: .utf8)
+    let topStripSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/TopStripView.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    check(remoteSrc.contains("case \"setSyncedClipboard\":"))
+    check(remoteSrc.contains("case \"readClipboard\":"))
+    check(remoteSrc.contains("case \"writeClipboard\":"))
+    check(!remoteSrc.contains("UIPasteControl"))
+    check(!remoteSrc.contains("objc_copyClassList"))
+    check(!topStripSrc.contains("UIPasteControl"))
+    check(!kvcSrc.contains("UIPasteControl"))
+    check(!storeSrc.contains("UIPasteControl"))
+    check(storeSrc.contains("mypeless.ime.clipboard.updated"))
+    check(kvcSrc.contains("SyncedClipboardStore.updatedNotification"))
+    check(kvcSrc.contains("pasteSyncedClipboardFromTopStrip"))
+    check(kvcSrc.contains("dismissSyncedClipboard"))
+    check(kvcSrc.contains("markConsumed"))
+}
+print("SyncedClipboardStore, capsule formatting, and red-line tests passed")

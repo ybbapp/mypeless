@@ -440,6 +440,8 @@ internal class TopStrip(
         )
     }
 
+    private var clipModeSynced = false
+
     private val clipTextView = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         textSize = 12.5f
@@ -456,7 +458,7 @@ internal class TopStrip(
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
-            ime.pasteQuickClipboard()
+            if (clipModeSynced) ime.pasteSyncedClipboard() else ime.pasteQuickClipboard()
         }
     }
     private val clipLinkBtn = keyboard.label("仅粘链接").apply {
@@ -525,7 +527,7 @@ internal class TopStrip(
         )
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            ime.dismissQuickClipboard()
+            if (clipModeSynced) ime.dismissSyncedClipboard() else ime.dismissQuickClipboard()
         }
     }
     private val clipCapsule = LinearLayout(ime).apply {
@@ -945,6 +947,7 @@ internal class TopStrip(
         statusDotColor: Int,
         clipLabel: String?,
         clipExtractedUrl: String? = null,
+        syncedClipLabel: String? = null,
         canPolish: Boolean,
         revertLabel: String? = null
     ) {
@@ -955,6 +958,7 @@ internal class TopStrip(
         }
         val narrowScreen = resources.configuration.screenWidthDp in 1..329
         if (revertLabel != null) {
+            clipModeSynced = false
             clipCapsule.visibility = GONE
             revertCapsule.text = revertLabel
             if (revertCapsule.visibility != VISIBLE) {
@@ -965,7 +969,22 @@ internal class TopStrip(
             }
             setVoiceCompact(true)
             polishBtn.visibility = GONE
+        } else if (syncedClipLabel != null) {
+            clipModeSynced = true
+            revertCapsule.visibility = GONE
+            clipTextView.visibility = VISIBLE
+            clipLinkBtn.visibility = GONE
+            clipDivider1.visibility = GONE
+            clipOriginalBtn.visibility = GONE
+            clipDivider2.visibility = VISIBLE
+            clipTextView.text = syncedClipLabel
+            clipTextView.contentDescription = "粘贴来自电脑的同步剪贴板：$syncedClipLabel"
+            clipDismissBtn.contentDescription = "关闭同步剪贴板提示"
+            clipCapsule.visibility = VISIBLE
+            setVoiceCompact(true)
+            polishBtn.visibility = GONE
         } else if (clipLabel != null) {
+            clipModeSynced = false
             revertCapsule.visibility = GONE
             val isDualLink = !clipExtractedUrl.isNullOrEmpty()
             clipTextView.visibility = if (isDualLink) GONE else VISIBLE
@@ -973,6 +992,8 @@ internal class TopStrip(
             clipDivider1.visibility = if (isDualLink) VISIBLE else GONE
             clipOriginalBtn.visibility = if (isDualLink) VISIBLE else GONE
             clipDivider2.visibility = if (isDualLink) VISIBLE else GONE
+            clipTextView.contentDescription = null
+            clipDismissBtn.contentDescription = "忽略剪贴板提示"
             if (!isDualLink) {
                 clipTextView.text = clipLabel
             }
@@ -980,6 +1001,7 @@ internal class TopStrip(
             setVoiceCompact(true)
             polishBtn.visibility = GONE
         } else {
+            clipModeSynced = false
             revertCapsule.visibility = GONE
             clipCapsule.visibility = GONE
             setVoiceCompact(narrowScreen)

@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, ClipboardLinkExtractor.kt, and VoicePopQueue.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, SyncedClipboardStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, ClipboardLinkExtractor.kt, and VoicePopQueue.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -1984,6 +1984,142 @@ fun main(args: Array<String>) {
             println("UserLexiconStore end-to-end learning, boost, association & sync tests passed")
         } finally {
             lexDir.deleteRecursively()
+        }
+    }
+
+    // SyncedClipboardStore shared persistence, 64KB cap, 5-min TTL, markConsumed dedup, concurrency & capsule label
+    run {
+        val clipDir = Files.createTempDirectory("mypeless-synced-clip-test").toFile()
+        try {
+            val store = SyncedClipboardStore(clipDir)
+            val t0 = 1_700_000_000_000L
+            check(store.activeOffer(t0) == null)
+
+            // Reject blank and >64KB payloads
+            check(!store.save(SyncedClipboardStore.Item(id = "b1", sha256 = "s", text = "", createdAtMs = t0), notify = false))
+            check(!store.save(SyncedClipboardStore.Item(id = "b2", sha256 = "s", text = " \n\t ", createdAtMs = t0), notify = false))
+            val exact64K = "a".repeat(SyncedClipboardStore.MAX_TEXT_BYTES)
+            val over64K = exact64K + "b"
+            check(!store.save(SyncedClipboardStore.Item(id = "big", sha256 = "", text = over64K, createdAtMs = t0), notify = false))
+            check(store.activeOffer(t0) == null)
+
+            // Exact 64KB accepted; subsequent oversized write does not clobber
+            check(store.save(SyncedClipboardStore.Item(id = "ok64", sha256 = "", text = exact64K, originName = "MacBook", createdAtMs = t0), notify = false))
+            val offer64 = store.activeOffer(t0 + 1000L)
+            check(offer64 != null && offer64.text.encodeToByteArray().size == SyncedClipboardStore.MAX_TEXT_BYTES)
+            check(offer64.sha256 == SyncedClipboardStore.sha256Hex(exact64K))
+            check(!store.save(SyncedClipboardStore.Item(id = "over2", sha256 = "", text = over64K, createdAtMs = t0 + 2000L), notify = false))
+            check(store.activeOffer(t0 + 2000L)?.id == "ok64")
+
+            // Full JSON round-trip with quotes, backslashes, newlines, CJK & emoji across restart
+            val tricky = "第一行 \"quote\" \\ path\n第二行\t🚀 https://example.com/?a=1&b=2"
+            val sha = SyncedClipboardStore.sha256Hex(tricky)
+            var notified = 0
+            val listener: () -> Unit = { notified++ }
+            SyncedClipboardStore.addListener(listener)
+            try {
+                check(
+                    store.save(
+                        SyncedClipboardStore.Item(
+                            id = "sync-1",
+                            sha256 = sha,
+                            text = tricky,
+                            preview = "",
+                            originName = "Evan's Mac",
+                            createdAtMs = t0
+                        ),
+                        notify = true
+                    )
+                )
+            } finally {
+                SyncedClipboardStore.removeListener(listener)
+            }
+            check(notified == 1)
+
+            val rawJson = store.file.readText(Charsets.UTF_8)
+            for (field in listOf("\"id\":", "\"sha256\":", "\"text\":", "\"preview\":", "\"originName\":", "\"createdAtMs\":", "\"consumedSha256\":")) {
+                check(rawJson.contains(field))
+            }
+
+            val restarted = SyncedClipboardStore(clipDir)
+            val active1 = restarted.activeOffer(t0 + 299_999L)
+            check(active1 != null && active1.id == "sync-1" && active1.text == tricky && active1.originName == "Evan's Mac")
+            check(active1.remainingMs(t0 + 299_999L) == 1L)
+
+            // 5-minute TTL (300_000ms) expiration
+            check(restarted.activeOffer(t0 + 300_000L) == null)
+            check(restarted.activeOffer(t0 + 300_001L) == null)
+            check(!active1.isExpired(t0 + 299_999L))
+            check(active1.isExpired(t0 + 300_000L))
+
+            // markConsumed persists & suppresses duplicate save of same sha256
+            restarted.markConsumed(sha)
+            check(restarted.activeOffer(t0 + 1000L) == null)
+            check(SyncedClipboardStore(clipDir).activeOffer(t0 + 1000L) == null)
+            check(
+                store.save(
+                    SyncedClipboardStore.Item(
+                        id = "sync-1-dup",
+                        sha256 = sha,
+                        text = tricky,
+                        originName = "Evan's Mac",
+                        createdAtMs = t0 + 5000L
+                    ),
+                    notify = false
+                )
+            )
+            check(SyncedClipboardStore(clipDir).activeOffer(t0 + 6000L) == null)
+
+            // Different sha256 becomes active immediately
+            val nextText = "验证码 492018"
+            check(
+                store.save(
+                    SyncedClipboardStore.Item(
+                        id = "sync-2",
+                        sha256 = SyncedClipboardStore.sha256Hex(nextText),
+                        text = nextText,
+                        originName = "Mac",
+                        createdAtMs = t0 + 10_000L
+                    ),
+                    notify = false
+                )
+            )
+            check(SyncedClipboardStore(clipDir).activeOffer(t0 + 11_000L)?.text == nextText)
+
+            // UTF-8 safe capping and capsule label formatting
+            val capped = SyncedClipboardStore.capUtf8("你好世界", maxBytes = 7)
+            check(capped == "你好" && capped.encodeToByteArray().size == 6)
+            check(SyncedClipboardStore.formatCapsuleLabel("", "  hello\nworld ") == "📋 Mac: hello world")
+            val longLabel = SyncedClipboardStore.formatCapsuleLabel(
+                "Mac",
+                "这是一段非常长非常长来自电脑剪贴板的同步文本预览内容用来测试单行截断效果",
+                maxPreviewChars = 16
+            )
+            check(longLabel.startsWith("📋 Mac: ") && longLabel.endsWith("…"))
+
+            // Concurrent save/read stress check
+            val threads = (0 until 12).map { idx ->
+                Thread {
+                    val s = SyncedClipboardStore(clipDir)
+                    s.save(
+                        SyncedClipboardStore.Item(
+                            id = "c-$idx",
+                            sha256 = "",
+                            text = "concurrent #$idx",
+                            originName = "Mac",
+                            createdAtMs = t0 + idx * 10L
+                        ),
+                        notify = false
+                    )
+                    s.activeOffer(t0 + 5000L)
+                }.apply { start() }
+            }
+            threads.forEach { it.join() }
+            val finalConc = SyncedClipboardStore(clipDir).activeOffer(t0 + 5000L)
+            check(finalConc != null && finalConc.text.startsWith("concurrent #"))
+            println("SyncedClipboardStore persistence, TTL, dedup, concurrency & capsule label tests passed")
+        } finally {
+            clipDir.deleteRecursively()
         }
     }
     println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")
