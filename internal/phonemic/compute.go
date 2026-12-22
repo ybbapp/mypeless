@@ -61,6 +61,12 @@ type RemotePreviewBackend interface {
 	RemotePreviewTranscribe(ctx context.Context, audio domain.AudioBuffer) (string, error)
 }
 
+// RemoteSharedStreamBackend starts a keyboard-only session. Closing samples
+// drains the input before RemoteCompute takes ownership of finalization.
+type RemoteSharedStreamBackend interface {
+	StartSharedStream(samples <-chan domain.AudioChunk) *domain.SharedStream
+}
+
 // RemoteStreamBackend is an optional ComputeBackend extension that drives the
 // full live desktop dictation pipeline from a streamed PCM16 audio channel.
 type RemoteStreamBackend interface {
@@ -397,7 +403,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		preview := r.URL.Path == "/api/compute/dictate" && r.URL.Query().Get("preview") == "1"
 		action := r.URL.Query().Get("action")
 		if shared && (action == "start" || action == "cancel") {
-			response, status := s.sharedControl(room, r.Header.Get("X-Mypeless-Device-ID"), action, r.URL.Query().Get("sessionId"))
+			response, status := s.sharedControl(room, backend, r.Header.Get("X-Mypeless-Device-ID"), action, r.URL.Query().Get("sessionId"))
 			if status != 200 {
 				fail(status)
 				return
@@ -739,6 +745,8 @@ func (p *previewTranscriber) transcribe(ctx context.Context, backend ComputeBack
 var sharedCaptures sync.Map // *pairing -> *sharedCapture
 
 type sharedCapture struct {
+	chunks      chan domain.AudioChunk
+	stream      *domain.SharedStream
 	id, device  string
 	source      *peer
 	samples     []float32
@@ -759,6 +767,16 @@ func appendSharedPCM(room *pairing, source *peer, samples []float32, level float
 		return
 	}
 	n := min(len(samples), 60*sampleRate-len(c.samples))
+	if c.chunks != nil && n > 0 {
+		chunk := domain.AudioChunk{Format: pcmFormat, Samples: samples[:n:n], Offset: time.Duration(len(c.samples)) * samplePeriod}
+		select {
+		case c.chunks <- chunk:
+		default:
+			// A missing chunk invalidates incremental finish. Keep the complete PCM.
+			close(c.chunks)
+			c.chunks = nil
+		}
+	}
 	c.samples = append(c.samples, samples[:n]...)
 	c.level, c.last = level, now
 }
@@ -767,35 +785,80 @@ func (c *sharedCapture) close(room *pairing) {
 	sharedCaptures.CompareAndDelete(room, c)
 	c.timer.Stop()
 	c.stopCleanup()
+	if c.chunks != nil {
+		close(c.chunks)
+	}
 }
 
-func (s *Service) sharedControl(room *pairing, device, action, id string) (map[string]any, int) {
+func (s *Service) sharedControl(room *pairing, backend ComputeBackend, device, action, id string) (map[string]any, int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if device == "" || s.room != room || room.ctx.Err() != nil {
+		s.mu.Unlock()
 		return nil, http.StatusForbidden
 	}
 	value, _ := sharedCaptures.Load(room)
 	old, _ := value.(*sharedCapture)
 	if action == "cancel" {
 		if old == nil || old.device != device || old.id != id {
+			s.mu.Unlock()
 			return nil, http.StatusNotFound
 		}
 		old.close(room)
+		s.mu.Unlock()
+		if old.stream != nil {
+			old.stream.Cancel()
+		}
 		return map[string]any{"ok": true}, 200
 	}
 	p := room.controller
 	if p == nil || p.deviceID != device || !p.connected || !p.pcmOpen || p.muted || !s.state.Connected || s.state.Muted || time.Since(s.lastPCM) > 2*time.Second {
+		s.mu.Unlock()
 		return map[string]any{"ok": true, "shared": false}, 200
 	}
 	if old != nil {
 		old.close(room)
+		if old.stream != nil {
+			defer old.stream.Cancel()
+		}
 	}
 	c := &sharedCapture{id: rand.Text(), device: device, source: p, last: time.Now()}
 	sharedCaptures.Store(room, c)
-	cleanup := func() { sharedCaptures.CompareAndDelete(room, c) }
+	cleanup := func() {
+		s.mu.Lock()
+		if current, _ := sharedCaptures.Load(room); current != c {
+			s.mu.Unlock()
+			return
+		}
+		c.close(room)
+		s.mu.Unlock()
+		if c.stream != nil {
+			c.stream.Cancel()
+		}
+	}
 	c.stopCleanup = context.AfterFunc(room.ctx, cleanup)
-	c.timer = time.AfterFunc(65*time.Second, func() { cleanup(); c.stopCleanup() })
+	c.timer = time.AfterFunc(65*time.Second, cleanup)
+	live, ok := backend.(RemoteSharedStreamBackend)
+	if ok {
+		c.chunks = make(chan domain.AudioChunk, 512)
+	}
+	chunks := c.chunks
+	s.mu.Unlock()
+	if ok {
+		stream := live.StartSharedStream(chunks)
+		s.mu.Lock()
+		if current, _ := sharedCaptures.Load(room); current != c {
+			s.mu.Unlock()
+			if stream != nil {
+				stream.Cancel()
+			}
+			return nil, http.StatusNotFound
+		}
+		c.stream = stream
+		if stream == nil {
+			c.chunks = nil
+		}
+		s.mu.Unlock()
+	}
 	return map[string]any{"ok": true, "shared": true, "sessionId": c.id}, 200
 }
 
@@ -817,6 +880,8 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 	level := c.level
 	active := room.controller == c.source && s.state.Connected && !s.state.Muted && time.Since(c.last) < 2*time.Second
 	fresh := len(samples) > c.previewed
+	stream := c.stream
+	intact := c.chunks != nil
 	if preview {
 		c.previewed = len(samples)
 	} else {
@@ -826,7 +891,11 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 	audio := domain.AudioBuffer{Format: pcmFormat, Samples: samples, Duration: time.Duration(len(samples)) * samplePeriod}
 	if preview {
 		var text string
-		if fresh {
+		var live bool
+		if stream != nil && intact {
+			text, live = stream.Preview()
+		}
+		if fresh && !live {
 			ctx, cancel := context.WithTimeout(r.Context(), previewTranscribeTimeout)
 			defer cancel()
 			var err error
@@ -836,6 +905,12 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 			}
 		}
 		return map[string]any{"ok": true, "text": text, "rms": level, "active": active}, 200
+	}
+	if stream != nil {
+		defer stream.Cancel()
+		if intact {
+			req.SharedStream = stream
+		}
 	}
 	if len(samples) == 0 {
 		return nil, http.StatusBadRequest

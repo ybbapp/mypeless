@@ -1,10 +1,23 @@
 package domain
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 var ErrRemoteDisabled = errors.New("remote control is disabled")
 
+// SharedStream pins the recognizer and replay options for one keyboard capture.
+type SharedStream struct {
+	Engine  STTEngine
+	Options TranscribeOptions
+	Preview func() (text string, active bool)
+	Finish  func(context.Context, AudioBuffer) (result Transcription, streamed, incremental bool)
+	Cancel  func()
+}
+
 type ComputeRequest struct {
+	SharedStream   *SharedStream        `json:"-"`
 	OnTranscribed  func(rawText string) `json:"-"`
 	OnPolishing    func(aiModel string) `json:"-"`
 	OnDelta        func(string)         `json:"-"`

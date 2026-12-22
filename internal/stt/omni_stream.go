@@ -122,6 +122,8 @@ type omniStreamSession struct {
 	wsCancel          context.CancelFunc
 	wsBaseByte        int // absolute stream byte offset of current WS session's sample 0
 	wsReceivedSegment bool
+	streamedBytes     int // written PCM at the most recent nonempty segment
+	segmentWake       chan struct{}
 	wsSentBytes       int    // bytes enqueued to current WS session
 	previewPrefix     string // live text preserved across WS rollovers/reconnects
 	reconnectReason   string
@@ -239,6 +241,7 @@ func (e *Omni) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 		cancel:         cancel,
 		planningCtx:    pctx,
 		cancelPlanning: cancelPlanning,
+		segmentWake:    make(chan struct{}, 1),
 		pieceWake:      make(chan struct{}, 1),
 		pieceDone:      make(chan struct{}),
 		reconnectWake:  make(chan struct{}, 1),
@@ -315,6 +318,9 @@ func (s *omniStreamSession) attachWSLocked(conn *websocket.Conn, sessionID strin
 // accumulated live preview text, and schedules background reconnection.
 // Caller must hold s.mu. Returns the detached conn and cancel func to clean up outside s.mu.
 func (s *omniStreamSession) dropWSLocked(gen uint64, reason string, err error) (*websocket.Conn, context.CancelFunc) {
+	if s.wsGen == gen && s.finished {
+		s.preview = false
+	}
 	if s.wsGen != gen || s.finished || s.canceled || (!s.preview && s.conn == nil) {
 		return nil, nil
 	}
@@ -628,6 +634,11 @@ func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *we
 			finished := s.finished
 			if ok && strings.TrimSpace(ev.Text) != "" {
 				s.wsReceivedSegment = true
+				s.streamedBytes = s.wsSentBytes - s.queued
+				select {
+				case s.segmentWake <- struct{}{}:
+				default:
+				}
 				s.reconnectFailed = 0
 			}
 			s.mu.Unlock()
@@ -819,37 +830,100 @@ func omniWindowRMS(pcm []byte, startSample, count int) float64 {
 }
 
 func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
-	result, _, err := s.FinishIncremental(ctx)
+	result, _, err := s.finish(ctx, false)
 	return result, err
 }
 
-// Only committed early pieces skip a full decode. A tail-only final already covers the recording.
 func (s *omniStreamSession) FinishIncremental(ctx context.Context) (domain.Transcription, bool, error) {
+	return s.finish(ctx, true)
+}
+
+// Realtime segments carry no audio timestamp. Use the written position as
+// an estimate only on an uninterrupted socket, and give late revisions a
+// short chance to cover speech that arrived after the last segment.
+func (s *omniStreamSession) previewForFinish(ctx context.Context) (string, int) {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	expired := false
+	for {
+		s.mu.Lock()
+		if !s.preview || s.wsGen != 1 || s.wsBaseByte != 0 || s.pieceCommitted != 0 || s.activePieceDone != nil || s.audioStart != 0 {
+			s.mu.Unlock()
+			return "", 0
+		}
+		text, end := s.asm.text(), s.streamedBytes
+		tail := s.audio[end:]
+		s.mu.Unlock()
+		if text != "" && end > 0 {
+			if omniSilentTail(tail) || (expired && len(tail) <= omniFrameBytes) {
+				return text, end + len(tail)
+			}
+			if expired && len(tail) <= 3*omniSampleRate*2 {
+				return text, end
+			}
+		}
+		if expired {
+			return "", 0
+		}
+		select {
+		case <-ctx.Done():
+			return "", 0
+		case <-s.ctx.Done():
+			return "", 0
+		case <-timer.C:
+			expired = true
+		case <-s.segmentWake:
+		}
+	}
+}
+
+func omniSilentTail(pcm []byte) bool {
+	for len(pcm) >= 2 {
+		if math.Abs(float64(int16(binary.LittleEndian.Uint16(pcm)))) >= 0.003*32768 {
+			return false
+		}
+		pcm = pcm[2:]
+	}
+	return true
+}
+
+func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domain.Transcription, bool, error) {
 	s.mu.Lock()
 	if s.finished {
 		s.mu.Unlock()
 		return domain.Transcription{}, false, domain.ErrNoSpeech
 	}
 	s.finished = true
-	// Flush any remaining sub-100ms frame to the preview socket before closing.
-	if s.preview && len(s.frameBuf) > 0 {
-		frame := append([]byte(nil), s.frameBuf...)
+	if incremental && s.preview && len(s.frameBuf) > 0 {
+		if ok, _, _ := s.enqueueFrameLocked(s.frameBuf); !ok {
+			s.preview = false
+		}
 		s.frameBuf = nil
-		_, _, _ = s.enqueueFrameLocked(frame)
 	}
-	s.preview = false
 	s.mu.Unlock()
 
+	var prefix string
+	var covered int
+	if incremental {
+		prefix, covered = s.previewForFinish(ctx)
+	}
 	s.cancelPlanning()
 	<-s.pieceDone
 	<-s.reconnectDone
 	defer s.cleanup()
+	if err := ctx.Err(); err != nil {
+		return domain.Transcription{}, false, err
+	}
 
 	s.mu.Lock()
 	done := s.pieceCommitted
 	texts := slices.Clone(s.pieceTexts)
 	lang := s.pieceLanguage
-	tail := append([]byte(nil), s.audio[done-s.audioStart:]...)
+	if covered > 0 && done == 0 {
+		done = covered
+		texts = []string{prefix}
+	}
+	tail := s.audio[done-s.audioStart:]
 	previewText := s.asm.text()
 	sessionID := s.sessionID
 	wsBaseByte := s.wsBaseByte
@@ -862,7 +936,7 @@ func (s *omniStreamSession) FinishIncremental(ctx context.Context) (domain.Trans
 	var err error
 	if len(tail) > 0 {
 		var known omniPrior
-		if sessionID != "" && wsBaseByte <= done {
+		if covered == 0 && sessionID != "" && wsBaseByte <= done {
 			known.session = sessionID
 			sessionReused = true
 			if done == 0 && wsBaseByte == 0 && s.langHint != "" {

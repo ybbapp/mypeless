@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"log"
@@ -21,6 +22,90 @@ func (c *Controller) KeyboardHints() []string {
 		return nil
 	}
 	return c.deps.Vocabulary.Hints(domain.ActiveAppContext{AppName: "Mypeless Keyboard"})
+}
+
+// StartSharedStream keeps dialing and audio writes off the WebRTC receive path.
+func (c *Controller) StartSharedStream(samples <-chan domain.AudioChunk) *domain.SharedStream {
+	c.mu.Lock()
+	if c.stopped || c.deps.STT == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	settings := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+	cfg, err := settings.ResolveSTT(settings.STT)
+	if err != nil {
+		return nil
+	}
+	engine, err := c.deps.STT.Engine(cfg.Provider)
+	streaming, ok := engine.(domain.StreamingSTTEngine)
+	if err != nil || !ok {
+		return nil
+	}
+	opts := effectiveStreamOptions(settings, domain.TranscribeOptions{Config: cfg, ContextualStrings: c.KeyboardHints()})
+	c.lifeMu.Lock()
+	parent := c.lifeCtx
+	if c.stopping || parent.Err() != nil {
+		c.lifeMu.Unlock()
+		return nil
+	}
+	c.workersWg.Add(1)
+	c.lifeMu.Unlock()
+	ctx, stop := context.WithCancel(parent)
+	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
+	var latest string
+	go func() {
+		defer c.workersWg.Done()
+		defer close(stream.done)
+		if c.checkEndpoints(ctx, domain.Settings{STT: cfg}) != nil {
+			stop()
+			return
+		}
+		session, err := streaming.StartStream(ctx, opts, func(p domain.PartialTranscript) {
+			if strings.TrimSpace(p.Text) == "" {
+				return
+			}
+			stream.mu.Lock()
+			latest = p.Text
+			stream.longest = max(stream.longest, utf8.RuneCountInString(latest))
+			stream.mu.Unlock()
+		})
+		stream.mu.Lock()
+		stream.session = session
+		stream.mu.Unlock()
+		if err != nil || session == nil {
+			stream.cancel()
+			return
+		}
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case chunk, ok := <-samples:
+				if !ok {
+					return
+				}
+				if session.PushAudio(chunk) != nil {
+					stream.cancel()
+					return
+				}
+				stream.format = chunk.Format
+				stream.pushed += len(chunk.Samples)
+				hashPCM(stream.digest, chunk.Samples)
+			}
+		}
+		stream.cancel()
+	}()
+	return &domain.SharedStream{
+		Engine: engine, Options: opts, Cancel: stream.cancel,
+		Preview: func() (string, bool) {
+			stream.mu.Lock()
+			defer stream.mu.Unlock()
+			return latest, ctx.Err() == nil
+		},
+		Finish: func(ctx context.Context, audio domain.AudioBuffer) (domain.Transcription, bool, bool) {
+			return stream.finishWithMode(ctx, audio, true)
+		},
+	}
 }
 
 // RemotePreviewTranscribe runs lightweight, side-effect-free live preview
@@ -341,7 +426,10 @@ func (c *Controller) runRemoteCompute(
 
 	var sttEngine domain.STTEngine
 	var sttEngineErr error
-	if req.Audio != nil && c.deps.STT != nil {
+	if req.SharedStream != nil {
+		settings.STT = req.SharedStream.Options.Config
+		sttEngine = req.SharedStream.Engine
+	} else if req.Audio != nil && c.deps.STT != nil {
 		sttEngine, sttEngineErr = c.deps.STT.Engine(settings.STT.Provider)
 	}
 
@@ -385,6 +473,8 @@ func (c *Controller) runRemoteCompute(
 		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 	}
 
+	var usedIncremental bool
+	var opts domain.TranscribeOptions
 	result.RawText = req.Text
 	if req.Audio != nil {
 		if c.deps.STT == nil {
@@ -399,13 +489,26 @@ func (c *Controller) runRemoteCompute(
 			failRemoteCapsule(mapSTTErrorKey(sttEngineErr))
 			return result, outcome, sttEngineErr
 		}
-		opts := domain.TranscribeOptions{Config: settings.STT}
-		if c.deps.Vocabulary != nil {
+		opts = domain.TranscribeOptions{Config: settings.STT}
+		var trans domain.Transcription
+		var streamed bool
+		var err error
+		if req.SharedStream != nil {
+			opts = req.SharedStream.Options
+			speechCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
+			trans, streamed, usedIncremental = req.SharedStream.Finish(speechCtx, *req.Audio)
+			cancel()
+		} else if c.deps.Vocabulary != nil {
 			opts.ContextualStrings = c.deps.Vocabulary.Hints(target)
 		}
-		speechCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
-		trans, err := sttEngine.Transcribe(speechCtx, *req.Audio, opts)
-		cancel()
+		if !streamed {
+			if ctx.Err() != nil {
+				return result, outcome, ctx.Err()
+			}
+			speechCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
+			trans, err = sttEngine.Transcribe(speechCtx, *req.Audio, opts)
+			cancel()
+		}
 		if err != nil {
 			failRemoteCapsule(mapSTTErrorKey(err))
 			return result, outcome, err
@@ -442,7 +545,7 @@ func (c *Controller) runRemoteCompute(
 	result.Scene = scene.ID
 	rec := &recordingSession{settings: settings, target: target, mode: entry.Mode}
 	defer c.finishUsage(rec, 0)
-	automatic := c.autoPolishEnabled(settings) && !shouldFastPathPolish(result.RawText, entry.Mode, scene, instructions, settings, target)
+	automatic := c.autoPolishEnabled(settings) && (usedIncremental || !shouldFastPathPolish(result.RawText, entry.Mode, scene, instructions, settings, target))
 	if req.SkipPolish {
 		entry.PolishStatus = domain.PolishSkipped
 	} else if c.autoPolishEnabled(settings) && !automatic {
@@ -486,7 +589,7 @@ func (c *Controller) runRemoteCompute(
 				if settings.ContextAdaptation && scene.Kind == domain.SceneSocialReply {
 					polish.PersonalStyleExamples = c.styleExamples(ctx, target)
 				}
-				usageCtx := c.observeUsage(ctx, rec, domain.UsageFeaturePolish)
+
 				var streamBuf strings.Builder
 				onDelta := req.OnDelta
 				if withInject && ownsCapsule {
@@ -513,18 +616,49 @@ func (c *Controller) runRemoteCompute(
 					}
 				}
 				result.AIModel = domain.FormatModelWithProvider(activeCand.Provider, displayModel, "", true)
-				if req.OnPolishing != nil {
-					req.OnPolishing(result.AIModel)
+				runPolish := func(polish domain.PolishRequest) (string, error) {
+					if req.OnPolishing != nil {
+						req.OnPolishing(result.AIModel)
+					}
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+					usageCtx := c.observeUsage(ctx, rec, domain.UsageFeaturePolish)
+					if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok && onDelta != nil {
+						if !usedIncremental {
+							return streaming.PolishStream(usageCtx, config, polish, onDelta)
+						}
+						filter := replayTokenFilter{forward: onDelta}
+						text, err := streaming.PolishStream(usageCtx, config, polish, filter.Push)
+						filter.Finish(text)
+						return text, err
+					}
+					return c.deps.LLM.Polish(usageCtx, config, polish)
 				}
-				if err := ctx.Err(); err != nil {
-					return result, outcome, err
-				}
-				var text string
-				var err error
-				if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok && onDelta != nil {
-					text, err = streaming.PolishStream(usageCtx, config, polish, onDelta)
-				} else {
-					text, err = c.deps.LLM.Polish(usageCtx, config, polish)
+				polish.CanRequestFullASR = usedIncremental
+				text, err := runPolish(polish)
+				if usedIncremental && err == nil && ctx.Err() == nil && isFullASRReplayToken(text) {
+					replayCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
+					replay, replayErr := sttEngine.Transcribe(replayCtx, *req.Audio, opts)
+					cancel()
+					if ctx.Err() != nil {
+						return result, outcome, ctx.Err()
+					}
+					if raw := strings.TrimSpace(replay.Text); replayErr == nil && raw != "" {
+						result.RawText, result.FinalText = raw, raw
+						if replay.Language != "" {
+							entry.Language = replay.Language
+						}
+					}
+					if req.OnTranscribed != nil {
+						req.OnTranscribed(result.RawText)
+					}
+					retry := resolved.polishRequest(result.RawText, entry.Language, target)
+					retry.PersonalStyleExamples = polish.PersonalStyleExamples
+					text, err = runPolish(retry)
+					if isFullASRReplayToken(text) {
+						text = ""
+					}
 				}
 				if err := ctx.Err(); err != nil {
 					return result, outcome, err

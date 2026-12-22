@@ -686,3 +686,117 @@ func TestOmniSilentRolloverRecovery(t *testing.T) {
 		t.Fatal("preview stalled")
 	}
 }
+
+func TestSharedOmniShortFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		want        string
+		incremental bool
+		calls       int32
+	}{
+		{"silent", "预览", true, 0},
+		{"late", "完整", true, 0},
+		{"tail", "预览补录", true, 1},
+		{"conservative", "补录", false, 1},
+		{"empty", "补录", false, 1},
+		{"disconnect", "补录", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var size atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/audio/transcriptions" {
+					calls.Add(1)
+					file, header, err := r.FormFile("file")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					file.Close()
+					size.Store(header.Size - wavHeaderSize)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"补录\",\"generation_metadata\":{\"generated_token_count\":2,\"language\":\"zh\",\"finish_reason\":\"stop\"}}\n\ndata: [DONE]\n\n")
+					return
+				}
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+				_ = writeOmniWSJSON(r.Context(), conn, map[string]string{"type": "transcription_session.updated", "session_id": "short"})
+				for i := 1; ; i++ {
+					if _, _, err := conn.Read(r.Context()); err != nil {
+						return
+					}
+					if i == 30 && tc.name != "empty" {
+						_ = writeOmniWSJSON(r.Context(), conn, omniRealtimeEvent{Type: "transcription.segment", Index: 1, Text: "预览"})
+						if tc.name == "disconnect" {
+							return
+						}
+					}
+					if i == 36 && tc.name == "late" {
+						_ = writeOmniWSJSON(r.Context(), conn, omniRealtimeEvent{Type: "transcription.segment", Index: 2, Text: "完整"})
+					}
+				}
+			}))
+			defer srv.Close()
+			var port int
+			fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+			engine := NewOmni(nil)
+			engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+				return &omniLease{mgr: NewOmniManager(), ep: OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"}}, nil
+			}
+			partial := make(chan struct{}, 2)
+			session, err := engine.StartStream(t.Context(), defaultOmniOpts(), func(domain.PartialTranscript) { partial <- struct{}{} })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Cancel()
+			s := session.(*omniStreamSession)
+			_ = s.PushAudio(makeLoudChunk(3, .3))
+			if tc.name != "empty" {
+				select {
+				case <-partial:
+				case <-time.After(2 * time.Second):
+					t.Fatal("missing preview")
+				}
+			}
+			switch tc.name {
+			case "silent":
+				_ = s.PushAudio(makeSilentChunk(.5))
+			case "late", "tail":
+				_ = s.PushAudio(makeLoudChunk(.55, .2))
+			case "disconnect":
+				deadline := time.Now().Add(time.Second)
+				for {
+					s.mu.Lock()
+					dropped := s.wsGen > 1
+					s.mu.Unlock()
+					if dropped {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("socket still attached")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			var result domain.Transcription
+			var incremental bool
+			if tc.name == "conservative" {
+				result, err = s.Finish(t.Context())
+			} else {
+				result, incremental, err = s.FinishIncremental(t.Context())
+			}
+			if err != nil || result.Text != tc.want || incremental != tc.incremental || calls.Load() != tc.calls {
+				t.Fatal(result, incremental, calls.Load(), err)
+			}
+			if tc.calls > 0 && (size.Load() < 3*omniSampleRate*2) != (tc.name == "tail") {
+				t.Fatalf("unexpected PCM size %d", size.Load())
+			}
+		})
+	}
+}

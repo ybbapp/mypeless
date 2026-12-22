@@ -23,11 +23,12 @@ import (
 )
 
 var (
-	_ phonemic.ComputeBackend        = (*Controller)(nil)
-	_ phonemic.RemoteCapsuleNotifier = (*Controller)(nil)
-	_ phonemic.RemoteInjectBackend   = (*Controller)(nil)
-	_ phonemic.RemotePreviewBackend  = (*Controller)(nil)
-	_ phonemic.RemoteStreamBackend   = (*Controller)(nil)
+	_ phonemic.RemoteSharedStreamBackend = (*Controller)(nil)
+	_ phonemic.ComputeBackend            = (*Controller)(nil)
+	_ phonemic.RemoteCapsuleNotifier     = (*Controller)(nil)
+	_ phonemic.RemoteInjectBackend       = (*Controller)(nil)
+	_ phonemic.RemotePreviewBackend      = (*Controller)(nil)
+	_ phonemic.RemoteStreamBackend       = (*Controller)(nil)
 )
 
 func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
@@ -1165,4 +1166,102 @@ func TestRemoteComputeCancelPolishing(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || result.Polished {
 		t.Fatal(result, err)
 	}
+}
+
+func TestRemoteSharedStreamReplay(t *testing.T) {
+	for _, mode := range []string{"accept", "replay", "repeat", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			audio := domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: 16000, Channels: 1}, Samples: []float32{.2, .3, .4, .5}}
+			var batch, finish int
+			pushed := make(chan struct{}, 2)
+			engine := &fakeStreamEngine{fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(_ context.Context, buf domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+				batch++
+				if !slices.Equal(buf.Samples, audio.Samples) {
+					t.Fatal(buf)
+				}
+				if mode == "failed" {
+					return domain.Transcription{}, domain.ErrNoSpeech
+				}
+				return domain.Transcription{Text: "纠正稿"}, nil
+			}}, start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+				return &fakeIncrementalStreamSession{fakeStreamSession: fakeStreamSession{push: func(domain.AudioChunk) error {
+					partial(domain.PartialTranscript{Text: "初稿"})
+					pushed <- struct{}{}
+					return nil
+				}, cancel: func() {}}, finishInc: func(context.Context) (domain.Transcription, bool, error) {
+					finish++
+					return domain.Transcription{Text: "初稿"}, true, nil
+				}}, nil
+			}}
+			var passes []bool
+			llm := &capturingStreamingLLM{polishStream: func(_ context.Context, _ domain.LLMConfig, req domain.PolishRequest, delta func(string)) (string, error) {
+				passes = append(passes, req.CanRequestFullASR)
+				if mode == "repeat" || (mode != "accept" && len(passes) == 1) {
+					delta("[[")
+					delta(domain.FullASRReplayToken[2:])
+					return domain.FullASRReplayToken, nil
+				}
+				delta(req.Text + "。")
+				return req.Text + "。", nil
+			}}
+			ctrl, _ := dictationFixture(t, Deps{LLM: llm, Native: &fakeNative{}, Audio: &fakeAudio{}}, engine, func(s *domain.Settings) {
+				s.AutoPolish = true
+				s.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
+			})
+			before := ctrl.Snapshot().Capsule
+			chunks := make(chan domain.AudioChunk, 2)
+			stream := ctrl.StartSharedStream(chunks)
+			if stream == nil {
+				t.Fatal("no stream")
+			}
+			defer stream.Cancel()
+			chunks <- domain.AudioChunk{Format: audio.Format, Samples: audio.Samples[:2]}
+			awaitValue(t, pushed)
+			if text, ok := stream.Preview(); !ok || text != "初稿" || batch != 0 {
+				t.Fatal(text, ok, batch)
+			}
+			chunks <- domain.AudioChunk{Format: audio.Format, Samples: audio.Samples[2:]}
+			close(chunks)
+			var deltas strings.Builder
+			var phases []string
+			result, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{Audio: &audio, AppName: "Mypeless Keyboard", SharedStream: stream,
+				OnTranscribed: func(raw string) { phases = append(phases, raw) }, OnPolishing: func(model string) { phases = append(phases, model) }, OnDelta: func(d string) { deltas.WriteString(d) }})
+			wantRaw := "初稿"
+			wantPasses := []bool{true}
+			if mode != "accept" {
+				wantPasses = append(wantPasses, false)
+				if mode != "failed" {
+					wantRaw = "纠正稿"
+				}
+			}
+			wantFinal, wantDelta := wantRaw+"。", wantRaw+"。"
+			if mode == "repeat" {
+				wantFinal, wantDelta = wantRaw, ""
+			}
+			if err != nil || finish != 1 || batch != len(wantPasses)-1 || !slices.Equal(passes, wantPasses) || result.RawText != wantRaw || result.FinalText != wantFinal || deltas.String() != wantDelta || len(phases) != 2*len(wantPasses) || phases[len(phases)-2] != wantRaw {
+				t.Fatal(err, result, finish, batch, passes, phases, deltas.String())
+			}
+			if after := ctrl.Snapshot().Capsule; after.Phase != before.Phase || after.PartialText != before.PartialText {
+				t.Fatal(after)
+			}
+		})
+	}
+}
+
+func TestRemoteSharedStreamCancelDuringStartup(t *testing.T) {
+	starting := make(chan struct{})
+	canceled := make(chan struct{})
+	engine := &fakeStreamEngine{fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech}, start: func(ctx context.Context, _ domain.TranscribeOptions, _ func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+		close(starting)
+		<-ctx.Done()
+		return &fakeStreamSession{cancel: func() { close(canceled) }}, nil
+	}}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	stream := ctrl.StartSharedStream(make(chan domain.AudioChunk))
+	if stream == nil {
+		t.Fatal("no stream")
+	}
+	awaitValue(t, starting)
+	stream.Cancel()
+	awaitValue(t, canceled)
 }

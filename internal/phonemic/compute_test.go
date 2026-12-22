@@ -1184,7 +1184,7 @@ func TestComputeDictationPhases(t *testing.T) {
 					s.state.Connected = true
 					s.state.Muted = false
 					s.receivePCM(room, p, nil, pcm)
-					start, status := s.sharedControl(room, "phone", "start", "")
+					start, status := s.sharedControl(room, nil, "phone", "start", "")
 					if status != 200 || start["shared"] != true {
 						t.Fatal(start, status)
 					}
@@ -1241,6 +1241,94 @@ func TestComputeDictationPhases(t *testing.T) {
 					t.Fatal(rec.Body)
 				}
 			})
+		}
+	}
+}
+
+type sharedStreamBackend struct {
+	testCompute
+	chunks   <-chan domain.AudioChunk
+	canceled chan struct{}
+	previews int
+}
+
+func (b *sharedStreamBackend) RemotePreviewTranscribe(context.Context, domain.AudioBuffer) (string, error) {
+	b.previews++
+	return "batch", nil
+}
+
+func (b *sharedStreamBackend) StartSharedStream(chunks <-chan domain.AudioChunk) *domain.SharedStream {
+	b.chunks = chunks
+	canceled := make(chan struct{})
+	b.canceled = canceled
+	return &domain.SharedStream{Preview: func() (string, bool) { return "实时文本", true }, Cancel: func() { close(canceled) }}
+}
+
+func TestSharedDictateLiveCapture(t *testing.T) {
+	s := NewService()
+	p := &peer{deviceID: "phone", connected: true, pcmOpen: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	room := &pairing{ctx: ctx, controller: p}
+	s.room = room
+	s.state.DeviceID = testCode
+	s.state.Connected = true
+	s.state.Muted = false
+	backend := &sharedStreamBackend{}
+	handler := s.computeHandler(room, backend)
+	call := func(action, id string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/compute/shared-dictate?action="+action+"&sessionId="+id, nil)
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode))))
+		req.Header.Set("X-Mypeless-Device-ID", "phone")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var result map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result["ok"] != true {
+			t.Fatal(action, w.Code, w.Body.String())
+		}
+		return result
+	}
+	for _, action := range []string{"stop", "cancel", "timeout", "disconnect"} {
+		s.receivePCM(room, p, nil, []byte{0, 64})
+		id := call("start", "")["sessionId"].(string)
+		for i := range 2 {
+			s.receivePCM(room, p, nil, []byte{0, 64})
+			select {
+			case chunk := <-backend.chunks:
+				if chunk.Format != pcmFormat || len(chunk.Samples) != 1 || chunk.Samples[0] != .5 || chunk.Offset != time.Duration(i)*samplePeriod {
+					t.Fatal(chunk)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing audio")
+			}
+		}
+		for range 2 {
+			if preview := call("preview", id); preview["text"] != "实时文本" || backend.previews != 0 {
+				t.Fatal(preview, backend.previews)
+			}
+		}
+		switch action {
+		case "timeout":
+			value, _ := sharedCaptures.Load(room)
+			value.(*sharedCapture).timer.Reset(time.Millisecond)
+		case "disconnect":
+			cancel()
+		case "stop":
+			result := call(action, id)
+			if result["text"] != "final" || backend.last.SharedStream == nil || len(backend.last.Audio.Samples) != 2 {
+				t.Fatal(result, backend.last)
+			}
+		default:
+			call(action, id)
+		}
+		select {
+		case <-backend.canceled:
+		case <-time.After(time.Second):
+			t.Fatal("stream leaked on", action)
+		}
+		if _, open := <-backend.chunks; open {
+			t.Fatal("input still open")
 		}
 	}
 }
