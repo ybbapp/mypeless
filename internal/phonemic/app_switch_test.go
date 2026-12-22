@@ -511,3 +511,90 @@ func TestAppSwitchRapidInterleavedKeepaliveAndSteps(t *testing.T) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
 }
+
+func TestAppSwitchCancelFollowedByConsecutiveBegins(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	desk := newFakeSwitcherRemote()
+	defer close(desk.resume)
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	type stateMsg struct {
+		Type   string `json:"type"`
+		ID     uint32 `json:"id"`
+		State  string `json:"state"`
+		Reason string `json:"reason"`
+	}
+	remoteStates := make(chan stateMsg, 32)
+	switchStates := make(chan stateMsg, 64)
+
+	phone := newSender(t)
+	if _, err := phone.pc.CreateDataChannel("input", nil); err != nil {
+		t.Fatal(err)
+	}
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var msg stateMsg
+		if json.Unmarshal(data.Data, &msg) != nil {
+			return
+		}
+		switch msg.Type {
+		case "remote-state":
+			remoteStates <- msg
+		case "app-switch-state":
+			switchStates <- msg
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.Control && state.InputChannel && state.RemoteEnabled
+	})
+	receive(t, loop.ctx, remoteStates)
+
+	sendCtrl := func(raw string) {
+		t.Helper()
+		if err := phone.control.SendText(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectCall := func(want string) {
+		t.Helper()
+		if got := receive(t, loop.ctx, desk.switchCalls); got != want {
+			t.Fatalf("switch call = %q, want %q", got, want)
+		}
+	}
+	expectState := func(id uint32, state, reason string) {
+		t.Helper()
+		got := receive(t, loop.ctx, switchStates)
+		if got.ID != id || got.State != state || got.Reason != reason {
+			t.Fatalf("switch state = %+v, want id=%d state=%q reason=%q", got, id, state, reason)
+		}
+	}
+
+	// Gesture 2: begin then cancel (reproducing elm sticky-cmd trigger).
+	sendCtrl(`{"type":"app-switch","id":2,"seq":1,"action":"begin"}`)
+	expectCall("begin")
+	expectState(2, "started", "")
+	sendCtrl(`{"type":"app-switch","id":2,"seq":2,"action":"cancel"}`)
+	expectCall("cancel")
+	expectState(2, "ended", "cancelled")
+
+	// Consecutive gestures 3..9 immediately after Cancel must all succeed cleanly.
+	for id := uint32(3); id <= 9; id++ {
+		sendCtrl(fmt.Sprintf(`{"type":"app-switch","id":%d,"seq":1,"action":"begin"}`, id))
+		expectCall("begin")
+		expectState(id, "started", "")
+		if id%2 == 1 {
+			sendCtrl(fmt.Sprintf(`{"type":"app-switch","id":%d,"seq":2,"action":"cancel"}`, id))
+			expectCall("cancel")
+			expectState(id, "ended", "cancelled")
+		} else {
+			sendCtrl(fmt.Sprintf(`{"type":"app-switch","id":%d,"seq":2,"action":"step","delta":1}`, id))
+			expectCall("step:1")
+			sendCtrl(fmt.Sprintf(`{"type":"app-switch","id":%d,"seq":3,"action":"commit"}`, id))
+			expectCall("commit")
+			expectState(id, "ended", "committed")
+		}
+	}
+}
