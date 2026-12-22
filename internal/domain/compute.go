@@ -16,6 +16,23 @@ type SharedStream struct {
 	Cancel  func()
 }
 
+type ComputeTelemetry struct {
+	STTProvider          STTProvider `json:"sttProvider,omitempty"`
+	STTModel             string      `json:"sttModel,omitempty"`
+	STTLabel             string      `json:"sttLabel,omitempty"`
+	AIEnabled            bool        `json:"aiEnabled"`
+	AIConfigured         bool        `json:"aiConfigured"`
+	AIProvider           string      `json:"aiProvider,omitempty"`
+	AIModel              string      `json:"aiModel,omitempty"`
+	AIModelFull          string      `json:"aiModelFull,omitempty"`
+	AISessionTurns       int         `json:"aiSessionTurns,omitempty"`
+	AISessionInputTokens int         `json:"aiSessionInputTokens,omitempty"`
+	AISessionCachePct    int         `json:"aiSessionCachePct"` // -1 = unknown, 0..100 = known pct
+	CapsulePhase         string      `json:"capsulePhase,omitempty"`
+	CapsuleStage         string      `json:"capsuleStage,omitempty"`
+	CapsuleStageDetail   string      `json:"capsuleStageDetail,omitempty"`
+}
+
 type ComputeRequest struct {
 	SharedStream   *SharedStream        `json:"-"`
 	OnTranscribed  func(rawText string) `json:"-"`

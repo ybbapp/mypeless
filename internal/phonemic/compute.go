@@ -35,6 +35,26 @@ type ComputeBackend interface {
 	RemoteCompute(context.Context, domain.ComputeRequest) (domain.ComputeResult, error)
 }
 
+type ComputeTelemetryBackend interface {
+	ComputeTelemetry() domain.ComputeTelemetry
+}
+
+type computeHUD struct {
+	STTLabel             string `json:"sttLabel,omitempty"`
+	AISessionTurns       int    `json:"aiSessionTurns,omitempty"`
+	AISessionInputTokens int    `json:"aiSessionInputTokens,omitempty"`
+	AISessionCachePct    int    `json:"aiSessionCachePct"`
+}
+
+func latestHUD(backend ComputeBackend) *computeHUD {
+	source, ok := backend.(ComputeTelemetryBackend)
+	if !ok {
+		return nil
+	}
+	t := source.ComputeTelemetry()
+	return &computeHUD{t.STTLabel, t.AISessionTurns, t.AISessionInputTokens, t.AISessionCachePct}
+}
+
 // RemoteCapsuleNotifier is an optional ComputeBackend extension that synchronizes
 // companion listening state (e.g. Apple Watch wrist-raise) with the desktop capsule.
 type RemoteCapsuleNotifier interface {
@@ -327,17 +347,30 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				return
 			}
 			engine, enabled, configured := backend.ComputeInfo()
+			telemetry := domain.ComputeTelemetry{STTProvider: engine, AISessionCachePct: -1}
+			if source, ok := backend.(ComputeTelemetryBackend); ok {
+				telemetry = source.ComputeTelemetry()
+			}
+			telemetry.AIEnabled, telemetry.AIConfigured = enabled, configured
+			s.mu.Lock()
+			sharedMicActive := s.sharedMicActiveLocked(room)
+			s.mu.Unlock()
 			remoteEnabled, injectEnabled := s.remoteInjectInfo()
-			_ = out.Encode(map[string]any{
-				"ok":            true,
-				"hostName":      host,
-				"os":            runtime.GOOS,
-				"version":       version,
-				"sttEngine":     engine,
-				"aiEnabled":     enabled,
-				"aiConfigured":  configured,
-				"remoteEnabled": remoteEnabled,
-				"injectEnabled": injectEnabled,
+			_ = out.Encode(struct {
+				domain.ComputeTelemetry
+				OK              bool               `json:"ok"`
+				HostName        string             `json:"hostName"`
+				OS              string             `json:"os"`
+				Version         string             `json:"version"`
+				STTEngine       domain.STTProvider `json:"sttEngine"`
+				RemoteEnabled   bool               `json:"remoteEnabled"`
+				InjectEnabled   bool               `json:"injectEnabled"`
+				SharedMicActive bool               `json:"sharedMicActive"`
+			}{
+				ComputeTelemetry: telemetry,
+				OK:               true, HostName: host, OS: runtime.GOOS, Version: version,
+				STTEngine: engine, RemoteEnabled: remoteEnabled, InjectEnabled: injectEnabled,
+				SharedMicActive: sharedMicActive,
 			})
 			return
 		}
@@ -424,11 +457,22 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		var req domain.ComputeRequest
 		streaming = r.Header.Get("Accept") == "application/x-ndjson" && !preview && (!shared || action == "stop")
+		writeHUD := func(status int, frame map[string]any) {
+			if hud := latestHUD(backend); hud != nil {
+				if hud.STTLabel != "" {
+					frame["sttLabel"] = hud.STTLabel
+				}
+				frame["aiSessionTurns"] = hud.AISessionTurns
+				frame["aiSessionInputTokens"] = hud.AISessionInputTokens
+				frame["aiSessionCachePct"] = hud.AISessionCachePct
+			}
+			write(status, frame)
+		}
 		if streaming {
 			req.OnDelta = func(chunk string) { write(0, map[string]string{"delta": chunk}) }
 			if r.URL.Path != "/api/compute/polish" {
-				req.OnTranscribed = func(rawText string) { write(0, map[string]string{"phase": "transcribing", "rawText": rawText}) }
-				req.OnPolishing = func(aiModel string) { write(0, map[string]string{"phase": "polishing", "aiModel": aiModel}) }
+				req.OnTranscribed = func(rawText string) { writeHUD(0, map[string]any{"phase": "transcribing", "rawText": rawText}) }
+				req.OnPolishing = func(aiModel string) { writeHUD(0, map[string]any{"phase": "polishing", "aiModel": aiModel}) }
 			}
 		}
 		if shared {
@@ -437,7 +481,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				fail(status)
 				return
 			}
-			write(status, response)
+			writeHUD(status, response)
 			return
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, computeLimit))
@@ -515,7 +559,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 					return
 				}
 			}
-			_ = out.Encode(map[string]any{"ok": true, "rawText": text, "finalText": text, "elapsedMs": time.Since(started).Milliseconds()})
+			writeHUD(http.StatusOK, map[string]any{"ok": true, "rawText": text, "finalText": text, "elapsedMs": time.Since(started).Milliseconds()})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
@@ -596,7 +640,10 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			} else {
 				status, response.Error = injectErrorResponse(outcome.Err)
 			}
-			write(status, response)
+			write(status, struct {
+				computeInjectResponse
+				*computeHUD
+			}{response, latestHUD(backend)})
 			return
 		}
 		result, err := backend.RemoteCompute(ctx, req)
@@ -608,12 +655,17 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusBadGateway)
 			return
 		}
+		var hud *computeHUD
+		if !req.ExplicitPolish {
+			hud = latestHUD(backend)
+		}
 		write(http.StatusOK, struct {
+			*computeHUD
 			domain.ComputeResult
 			Text      string `json:"text"`
 			OK        bool   `json:"ok"`
 			ElapsedMS int64  `json:"elapsedMs"`
-		}{result, result.FinalText, true, time.Since(started).Milliseconds()})
+		}{hud, result, result.FinalText, true, time.Since(started).Milliseconds()})
 	})
 }
 
@@ -790,6 +842,11 @@ func (c *sharedCapture) close(room *pairing) {
 	}
 }
 
+func (s *Service) sharedMicActiveLocked(room *pairing) bool {
+	p := room.controller
+	return s.room == room && p != nil && p.connected && p.pcmOpen && !p.muted && s.state.Connected && !s.state.Muted && time.Since(s.lastPCM) <= 2*time.Second
+}
+
 func (s *Service) sharedControl(room *pairing, backend ComputeBackend, device, action, id string) (map[string]any, int) {
 	s.mu.Lock()
 	if device == "" || s.room != room || room.ctx.Err() != nil {
@@ -811,7 +868,7 @@ func (s *Service) sharedControl(room *pairing, backend ComputeBackend, device, a
 		return map[string]any{"ok": true}, 200
 	}
 	p := room.controller
-	if p == nil || p.deviceID != device || !p.connected || !p.pcmOpen || p.muted || !s.state.Connected || s.state.Muted || time.Since(s.lastPCM) > 2*time.Second {
+	if !s.sharedMicActiveLocked(room) || p.deviceID != device {
 		s.mu.Unlock()
 		return map[string]any{"ok": true, "shared": false}, 200
 	}

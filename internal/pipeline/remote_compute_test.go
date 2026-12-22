@@ -31,6 +31,28 @@ var (
 	_ phonemic.RemoteStreamBackend       = (*Controller)(nil)
 )
 
+func TestComputeTelemetry(t *testing.T) {
+	c := &Controller{deps: Deps{LLM: &fakePolishClient{}}}
+	c.snapshot.Settings = domain.Settings{AutoPolish: true, STT: domain.STTConfig{Provider: domain.STTSGLangOmni}, LLM: domain.LLMConfig{Provider: "codex", Model: "gpt-6-luna"}}
+	got := c.ComputeTelemetry()
+	if got.STTProvider != domain.STTSGLangOmni || got.STTModel != "Qwen3-ASR-1.7B-4bit" || got.STTLabel != "sglang-omni · Qwen3-ASR 1.7B" || got.AISessionCachePct != -1 {
+		t.Fatal(got)
+	}
+	if !got.AIEnabled || !got.AIConfigured || got.AIProvider != "Codex" || got.AIModel != "GPT-6 Luna" || got.AIModelFull != "GPT-6 Luna · Codex" {
+		t.Fatal(got)
+	}
+	c.snapshot.Settings.STT.Provider = domain.STTOpenAI
+	c.snapshot.Capsule = domain.CapsuleState{Phase: domain.CapsuleTranscribing, Stage: domain.StageSTTWaiting, StageDetail: "OpenAI",
+		Canvas: &domain.SubtitleCanvas{AgentStatus: domain.AgentCanvasStatus{TurnCount: 3, ContextTokens: 345, CacheHitPct: 0}}}
+	got = c.ComputeTelemetry()
+	if got.STTLabel != "OpenAI · Whisper" || got.STTModel != "whisper-1" || got.CapsulePhase != "transcribing" || got.CapsuleStage != "stt_waiting" || got.CapsuleStageDetail != "OpenAI" {
+		t.Fatal(got)
+	}
+	if got.AISessionTurns != 3 || got.AISessionInputTokens != 345 || got.AISessionCachePct != 0 {
+		t.Fatal(got)
+	}
+}
+
 func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
 	dir := t.TempDir()
 	words, err := stt.OpenVocabulary(filepath.Join(dir, "vocab.json"))

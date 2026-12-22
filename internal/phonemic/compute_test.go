@@ -1141,12 +1141,79 @@ func TestSharedDictatePreviewAndDictatePreviewUseRemotePreviewBackend(t *testing
 	}
 }
 
-type phaseCompute struct{ testCompute }
+type phaseCompute struct {
+	testCompute
+	turns int
+}
 
-func (*phaseCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
+func (b *phaseCompute) ComputeTelemetry() domain.ComputeTelemetry {
+	return domain.ComputeTelemetry{
+		STTProvider:          domain.STTOpenAI,
+		STTModel:             "whisper-1",
+		STTLabel:             "OpenAI · Whisper",
+		AIProvider:           "OpenAI",
+		AIModel:              "GPT-4o Mini",
+		AIModelFull:          "GPT-4o Mini · OpenAI",
+		AISessionTurns:       b.turns,
+		AISessionInputTokens: 125,
+		AISessionCachePct:    0,
+		CapsulePhase:         "transcribing",
+		CapsuleStage:         "stt_waiting",
+		CapsuleStageDetail:   "OpenAI",
+	}
+}
+
+func TestComputePingTelemetry(t *testing.T) {
+	s := NewService()
+	room := &pairing{ctx: t.Context(), controller: &peer{deviceID: "phone", connected: true, pcmOpen: true}}
+	s.room = room
+	s.state.DeviceID, s.state.HostName, s.state.Connected = testCode, "desk", true
+	s.lastPCM = time.Now()
+	s.SetHostVersion("1.2", 1)
+	handler := s.computeHandler(room, &phaseCompute{turns: 3})
+	req := httptest.NewRequest(http.MethodGet, "/api/compute/ping", nil)
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode))))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var got map[string]any
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatal(rec.Body)
+	}
+	for key, want := range map[string]any{
+		"ok":                   true,
+		"hostName":             "desk",
+		"os":                   runtime.GOOS,
+		"version":              "1.2",
+		"sttEngine":            string(domain.STTAppleSpeech),
+		"aiEnabled":            false,
+		"aiConfigured":         true,
+		"remoteEnabled":        false,
+		"injectEnabled":        false,
+		"sharedMicActive":      true,
+		"sttProvider":          string(domain.STTOpenAI),
+		"sttLabel":             "OpenAI · Whisper",
+		"sttModel":             "whisper-1",
+		"aiProvider":           "OpenAI",
+		"aiModel":              "GPT-4o Mini",
+		"aiModelFull":          "GPT-4o Mini · OpenAI",
+		"aiSessionTurns":       3.0,
+		"aiSessionInputTokens": 125.0,
+		"aiSessionCachePct":    0.0,
+		"capsulePhase":         "transcribing",
+		"capsuleStage":         "stt_waiting",
+		"capsuleStageDetail":   "OpenAI",
+	} {
+		if got[key] != want {
+			t.Errorf("%s = %v, want %v", key, got[key], want)
+		}
+	}
+}
+
+func (b *phaseCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
 	result := domain.ComputeResult{RawText: "原稿", FinalText: "成稿", AIModel: "GPT-4o Mini · OpenAI", Polished: true}
 	if req.OnTranscribed != nil {
 		req.OnTranscribed(result.RawText)
+		b.turns++
 	}
 	if req.OnPolishing != nil {
 		req.OnPolishing(result.AIModel)
@@ -1175,7 +1242,7 @@ func TestComputeDictationPhases(t *testing.T) {
 				room := &pairing{ctx: t.Context()}
 				s.room = room
 				s.state.DeviceID = testCode
-				handler := s.computeHandler(room, &phaseCompute{})
+				handler := s.computeHandler(room, &phaseCompute{turns: 2})
 				pcm := []byte{0, 64, 0, 64}
 				path := "dictate?format=pcm16"
 				if shared {
@@ -1220,10 +1287,10 @@ func TestComputeDictationPhases(t *testing.T) {
 					if legacyDelta != "成稿" || legacyText != "成稿" {
 						t.Fatal(legacyDelta, legacyText)
 					}
-					var raw, polish, delta map[string]string
-					if json.Unmarshal([]byte(lines[0]), &raw) != nil || raw["phase"] != "transcribing" || raw["rawText"] != "原稿" ||
-						json.Unmarshal([]byte(lines[1]), &polish) != nil || polish["phase"] != "polishing" || polish["aiModel"] != model ||
-						json.Unmarshal([]byte(lines[2]), &delta) != nil || delta["delta"] != "成稿" {
+					var raw, polish, delta map[string]any
+					if json.Unmarshal([]byte(lines[0]), &raw) != nil || raw["aiSessionTurns"] != 2.0 || raw["aiSessionCachePct"] != 0.0 || raw["sttLabel"] != "OpenAI · Whisper" || raw["phase"] != "transcribing" || raw["rawText"] != "原稿" ||
+						json.Unmarshal([]byte(lines[1]), &polish) != nil || polish["aiSessionTurns"] != 3.0 || polish["phase"] != "polishing" || polish["aiModel"] != model ||
+						json.Unmarshal([]byte(lines[2]), &delta) != nil || len(delta) != 1 || delta["delta"] != "成稿" {
 						t.Fatal(lines)
 					}
 				} else if len(lines) != 1 || rec.Header().Get("Content-Type") != "application/json" {
@@ -1232,6 +1299,9 @@ func TestComputeDictationPhases(t *testing.T) {
 				var final map[string]any
 				if rec.Code != 200 || json.Unmarshal([]byte(lines[len(lines)-1]), &final) != nil {
 					t.Fatal(rec.Code, rec.Body)
+				}
+				if final["aiSessionInputTokens"] != 125.0 || final["aiSessionCachePct"] != 0.0 || final["sttLabel"] != "OpenAI · Whisper" || final["aiSessionTurns"] == nil {
+					t.Fatal(final)
 				}
 				if final["ok"] != true || final["text"] != "成稿" ||
 					final["rawText"] != "原稿" || final["aiModel"] != model || final["polished"] != true {
@@ -1250,6 +1320,10 @@ type sharedStreamBackend struct {
 	chunks   <-chan domain.AudioChunk
 	canceled chan struct{}
 	previews int
+}
+
+func (*sharedStreamBackend) ComputeTelemetry() domain.ComputeTelemetry {
+	return domain.ComputeTelemetry{STTLabel: "Apple 语音", AISessionCachePct: -1}
 }
 
 func (b *sharedStreamBackend) RemotePreviewTranscribe(context.Context, domain.AudioBuffer) (string, error) {
@@ -1304,7 +1378,7 @@ func TestSharedDictateLiveCapture(t *testing.T) {
 			}
 		}
 		for range 2 {
-			if preview := call("preview", id); preview["text"] != "实时文本" || backend.previews != 0 {
+			if preview := call("preview", id); preview["text"] != "实时文本" || preview["sttLabel"] != "Apple 语音" || preview["aiSessionCachePct"] != -1.0 || backend.previews != 0 {
 				t.Fatal(preview, backend.previews)
 			}
 		}

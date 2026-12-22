@@ -154,6 +154,91 @@ func (c *Controller) ComputeInfo() (domain.STTProvider, bool, bool) {
 	return settings.STT.Provider, c.autoPolishEnabled(settings), c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 }
 
+func (c *Controller) ComputeTelemetry() domain.ComputeTelemetry {
+	c.mu.Lock()
+	settings := cloneSettings(c.snapshot.Settings)
+	capsule := c.snapshot.Capsule
+	c.mu.Unlock()
+
+	cfg, err := settings.ResolveSTT(settings.STT)
+	if err != nil {
+		cfg = settings.STT
+	}
+	configured := c.deps.LLM != nil && c.llmConfigured(settings.LLM)
+	cand := c.activeLLMCandidate(settings.LLM)
+	model := effectiveLLMModel(cand)
+	status := c.computeAgentStatus(capsule.Canvas)
+	if cand.IsCodex() && (model == "" || strings.EqualFold(model, "codex")) && status.Model != "" {
+		model = status.Model
+	}
+	name, provider := domain.SplitModelAndProvider(cand.Provider, model, "")
+	sttModel, label := computeSTTLabel(cfg)
+	return domain.ComputeTelemetry{
+		STTProvider:          cfg.Provider,
+		STTModel:             sttModel,
+		STTLabel:             label,
+		AIEnabled:            settings.AutoPolish && configured,
+		AIConfigured:         configured,
+		AIProvider:           provider,
+		AIModel:              name,
+		AIModelFull:          domain.FormatModelWithProvider(cand.Provider, model, "", true),
+		AISessionTurns:       status.TurnCount,
+		AISessionInputTokens: status.ContextTokens,
+		AISessionCachePct:    status.CacheHitPct,
+		CapsulePhase:         string(capsule.Phase),
+		CapsuleStage:         string(capsule.Stage),
+		CapsuleStageDetail:   capsule.StageDetail,
+	}
+}
+
+func (c *Controller) computeAgentStatus(canvas *domain.SubtitleCanvas) domain.AgentCanvasStatus {
+	unknown := domain.AgentCanvasStatus{CacheHitPct: -1}
+	if canvas != nil {
+		if canvas.AgentStatus == (domain.AgentCanvasStatus{}) {
+			return unknown
+		}
+		return canvas.AgentStatus
+	}
+	// The warm session can outlive the capsule. Skip it during a runtime reset.
+	c.canvasMu.Lock()
+	rt := c.canvasRT
+	c.canvasMu.Unlock()
+	if rt == nil || !rt.mu.TryLock() {
+		return unknown
+	}
+	orch, reset := rt.orch, rt.forceReset
+	rt.mu.Unlock()
+	if orch == nil || reset {
+		return unknown
+	}
+	return orch.AgentStatus()
+}
+
+func computeSTTLabel(cfg domain.STTConfig) (string, string) {
+	if cfg.Provider == domain.STTAppleSpeech {
+		return "", "Apple 语音"
+	}
+	model := sttModelName(cfg)
+	provider := sttStageDetail(cfg, nil)
+	if cfg.Provider == domain.STTSGLangOmni || provider == "" {
+		provider = domain.FormatProviderDisplayName(string(cfg.Provider))
+	}
+	name := domain.FormatModelDisplayName(model, "")
+	if size, ok := strings.CutPrefix(model, "Qwen3-ASR-"); ok {
+		size, _, _ = strings.Cut(size, "-")
+		name = "Qwen3-ASR " + size
+	} else if model == "whisper-1" {
+		name = "Whisper"
+	}
+	if provider == "" {
+		return model, name
+	}
+	if name == "" || name == provider {
+		return model, provider
+	}
+	return model, provider + " · " + name
+}
+
 func (c *Controller) autoPolishEnabled(settings domain.Settings) bool {
 	return settings.AutoPolish && c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 }
