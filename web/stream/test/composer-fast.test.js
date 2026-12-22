@@ -938,7 +938,8 @@ test('web modifier lease sends 1500ms keepalive, releases on visibilitychange/bl
   assert.equal(sent.length, countAfterReconcile);
 });
 
-test('voice 5th key Command syncs modifiers, expands 6-key subrow, auto-releases once, locks double-tap, and reconciles []', () => {
+test('voice 5th key Command taps cleanly without popup, locks on double-tap, and long-press opens 6-shortcut bar', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const sent = [];
   const makeEl = (dataset = {}) => Object.assign(new EventTarget(), {
     dataset: { ...dataset },
@@ -954,7 +955,7 @@ test('voice 5th key Command syncs modifiers, expands 6-key subrow, auto-releases
   const microMainEl = makeEl();
   const microCmdEl = makeEl();
   microCmdEl.hidden = true;
-  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', state: 'off' });
+  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', longPressPanel: 'cmd', state: 'off', active: 'false' });
   voiceCmdBtn.textContent = '⌘';
   const trackpadModPill = makeEl();
   trackpadModPill.hidden = true;
@@ -1037,71 +1038,83 @@ test('voice 5th key Command syncs modifiers, expands 6-key subrow, auto-releases
     env,
   );
 
-  const clickTarget = (elObj, selectors) => {
+  const dispatchTarget = (type, elObj, selectors, extra = {}) => {
     elObj.closest = sel => (selectors.includes(sel) ? elObj : null);
-    const ev = new Event('click', { cancelable: true });
+    const ev = new Event(type, { cancelable: true });
     Object.defineProperty(ev, 'target', { value: elObj });
+    Object.assign(ev, { pointerId: 3, button: 0, clientX: 300, clientY: 620, ...extra });
     workspace.dispatchEvent(ev);
   };
+  const clickTarget = (elObj, selectors) => dispatchTarget('click', elObj, selectors);
+  const cmdSelectors = ['[data-long-press-panel]', '[data-voice-mod]', '#micro-strip'];
 
-  // 1) Tap ⌘ -> sends modifiers:["cmd"] once, opens #micro-cmd, hides top mod pill
-  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  // 1) Single tap ⌘ -> sends modifiers:["cmd"] once, keeps #micro-cmd closed, reveals top #trackpad-mod-pill
+  clickTarget(voiceCmdBtn, cmdSelectors);
   assert.equal(voiceCmdBtn.dataset.state, 'once');
   assert.equal(voiceCmdBtn.textContent, '⌘');
-  assert.equal(microStripEl.dataset.expanded, 'cmd');
-  assert.equal(microCmdEl.hidden, false);
-  assert.equal(trackpadModPill.hidden, true);
-  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
-
-  // 2) Tap ⌘C -> sends cmd+c, auto-releases cmd and closes #micro-cmd
-  sent.length = 0;
-  const cmdCBtn = makeEl({ remoteKey: 'c', remoteMods: 'cmd', cmdSubkey: 'true' });
-  clickTarget(cmdCBtn, ['[data-remote-key]', '#micro-strip']);
-  assert.deepEqual(sent, [
-    { type: 'key', key: 'c', modifiers: ['cmd'] },
-    { type: 'modifiers', modifiers: [] },
-  ]);
-  assert.equal(voiceCmdBtn.dataset.state, 'off');
   assert.equal(microStripEl.dataset.expanded, 'none');
   assert.equal(microCmdEl.hidden, true);
-
-  // 3) Double-tap ⌘ -> locks to ⌘·, keeps #micro-cmd open across ⌘A and ⌘C
-  sent.length = 0;
-  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
-  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
-  assert.equal(voiceCmdBtn.dataset.state, 'locked');
-  assert.equal(voiceCmdBtn.textContent, '⌘·');
-  assert.equal(microStripEl.dataset.expanded, 'cmd');
-
-  sent.length = 0;
-  const cmdABtn = makeEl({ remoteKey: 'a', remoteMods: 'cmd', cmdSubkey: 'true' });
-  clickTarget(cmdABtn, ['[data-remote-key]', '#micro-strip']);
-  clickTarget(cmdCBtn, ['[data-remote-key]', '#micro-strip']);
-  assert.deepEqual(sent, [
-    { type: 'key', key: 'a', modifiers: ['cmd'] },
-    { type: 'key', key: 'c', modifiers: ['cmd'] },
-  ]);
-  assert.equal(voiceCmdBtn.dataset.state, 'locked');
-  assert.equal(microStripEl.dataset.expanded, 'cmd');
-
-  // 4) Closing #micro-cmd while locked reveals top #trackpad-mod-pill
-  const closeBtn = makeEl();
-  clickTarget(closeBtn, ['[data-micro-close]', '#micro-strip']);
-  assert.equal(microStripEl.dataset.expanded, 'none');
-  assert.equal(voiceCmdBtn.dataset.state, 'locked');
   assert.equal(trackpadModPill.hidden, false);
   assert.equal(trackpadModText.textContent, '⌘ 已按下 · 点此松开');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
 
-  // 5) Re-open via reconcile + desktop modifiers-state [] -> unhighlights ⌘ and closes #micro-cmd
-  env.setMicroPanel('cmd');
-  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  // 2) Double-tap ⌘ -> locks to ⌘· without opening #micro-cmd, top pill stays visible
+  sent.length = 0;
+  clickTarget(voiceCmdBtn, cmdSelectors);
+  assert.equal(voiceCmdBtn.dataset.state, 'locked');
+  assert.equal(voiceCmdBtn.textContent, '⌘·');
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(trackpadModPill.hidden, false);
+
+  // 3) Authoritative desktop modifiers-state [] -> unhighlights ⌘ and hides top pill
   assert.equal(modifiers.reconcile([]), true);
   env.renderModifiers();
   assert.equal(voiceCmdBtn.dataset.state, 'off');
   assert.equal(voiceCmdBtn.textContent, '⌘');
-  assert.equal(microStripEl.dataset.expanded, 'none');
-  assert.equal(microCmdEl.hidden, true);
   assert.equal(trackpadModPill.hidden, true);
+
+  // 4) Long-press ⌘ (~320ms) -> opens #micro-cmd without arming cmd modifier
+  sent.length = 0;
+  dispatchTarget('pointerdown', voiceCmdBtn, cmdSelectors);
+  context.mock.timers.tick(320);
+  dispatchTarget('pointerup', voiceCmdBtn, cmdSelectors);
+  clickTarget(voiceCmdBtn, cmdSelectors); // suppressed trailing click
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  assert.equal(microCmdEl.hidden, false);
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, []);
+
+  // 5) Clicking a high-frequency shortcut (⌘T / ⌘R / ⌘C) sends key combo and collapses #micro-cmd
+  for (const key of ['c', 'v', 'r', 'w', 't', 'z']) {
+    if (microStripEl.dataset.expanded !== 'cmd') {
+      dispatchTarget('pointerdown', voiceCmdBtn, cmdSelectors);
+      context.mock.timers.tick(320);
+      dispatchTarget('pointerup', voiceCmdBtn, cmdSelectors);
+      clickTarget(voiceCmdBtn, cmdSelectors);
+    }
+    sent.length = 0;
+    const subBtn = makeEl({ remoteKey: key, remoteMods: 'cmd', cmdSubkey: 'true' });
+    clickTarget(subBtn, ['[data-remote-key]', '#micro-strip']);
+    assert.deepEqual(sent, [{ type: 'key', key, modifiers: ['cmd'] }]);
+    assert.equal(microStripEl.dataset.expanded, 'none');
+    assert.equal(microCmdEl.hidden, true);
+  }
+
+  // 6) Long-press ⌘ -> tap ⌘ collapses without arming cmd; long-press -> tap blank area collapses
+  dispatchTarget('pointerdown', voiceCmdBtn, cmdSelectors);
+  context.mock.timers.tick(320);
+  dispatchTarget('pointerup', voiceCmdBtn, cmdSelectors);
+  clickTarget(voiceCmdBtn, cmdSelectors);
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  sent.length = 0;
+  clickTarget(voiceCmdBtn, cmdSelectors);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, []);
+
+  env.setMicroPanel('cmd');
+  clickTarget(makeEl(), []);
+  assert.equal(microStripEl.dataset.expanded, 'none');
   env.stopModifierTimers();
 });
 

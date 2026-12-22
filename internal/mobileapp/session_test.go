@@ -893,35 +893,43 @@ func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
 		t.Fatalf("control loss must clear local modifiers without sending, active=%v msgs=%+v", remote.activeModifiers(), view.messages)
 	}
 
-	// 6. Voice 5th key Command subrow stays 100% synced with trackpad consumption, background release, and modifiers-state [].
+	// 6. Voice 5th key Command cleanly toggles desktop cmd without opening 命令 subrow;
+	// if 命令 subrow is already open (via long-press), tapVoiceCommandKey closes it without arming cmd.
 	remote.connected = true
 	remote.backgrounded = false
 	remote.control = event{Type: "control-state", IsController: true}
 	view.messages = nil
 	remote.tapVoiceCommandKey()
-	if remote.modifierState("cmd") != "once" || remote.tools != "命令" {
-		t.Fatalf("expected cmd=once and 命令 subrow open, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	if remote.modifierState("cmd") != "once" || remote.tools != "" {
+		t.Fatalf("expected cmd=once without opening 命令 subrow, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
 	}
 	view.tap(center)
 	view.Advance(370 * time.Millisecond)
 	if remote.modifierState("cmd") != "" || remote.tools != "" {
-		t.Fatalf("trackpad click consuming once cmd must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+		t.Fatalf("trackpad click consuming once cmd must clear cmd: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
 	}
 	remote.tapVoiceCommandKey()
 	view.Advance(100 * time.Millisecond)
 	remote.tapVoiceCommandKey()
-	if remote.modifierState("cmd") != "locked" || remote.tools != "命令" {
-		t.Fatalf("expected cmd=locked and 命令 subrow open, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	if remote.modifierState("cmd") != "locked" || remote.tools != "" {
+		t.Fatalf("expected cmd=locked without opening 命令 subrow, got cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
 	}
 	remote.releaseModifiersOnBackground()
 	if remote.modifierState("cmd") != "" || remote.tools != "" {
-		t.Fatalf("background release must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+		t.Fatalf("background release must clear locked cmd: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
 	}
 	remote.backgrounded = false
-	remote.tapVoiceCommandKey()
+	remote.setTools("命令")
+	// Unchanged empty modifiers-state [] must not dismiss a long-pressed 命令 subrow when cmd is already off.
 	view.message(`{"type":"modifiers-state","modifiers":[]}`)
-	if remote.modifierState("cmd") != "" || remote.tools != "" {
-		t.Fatalf("modifiers-state [] must close 命令 subrow: cmd=%q tools=%q", remote.modifierState("cmd"), remote.tools)
+	if remote.tools != "命令" {
+		t.Fatalf("noop modifiers-state [] must not dismiss long-pressed 命令 subrow: tools=%q", remote.tools)
+	}
+	// Tapping ⌘ while 命令 subrow is open closes it cleanly without arming cmd.
+	view.messages = nil
+	remote.tapVoiceCommandKey()
+	if remote.tools != "" || remote.modifierState("cmd") != "" || len(view.messages) != 0 {
+		t.Fatalf("tapVoiceCommandKey while 命令 open must close without arming cmd: tools=%q cmd=%q msgs=%+v", remote.tools, remote.modifierState("cmd"), view.messages)
 	}
 }
 

@@ -229,6 +229,109 @@ func (remote *app) actions() {
 		ui.Watch(remote.toolsSig.Get, func(_, _ string) { btn.Repaint() })
 		return btn
 	}
+	cmdKeyButton := func() ui.Element {
+		var (
+			pressing    bool
+			longPressed bool
+			pointerUsed bool
+			holdCancel  func()
+		)
+		stopHoldTimer := func() {
+			if holdCancel != nil {
+				holdCancel()
+				holdCancel = nil
+			}
+		}
+		ui.OnCleanup(stopHoldTimer)
+		onTap := func() {
+			remote.lastActivity = ctx.Now()
+			remote.tapVoiceCommandKey()
+		}
+		btn := ui.Box().KeepFocus().Role(ui.RoleButton).Label("⌘").OnPointer(func(e ui.PointerEvent) {
+			remote.lastActivity = ctx.Now()
+			switch e.Kind {
+			case ui.PointerPress:
+				pointerUsed = true
+				stopHoldTimer()
+				pressing = true
+				longPressed = false
+				holdCancel = ctx.After(toolbarHoldDelay, func() {
+					holdCancel = nil
+					if !pressing {
+						return
+					}
+					longPressed = true
+					if remote.tools == "命令" {
+						remote.setTools("")
+					} else {
+						remote.setTools("命令")
+					}
+					remote.pad.haptic.Medium()
+				})
+			case ui.PointerRelease:
+				stopHoldTimer()
+				if !pressing {
+					return
+				}
+				wasLong := longPressed
+				pressing = false
+				longPressed = false
+				if !wasLong {
+					onTap()
+				}
+			case ui.PointerCancel:
+				stopHoldTimer()
+				pressing = false
+				longPressed = false
+			}
+		}).OnClick(func() {
+			if pointerUsed {
+				pointerUsed = false
+				return
+			}
+			onTap()
+		}).Style(
+			s.Height(34), s.Grow(1), s.Basis(0),
+			s.Radius(10), s.Align(s.Center), s.Justify(s.Center),
+			s.FontSize(14), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.1),
+			s.Pressed(s.Scale(.94)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			s.Dynamic(func() s.Attr {
+				remote.revision.Get()
+				subOpen := remote.toolsSig.Get() == "命令"
+				switch remote.modifierState("cmd") {
+				case "locked":
+					return s.Of(s.Background(accent), s.TextColor(s.Hex("#ffffff")))
+				case "once":
+					return s.Of(s.Background(accent.Alpha(.2)), s.TextColor(composerColor(ctx.Theme().Dark, "#7D9EFF", "#3969E9")))
+				default:
+					if subOpen {
+						return s.Of(s.Background(accent), s.TextColor(s.Hex("#ffffff")))
+					}
+					return s.Of(s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text), keyBorder())
+				}
+			}),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			if remote.tools == "命令" {
+				return
+			}
+			dotColor := s.Palette.TextMuted.Alpha(.42)
+			if remote.modifierState("cmd") == "locked" {
+				dotColor = s.RGB(255, 255, 255).Alpha(.55)
+			}
+			p.FillPath(new(ui.Path).Circle(r.X+r.W-5.5, r.Y+r.H-5.5, 1.35), dotColor)
+		}).Children(func() {
+			watch(remote, func() string { return remote.modifierState("cmd") }, func() {
+				title := "⌘"
+				if remote.modifierState("cmd") == "locked" {
+					title = "⌘·"
+				}
+				ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
+			})
+		})
+		ui.Watch(remote.toolsSig.Get, func(_, _ string) { btn.Repaint() })
+		return btn
+	}
 	ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Height(36), s.NoShrink(true)).Children(func() {
 		ui.DynamicOn(func() bool { return remote.composerModeValue() == "keyboard" }, func(open bool) {
 			if open {
@@ -261,7 +364,7 @@ func (remote *app) actions() {
 				})
 				return
 			}
-			// Voice mode high-frequency 5-key row: [ ⌨ ] [ ✛ ] [ ⌫· ] [ Esc· ] [ ⌘ ]
+			// Voice mode high-frequency 5-key row: [ ⌨ ] [ ✛ ] [ ⌫· ] [ Esc· ] [ ⌘· ]
 			ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(5), s.Align(s.Center)).Children(func() {
 				remote.keyboardToggleButton().Style(s.Dynamic(keyBorder))
 				toggleNav()
@@ -271,35 +374,7 @@ func (remote *app) actions() {
 				holdKeyButton("Esc", "", "退出", func(tool string) bool { return tool == "退出" || tool == "音量" || tool == "桌面" }, func() {
 					sendKey("escape")
 				})
-				ui.Box().KeepFocus().Role(ui.RoleButton).Label("⌘").OnClick(func() {
-					remote.lastActivity = ctx.Now()
-					remote.tapVoiceCommandKey()
-				}).Style(
-					s.Height(34), s.Grow(1), s.Basis(0),
-					s.Radius(10), s.Align(s.Center), s.Justify(s.Center),
-					s.FontSize(14), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.1),
-					s.Pressed(s.Scale(.94)),
-					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
-					s.Dynamic(func() s.Attr {
-						remote.revision.Get()
-						switch remote.modifierState("cmd") {
-						case "locked":
-							return s.Of(s.Background(accent), s.TextColor(s.Hex("#ffffff")))
-						case "once":
-							return s.Of(s.Background(accent.Alpha(.2)), s.TextColor(composerColor(ctx.Theme().Dark, "#7D9EFF", "#3969E9")))
-						default:
-							return s.Of(s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text), keyBorder())
-						}
-					}),
-				).Children(func() {
-					watch(remote, func() string { return remote.modifierState("cmd") }, func() {
-						title := "⌘"
-						if remote.modifierState("cmd") == "locked" {
-							title = "⌘·"
-						}
-						ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
-					})
-				})
+				cmdKeyButton()
 			})
 		})
 		ui.DynamicOn(remote.toolsSig.Get, func(tool string) {
@@ -308,33 +383,106 @@ func (remote *app) actions() {
 			}
 			enter := ui.NewAnimated(0, ui.Animation{Duration: 130 * time.Millisecond})
 			enter.Set(1)
-			ui.Column().KeepFocus().Style(
-				s.Position(s.Absolute), s.Bottom(42), s.Left(0), s.Right(0),
-				s.Padding(5), s.Radius(16), s.BorderWidth(1),
-				s.Dynamic(func() s.Attr {
-					dark := ctx.Theme().Dark
-					bg := composerColor(dark, "#1B2029", "#FFFFFF")
-					border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.11)
-					shadow := s.BoxShadow{Y: 4, Blur: 16, Color: s.Hex("#0F172A").Alpha(.12)}
+			isNav := tool == "导航"
+			frameStyles := []s.Attr{
+				s.Position(s.Absolute), s.Left(0), s.Right(0), s.BorderWidth(1),
+			}
+			if isNav {
+				frameStyles = append(frameStyles, s.Bottom(44), s.Padding(8, 8, 9, 8), s.Radius(18), s.Gap(8))
+			} else {
+				frameStyles = append(frameStyles, s.Bottom(42), s.Padding(5), s.Radius(16))
+			}
+			frameStyles = append(frameStyles, s.Dynamic(func() s.Attr {
+				dark := ctx.Theme().Dark
+				bg := composerColor(dark, "#1B2029", "#FFFFFF")
+				if isNav {
 					if dark {
-						shadow = s.BoxShadow{Y: 6, Blur: 20, Color: s.Hex("#000000").Alpha(.42)}
+						bg = s.Hex("#1B2029").Alpha(0.95)
+					} else {
+						bg = s.Hex("#F8FAFC").Alpha(0.97)
 					}
-					v := enter.Get()
-					return s.Of(s.Background(bg), s.BorderColor(border), s.Shadow(shadow), s.Opacity(v), s.Translate(0, 8*(1-v)))
-				}),
-			).Children(func() {
+				}
+				border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.11)
+				shadow := s.BoxShadow{Y: 4, Blur: 16, Color: s.Hex("#0F172A").Alpha(.12)}
+				if dark {
+					shadow = s.BoxShadow{Y: 6, Blur: 20, Color: s.Hex("#000000").Alpha(.42)}
+				}
+				v := enter.Get()
+				return s.Of(s.Background(bg), s.BorderColor(border), s.Shadow(shadow), s.Opacity(v), s.Translate(0, 8*(1-v)))
+			}))
+			ui.Column().KeepFocus().Style(frameStyles...).Children(func() {
 				subRow := func(content func()) {
 					ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(content)
 				}
 				switch tool {
 				case "导航":
-					subRow(func() {
-						subKey("←", func() { sendKey("left") })
-						subKey("↑", func() { sendKey("up") })
-						subKey("↓", func() { sendKey("down") })
-						subKey("→", func() { sendKey("right") })
-						subKey("Tab", func() { sendKey("tab") })
-						subClose()
+					dpadKeycapStyle := func(dark bool) s.Attr {
+						if dark {
+							return s.Of(
+								s.Background(s.Hex("#263145")),
+								s.TextColor(s.Hex("#F8FAFC")),
+								s.BorderColor(s.Hex("#F8FAFC").Alpha(0.14)),
+								s.Shadow(s.BoxShadow{Y: 2.5, Blur: 0.5, Color: s.Hex("#05080E").Alpha(0.85)}),
+							)
+						}
+						return s.Of(
+							s.Background(s.Hex("#FFFFFF")),
+							s.TextColor(s.Hex("#0F172A")),
+							s.BorderColor(s.Hex("#0F172A").Alpha(0.14)),
+							s.Shadow(s.BoxShadow{Y: 2.5, Blur: 0.5, Color: s.Hex("#0F172A").Alpha(0.18)}),
+						)
+					}
+					dpadArrow := func(id, title, key string, extra ...s.Attr) ui.Element {
+						attrs := []s.Attr{
+							s.Height(42), s.Grow(1), s.Basis(0), s.Padding(0, 4),
+							s.Radius(11), s.BorderWidth(1),
+							s.FontSize(18), s.FontWeight(s.Bold),
+							s.Pressed(s.Scale(.95), s.Translate(0, 2)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 80 * time.Millisecond}}),
+							s.Dynamic(func() s.Attr { return dpadKeycapStyle(ctx.Theme().Dark) }),
+						}
+						attrs = append(attrs, extra...)
+						return remote.repeatKeyButton(id, title, key, false).KeepFocus().Style(attrs...)
+					}
+					ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.End), s.NoShrink(true)).Children(func() {
+						ui.Box().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Align(s.Start), s.Justify(s.End)).Children(func() {
+							ui.Box().KeepFocus().Role(ui.RoleButton).Label("Tab").OnClick(func() {
+								sendKey("tab")
+							}).Style(
+								s.Height(34), s.MinWidth(56), s.Padding(0, 14),
+								s.Radius(10), s.BorderWidth(1),
+								s.Align(s.Center), s.Justify(s.Center),
+								s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.1),
+								s.Pressed(s.Scale(.95), s.Translate(0, 1.5)),
+								ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 80 * time.Millisecond}}),
+								s.Dynamic(func() s.Attr {
+									dark := ctx.Theme().Dark
+									if dark {
+										return s.Of(
+											s.Background(s.Hex("#1E2737")),
+											s.TextColor(s.Hex("#CBD5E1")),
+											s.BorderColor(s.Hex("#F8FAFC").Alpha(0.11)),
+											s.Shadow(s.BoxShadow{Y: 2, Blur: 0.5, Color: s.Hex("#05080E").Alpha(0.70)}),
+										)
+									}
+									return s.Of(
+										s.Background(s.Hex("#EEF2F7")),
+										s.TextColor(s.Hex("#334155")),
+										s.BorderColor(s.Hex("#0F172A").Alpha(0.12)),
+										s.Shadow(s.BoxShadow{Y: 2, Blur: 0.5, Color: s.Hex("#0F172A").Alpha(0.13)}),
+									)
+								}),
+							).Children(func() {
+								ui.Text("Tab").Style(s.MaxLines(1), s.TextAlign(s.Center))
+							})
+						})
+						dpadArrow("nav-up", "↑", "up", s.Margin(0, 0, 2, 0))
+						ui.Box().Style(s.Grow(1), s.Basis(0), s.Height(1))
+					})
+					ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						dpadArrow("nav-left", "←", "left")
+						dpadArrow("nav-down", "↓", "down")
+						dpadArrow("nav-right", "→", "right")
 					})
 				case "删除":
 					subRow(func() {
@@ -380,15 +528,15 @@ func (remote *app) actions() {
 							remote.pad.haptic.Light()
 							remote.consumeOnceModifiers()
 						}
+						remote.setTools("")
 					}
 					subRow(func() {
 						subKey("⌘C", func() { sendCmdSubKey("c", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
 						subKey("⌘V", func() { sendCmdSubKey("v", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
-						subKey("⌘A", func() { sendCmdSubKey("a", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
-						subKey("⌘Z", func() { sendCmdSubKey("z", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
-						subKey("⇧⌘Z", func() { sendCmdSubKey("z", "shift", "cmd") }).Style(s.Grow(1.22), s.FontSize(12), s.Padding(0, 2))
+						subKey("⌘R", func() { sendCmdSubKey("r", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
 						subKey("⌘W", func() { sendCmdSubKey("w", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
-						subClose()
+						subKey("⌘T", func() { sendCmdSubKey("t", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
+						subKey("⌘Z", func() { sendCmdSubKey("z", "cmd") }).Style(s.FontSize(12.5), s.Padding(0, 2))
 					})
 				case "回车":
 					subRow(func() {

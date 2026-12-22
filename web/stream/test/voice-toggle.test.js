@@ -493,11 +493,12 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   const navToggleBtn = makeEl({ microToggle: 'nav', active: 'false' });
   const backspaceBtn = makeEl({ remoteKey: 'backspace', longPressPanel: 'delete', active: 'false' });
   const escapeBtn = makeEl({ remoteKey: 'escape', longPressPanel: 'system', active: 'false' });
-  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', state: 'off' });
+  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', longPressPanel: 'cmd', state: 'off', active: 'false' });
   voiceCmdBtn.textContent = '⌘';
   const enterBtn = makeEl({ remoteKey: 'enter', longPressPanel: 'enter', active: 'false' });
   enterBtn.id = 'key-enter';
   const modifiers = createModifierController();
+  const repeatCalls = [];
   const byId = {
     'micro-strip': microStripEl,
     'micro-main': microMainEl,
@@ -539,14 +540,19 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
       const cmdState = modifiers.getStates().cmd ?? 'off';
       voiceCmdBtn.dataset.state = cmdState;
       voiceCmdBtn.textContent = cmdState === 'locked' ? '⌘·' : '⌘';
-      if (cmdState === 'off' && microStripEl.dataset.expanded === 'cmd') {
-        env.setMicroPanel('none');
-      }
     },
     buildKeyMessage,
     buildModifiersMessage,
     buildMediaMessage: action => ({ type: 'media', action }),
-    createKeyRepeater: () => ({ start: () => false, stop() {} }),
+    createKeyRepeater: opts => ({
+      start(payload) {
+        repeatCalls.push(['start', payload]);
+        return opts.onFire(payload, { initial: true, count: 1 });
+      },
+      stop() {
+        repeatCalls.push(['stop']);
+      },
+    }),
     sendControl: msg => { sent.push(msg); return true; },
     haptics: {
       selectionTick() { ticks.push('tick'); },
@@ -575,13 +581,23 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     workspace.dispatchEvent(ev);
   };
 
-  // 1) Tap nav toggle -> opens/closes #micro-nav without sending keys
+  // 1) Tap nav toggle -> opens/closes #micro-nav without sending keys; holding dpad arrow starts key repeater
   const navTarget = makeTarget(navToggleBtn, ['[data-micro-toggle]', '#micro-strip']);
   dispatchOn('click', navTarget);
   assert.equal(microStripEl.dataset.expanded, 'nav');
   assert.equal(panels.nav.hidden, false);
   assert.equal(microMainEl.hidden, false);
   assert.equal(navToggleBtn.getAttribute('aria-expanded'), 'true');
+  const upArrowTarget = makeTarget(makeEl({ remoteKey: 'up', keyRepeat: 'true' }), ['[data-key-repeat="true"]', '[data-remote-key]', '#micro-strip']);
+  repeatCalls.length = 0;
+  dispatchOn('pointerdown', upArrowTarget);
+  assert.deepEqual(sent, [{ type: 'key', key: 'up', modifiers: [] }]);
+  assert.equal(repeatCalls.some(([op, payload]) => op === 'start' && payload.key === 'up'), true);
+  dispatchOn('pointerup', upArrowTarget);
+  dispatchOn('click', upArrowTarget); // suppressed trailing click after repeat press
+  assert.deepEqual(sent, [{ type: 'key', key: 'up', modifiers: [] }]);
+  assert.equal(repeatCalls.at(-1)[0], 'stop');
+  sent.length = 0;
   dispatchOn('click', navTarget);
   assert.equal(microStripEl.dataset.expanded, 'none');
   assert.equal(panels.nav.hidden, true);
@@ -625,7 +641,7 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   ]);
   assert.deepEqual(modifiers.getActiveModifiers(), []);
 
-  // 4) Short tap on Backspace / Esc, and tap on real-time ⌘ key
+  // 4) Short tap on Backspace / Esc, short tap on ⌘ (no auto-panel), and long-press ⌘ (>=320ms) for shortcut bar
   for (const [btn, expected] of [
     [backspaceBtn, { type: 'key', key: 'backspace', modifiers: [] }],
     [escapeBtn, { type: 'key', key: 'escape', modifiers: [] }],
@@ -639,20 +655,55 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     assert.deepEqual(sent, [expected]);
   }
   sent.length = 0;
-  const cmdTarget = makeTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  const cmdTarget = makeTarget(voiceCmdBtn, ['[data-long-press-panel]', '[data-voice-mod]', '#micro-strip']);
+  // Short tap ⌘ -> pure Command modifier without opening #micro-cmd
+  dispatchOn('pointerdown', cmdTarget);
+  context.mock.timers.tick(80);
+  dispatchOn('pointerup', cmdTarget);
   dispatchOn('click', cmdTarget);
-  assert.equal(microStripEl.dataset.expanded, 'cmd');
-  assert.equal(panels.cmd.hidden, false);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(panels.cmd.hidden, true);
   assert.equal(voiceCmdBtn.dataset.state, 'once');
   assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
-  const cmdC = makeTarget(makeEl({ remoteKey: 'c', remoteMods: 'cmd', cmdSubkey: 'true' }), ['[data-remote-key]', '#micro-strip']);
-  sent.length = 0;
-  dispatchOn('click', cmdC);
-  assert.deepEqual(sent, [
-    { type: 'key', key: 'c', modifiers: ['cmd'] },
-    { type: 'modifiers', modifiers: [] },
-  ]);
+  // Double-tap ⌘ -> locks to ⌘· without opening #micro-cmd, then tap releases
+  dispatchOn('pointerdown', cmdTarget);
+  context.mock.timers.tick(80);
+  dispatchOn('pointerup', cmdTarget);
+  dispatchOn('click', cmdTarget);
+  assert.equal(voiceCmdBtn.dataset.state, 'locked');
+  assert.equal(voiceCmdBtn.textContent, '⌘·');
   assert.equal(microStripEl.dataset.expanded, 'none');
+  dispatchOn('click', cmdTarget);
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+
+  // Long-press ⌘ >=320ms -> opens #micro-cmd WITHOUT misfiring tapModifier('cmd')
+  sent.length = 0;
+  dispatchOn('pointerdown', cmdTarget);
+  context.mock.timers.tick(320);
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  assert.equal(panels.cmd.hidden, false);
+  assert.equal(voiceCmdBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  dispatchOn('pointerup', cmdTarget);
+  dispatchOn('click', cmdTarget); // suppressed trailing click
+  assert.deepEqual(sent, [], 'long-press ⌘ must not misfire modifiers:[cmd]');
+  // Tapping ⌘ while #micro-cmd is open collapses without arming cmd
+  dispatchOn('click', cmdTarget);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(panels.cmd.hidden, true);
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, []);
+  // Long-press ⌘ again -> clicking ⌘R sends cmd+r and collapses #micro-cmd
+  dispatchOn('pointerdown', cmdTarget);
+  context.mock.timers.tick(320);
+  dispatchOn('pointerup', cmdTarget);
+  dispatchOn('click', cmdTarget);
+  const cmdR = makeTarget(makeEl({ remoteKey: 'r', remoteMods: 'cmd', cmdSubkey: 'true' }), ['[data-remote-key]', '#micro-strip']);
+  sent.length = 0;
+  dispatchOn('click', cmdR);
+  assert.deepEqual(sent, [{ type: 'key', key: 'r', modifiers: ['cmd'] }]);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(panels.cmd.hidden, true);
   assert.equal(voiceCmdBtn.dataset.state, 'off');
 
   // 5) System -> Media / Spaces chaining, Escape collapses, blank area collapses, close button collapses
@@ -694,7 +745,7 @@ test('drawMeter drives 5 voice wave CSS variables safely without inline style mu
 test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, floating sub-rows, and equal-height breakpoints', () => {
   assert.match(html, /id="composer-card"[^>]*data-mode="voice"/);
   const microMainMarkup = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*class="icon-dpad"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-cmd"/);
+  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*class="icon-dpad"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-cmd"[^>]*micro-has-sub[^>]*data-voice-mod="cmd"[^>]*data-long-press-panel="cmd"/);
   assert.doesNotMatch(microMainMarkup, /id="key-enter"/, 'Enter button must be moved out of #micro-main into #voice-deck');
   const subNavIdx = html.indexOf('id="micro-nav"');
   const subDeleteIdx = html.indexOf('id="micro-delete"');
@@ -706,12 +757,17 @@ test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, flo
     assert.ok(idx > 0 && idx < mainIdx, 'all 5 new sub-rows must sit above #micro-main');
   }
   const cmdMarkup = html.slice(subCmdIdx, subEnterIdx);
-  for (const combo of ['⌘C', '⌘V', '⌘A', '⌘Z', '⇧⌘Z', '⌘W']) {
+  for (const combo of ['⌘C', '⌘V', '⌘R', '⌘W', '⌘T', '⌘Z']) {
     assert.ok(cmdMarkup.includes(`>${combo}<`), `#micro-cmd must include ${combo}`);
   }
+  assert.doesNotMatch(cmdMarkup, /data-micro-close/, '#micro-cmd must not include a redundant close button');
   const navMarkup = html.slice(subNavIdx, subDeleteIdx);
   assert.equal((navMarkup.match(/data-key-repeat="true"/g) ?? []).length, 4);
-  assert.match(navMarkup, /data-remote-key="tab"/);
+  assert.match(navMarkup, /class="dpad-row dpad-row-top"[\s\S]*data-remote-key="tab"[\s\S]*class="[^"]*dpad-key-up"[^>]*data-remote-key="up"[\s\S]*class="dpad-slot dpad-slot-spacer"/);
+  assert.match(navMarkup, /class="dpad-row dpad-row-bottom"[\s\S]*data-remote-key="left"[\s\S]*data-remote-key="down"[\s\S]*data-remote-key="right"/);
+  assert.doesNotMatch(navMarkup, /data-micro-close/, '#micro-nav must not include a redundant close button');
+  assert.match(css, /\.dpad-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /\.micro-row-cmd\s*\{[^}]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/);
   const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
   assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"[\s\S]*id="voice-main-label"[\s\S]*id="voice-main-sub"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
   assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"|voice-enter-label/);

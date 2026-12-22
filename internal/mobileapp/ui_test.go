@@ -401,7 +401,7 @@ func TestToolbars(t *testing.T) {
 		t.Fatalf("enter should sit in bottom deck below 5-key toolbar: enter=%+v toolbar=%+v", enter, rects[0])
 	}
 
-	// Tap 导航 opens and closes navigation subrow without shifting bottom deck.
+	// Tap 导航 opens 2-row inverted-T physical dpad without shifting bottom deck or showing a close button.
 	voiceBefore := view.bounds("轻点说话")
 	view.click("导航")
 	view.Advance(160 * time.Millisecond)
@@ -411,16 +411,75 @@ func TestToolbars(t *testing.T) {
 	if voiceAfter := view.bounds("轻点说话"); voiceAfter != voiceBefore {
 		t.Fatalf("subrow shifted voice deck: before=%+v after=%+v", voiceBefore, voiceAfter)
 	}
-	for _, key := range []string{"←", "↑", "↓", "→", "Tab"} {
-		view.bounds(key)
+	if _, found := view.Find("关闭"); found {
+		t.Fatal("inverted-T 导航 pad must not render a redundant close button")
+	}
+	tabRect := view.bounds("Tab")
+	upRect := view.bounds("↑")
+	leftRect := view.bounds("←")
+	downRect := view.bounds("↓")
+	rightRect := view.bounds("→")
+	if upRect.Y+upRect.H > downRect.Y {
+		t.Fatalf("expected ↑ strictly above ↓: up=%+v down=%+v", upRect, downRect)
+	}
+	if dx := upRect.Center().X - downRect.Center().X; dx < -1 || dx > 1 {
+		t.Fatalf("expected ↑ horizontally centered over ↓: up=%+v down=%+v", upRect, downRect)
+	}
+	if !(leftRect.X+leftRect.W < downRect.X && downRect.X+downRect.W < rightRect.X) {
+		t.Fatalf("expected bottom row order ← ↓ →: left=%+v down=%+v right=%+v", leftRect, downRect, rightRect)
+	}
+	if leftRect.Center().Y != downRect.Center().Y || downRect.Center().Y != rightRect.Center().Y {
+		t.Fatalf("expected bottom row aligned horizontally: left=%+v down=%+v right=%+v", leftRect, downRect, rightRect)
+	}
+	if tabRect.X >= upRect.X || tabRect.Y+tabRect.H > downRect.Y {
+		t.Fatalf("expected compact Tab on top-left beside ↑: tab=%+v up=%+v down=%+v", tabRect, upRect, downRect)
 	}
 	view.click("→")
 	if view.last().Key != "right" {
 		t.Fatalf("expected right key, got %+v", view.last())
 	}
+	view.click("Tab")
+	if view.last().Key != "tab" {
+		t.Fatalf("expected tab key, got %+v", view.last())
+	}
+	// Long-press arrow key continuously repeats like a physical keyboard and stops on release.
+	view.messages = nil
+	upCenter := upRect.Center()
+	view.FingerDown(upCenter)
+	view.Advance(keyRepeatDelay + 3*keyRepeatStage1)
+	view.FingerUp(upCenter)
+	upCount := 0
+	for _, m := range view.messages {
+		if m.Type == "key" && m.Key == "up" {
+			upCount++
+		}
+	}
+	if upCount < 3 {
+		t.Fatalf("expected holding ↑ to repeat >=3 times, got %d (%+v)", upCount, view.messages)
+	}
+	countAfterRelease := len(view.messages)
+	view.Advance(300 * time.Millisecond)
+	if len(view.messages) != countAfterRelease {
+		t.Fatalf("arrow repeat leaked after release: %+v", view.messages[countAfterRelease:])
+	}
+	// Re-tap 导航 toolbar icon closes immediately.
 	view.click("导航")
 	if view.remote.tools != "" || view.HasText("→") {
 		t.Fatalf("导航 should toggle closed, tools=%q", view.remote.tools)
+	}
+	// Tap blank trackpad area also closes 导航 pad.
+	view.click("导航")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "导航" {
+		t.Fatalf("expected 导航 reopened, got %q", view.remote.tools)
+	}
+	padTop := view.bounds("触控板")
+	tapPos := ui.Point{X: padTop.Center().X, Y: padTop.Y + 24}
+	view.FingerDown(tapPos)
+	view.FingerUp(tapPos)
+	view.Advance(370 * time.Millisecond)
+	if view.remote.tools != "" {
+		t.Fatalf("tapping trackpad blank area should close 导航, got tools=%q", view.remote.tools)
 	}
 
 	// Hold Esc opens 退出 subrow WITHOUT firing escape on release.
@@ -458,27 +517,15 @@ func TestToolbars(t *testing.T) {
 		t.Fatal("not collapsed")
 	}
 
-	// Tap ⌘ immediately sends modifiers:["cmd"] and opens 命令 subrow with 6 Command combos.
+	// Single tap ⌘ cleanly arms desktop Command WITHOUT opening 命令 subrow, showing top capsule immediately.
 	view.messages = nil
 	view.click("⌘")
 	view.Advance(160 * time.Millisecond)
-	if view.remote.modifierState("cmd") != "once" || view.remote.tools != "命令" {
-		t.Fatalf("tapping ⌘ must arm cmd=once and open 命令 subrow: state=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
+	if view.remote.modifierState("cmd") != "once" || view.remote.tools != "" {
+		t.Fatalf("tapping ⌘ must arm cmd=once without opening 命令 subrow: state=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
 	}
 	if last := view.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"cmd"}) || last.Mode != "once" {
 		t.Fatalf("expected modifiers [cmd] once, got %+v", view.messages)
-	}
-	for _, key := range []string{"⌘C", "⌘V", "⌘A", "⌘Z", "⇧⌘Z", "⌘W"} {
-		view.bounds(key)
-	}
-	// Top modifier capsule stays hidden while 命令 subrow is expanded to avoid duplicate clutter.
-	if _, found := view.Find("⌘ 已按下 · 点此松开"); found {
-		t.Fatal("trackpad modifier capsule should hide while 命令 subrow is expanded")
-	}
-	// Closing 命令 subrow keeps cmd active and surfaces the top trackpad modifier capsule.
-	view.click("关闭")
-	if view.remote.tools != "" || view.remote.modifierState("cmd") != "once" {
-		t.Fatalf("closing 命令 subrow should keep cmd active: tools=%q cmd=%q", view.remote.tools, view.remote.modifierState("cmd"))
 	}
 	view.bounds("⌘ 已按下 · 点此松开")
 	view.click("⌘ 已按下 · 点此松开")
@@ -486,50 +533,63 @@ func TestToolbars(t *testing.T) {
 		t.Fatalf("clicking capsule should release cmd, got %q", view.remote.modifierState("cmd"))
 	}
 
-	// Single tap ⌘ -> click ⌘C sends cmd+c, automatically releases desktop cmd, and closes 命令 subrow.
-	view.messages = nil
-	view.click("⌘")
-	view.Advance(160 * time.Millisecond)
-	view.click("⌘C")
-	if view.remote.modifierState("cmd") != "" || view.remote.tools != "" {
-		t.Fatalf("clicking ⌘C in once mode must release cmd and close 命令: cmd=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
-	}
-	if len(view.messages) < 3 ||
-		view.messages[1].Type != "key" || view.messages[1].Key != "c" || !slices.Equal(view.messages[1].Modifiers, []string{"cmd"}) ||
-		view.messages[2].Type != "modifiers" || len(view.messages[2].Modifiers) != 0 {
-		t.Fatalf("expected modifiers[cmd] -> key(cmd+c) -> modifiers[], got %+v", view.messages)
-	}
-
-	// Double-tap ⌘ within 400ms locks ⌘· and keeps 命令 subrow open across consecutive shortcuts.
+	// Double-tap ⌘ within 400ms locks ⌘· without opening 命令 subrow.
 	view.messages = nil
 	view.click("⌘")
 	view.Advance(120 * time.Millisecond)
 	view.click("⌘")
 	view.Advance(160 * time.Millisecond)
-	if view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" || !view.HasText("⌘·") {
-		t.Fatalf("double-tap ⌘ must lock ⌘· and keep 命令 open: state=%q tools=%q texts=%v", view.remote.modifierState("cmd"), view.remote.tools, view.Texts())
+	if view.remote.modifierState("cmd") != "locked" || view.remote.tools != "" || !view.HasText("⌘·") {
+		t.Fatalf("double-tap ⌘ must lock ⌘· without opening 命令: state=%q tools=%q texts=%v", view.remote.modifierState("cmd"), view.remote.tools, view.Texts())
 	}
-	view.click("⌘A")
-	if view.last().Key != "a" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) || view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" {
-		t.Fatalf("locked ⌘A must stay locked and open: last=%+v state=%q tools=%q", view.last(), view.remote.modifierState("cmd"), view.remote.tools)
-	}
-	view.click("⌘C")
-	if view.last().Key != "c" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) || view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" {
-		t.Fatalf("locked ⌘C must stay locked and open: last=%+v state=%q tools=%q", view.last(), view.remote.modifierState("cmd"), view.remote.tools)
-	}
-	view.click("⇧⌘Z")
-	if view.last().Key != "z" || !slices.Equal(view.last().Modifiers, []string{"shift", "cmd"}) {
-		t.Fatalf("expected shift+cmd+z, got %+v", view.last())
-	}
-	view.click("⌘W")
-	if view.last().Key != "w" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
-		t.Fatalf("expected cmd+w, got %+v", view.last())
+	view.bounds("⌘ 已按下 · 点此松开")
+
+	// Authoritative desktop modifiers-state [] clears ⌘· highlight cleanly.
+	view.message(`{"type":"modifiers-state","modifiers":[]}`)
+	if view.remote.modifierState("cmd") != "" || view.HasText("⌘·") {
+		t.Fatalf("modifiers-state [] must unhighlight ⌘: state=%q", view.remote.modifierState("cmd"))
 	}
 
-	// Authoritative desktop modifiers-state [] clears ⌘ highlight and closes 命令 subrow.
-	view.message(`{"type":"modifiers-state","modifiers":[]}`)
-	if view.remote.modifierState("cmd") != "" || view.remote.tools != "" || view.HasText("⌘·") {
-		t.Fatalf("modifiers-state [] must unhighlight ⌘ and close 命令: state=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
+	// Long-press ⌘ (~320ms) opens compact 6-shortcut 命令 subrow without misfiring tapModifier("cmd") or showing close button.
+	view.messages = nil
+	hold("⌘")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "命令" || view.remote.modifierState("cmd") != "" || len(view.messages) != 0 {
+		t.Fatalf("holding ⌘ must open 命令 without arming cmd: tools=%q state=%q msgs=%+v", view.remote.tools, view.remote.modifierState("cmd"), view.messages)
+	}
+	if _, found := view.Find("关闭"); found {
+		t.Fatal("命令 subrow must not render a redundant close button")
+	}
+	for _, key := range []string{"⌘C", "⌘V", "⌘R", "⌘W", "⌘T", "⌘Z"} {
+		view.bounds(key)
+	}
+	// Tapping bottom ⌘ while 命令 subrow is open collapses it without arming cmd.
+	view.click("⌘")
+	if view.remote.tools != "" || view.remote.modifierState("cmd") != "" || len(view.messages) != 0 {
+		t.Fatalf("tapping ⌘ while 命令 open must collapse cleanly without arming cmd: tools=%q state=%q msgs=%+v", view.remote.tools, view.remote.modifierState("cmd"), view.messages)
+	}
+	// Clicking any shortcut in 命令 subrow sends that shortcut and collapses the subrow.
+	for _, tc := range []struct {
+		label string
+		key   string
+	}{
+		{"⌘C", "c"},
+		{"⌘V", "v"},
+		{"⌘R", "r"},
+		{"⌘W", "w"},
+		{"⌘T", "t"},
+		{"⌘Z", "z"},
+	} {
+		hold("⌘")
+		view.Advance(160 * time.Millisecond)
+		view.messages = nil
+		view.click(tc.label)
+		if view.last().Type != "key" || view.last().Key != tc.key || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
+			t.Fatalf("clicking %s must send cmd+%s, got %+v", tc.label, tc.key, view.messages)
+		}
+		if view.remote.tools != "" {
+			t.Fatalf("clicking %s must collapse 命令 subrow, got tools=%q", tc.label, view.remote.tools)
+		}
 	}
 
 	// Hold 回车 opens 回车 subrow WITHOUT firing enter on release.

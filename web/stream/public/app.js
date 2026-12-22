@@ -1217,17 +1217,12 @@ function renderModifiers() {
     voiceCmdBtn.dataset.state = cmdState;
     voiceCmdBtn.setAttribute?.('aria-pressed', String(cmdState !== 'off'));
     voiceCmdBtn.textContent = cmdState === 'locked' ? '⌘·' : '⌘';
-    if (cmdState === 'off'
-      && typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'cmd'
-      && typeof setMicroPanel === 'function') {
-      setMicroPanel('none');
-    }
   }
   renderTrackpadModifierPill();
   syncComposer();
 }
 
-function tapModifierKey(mod, { openVoiceCmdPanel = false } = {}) {
+function tapModifierKey(mod) {
   if (!controlState.isController) {
     requireControl();
     return false;
@@ -1240,14 +1235,6 @@ function tapModifierKey(mod, { openVoiceCmdPanel = false } = {}) {
     renderModifiers();
     syncModifierLeaseTimers({ resetIdle: false });
     return false;
-  }
-  const nextState = modifierController.getStates()[mod] ?? 'off';
-  if (openVoiceCmdPanel && mod === 'cmd' && typeof setMicroPanel === 'function') {
-    if (nextState !== 'off') {
-      setMicroPanel('cmd');
-    } else if (typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'cmd') {
-      setMicroPanel('none');
-    }
   }
   haptics.selectionTick();
   renderModifiers();
@@ -1615,6 +1602,7 @@ function setMicroPanel(panel = 'none') {
   if (navToggleBtn) navToggleBtn.dataset.active = next === 'nav' ? 'true' : 'false';
   if (backspaceBtn) backspaceBtn.dataset.active = next === 'delete' ? 'true' : 'false';
   if (escapeBtn) escapeBtn.dataset.active = (next === 'system' || next === 'media' || next === 'spaces') ? 'true' : 'false';
+  if (voiceCmdBtn) voiceCmdBtn.dataset.active = next === 'cmd' ? 'true' : 'false';
   if (enterBtn) enterBtn.dataset.active = next === 'enter' ? 'true' : 'false';
   if (typeof renderTrackpadModifierPill === 'function') {
     renderTrackpadModifierPill();
@@ -4427,9 +4415,20 @@ window.addEventListener('blur', () => {
 remoteWorkspaceEl.addEventListener('click', event => {
   const voiceModBtn = event.target.closest('[data-voice-mod]');
   if (voiceModBtn) {
+    if (voiceModBtn === suppressedMicroClickBtn) {
+      suppressedMicroClickBtn = null;
+      return;
+    }
+    const lpPanel = voiceModBtn.dataset.longPressPanel;
+    if (lpPanel && microStripEl.dataset.expanded === lpPanel) {
+      setMicroPanel('none');
+      haptics.selectionTick();
+      noteRemoteActivity();
+      return;
+    }
     const mod = voiceModBtn.dataset.voiceMod;
     if (typeof tapModifierKey === 'function') {
-      tapModifierKey(mod, { openVoiceCmdPanel: true });
+      tapModifierKey(mod);
     } else if (typeof modifierController !== 'undefined' && modifierController) {
       const prevStates = modifierController.getStates();
       modifierController.tap(mod, Date.now());
@@ -4439,14 +4438,6 @@ remoteWorkspaceEl.addEventListener('click', event => {
         modifierController.restore(prevStates);
         renderModifiers();
         return;
-      }
-      const nextState = modifierController.getStates()[mod] ?? 'off';
-      if (mod === 'cmd') {
-        if (nextState !== 'off') {
-          setMicroPanel('cmd');
-        } else if (microStripEl.dataset.expanded === 'cmd') {
-          setMicroPanel('none');
-        }
       }
       haptics.selectionTick();
       renderModifiers();
@@ -4516,6 +4507,9 @@ remoteWorkspaceEl.addEventListener('click', event => {
           const mode = modifierController.getMode?.() ?? '';
           sendControl(buildModifiersMessage(activeMods, activeMods.length > 0 ? { mode, lease: true } : {}));
         }
+      }
+      if (isCmdSubkey) {
+        setMicroPanel('none');
       }
     }
     return;
