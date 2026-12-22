@@ -1522,3 +1522,59 @@ func TestVolumeHUDOverlayTrackpadAndFullscreen(t *testing.T) {
 		t.Fatalf("disconnect must immediately clear HUD: hasLevel=%v texts=%v", v.remote.volumeHUD.hasLevel, v.Texts())
 	}
 }
+
+func TestAutoBlackoutProtectedWhileKeyboardOpen(t *testing.T) {
+	// 1. OLEDAutoBlackout enabled + keyboard open (keyboardOpen=true, composerMode="keyboard"):
+	//    even after 35s with no OnChange (e.g. third-party IME preedit), must NOT blackout.
+	v := render(t, func(a *app) {
+		a.prefs.OLEDAutoBlackout = true
+	})
+	v.click("展开键盘")
+	if !v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "keyboard" {
+		t.Fatalf("expected keyboard open: open=%v mode=%s", v.remote.keyboardOpen.Peek(), v.remote.composerModeValue())
+	}
+	v.Advance(35 * time.Second)
+	if v.remote.blackout {
+		t.Fatal("autoBlackout must not trigger while keyboard is open")
+	}
+	if !v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "keyboard" {
+		t.Fatalf("keyboard should remain open after 35s: open=%v mode=%s", v.remote.keyboardOpen.Peek(), v.remote.composerModeValue())
+	}
+
+	// Closing keyboard refreshes lastActivity so screen does not blackout immediately on dismiss,
+	// then cleanly blacks out after a full 30s of idle time.
+	v.click("收起键盘")
+	v.Advance(20 * time.Second)
+	if v.remote.blackout {
+		t.Fatal("autoBlackout triggered too early after dismissing keyboard (lastActivity not refreshed)")
+	}
+	v.Advance(15 * time.Second)
+	if !v.remote.blackout {
+		t.Fatal("expected autoBlackout after 35s idle in voice mode")
+	}
+
+	// 2. OLEDAutoBlackout enabled + composerMode=="keyboard" even when focus/keyboardOpen is false:
+	//    still protected for 35s.
+	v2 := render(t, func(a *app) {
+		a.prefs.OLEDAutoBlackout = true
+	})
+	v2.remote.setComposerMode("keyboard", false)
+	v2.Frame()
+	if v2.remote.composerModeValue() != "keyboard" || v2.remote.keyboardOpen.Peek() {
+		t.Fatalf("expected composerMode=keyboard with keyboardOpen=false: mode=%s open=%v",
+			v2.remote.composerModeValue(), v2.remote.keyboardOpen.Peek())
+	}
+	v2.Advance(35 * time.Second)
+	if v2.remote.blackout {
+		t.Fatal("autoBlackout must not trigger while composerMode is keyboard")
+	}
+
+	// 3. Normal idle in voice mode still triggers autoBlackout after 30s.
+	v3 := render(t, func(a *app) {
+		a.prefs.OLEDAutoBlackout = true
+	})
+	v3.Advance(31 * time.Second)
+	if !v3.remote.blackout {
+		t.Fatal("expected autoBlackout to trigger in idle voice mode after 31s")
+	}
+}
