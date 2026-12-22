@@ -32,7 +32,7 @@ func TestComposerContinuousInput(t *testing.T) {
 	v.click("⌘")
 	v.Type("K")
 	check("你好", 3)
-	if v.messages[0].Type != "modifiers" || !slices.Equal(v.messages[0].Modifiers, []string{"cmd"}) ||
+	if v.messages[0].Type != "modifiers" || !slices.Equal(v.messages[0].Modifiers, []string{"cmd"}) || v.messages[0].Mode != "once" || !v.messages[0].Lease ||
 		v.messages[1].Key != "k" || !slices.Equal(v.messages[1].Modifiers, []string{"cmd"}) ||
 		v.messages[2].Type != "modifiers" || len(v.messages[2].Modifiers) != 0 {
 		t.Fatal(v.messages)

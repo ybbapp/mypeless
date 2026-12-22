@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -136,8 +137,7 @@ func (remote *app) managePower(states <-chan powerState) {
 func (remote *app) hide() {
 	remote.hostMenuOpen = false
 	remote.dismissKeyboard()
-	remote.releaseModifiers()
-	remote.backgrounded = true
+	remote.releaseModifiersOnBackground()
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
 		remote.cleanupVoice()
@@ -326,7 +326,9 @@ func (remote *app) sendRepeatKey(key string, mods []string, count int) {
 		return
 	}
 	remote.lastActivity = remote.now()
-	remote.pad.send(command{Type: "key", Key: key, Modifiers: mods})
+	if remote.pad.send(command{Type: "key", Key: key, Modifiers: mods}) {
+		remote.noteModifierActivity()
+	}
 	if count <= 1 {
 		remote.pad.haptic.Light()
 	} else if count%3 == 0 {
@@ -358,7 +360,53 @@ func (remote *app) setTools(name string) {
 
 var modifierOrder = []string{"cmd", "opt", "ctrl", "shift"}
 
-const modifierDoubleTapWindow = 400 * time.Millisecond
+const (
+	modifierDoubleTapWindow          = 400 * time.Millisecond
+	defaultModifierKeepaliveInterval = 1500 * time.Millisecond
+	defaultModifierOnceIdleTimeout   = 8500 * time.Millisecond
+	defaultModifierLockedIdleTimeout = 25500 * time.Millisecond
+)
+
+type modifierLease struct {
+	stateMu           sync.Mutex
+	mu                sync.Mutex
+	active            bool
+	gen               uint64
+	mode              string
+	stopCh            chan struct{}
+	doneCh            chan struct{}
+	activityCh        chan time.Duration
+	keepaliveInterval time.Duration
+	onceIdleTimeout   time.Duration
+	lockedIdleTimeout time.Duration
+}
+
+func (l *modifierLease) keepaliveDuration() time.Duration {
+	if l.keepaliveInterval > 0 {
+		return l.keepaliveInterval
+	}
+	return defaultModifierKeepaliveInterval
+}
+
+func (l *modifierLease) idleDuration(mode string) time.Duration {
+	if mode == "locked" {
+		if l.lockedIdleTimeout > 0 {
+			return l.lockedIdleTimeout
+		}
+		return defaultModifierLockedIdleTimeout
+	}
+	if l.onceIdleTimeout > 0 {
+		return l.onceIdleTimeout
+	}
+	return defaultModifierOnceIdleTimeout
+}
+
+func (remote *app) ensureModifierLease() *modifierLease {
+	if remote.modLease == nil {
+		remote.modLease = new(modifierLease)
+	}
+	return remote.modLease
+}
 
 func isValidModifier(mod string) bool {
 	for _, allowed := range modifierOrder {
@@ -369,19 +417,267 @@ func isValidModifier(mod string) bool {
 	return false
 }
 
+func isModifierActivityCommand(cmdType string) bool {
+	switch cmdType {
+	case "m", "s", "mouse-click", "mouse-down", "mouse-up", "key", "text":
+		return true
+	default:
+		return false
+	}
+}
+
 func (remote *app) canControl() bool {
 	return remote.connected && !remote.reconnecting && remote.hasControl() && remote.pad.send != nil
+}
+
+func (remote *app) modifiersModeLocked() string {
+	if len(remote.modStates) == 0 {
+		return ""
+	}
+	for _, st := range remote.modStates {
+		if st == "locked" {
+			return "locked"
+		}
+	}
+	return "once"
+}
+
+func (remote *app) modifiersMode() string {
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
+	defer lease.stateMu.Unlock()
+	return remote.modifiersModeLocked()
+}
+
+func (remote *app) activeModifiersLocked() []string {
+	if len(remote.modStates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(remote.modStates))
+	for _, mod := range modifierOrder {
+		if remote.modStates[mod] != "" {
+			out = append(out, mod)
+		}
+	}
+	return out
 }
 
 func (remote *app) syncModifiers() bool {
 	if !remote.canControl() {
 		return false
 	}
-	mods := remote.activeModifiers()
-	if mods == nil {
-		mods = []string{}
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
+	mods := remote.activeModifiersLocked()
+	mode := remote.modifiersModeLocked()
+	lease.stateMu.Unlock()
+
+	cmd := command{Type: "modifiers", Modifiers: mods}
+	if len(mods) == 0 {
+		cmd.Modifiers = []string{}
+	} else {
+		cmd.Mode = mode
+		cmd.Lease = true
 	}
-	return remote.pad.send(command{Type: "modifiers", Modifiers: mods})
+	return remote.pad.send(cmd)
+}
+
+func (remote *app) modifierLeaseMatches(gen uint64) bool {
+	lease := remote.modLease
+	if lease == nil {
+		return false
+	}
+	lease.mu.Lock()
+	ok := lease.active && lease.gen == gen
+	lease.mu.Unlock()
+	return ok
+}
+
+func (remote *app) stopModifierLease() {
+	lease := remote.modLease
+	if lease == nil {
+		return
+	}
+	lease.mu.Lock()
+	lease.gen++
+	stopCh := lease.stopCh
+	doneCh := lease.doneCh
+	lease.active = false
+	lease.mode = ""
+	lease.stopCh = nil
+	lease.doneCh = nil
+	lease.activityCh = nil
+	if stopCh != nil {
+		close(stopCh)
+	}
+	lease.mu.Unlock()
+	if remote.window == nil && doneCh != nil {
+		<-doneCh
+	}
+}
+
+func (remote *app) syncModifierLease(resetIdle bool) {
+	mode := remote.modifiersMode()
+	if !remote.canControl() || remote.backgrounded || mode == "" {
+		remote.stopModifierLease()
+		return
+	}
+	lease := remote.ensureModifierLease()
+	lease.mu.Lock()
+	if lease.active {
+		if resetIdle || lease.mode != mode {
+			lease.mode = mode
+			timeout := lease.idleDuration(mode)
+			if ch := lease.activityCh; ch != nil {
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- timeout:
+				default:
+				}
+			}
+		}
+		lease.mu.Unlock()
+		return
+	}
+	lease.gen++
+	gen := lease.gen
+	lease.active = true
+	lease.mode = mode
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	activityCh := make(chan time.Duration, 1)
+	lease.stopCh = stopCh
+	lease.doneCh = doneCh
+	lease.activityCh = activityCh
+	keepalive := lease.keepaliveDuration()
+	idleTimeout := lease.idleDuration(mode)
+	send := remote.pad.send
+	win := remote.window
+	lease.mu.Unlock()
+
+	go remote.runModifierLease(gen, send, win, stopCh, doneCh, activityCh, keepalive, idleTimeout)
+}
+
+func (remote *app) noteCommandActivity(cmdType string) {
+	if isModifierActivityCommand(cmdType) {
+		remote.noteModifierActivity()
+	}
+}
+
+func (remote *app) noteModifierActivity() {
+	lease := remote.modLease
+	if lease == nil {
+		return
+	}
+	lease.mu.Lock()
+	if !lease.active || lease.activityCh == nil {
+		lease.mu.Unlock()
+		return
+	}
+	timeout := lease.idleDuration(lease.mode)
+	ch := lease.activityCh
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- timeout:
+	default:
+	}
+	lease.mu.Unlock()
+}
+
+func (remote *app) runModifierLease(
+	gen uint64,
+	send func(command) bool,
+	win *mygo.Window,
+	stopCh <-chan struct{},
+	doneCh chan<- struct{},
+	activityCh <-chan time.Duration,
+	keepaliveInterval, idleTimeout time.Duration,
+) {
+	defer close(doneCh)
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+	idle := time.NewTimer(idleTimeout)
+	defer idle.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case nextIdle := <-activityCh:
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(nextIdle)
+		case <-keepalive.C:
+			if win != nil {
+				win.Update(func() {
+					if !remote.modifierLeaseMatches(gen) || remote.backgrounded || !remote.canControl() || remote.modifiersMode() == "" {
+						return
+					}
+					remote.pad.send(command{Type: "modifiers-keepalive"})
+				})
+			} else if send != nil {
+				if remote.modifierLeaseMatches(gen) {
+					send(command{Type: "modifiers-keepalive"})
+				}
+			}
+		case <-idle.C:
+			if win != nil {
+				win.Update(func() {
+					remote.expireModifierLease(gen, nil, true)
+				})
+			} else {
+				remote.expireModifierLease(gen, send, false)
+			}
+			return
+		}
+	}
+}
+
+func (remote *app) expireModifierLease(gen uint64, send func(command) bool, onUIThread bool) {
+	lease := remote.modLease
+	if lease == nil {
+		return
+	}
+	lease.mu.Lock()
+	if !lease.active || lease.gen != gen {
+		lease.mu.Unlock()
+		return
+	}
+	lease.active = false
+	lease.mode = ""
+	lease.gen++
+	if lease.stopCh != nil {
+		close(lease.stopCh)
+		lease.stopCh = nil
+	}
+	lease.activityCh = nil
+	lease.mu.Unlock()
+
+	lease.stateMu.Lock()
+	had := len(remote.modStates) > 0
+	remote.modStates = nil
+	remote.modLastTap = nil
+	lease.stateMu.Unlock()
+
+	if !had {
+		return
+	}
+	if onUIThread {
+		remote.syncModifiers()
+		remote.refresh()
+	} else if send != nil {
+		send(command{Type: "modifiers", Modifiers: []string{}})
+	}
 }
 
 func (remote *app) tapModifier(mod string) {
@@ -402,13 +698,15 @@ func (remote *app) tapModifier(mod string) {
 		}
 		return
 	}
+	now := remote.now()
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
 	if remote.modStates == nil {
 		remote.modStates = make(map[string]string)
 	}
 	if remote.modLastTap == nil {
 		remote.modLastTap = make(map[string]time.Time)
 	}
-	now := remote.now()
 	prevState, hadPrev := remote.modStates[mod]
 	prevTap, hadTap := remote.modLastTap[mod]
 	remote.modLastTap[mod] = now
@@ -424,23 +722,39 @@ func (remote *app) tapModifier(mod string) {
 	default:
 		remote.modStates[mod] = "once"
 	}
+	if len(remote.modStates) == 0 {
+		remote.modStates = nil
+		remote.modLastTap = nil
+	}
+	lease.stateMu.Unlock()
+
 	if !remote.syncModifiers() {
+		lease.stateMu.Lock()
 		if hadPrev {
+			if remote.modStates == nil {
+				remote.modStates = make(map[string]string)
+			}
 			remote.modStates[mod] = prevState
-		} else {
+		} else if remote.modStates != nil {
 			delete(remote.modStates, mod)
 		}
 		if hadTap {
+			if remote.modLastTap == nil {
+				remote.modLastTap = make(map[string]time.Time)
+			}
 			remote.modLastTap[mod] = prevTap
-		} else {
+		} else if remote.modLastTap != nil {
 			delete(remote.modLastTap, mod)
 		}
 		if len(remote.modStates) == 0 {
 			remote.modStates = nil
 		}
+		lease.stateMu.Unlock()
+		remote.syncModifierLease(false)
 		remote.refresh()
 		return
 	}
+	remote.syncModifierLease(true)
 	remote.lastActivity = now
 	if remote.pad.haptic != nil {
 		remote.pad.haptic.Selection()
@@ -449,6 +763,9 @@ func (remote *app) tapModifier(mod string) {
 }
 
 func (remote *app) modifierState(mod string) string {
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
+	defer lease.stateMu.Unlock()
 	if remote.modStates == nil {
 		return ""
 	}
@@ -456,19 +773,16 @@ func (remote *app) modifierState(mod string) string {
 }
 
 func (remote *app) activeModifiers() []string {
-	if len(remote.modStates) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(remote.modStates))
-	for _, mod := range modifierOrder {
-		if remote.modStates[mod] != "" {
-			out = append(out, mod)
-		}
-	}
-	return out
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
+	defer lease.stateMu.Unlock()
+	return remote.activeModifiersLocked()
 }
 
 func (remote *app) activeModifierGlyphs() string {
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
+	defer lease.stateMu.Unlock()
 	if len(remote.modStates) == 0 {
 		return ""
 	}
@@ -482,6 +796,8 @@ func (remote *app) activeModifierGlyphs() string {
 }
 
 func (remote *app) consumeOnceModifiers() {
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
 	changed := false
 	for mod, st := range remote.modStates {
 		if st == "once" {
@@ -496,29 +812,48 @@ func (remote *app) consumeOnceModifiers() {
 		remote.modStates = nil
 		remote.modLastTap = nil
 	}
+	hasRemaining := len(remote.modStates) > 0
+	lease.stateMu.Unlock()
+
 	if changed {
 		remote.syncModifiers()
+		remote.syncModifierLease(true)
 		remote.refresh()
+	} else if hasRemaining {
+		remote.noteModifierActivity()
 	}
 }
 
 func (remote *app) clearModifiers() {
+	remote.stopModifierLease()
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
 	had := len(remote.modStates) > 0
 	remote.modStates = nil
 	remote.modLastTap = nil
+	lease.stateMu.Unlock()
 	if had {
 		remote.refresh()
 	}
 }
 
 func (remote *app) releaseModifiers() {
+	remote.stopModifierLease()
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
 	had := len(remote.modStates) > 0
 	remote.modStates = nil
 	remote.modLastTap = nil
+	lease.stateMu.Unlock()
 	if had {
 		remote.syncModifiers()
 		remote.refresh()
 	}
+}
+
+func (remote *app) releaseModifiersOnBackground() {
+	remote.backgrounded = true
+	remote.releaseModifiers()
 }
 
 func (remote *app) applyRemoteModifiersState(mods []string) bool {
@@ -528,6 +863,8 @@ func (remote *app) applyRemoteModifiersState(mods []string) bool {
 			remoteSet[mod] = struct{}{}
 		}
 	}
+	lease := remote.ensureModifierLease()
+	lease.stateMu.Lock()
 	changed := false
 	for mod := range remote.modStates {
 		if _, ok := remoteSet[mod]; !ok {
@@ -554,6 +891,9 @@ func (remote *app) applyRemoteModifiersState(mods []string) bool {
 		remote.modStates = nil
 		remote.modLastTap = nil
 	}
+	lease.stateMu.Unlock()
+
+	remote.syncModifierLease(changed)
 	if changed {
 		remote.refresh()
 	}

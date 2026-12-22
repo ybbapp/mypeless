@@ -11,6 +11,9 @@ import {
   CARDINAL_DPAD_KEY,
   COMPOSITION_DEDUP_MS,
   MODIFIER_DOUBLE_TAP_MS,
+  MODIFIER_IDLE_LOCKED_MS,
+  MODIFIER_IDLE_ONCE_MS,
+  MODIFIER_KEEPALIVE_MS,
   NATURAL_SCROLL_KEY,
   REMOTE_ANSI_KEYS,
   REMOTE_MODIFIERS,
@@ -22,6 +25,7 @@ import {
   buildDictationMessage,
   buildKeyMessage,
   buildMediaMessage,
+  buildModifiersKeepaliveMessage,
   buildModifiersMessage,
   buildMouseButtonMessage,
   buildMouseClickMessage,
@@ -107,11 +111,33 @@ test('remote protocol builders enforce key whitelist, modifiers order, and 512-r
   });
   assert.equal(buildKeyMessage('F12', ['cmd']), null);
 
+  assert.equal(MODIFIER_KEEPALIVE_MS, 1500);
+  assert.equal(MODIFIER_IDLE_ONCE_MS, 8500);
+  assert.equal(MODIFIER_IDLE_LOCKED_MS, 25500);
+  assert.deepEqual(buildModifiersKeepaliveMessage(), { type: 'modifiers-keepalive' });
   assert.deepEqual(buildModifiersMessage([]), { type: 'modifiers', modifiers: [] });
+  assert.deepEqual(buildModifiersMessage([], { mode: 'once', lease: true }), { type: 'modifiers', modifiers: [] });
   assert.deepEqual(buildModifiersMessage(null), { type: 'modifiers', modifiers: [] });
   assert.deepEqual(buildModifiersMessage(['shift', 'cmd', 'invalid', 'cmd']), {
     type: 'modifiers',
     modifiers: ['cmd', 'shift'],
+  });
+  assert.deepEqual(buildModifiersMessage(['cmd'], { mode: 'once', lease: true }), {
+    type: 'modifiers',
+    modifiers: ['cmd'],
+    mode: 'once',
+    lease: true,
+  });
+  assert.deepEqual(buildModifiersMessage(['shift', 'cmd'], { mode: 'locked', lease: true }), {
+    type: 'modifiers',
+    modifiers: ['cmd', 'shift'],
+    mode: 'locked',
+    lease: true,
+  });
+  assert.deepEqual(buildModifiersMessage(['cmd'], { mode: 'invalid', lease: true }), {
+    type: 'modifiers',
+    modifiers: ['cmd'],
+    lease: true,
   });
   assert.deepEqual(parseModifiersStateMessage({ type: 'modifiers-state', modifiers: [] }), {
     type: 'modifiers-state',
@@ -244,9 +270,12 @@ test('modifier controller supports single-tap once, double-tap lock, and auto-co
   assert.deepEqual(REMOTE_MODIFIERS, ['cmd', 'opt', 'ctrl', 'shift']);
 
   // Single tap -> once -> auto-consumed.
+  assert.equal(mods.getMode(), '');
   assert.equal(mods.tap('cmd', 1000), 'once');
+  assert.equal(mods.getMode(), 'once');
   assert.deepEqual(mods.getActiveModifiers(), ['cmd']);
   assert.equal(mods.consumeOnce(), true);
+  assert.equal(mods.getMode(), '');
   assert.deepEqual(mods.getActiveModifiers(), []);
 
   // Slow second tap (> doubleTapMs) -> cancels back to off.
@@ -256,12 +285,17 @@ test('modifier controller supports single-tap once, double-tap lock, and auto-co
 
   // Double tap within window -> locked -> survives consumeOnce -> third tap clears.
   assert.equal(mods.tap('shift', 3000), 'once');
+  assert.equal(mods.getMode(), 'once');
   assert.equal(mods.tap('shift', 3150), 'locked');
+  assert.equal(mods.getMode(), 'locked');
   assert.equal(mods.tap('ctrl', 3200), 'once');
+  assert.equal(mods.getMode(), 'locked');
   assert.deepEqual(mods.getActiveModifiers(), ['ctrl', 'shift']);
   mods.consumeOnce();
+  assert.equal(mods.getMode(), 'locked');
   assert.deepEqual(mods.getActiveModifiers(), ['shift']);
   assert.equal(mods.tap('shift', 4000), 'off');
+  assert.equal(mods.getMode(), '');
   assert.deepEqual(mods.getActiveModifiers(), []);
 
   // Authoritative reconciliation against desktop modifiers-state.

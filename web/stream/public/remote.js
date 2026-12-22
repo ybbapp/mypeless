@@ -7,6 +7,9 @@ export const TRACKPAD_SENSITIVITY_KEY = 'mypeless.trackpadSensitivity';
 export const REMOTE_TEXT_MAX_RUNES = 512;
 export const REMOTE_APPS_MAX_ITEMS = 32;
 export const MODIFIER_DOUBLE_TAP_MS = 350;
+export const MODIFIER_KEEPALIVE_MS = 1500;
+export const MODIFIER_IDLE_ONCE_MS = 8500;
+export const MODIFIER_IDLE_LOCKED_MS = 25500;
 export const COMPOSITION_DEDUP_MS = 80;
 
 export const REMOTE_MODIFIERS = Object.freeze(['cmd', 'opt', 'ctrl', 'shift']);
@@ -189,11 +192,25 @@ export function buildKeyMessage(rawKey, modifiers = []) {
   };
 }
 
-export function buildModifiersMessage(modifiers = []) {
-  return {
+export function buildModifiersMessage(modifiers = [], options = {}) {
+  const normalized = normalizeModifiers(modifiers);
+  const message = {
     type: 'modifiers',
-    modifiers: normalizeModifiers(modifiers),
+    modifiers: normalized,
   };
+  if (normalized.length > 0 && options && typeof options === 'object') {
+    if (options.mode === 'once' || options.mode === 'locked') {
+      message.mode = options.mode;
+    }
+    if (options.lease === true) {
+      message.lease = true;
+    }
+  }
+  return message;
+}
+
+export function buildModifiersKeepaliveMessage() {
+  return { type: 'modifiers-keepalive' };
 }
 
 export function parseModifiersStateMessage(raw) {
@@ -610,6 +627,15 @@ export function createModifierController({ doubleTapMs = MODIFIER_DOUBLE_TAP_MS 
 
     hasAnyModifier() {
       return REMOTE_MODIFIERS.some(mod => states[mod] !== 'off');
+    },
+
+    getMode() {
+      let hasOnce = false;
+      for (const mod of REMOTE_MODIFIERS) {
+        if (states[mod] === 'locked') return 'locked';
+        if (states[mod] === 'once') hasOnce = true;
+      }
+      return hasOnce ? 'once' : '';
     },
 
     consumeOnce() {

@@ -375,6 +375,7 @@ type pad struct {
 	index, notch                                            int
 	send                                                    func(command) bool
 	onMouseAction                                           func()
+	onInputActivity                                         func()
 	haptic                                                  HapticDriver
 
 	SystemSwitcherSupported bool
@@ -400,6 +401,12 @@ func (pad *pad) ensureSwitcher() *appSwitchClient {
 func (pad *pad) notifyMouseAction() {
 	if pad.onMouseAction != nil {
 		pad.onMouseAction()
+	}
+}
+
+func (pad *pad) notifyInputActivity() {
+	if pad.onInputActivity != nil {
+		pad.onInputActivity()
 	}
 }
 
@@ -437,7 +444,9 @@ func (pad *pad) movePixels(delta point) {
 	whole := point{math.Trunc(delta.x), math.Trunc(delta.y)}
 	pad.residual = delta.sub(whole)
 	if whole != (point{}) {
-		pad.send(command{Type: "m", DX: whole.x, DY: whole.y})
+		if pad.send(command{Type: "m", DX: whole.x, DY: whole.y}) {
+			pad.notifyInputActivity()
+		}
 	}
 }
 
@@ -466,7 +475,9 @@ func (pad *pad) press(pos point, now time.Time) {
 
 func (pad *pad) startDrag() {
 	pad.dragging = true
-	pad.send(command{Type: "mouse-down", Button: "left"})
+	if pad.send(command{Type: "mouse-down", Button: "left"}) {
+		pad.notifyInputActivity()
+	}
 	pad.haptic.Medium()
 }
 
@@ -650,7 +661,9 @@ func (pad *pad) move(pos point, now time.Time) {
 		sign := pad.scrollSign()
 		dy := delta.y * sign
 		if dy != 0 {
-			pad.send(command{Type: "s", DY: dy})
+			if pad.send(command{Type: "s", DY: dy}) {
+				pad.notifyInputActivity()
+			}
 		}
 		pad.scrollVelocity = point{0, dy / seconds}
 		return
@@ -762,6 +775,7 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		}
 	case !pad.braking && now.Sub(pad.pressed) < 320*time.Millisecond:
 		if key != "" && now.Sub(pad.pressed) < 240*time.Millisecond && pad.send(command{Type: "key", Key: key}) {
+			pad.notifyInputActivity()
 			pad.burstUntil = now.Add(arrowBurst)
 			pad.haptic.Selection()
 			pad.flashDir = key
@@ -797,7 +811,9 @@ func (pad *pad) twoFingers(delta point, tap bool) {
 		pad.haptic.Medium()
 	} else {
 		sign := pad.scrollSign()
-		pad.send(command{Type: "s", DX: delta.x * sign, DY: delta.y * sign})
+		if pad.send(command{Type: "s", DX: delta.x * sign, DY: delta.y * sign}) {
+			pad.notifyInputActivity()
+		}
 	}
 }
 
@@ -875,7 +891,9 @@ func (pad *pad) frame(now time.Time) bool {
 		decay := math.Exp(-seconds * 9.5)
 		dy := pad.scrollVelocity.y * (1 - decay) / 9.5
 		if math.Abs(dy) >= 0.8 {
-			pad.send(command{Type: "s", DY: math.Round(dy*100) / 100})
+			if pad.send(command{Type: "s", DY: math.Round(dy*100) / 100}) {
+				pad.notifyInputActivity()
+			}
 		}
 		pad.scrollVelocity = point{pad.scrollVelocity.x * decay, pad.scrollVelocity.y * decay}
 		pad.ticked = now

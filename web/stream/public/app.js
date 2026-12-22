@@ -96,9 +96,13 @@ import {
   readHapticsPref,
 } from './haptics.js';
 import {
+  MODIFIER_IDLE_LOCKED_MS,
+  MODIFIER_IDLE_ONCE_MS,
+  MODIFIER_KEEPALIVE_MS,
   buildActivateAppMessage,
   buildDictationMessage,
   buildKeyMessage,
+  buildModifiersKeepaliveMessage,
   buildModifiersMessage,
   buildTextMessages,
   buildMediaMessage,
@@ -545,6 +549,7 @@ function applyControlState(current, { state, notice }) {
       inputCoalescer.clear();
       remoteAppSwitch.cancel({ send: false });
       trackpad.forceReleaseDrag();
+      stopModifierTimers();
       modifierController.clearAll();
       renderModifiers();
       setKeyboardOpen(false);
@@ -572,7 +577,17 @@ function sendControl(message) {
   if (!message) return false;
   if (message.type !== 'screen' && !requireControl()) return false;
   noteRemoteActivity();
-  return sendControlRaw(message);
+  const sent = sendControlRaw(message);
+  if (sent && (
+    message.type === 'key'
+    || message.type === 'text'
+    || message.type === 'mouse-click'
+    || message.type === 'mouse-down'
+    || message.type === 'mouse-up'
+  )) {
+    if (typeof noteModifierInputActivity === 'function') noteModifierInputActivity();
+  }
+  return sent;
 }
 
 function showTrackpadHud(label) {
@@ -795,15 +810,21 @@ const trackpad = createTrackpadController({
   onMove: (dx, dy) => {
     if (!remoteState.enabled) return;
     inputCoalescer.queueMove(dx, dy);
+    if (typeof noteModifierInputActivity === 'function') noteModifierInputActivity();
   },
   onScroll: (dx, dy) => {
     if (!remoteState.enabled) return;
     inputCoalescer.queueScroll(dx, dy);
+    if (typeof noteModifierInputActivity === 'function') noteModifierInputActivity();
   },
   onClick: (button, count) => {
     if (!remoteState.enabled) return;
     if (!sendControl(buildMouseClickMessage(button, count))) return;
-    if (typeof consumeOnceModifiersAndSync === 'function') consumeOnceModifiersAndSync();
+    if (typeof consumeOnceModifiersAndSync === 'function') {
+      if (!consumeOnceModifiersAndSync() && typeof noteModifierInputActivity === 'function') {
+        noteModifierInputActivity();
+      }
+    }
     if (button === 'left' && count === 1) {
       haptics.tapLight();
     } else {
@@ -914,12 +935,17 @@ const trackpad = createTrackpadController({
   onMouseDown: button => {
     if (!remoteState.enabled) return;
     if (sendControl(buildMouseButtonMessage('mouse-down', button))) {
+      if (typeof noteModifierInputActivity === 'function') noteModifierInputActivity();
       haptics.dragStart();
     }
   },
   onMouseUp: button => {
     if (controlState.isController && sendControl(buildMouseButtonMessage('mouse-up', button))) {
-      if (typeof consumeOnceModifiersAndSync === 'function') consumeOnceModifiersAndSync();
+      if (typeof consumeOnceModifiersAndSync === 'function') {
+        if (!consumeOnceModifiersAndSync() && typeof noteModifierInputActivity === 'function') {
+          noteModifierInputActivity();
+        }
+      }
       haptics.tapLight();
     }
   },
@@ -944,15 +970,132 @@ const trackpad = createTrackpadController({
 
 const modifierController = createModifierController();
 const MOD_SYMBOLS = { cmd: '⌘', opt: '⌥', ctrl: '⌃', shift: '⇧' };
+const MODIFIER_KEEPALIVE_INTERVAL_MS = typeof MODIFIER_KEEPALIVE_MS === 'number' ? MODIFIER_KEEPALIVE_MS : 1500;
+const MODIFIER_IDLE_FALLBACK_ONCE_MS = typeof MODIFIER_IDLE_ONCE_MS === 'number' ? MODIFIER_IDLE_ONCE_MS : 8500;
+const MODIFIER_IDLE_FALLBACK_LOCKED_MS = typeof MODIFIER_IDLE_LOCKED_MS === 'number' ? MODIFIER_IDLE_LOCKED_MS : 25500;
+
+let modifierKeepaliveTimer = null;
+let modifierIdleTimer = null;
+let modifierIdleMode = '';
+
+function isPageVisibleForModifiers() {
+  if (typeof document === 'undefined' || !document) return true;
+  if (typeof document.hidden === 'boolean') return !document.hidden;
+  if (typeof document.visibilityState === 'string') return document.visibilityState === 'visible';
+  return true;
+}
+
+function canHoldModifierLease() {
+  return phase === 'connected'
+    && Boolean(controlState?.isController)
+    && isPageVisibleForModifiers()
+    && modifierController.hasAnyModifier();
+}
+
+function sendModifierLeaseControl(message) {
+  if (!message) return false;
+  if (typeof sendControlRaw === 'function') {
+    if (phase !== 'connected' || !controlState?.isController) return false;
+    return sendControlRaw(message);
+  }
+  return sendControl(message);
+}
+
+function stopModifierTimers() {
+  if (modifierKeepaliveTimer !== null) {
+    clearInterval(modifierKeepaliveTimer);
+    modifierKeepaliveTimer = null;
+  }
+  if (modifierIdleTimer !== null) {
+    clearTimeout(modifierIdleTimer);
+    modifierIdleTimer = null;
+  }
+  modifierIdleMode = '';
+}
+
+function armModifierIdleTimer() {
+  if (modifierIdleTimer !== null) {
+    clearTimeout(modifierIdleTimer);
+    modifierIdleTimer = null;
+  }
+  if (!canHoldModifierLease()) {
+    modifierIdleMode = '';
+    return;
+  }
+  const mode = modifierController.getMode();
+  modifierIdleMode = mode;
+  const timeoutMs = mode === 'locked'
+    ? MODIFIER_IDLE_FALLBACK_LOCKED_MS
+    : MODIFIER_IDLE_FALLBACK_ONCE_MS;
+  if (typeof setTimeout === 'function') {
+    modifierIdleTimer = setTimeout(() => {
+      modifierIdleTimer = null;
+      modifierIdleMode = '';
+      if (!modifierController.hasAnyModifier()) {
+        stopModifierTimers();
+        return;
+      }
+      stopModifierTimers();
+      modifierController.clearAll();
+      renderModifiers();
+      sendModifierLeaseControl(buildModifiersMessage([]));
+    }, timeoutMs);
+  }
+}
+
+function syncModifierLeaseTimers({ resetIdle = false } = {}) {
+  if (!canHoldModifierLease()) {
+    stopModifierTimers();
+    return;
+  }
+  if (modifierKeepaliveTimer === null && typeof setInterval === 'function' && typeof buildModifiersKeepaliveMessage === 'function') {
+    modifierKeepaliveTimer = setInterval(() => {
+      if (!canHoldModifierLease()) {
+        stopModifierTimers();
+        return;
+      }
+      sendModifierLeaseControl(buildModifiersKeepaliveMessage());
+    }, MODIFIER_KEEPALIVE_INTERVAL_MS);
+  }
+  const mode = modifierController.getMode();
+  if (resetIdle || modifierIdleTimer === null || modifierIdleMode !== mode) {
+    armModifierIdleTimer();
+  }
+}
+
+function noteModifierInputActivity() {
+  if (!modifierController.hasAnyModifier()) return;
+  if (!canHoldModifierLease()) {
+    stopModifierTimers();
+    return;
+  }
+  armModifierIdleTimer();
+}
+
+function releaseModifiersImmediately({ send = true } = {}) {
+  stopModifierTimers();
+  const hadMods = modifierController.hasAnyModifier();
+  modifierController.clearAll();
+  if (hadMods) {
+    renderModifiers();
+    if (send && phase === 'connected' && controlState?.isController) {
+      sendModifierLeaseControl(buildModifiersMessage([]));
+    }
+  }
+  return hadMods;
+}
 
 function syncModifiersToHost() {
-  return sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+  const mods = modifierController.getActiveModifiers();
+  const mode = modifierController.getMode();
+  return sendControl(buildModifiersMessage(mods, mods.length > 0 ? { mode, lease: true } : {}));
 }
 
 function consumeOnceModifiersAndSync() {
   if (!modifierController.consumeOnce()) return false;
   renderModifiers();
   syncModifiersToHost();
+  syncModifierLeaseTimers({ resetIdle: true });
   return true;
 }
 let composerMode = 'voice';
@@ -1005,7 +1148,7 @@ function sendDraft({ withEnter = false } = {}) {
   if (!kbdInput.value) {
     const enterMsg = buildKeyMessage('enter', modifierController.getActiveModifiers());
     if (!enterMsg || !sendControl(enterMsg)) return;
-    consumeOnceModifiersAndSync();
+    if (!consumeOnceModifiersAndSync()) noteModifierInputActivity();
     haptics.impactMedium?.();
     if (isKeyboardOpen()) {
       kbdInput.focus?.({ preventScroll: true });
@@ -1021,6 +1164,7 @@ function sendDraft({ withEnter = false } = {}) {
   }
   kbdInput.value = '';
   if (!consumeOnceModifiersAndSync()) {
+    noteModifierInputActivity();
     syncComposer();
   }
   if (withEnter) {
@@ -1113,11 +1257,12 @@ function setKeyboardOpen(open) {
       kbdInput.blur?.();
     }
     composing = false;
+    stopModifierTimers();
     const hadMods = modifierController.hasAnyModifier();
     modifierController.clearAll();
     renderModifiers();
     if (hadMods && phase === 'connected' && controlState.isController) {
-      sendControl(buildModifiersMessage([]));
+      sendModifierLeaseControl(buildModifiersMessage([]));
     }
   }
   if (typeof syncDictationAndCaptionSkip === 'function') {
@@ -1532,6 +1677,7 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
 function resetRemoteUiState() {
   controlState = initialControlState();
   renderControlState();
+  stopModifierTimers();
   modifierController.clearAll();
   renderModifiers();
   inputCoalescer.clear();
@@ -2990,6 +3136,7 @@ function preparePeer(current, includeVideo = true) {
   control.onclose = () => {
     if (current.peer !== peer) return;
     peer.inputBroken = true;
+    if (typeof stopModifierTimers === 'function') stopModifierTimers();
     modifierController.clearAll();
     renderModifiers();
     if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: false });
@@ -3053,8 +3200,12 @@ function preparePeer(current, includeVideo = true) {
       }
       const nextModifiersState = parseModifiersStateMessage(message);
       if (nextModifiersState) {
-        if (modifierController.reconcile(nextModifiersState.modifiers)) {
+        const changed = modifierController.reconcile(nextModifiersState.modifiers);
+        if (changed) {
           renderModifiers();
+        }
+        if (typeof syncModifierLeaseTimers === 'function') {
+          syncModifierLeaseTimers({ resetIdle: changed });
         }
       }
       const nextRemoteState = parseRemoteStateMessage(message);
@@ -4118,9 +4269,15 @@ remoteWorkspaceEl.addEventListener('pointerdown', event => {
     return;
   }
   if (payload.applyModifiers) {
-    if (modifierController.consumeOnce()) {
+    if (typeof consumeOnceModifiersAndSync === 'function') {
+      if (!consumeOnceModifiersAndSync()) {
+        noteModifierInputActivity();
+      }
+    } else if (modifierController.consumeOnce()) {
       renderModifiers();
-      sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+      const activeMods = modifierController.getActiveModifiers();
+      const mode = modifierController.getMode?.() ?? '';
+      sendControl(buildModifiersMessage(activeMods, activeMods.length > 0 ? { mode, lease: true } : {}));
     }
   }
 });
@@ -4167,6 +4324,7 @@ remoteWorkspaceEl.addEventListener('contextmenu', event => {
 window.addEventListener('blur', () => {
   stopKeyRepeat();
   clearMicroLongPress();
+  if (typeof releaseModifiersImmediately === 'function') releaseModifiersImmediately({ send: true });
   if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: true });
   if (typeof trackpad !== 'undefined' && trackpad?.forceReleaseDrag) trackpad.forceReleaseDrag();
 });
@@ -4221,9 +4379,17 @@ remoteWorkspaceEl.addEventListener('click', event => {
       } else {
         haptics.selectionTick();
       }
-      if (applyModifiers && modifierController.consumeOnce()) {
-        renderModifiers();
-        sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+      if (applyModifiers) {
+        if (typeof consumeOnceModifiersAndSync === 'function') {
+          if (!consumeOnceModifiersAndSync()) {
+            noteModifierInputActivity();
+          }
+        } else if (modifierController.consumeOnce()) {
+          renderModifiers();
+          const activeMods = modifierController.getActiveModifiers();
+          const mode = modifierController.getMode?.() ?? '';
+          sendControl(buildModifiersMessage(activeMods, activeMods.length > 0 ? { mode, lease: true } : {}));
+        }
       }
     }
     return;
@@ -4528,10 +4694,12 @@ for (const modBtn of kbdModButtons) {
     if (!syncModifiersToHost()) {
       modifierController.restore(prevStates);
       renderModifiers();
+      syncModifierLeaseTimers({ resetIdle: false });
       return;
     }
     haptics.selectionTick();
     renderModifiers();
+    syncModifierLeaseTimers({ resetIdle: true });
     noteRemoteActivity();
     if (keyboardOpen) {
       kbdInput.focus?.({ preventScroll: true });
@@ -4576,7 +4744,7 @@ function sendShortcut(event) {
   if (event.inputType !== 'insertText' || event.data?.length !== 1) return false;
   const message = buildKeyMessage(event.data, modifierController.getActiveModifiers());
   if (!message || !sendControl(message)) return false;
-  consumeOnceModifiersAndSync();
+  if (!consumeOnceModifiersAndSync()) noteModifierInputActivity();
   return true;
 }
 
@@ -4725,9 +4893,10 @@ media?.addEventListener('devicechange', () => listMics().catch(() => {}));
 if (media) void listMics().catch(() => {});
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') {
+  if (document.hidden || document.visibilityState !== 'visible') {
     backspaceRepeater.stop();
     clearMicroLongPress();
+    releaseModifiersImmediately({ send: true });
     wakeLockController.handleVisibilityChange(false);
     remoteAppSwitch.cancel({ send: true });
     trackpad.forceReleaseDrag();
@@ -4806,6 +4975,7 @@ window.addEventListener('hashchange', () => {
 });
 
 window.addEventListener('pagehide', () => {
+  releaseModifiersImmediately({ send: true });
   stop({ reset: true, clearDraft: false });
   if (!isNonAutoReconnectPhase(phase)) phase = 'disconnected';
 });

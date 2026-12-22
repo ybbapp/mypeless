@@ -149,6 +149,8 @@ type command struct {
 	Count     int      `json:"count,omitempty"`
 	Key       string   `json:"key,omitempty"`
 	Modifiers []string `json:"modifiers,omitempty"`
+	Mode      string   `json:"mode,omitempty"`
+	Lease     bool     `json:"lease,omitempty"`
 	Text      string   `json:"text,omitempty"`
 	Action    string   `json:"action,omitempty"`
 	PID       int      `json:"pid,omitempty"`
@@ -175,10 +177,18 @@ func (msg command) encode() (string, []byte) {
 		if mods == nil {
 			mods = []string{}
 		}
+		mode := msg.Mode
+		lease := msg.Lease
+		if len(mods) == 0 {
+			mode = ""
+			lease = false
+		}
 		data, _ := json.Marshal(struct {
 			Type      string   `json:"type"`
 			Modifiers []string `json:"modifiers"`
-		}{msg.Type, mods})
+			Mode      string   `json:"mode,omitempty"`
+			Lease     bool     `json:"lease,omitempty"`
+		}{msg.Type, mods, mode, lease})
 		return "control", data
 	}
 	data, _ := json.Marshal(msg)
