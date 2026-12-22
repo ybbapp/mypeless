@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import {
+  MODIFIER_IDLE_LOCKED_MS,
+  MODIFIER_IDLE_ONCE_MS,
+  MODIFIER_KEEPALIVE_MS,
   buildKeyMessage,
+  buildModifiersKeepaliveMessage,
   buildModifiersMessage,
   buildMouseButtonMessage,
   buildMouseClickMessage,
@@ -141,16 +145,22 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
     createModifierController: () => modifiers,
     createKeyRepeater,
     buildKeyMessage,
+    buildModifiersKeepaliveMessage,
     buildModifiersMessage,
     buildMouseButtonMessage,
     buildMouseClickMessage,
     buildTextMessages,
     parseModifiersStateMessage,
+    MODIFIER_KEEPALIVE_MS,
+    MODIFIER_IDLE_ONCE_MS,
+    MODIFIER_IDLE_LOCKED_MS,
     sendControl: message => canSend && messages.push(message),
     haptics: { selectionTick() {}, impactMedium() {} },
     noteRemoteActivity() {},
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     viewportSheet: null,
   };
 
@@ -630,11 +640,15 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
       sent.push(msg);
       return true;
     },
+    buildModifiersKeepaliveMessage,
     buildModifiersMessage,
     buildMouseClickMessage,
     buildMouseButtonMessage,
     buildKeyMessage,
     buildTextMessages,
+    MODIFIER_KEEPALIVE_MS,
+    MODIFIER_IDLE_ONCE_MS,
+    MODIFIER_IDLE_LOCKED_MS,
     createModifierController: () => modifiers,
     createRemoteAppSwitchController: () => ({ isActive: () => false, cancel() {} }),
     createInputFrameCoalescer: () => ({ queueMove() {}, queueScroll() {}, clear() {} }),
@@ -646,7 +660,11 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
     syncPadSize() {},
     noteRemoteActivity() {},
     haptics: { tapLight() {}, impactMedium() {}, selectionTick() {}, dragStart() {}, edgeBump() {} },
-    document: { activeElement: null },
+    document: { activeElement: null, hidden: false, visibilityState: 'visible' },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
   };
 
   runInNewContext(
@@ -675,11 +693,11 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
   assert.equal(cmdBtn.dataset.state, 'off');
   assert.deepEqual(modifiers.getActiveModifiers(), []);
 
-  // 3) Connected & controller -> tap cmd immediately sends modifiers: ['cmd'], trackpad click consumes once & releases.
+  // 3) Connected & controller -> tap cmd immediately sends modifiers: ['cmd'] with mode+lease, trackpad click consumes once & releases.
   canSend = true;
   cmdBtn.dispatchEvent(new Event('click'));
   assert.equal(cmdBtn.dataset.state, 'once');
-  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'] }]);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
 
   sent.length = 0;
   capturedTrackpadOpts.onClick('left', 1);
@@ -692,10 +710,10 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
   // 4) Once modifier also consumes on trackpad mouse-up (drag end).
   sent.length = 0;
   cmdBtn.dispatchEvent(new Event('click'));
-  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'] }]);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
   capturedTrackpadOpts.onMouseUp('left');
   assert.deepEqual(sent, [
-    { type: 'modifiers', modifiers: ['cmd'] },
+    { type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true },
     { type: 'mouse-up', button: 'left' },
     { type: 'modifiers', modifiers: [] },
   ]);
@@ -706,6 +724,7 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
   shiftBtn.dispatchEvent(new Event('click'));
   shiftBtn.dispatchEvent(new Event('click'));
   assert.equal(shiftBtn.dataset.state, 'locked');
+  assert.deepEqual(sent.at(-1), { type: 'modifiers', modifiers: ['shift'], mode: 'locked', lease: true });
   sent.length = 0;
   capturedTrackpadOpts.onClick('left', 1);
   capturedTrackpadOpts.onClick('left', 1);
@@ -719,4 +738,202 @@ test('web modifier buttons sync immediately, block fake highlights, link trackpa
   shiftBtn.dispatchEvent(new Event('click'));
   assert.equal(shiftBtn.dataset.state, 'off');
   assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+  env.stopModifierTimers();
+});
+
+test('web modifier lease sends 1500ms keepalive, releases on visibilitychange/blur/pagehide, and enforces local idle fallback', context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const sent = [];
+  const makeBtn = (dataset = {}) => Object.assign(new EventTarget(), {
+    dataset: { ...dataset },
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+  });
+  const cmdBtn = makeBtn({ mod: 'cmd', state: 'off' });
+  const shiftBtn = makeBtn({ mod: 'shift', state: 'off' });
+  const modifiers = createModifierController();
+  const doc = Object.assign(new EventTarget(), {
+    activeElement: null,
+    hidden: false,
+    visibilityState: 'visible',
+  });
+  const win = Object.assign(new EventTarget(), {});
+  const input = Object.assign(new EventTarget(), {
+    value: '', selectionStart: 0, selectionEnd: 0, placeholder: '', focus() {}, blur() {},
+  });
+  let capturedTrackpadOpts = null;
+  const env = {
+    kbdModButtons: [cmdBtn, shiftBtn],
+    kbdInput: input,
+    kbdSendBtn: makeBtn(),
+    kbdToggleBtn: makeBtn(),
+    kbdPasteBtn: makeBtn(),
+    kbdInputWrap: { dataset: {} },
+    remoteWorkspaceEl: Object.assign(new EventTarget(), { dataset: {} }),
+    composerCard: { dataset: {} },
+    voiceKbdBtn: makeBtn(),
+    trackpadEl: { dataset: {}, getBoundingClientRect: () => ({ width: 360, height: 220 }) },
+    trackpadDragBadge: { hidden: true },
+    trackpadScrollBadge: { hidden: true, textContent: '' },
+    remoteState: { enabled: true, accessibility: true, appSwitcher: false },
+    controlState: { isController: true },
+    phase: 'connected',
+    oledActive: false,
+    settingsDrawer: { hidden: true },
+    naturalScrollEnabled: true,
+    cardinalDpadEnabled: false,
+    session: null,
+    id: null,
+    manualDisconnect: false,
+    screenVideo: {},
+    backspaceRepeater: { stop() {} },
+    clearMicroLongPress() {},
+    stopKeyRepeat() {},
+    wakeLockController: { handleVisibilityChange() {} },
+    exitBlackout() {},
+    clearIdleTimer() {},
+    syncCaptionEnvironment() {},
+    screenController: { handleVisibilityChange() {}, isWatching: () => false, isInPip: () => false },
+    isVideoInPip: () => false,
+    checkWebUpdate() {},
+    armIdleTimer() {},
+    isNonAutoReconnectPhase: () => false,
+    stop() {},
+    requireControl: () => env.controlState.isController,
+    sendControlRaw: msg => {
+      if (!msg || env.phase !== 'connected' || !env.controlState.isController) return false;
+      sent.push(msg);
+      return true;
+    },
+    sendControl: msg => {
+      if (!msg || env.phase !== 'connected' || !env.controlState.isController) return false;
+      sent.push(msg);
+      return true;
+    },
+    buildModifiersKeepaliveMessage,
+    buildModifiersMessage,
+    buildMouseClickMessage,
+    buildMouseButtonMessage,
+    buildKeyMessage,
+    buildTextMessages,
+    MODIFIER_KEEPALIVE_MS,
+    MODIFIER_IDLE_ONCE_MS,
+    MODIFIER_IDLE_LOCKED_MS,
+    createModifierController: () => modifiers,
+    createRemoteAppSwitchController: () => ({ isActive: () => false, cancel() {} }),
+    createInputFrameCoalescer: () => ({ queueMove() {}, queueScroll() {}, clear() {} }),
+    createTrackpadController: opts => {
+      capturedTrackpadOpts = opts;
+      return { setPadSize() {}, setCardinalDpadEnabled() {}, forceReleaseDrag() {} };
+    },
+    syncViewportMetrics() {},
+    syncPadSize() {},
+    noteRemoteActivity() {},
+    haptics: { tapLight() {}, impactMedium() {}, selectionTick() {}, dragStart() {}, edgeBump() {} },
+    document: doc,
+    window: win,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+
+  runInNewContext(
+    section('const remoteAppSwitch =', 'function renderRemoteBanner') +
+    section('for (const modBtn of kbdModButtons)', 'kbdInput.addEventListener(\'focus\'') +
+    section("window.addEventListener('blur'", "remoteWorkspaceEl.addEventListener('click'") +
+    section("document.addEventListener('visibilitychange'", "window.addEventListener('focus'") +
+    section("window.addEventListener('pagehide'", 'showPage({ autoConnect: true })'),
+    env,
+  );
+
+  // 1) Keepalive fires every 1500ms while visible & connected, and visibilitychange(hidden) releases immediately.
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
+
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 3);
+  assert.deepEqual(sent.slice(1), [
+    { type: 'modifiers-keepalive' },
+    { type: 'modifiers-keepalive' },
+    { type: 'modifiers-keepalive' },
+  ]);
+
+  sent.length = 0;
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+  // No keepalives after hidden release.
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 3);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+
+  // 2) Window blur & pagehide immediately release held modifiers and stop keepalive.
+  doc.hidden = false;
+  doc.visibilityState = 'visible';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  sent.length = 0;
+  cmdBtn.dispatchEvent(new Event('click'));
+  sent.length = 0;
+  win.dispatchEvent(new Event('blur'));
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 2);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+
+  sent.length = 0;
+  cmdBtn.dispatchEvent(new Event('click'));
+  sent.length = 0;
+  win.dispatchEvent(new Event('pagehide'));
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 2);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
+
+  // 3) Local once idle fallback (8500ms) expires even while keepalives fire every 1500ms.
+  env.phase = 'connected';
+  sent.length = 0;
+  cmdBtn.dispatchEvent(new Event('click'));
+  context.mock.timers.tick(MODIFIER_IDLE_ONCE_MS - 100);
+  assert.equal(cmdBtn.dataset.state, 'once');
+  assert.equal(sent.filter(m => m.type === 'modifiers-keepalive').length, 5);
+  context.mock.timers.tick(100);
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent.at(-1), { type: 'modifiers', modifiers: [] });
+  const countAfterOnceIdle = sent.length;
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 3);
+  assert.equal(sent.length, countAfterOnceIdle);
+
+  // 4) Local locked idle fallback (25500ms) is refreshed by trackpad move/scroll/click, then expires after inactivity.
+  sent.length = 0;
+  shiftBtn.dispatchEvent(new Event('click'));
+  shiftBtn.dispatchEvent(new Event('click'));
+  assert.equal(shiftBtn.dataset.state, 'locked');
+  context.mock.timers.tick(20_000);
+  assert.equal(shiftBtn.dataset.state, 'locked');
+  capturedTrackpadOpts.onMove(6, -3);
+  context.mock.timers.tick(20_000);
+  assert.equal(shiftBtn.dataset.state, 'locked');
+  capturedTrackpadOpts.onScroll(0, 12);
+  context.mock.timers.tick(20_000);
+  assert.equal(shiftBtn.dataset.state, 'locked');
+  context.mock.timers.tick(MODIFIER_IDLE_LOCKED_MS - 20_000);
+  assert.equal(shiftBtn.dataset.state, 'off');
+  assert.deepEqual(sent.at(-1), { type: 'modifiers', modifiers: [] });
+  const countAfterLockedIdle = sent.length;
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 2);
+  assert.equal(sent.length, countAfterLockedIdle);
+
+  // 5) Authoritative modifiers-state: [] stops timers cleanly without extra wire traffic.
+  sent.length = 0;
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.equal(cmdBtn.dataset.state, 'once');
+  modifiers.reconcile([]);
+  env.renderModifiers();
+  env.syncModifierLeaseTimers({ resetIdle: true });
+  assert.equal(cmdBtn.dataset.state, 'off');
+  const countAfterReconcile = sent.length;
+  context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 3);
+  assert.equal(sent.length, countAfterReconcile);
 });

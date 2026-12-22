@@ -93,6 +93,7 @@ type app struct {
 	repeatPointer                         string
 	modStates                             map[string]string
 	modLastTap                            map[string]time.Time
+	modLease                              *modifierLease
 	audioProfile                          string
 	micModeSupported                      bool
 	micModePreferred                      string
@@ -146,9 +147,20 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		voiceLevel:   ui.NewSignal[float32](0),
 		keyboardOpen: ui.NewSignal(false),
 		captionTick:  ui.NewSignal(0),
-		pad:          pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
+		modLease:     new(modifierLease),
+		pad:          pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
+	}
+	if send != nil {
+		a.pad.send = func(message command) bool {
+			ok := send(message)
+			if ok {
+				a.noteCommandActivity(message.Type)
+			}
+			return ok
+		}
 	}
 	a.pad.onMouseAction = a.consumeOnceModifiers
+	a.pad.onInputActivity = a.noteModifierActivity
 	return a
 }
 
@@ -156,7 +168,11 @@ func Open() {
 	remote := newApp(mygo.Haptics, nil)
 	remote.pad.send = func(message command) bool {
 		if remote.peer != nil && (remote.hasControl() || message.Type == "request-control" || message.Type == "cancel-control-request") {
-			return remote.peer.send(message)
+			ok := remote.peer.send(message)
+			if ok {
+				remote.noteCommandActivity(message.Type)
+			}
+			return ok
 		}
 		return false
 	}
@@ -279,6 +295,7 @@ func Open() {
 		remote.handleLANDevices(raw)
 	})
 	onHide := func() {
+		remote.releaseModifiersOnBackground()
 		remote.stopLANDiscovery()
 		remote.hideWithScreen()
 	}
@@ -286,9 +303,12 @@ func Open() {
 	offBackground := plugin.On("background", func([]byte) { onHide() })
 	if runtime.GOOS != "ios" {
 		mygo.App.OnDidResignActive(onHide)
+	} else {
+		mygo.App.OnDidResignActive(remote.releaseModifiers)
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
+		remote.syncModifierLease(false)
 		remote.packRefresh(false)
 		remote.refresh()
 		remote.syncPower()

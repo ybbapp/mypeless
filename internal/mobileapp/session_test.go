@@ -892,3 +892,155 @@ func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
 		t.Fatalf("control loss must clear local modifiers without sending, active=%v msgs=%+v", remote.activeModifiers(), view.messages)
 	}
 }
+
+func TestModifierLeaseKeepaliveBackgroundAndIdleFallback(t *testing.T) {
+	record := new(recorder)
+	remote := newApp(record, record.send)
+	now := time.Unix(60_000, 0)
+	remote.now = func() time.Time { return now }
+	remote.connected = true
+	remote.modLease.keepaliveInterval = 15 * time.Millisecond
+	remote.modLease.onceIdleTimeout = 70 * time.Millisecond
+	remote.modLease.lockedIdleTimeout = 130 * time.Millisecond
+	t.Cleanup(remote.stopModifierLease)
+
+	countType := func(kind string) int {
+		n := 0
+		for _, msg := range record.snapshot() {
+			if msg.Type == kind {
+				n++
+			}
+		}
+		return n
+	}
+	waitUntil := func(timeout time.Duration, pred func() bool) bool {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if pred() {
+				return true
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return pred()
+	}
+
+	// 1. Tap once sends mode="once", lease=true and emits periodic modifiers-keepalive.
+	remote.tapModifier("cmd")
+	msgs := record.snapshot()
+	if len(msgs) == 0 || msgs[0].Type != "modifiers" || !slices.Equal(msgs[0].Modifiers, []string{"cmd"}) || msgs[0].Mode != "once" || !msgs[0].Lease {
+		t.Fatalf("expected initial modifiers once+lease, got %+v", msgs)
+	}
+	if !waitUntil(120*time.Millisecond, func() bool { return countType("modifiers-keepalive") >= 2 }) {
+		t.Fatalf("expected periodic modifiers-keepalive ticks, got %+v", record.snapshot())
+	}
+
+	// 2. Background release immediately sends modifiers:[], clears state, and stops keepalive.
+	remote.releaseModifiersOnBackground()
+	if !remote.backgrounded || len(remote.activeModifiers()) != 0 {
+		t.Fatalf("expected backgrounded and cleared modifiers, bg=%v active=%v", remote.backgrounded, remote.activeModifiers())
+	}
+	last := record.last()
+	if last.Type != "modifiers" || len(last.Modifiers) != 0 || last.Mode != "" || last.Lease {
+		t.Fatalf("expected immediate empty modifiers release on background, got %+v", last)
+	}
+	countAfterBg := len(record.snapshot())
+	time.Sleep(50 * time.Millisecond)
+	if got := len(record.snapshot()); got != countAfterBg {
+		t.Fatalf("keepalive must stop after background release: before=%d after=%d msgs=%+v", countAfterBg, got, record.snapshot())
+	}
+	// Idempotent second background call sends nothing extra.
+	remote.releaseModifiersOnBackground()
+	if got := len(record.snapshot()); got != countAfterBg {
+		t.Fatalf("duplicate background release must be a no-op: before=%d after=%d", countAfterBg, got)
+	}
+
+	// 3. Local once idle fallback expires even while keepalives keep firing.
+	remote.backgrounded = false
+	record.mu.Lock()
+	record.messages = nil
+	record.mu.Unlock()
+	remote.tapModifier("opt")
+	if !waitUntil(300*time.Millisecond, func() bool {
+		return len(remote.activeModifiers()) == 0 && record.last().Type == "modifiers" && len(record.last().Modifiers) == 0
+	}) {
+		t.Fatalf("expected once idle fallback to clear modifiers and send release, active=%v msgs=%+v", remote.activeModifiers(), record.snapshot())
+	}
+	if countType("modifiers-keepalive") == 0 {
+		t.Fatalf("expected keepalive ticks before idle expiry, got %+v", record.snapshot())
+	}
+	countAfterExpire := len(record.snapshot())
+	time.Sleep(50 * time.Millisecond)
+	if got := len(record.snapshot()); got != countAfterExpire {
+		t.Fatalf("keepalive must stop after idle expiry: before=%d after=%d", countAfterExpire, got)
+	}
+
+	// 4. Locked modifier attaches mode="locked", lease=true; input activity refreshes idle timer; stopping activity lets it expire.
+	record.mu.Lock()
+	record.messages = nil
+	record.mu.Unlock()
+	remote.tapModifier("shift")
+	now = now.Add(100 * time.Millisecond)
+	remote.tapModifier("shift")
+	if remote.modifiersMode() != "locked" {
+		t.Fatalf("expected locked mode, got %q", remote.modifiersMode())
+	}
+	var lockedCmd command
+	for _, msg := range record.snapshot() {
+		if msg.Type == "modifiers" && msg.Mode == "locked" {
+			lockedCmd = msg
+		}
+	}
+	if !slices.Equal(lockedCmd.Modifiers, []string{"shift"}) || !lockedCmd.Lease {
+		t.Fatalf("expected modifiers locked+lease command, got %+v", record.snapshot())
+	}
+	// Feed mouse/key activity every 35ms for >175ms (> 130ms lockedIdleTimeout) so idle keeps resetting.
+	for i := range 5 {
+		time.Sleep(35 * time.Millisecond)
+		if i%2 == 0 {
+			remote.pad.send(command{Type: "m", DX: 2, DY: 0})
+		} else {
+			remote.pad.send(command{Type: "key", Key: "left", Modifiers: []string{"shift"}})
+		}
+		if remote.modifierState("shift") != "locked" {
+			t.Fatalf("locked modifier expired prematurely during active input at step %d", i)
+		}
+	}
+	// Stop activity and verify locked idle fallback expires cleanly.
+	if !waitUntil(400*time.Millisecond, func() bool {
+		return len(remote.activeModifiers()) == 0 && record.last().Type == "modifiers" && len(record.last().Modifiers) == 0
+	}) {
+		t.Fatalf("expected locked idle fallback to expire after inactivity, active=%v msgs=%+v", remote.activeModifiers(), record.snapshot())
+	}
+
+	// 5. Desktop modifiers-state:[], control loss, and resetPeer each stop timers cleanly.
+	for _, tc := range []struct {
+		name string
+		stop func()
+	}{
+		{"modifiers-state empty", func() { remote.applyRemoteModifiersState(nil) }},
+		{"control loss", func() { remote.updateControl(event{Type: "control-state", IsController: false}, now) }},
+		{"resetPeer", func() { remote.resetPeer() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote.connected = true
+			remote.backgrounded = false
+			remote.control = event{Type: "control-state", IsController: true}
+			record.mu.Lock()
+			record.messages = nil
+			record.mu.Unlock()
+			remote.tapModifier("cmd")
+			if !waitUntil(100*time.Millisecond, func() bool { return countType("modifiers-keepalive") >= 1 }) {
+				t.Fatalf("expected keepalive before %s", tc.name)
+			}
+			tc.stop()
+			if len(remote.activeModifiers()) != 0 {
+				t.Fatalf("expected modifiers cleared on %s", tc.name)
+			}
+			nAfter := len(record.snapshot())
+			time.Sleep(50 * time.Millisecond)
+			if got := len(record.snapshot()); got != nAfter {
+				t.Fatalf("timers leaked after %s: before=%d after=%d", tc.name, nAfter, got)
+			}
+		})
+	}
+}
