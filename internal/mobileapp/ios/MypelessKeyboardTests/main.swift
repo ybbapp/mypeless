@@ -2413,6 +2413,136 @@ do {
     let selOutcome = selTracker.commit(finalText: "最终文本", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: true)
     check(selOutcome == .fallbackRecoveryBar(text: "最终文本"))
 
+    // 21.5b Low-frequency inline preview cadence (decouples 40ms caption pop from host setMarkedText XPC)
+    check(InlineVoiceEditTracker.inlinePreviewSyncInterval == 0.70)
+    check(InlineVoiceEditTracker.inlinePreviewPunctuationMinInterval == 0.25)
+
+    let proxyCadence = FakeTextProxy()
+    var cadenceTracker = InlineVoiceEditTracker()
+    cadenceTracker.beginSession(originFingerprint: "fp-cadence", originDocumentID: docA, isSecure: false, hasSelection: false)
+    let rapidChars = Array("今天天气真不错我们待会一起去楼下买杯热美式吧谢谢你") // 25 chars without sentence punctuation
+    check(rapidChars.count == 25)
+    var syncCount = 0
+    var syncTimestamps = [TimeInterval]()
+    var built = ""
+    let baseTime: TimeInterval = 100.0
+    for (idx, ch) in rapidChars.enumerated() {
+        built.append(ch)
+        let now = baseTime + Double(idx) * 0.04 // every 40ms over 1.0s
+        if let action = cadenceTracker.updateInlinePreview(
+            built,
+            now: now,
+            force: false,
+            isSecure: false,
+            currentDocumentID: docA,
+            matchesOrigin: true,
+            hasSelection: false
+        ) {
+            proxyCadence.apply([action])
+            syncCount += 1
+            syncTimestamps.append(now)
+        }
+    }
+    // 25 updates in 1 second MUST compress to <= 3 host setMarkedText writes (first char + ~700ms beat)
+    check(syncCount == 2 && syncCount <= 3)
+    check(abs(syncTimestamps[0] - 100.0) < 0.001)
+    check(abs(syncTimestamps[1] - 100.72) < 0.001)
+    check(cadenceTracker.lastMarkedSyncAt == syncTimestamps[1])
+    // Tail alignment: after queue catches up at 100.96, remainingInlineSyncDelay reports exact remaining wait (~0.46s)
+    let tailWait = cadenceTracker.remainingInlineSyncDelay(for: built, now: 100.96)
+    check(tailWait != nil && abs(tailWait! - 0.46) < 0.001)
+    // Once tail timer fires at lastMarkedSyncAt + 0.70 (101.42), remaining wait becomes 0 and host catches up cleanly
+    check(cadenceTracker.remainingInlineSyncDelay(for: built, now: 101.42) == 0)
+    if let tailAction = cadenceTracker.updateInlinePreview(
+        built,
+        now: 101.42,
+        force: false,
+        isSecure: false,
+        currentDocumentID: docA,
+        matchesOrigin: true,
+        hasSelection: false
+    ) {
+        proxyCadence.apply([tailAction])
+    }
+    check(proxyCadence.marked == built)
+    check(cadenceTracker.remainingInlineSyncDelay(for: built, now: 101.42) == nil)
+
+    // Sentence-ending punctuation triggers early sync at >= 250ms (still throttled below 250ms)
+    let proxyPunct = FakeTextProxy()
+    var punctTracker = InlineVoiceEditTracker()
+    punctTracker.beginSession(originFingerprint: "fp-punct", originDocumentID: docA, isSecure: false, hasSelection: false)
+    if let p1 = punctTracker.updateInlinePreview("你", now: 200.0, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) {
+        proxyPunct.apply([p1])
+    }
+    check(proxyPunct.marked == "你")
+    // At +0.20s (< 0.25s), sentence punctuation is still throttled
+    check(punctTracker.updateInlinePreview("你好。", now: 200.20, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) == nil)
+    let punctRemain = punctTracker.remainingInlineSyncDelay(for: "你好。", now: 200.20)
+    check(punctRemain != nil && abs(punctRemain! - 0.05) < 0.001)
+    // At +0.25s (>= 0.25s), sentence punctuation syncs immediately
+    let p2 = punctTracker.updateInlinePreview("你好。", now: 200.25, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(p2 == .setMarkedText("你好。"))
+    proxyPunct.apply([p2!])
+    // Non-punctuation at +0.30s after 200.25 (elapsed 0.30s) is throttled until 0.70s
+    check(punctTracker.updateInlinePreview("你好。我来", now: 200.55, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) == nil)
+    // English question mark / newline at >= 0.25s also triggers early sync
+    let p3 = punctTracker.updateInlinePreview("你好。我来?", now: 200.55, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(p3 == .setMarkedText("你好。我来?"))
+    let p4 = punctTracker.updateInlinePreview("你好。我来?\n", now: 200.80, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(p4 == .setMarkedText("你好。我来?\n"))
+
+    // force: true and commitFinal ALWAYS execute immediately (0ms delay), clearing markedText atomically before insertText
+    let proxyForce = FakeTextProxy()
+    proxyForce.committed = "说："
+    var forceTracker = InlineVoiceEditTracker()
+    forceTracker.beginSession(originFingerprint: "fp-force", originDocumentID: docA, isSecure: false, hasSelection: false)
+    if let f1 = forceTracker.updateInlinePreview("明", now: 300.0, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) {
+        proxyForce.apply([f1])
+    }
+    // 0.04s later with force: true (e.g. entering transcribing/polishing with complete rawText) syncs immediately
+    let f2 = forceTracker.updateInlinePreview("明天开会记得带电脑", now: 300.04, force: true, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(f2 == .setMarkedText("明天开会记得带电脑"))
+    proxyForce.apply([f2!])
+    check(proxyForce.marked == "明天开会记得带电脑")
+    // Identical text with force: true still emits nil (zero redundant XPC write)
+    check(forceTracker.updateInlinePreview("明天开会记得带电脑", now: 300.05, force: true, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) == nil)
+    // Immediate atomic commit 0.02s later clears markedText and inserts final text once
+    let forceCommit = forceTracker.commit(finalText: "明天开会，记得带电脑。", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(forceCommit == .committedInline(actions: [.clearMarkedText, .insertText("明天开会，记得带电脑。")]))
+    if case .committedInline(let actions) = forceCommit {
+        proxyForce.apply(actions)
+    }
+    check(proxyForce.marked.isEmpty && proxyForce.totalText == "说：明天开会，记得带电脑。")
+
+    // Conflicts during the 700ms throttle window MUST still be detected immediately and fall back to recovery bar
+    var throttleDocSwitch = InlineVoiceEditTracker()
+    throttleDocSwitch.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: false)
+    _ = throttleDocSwitch.updateInlinePreview("今", now: 400.0, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(throttleDocSwitch.inlineEligible && throttleDocSwitch.markedActive)
+    // Only 0.08s later (inside 0.70s throttle window!), user switches to docB -> immediately drops eligibility
+    check(throttleDocSwitch.updateInlinePreview("今天", now: 400.08, force: false, isSecure: false, currentDocumentID: docB, matchesOrigin: false, hasSelection: false) == nil)
+    check(!throttleDocSwitch.inlineEligible && !throttleDocSwitch.markedActive)
+    check(throttleDocSwitch.commit(finalText: "今天天气不错", isSecure: false, currentDocumentID: docB, matchesOrigin: false, hasSelection: false) == .fallbackRecoveryBar(text: "今天天气不错"))
+
+    var throttleSelConflict = InlineVoiceEditTracker()
+    throttleSelConflict.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: false)
+    _ = throttleSelConflict.updateInlinePreview("今", now: 410.0, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    // Only 0.08s later (inside 0.70s throttle window!), user creates a selection -> immediately drops eligibility
+    check(throttleSelConflict.updateInlinePreview("今天", now: 410.08, force: false, isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: true) == nil)
+    check(!throttleSelConflict.inlineEligible && !throttleSelConflict.markedActive)
+    check(throttleSelConflict.commit(finalText: "今天天气不错", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: true) == .fallbackRecoveryBar(text: "今天天气不错"))
+
+    // Verify voice haptics in KeyboardViewController are softened (zero .medium impact left)
+    let kvcHapticSrc = try String(
+        contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"),
+        encoding: .utf8
+    )
+    check(!kvcHapticSrc.contains("UIImpactFeedbackGenerator(style: .medium)"))
+    check(kvcHapticSrc.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)"))
+
     // 21.6 RevertToRawState ("✦ 已润色 · 用原稿") state machine
     let t0: TimeInterval = 500.0
     // Not created when unpolished, empty raw, or identical to final
