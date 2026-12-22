@@ -3,8 +3,11 @@ package phonemic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,6 +125,7 @@ func TestRemoteLoopback(t *testing.T) {
 		Type, Code             string
 		Enabled, Accessibility bool
 		Items                  []domain.RemoteAppInfo
+		Modifiers              []domain.RemoteModifier
 	}
 	packets := make(chan packet, 32)
 	expect := func(kind string) packet {
@@ -152,6 +156,9 @@ func TestRemoteLoopback(t *testing.T) {
 		})
 		if state := expect("remote-state"); !state.Enabled || !state.Accessibility {
 			t.Fatal(state)
+		}
+		if mods := expect("modifiers-state"); mods.Modifiers == nil || len(mods.Modifiers) != 0 {
+			t.Fatal(mods)
 		}
 		if apps := expect("apps"); len(apps.Items) != 1 || apps.Items[0].PID != 42 {
 			t.Fatal(apps)
@@ -281,12 +288,28 @@ func TestRemoteValidation(t *testing.T) {
 	for _, data := range []string{
 		`{"type":"mouse-down","button":"middle"}`, `{"type":"mouse-click","button":"left","count":3}`,
 		`{"type":"key","key":"F1"}`, `{"type":"key","key":"a","modifiers":["cmd","cmd"]}`, `{"type":"key","key":"a","modifiers":["option"]}`,
+		`{"type":"modifiers","modifiers":null}`, `{"type":"modifiers","modifiers":["cmd","cmd"]}`, `{"type":"modifiers","modifiers":["option"]}`,
+		`{"type":"modifiers","modifiers":"cmd"}`, `{"type":"modifiers","modifiers":["cmd"],"extra":1}`,
 		`{"type":"text","text":"\u0000"}`, `{"type":"text","text":"\ud800"}`, `{"type":"text","text":"` + strings.Repeat("字", 513) + `"}`,
 		`{"type":"activate-app","pid":-1}`, `{"type":"media","action":"power"}`, `{"type":"dictation","action":"bad"}`,
 		`{"type":"mute-state","muted":null}`, `{"type":"text","text":"a","pid":1}`, `{"type":"text","text":"a","text":"b"}`, `{"type":"text","text":"a"} {}`,
 	} {
 		if _, ok := parseControl([]byte(data)); ok {
 			t.Errorf("accepted %s", data)
+		}
+	}
+	for _, valid := range []struct {
+		raw  string
+		want []domain.RemoteModifier
+	}{
+		{`{"type":"modifiers"}`, nil},
+		{`{"type":"modifiers","modifiers":[]}`, []domain.RemoteModifier{}},
+		{`{"type":"modifiers","modifiers":["cmd"]}`, []domain.RemoteModifier{domain.RemoteCmd}},
+		{`{"type":"modifiers","modifiers":["cmd","opt","ctrl","shift"]}`, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift}},
+	} {
+		msg, ok := parseControl([]byte(valid.raw))
+		if !ok || msg.Type != "modifiers" || !slices.Equal(msg.Modifiers, valid.want) {
+			t.Errorf("parseControl(%s) = %+v, ok=%v; want %v", valid.raw, msg, ok, valid.want)
 		}
 	}
 	var limit inputLimit
@@ -298,5 +321,310 @@ func TestRemoteValidation(t *testing.T) {
 	}
 	if limit.allow(now, 150) || !limit.allow(now.Add(time.Second), 150) {
 		t.Fatal("bad input rate limit")
+	}
+}
+
+type fakeModifierRemote struct {
+	fakeRemote
+	mu          sync.Mutex
+	held        []domain.RemoteModifier
+	setErr      error
+	modEvents   chan string
+	switchCalls chan string
+	switchAvail bool
+	switchAct   bool
+}
+
+func newFakeModifierRemote() *fakeModifierRemote {
+	return &fakeModifierRemote{
+		fakeRemote:  fakeRemote{calls: make(chan string, 64), resume: make(chan struct{})},
+		modEvents:   make(chan string, 64),
+		switchCalls: make(chan string, 64),
+		switchAvail: true,
+	}
+}
+
+func canonicalTestMods(mods []domain.RemoteModifier) []domain.RemoteModifier {
+	order := []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift}
+	out := make([]domain.RemoteModifier, 0, len(mods))
+	for _, m := range order {
+		if slices.Contains(mods, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (f *fakeModifierRemote) SetRemoteModifiers(_ context.Context, mods []domain.RemoteModifier) ([]domain.RemoteModifier, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.setErr != nil {
+		f.held = nil
+		f.modEvents <- "set-err"
+		return nil, f.setErr
+	}
+	f.held = canonicalTestMods(mods)
+	f.modEvents <- fmt.Sprintf("set:%v", f.held)
+	return slices.Clone(f.held), nil
+}
+
+func (f *fakeModifierRemote) ReleaseRemoteModifiers(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.held = nil
+	f.modEvents <- "release-mods"
+	return nil
+}
+
+func (f *fakeModifierRemote) AppSwitcherAvailable(context.Context) bool { return f.switchAvail }
+func (f *fakeModifierRemote) AppSwitchBegin(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.held) > 0 {
+		return domain.ErrBusy
+	}
+	f.switchAct = true
+	f.switchCalls <- "begin"
+	return nil
+}
+func (f *fakeModifierRemote) AppSwitchStep(context.Context, int) error { return nil }
+func (f *fakeModifierRemote) AppSwitchKeepalive(context.Context) error { return nil }
+func (f *fakeModifierRemote) AppSwitchCommit(context.Context) error {
+	f.mu.Lock()
+	f.switchAct = false
+	f.mu.Unlock()
+	f.switchCalls <- "commit"
+	return nil
+}
+func (f *fakeModifierRemote) AppSwitchCancel(context.Context) error {
+	f.mu.Lock()
+	was := f.switchAct
+	f.switchAct = false
+	f.mu.Unlock()
+	if was {
+		f.switchCalls <- "cancel"
+	}
+	return nil
+}
+
+func TestRemoteModifiersSyncAndSafety(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	service.remote.mu.Lock()
+	service.remote.modWatchdogDur = 120 * time.Millisecond
+	service.remote.mu.Unlock()
+
+	desk := newFakeModifierRemote()
+	defer close(desk.resume)
+	// Simulate residual modifier on desktop before first controller connects.
+	desk.held = []domain.RemoteModifier{domain.RemoteCmd}
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	type modStatePacket struct {
+		Raw       string
+		Type      string                  `json:"type"`
+		Code      string                  `json:"code"`
+		Modifiers []domain.RemoteModifier `json:"modifiers"`
+	}
+	modStates := make(chan modStatePacket, 32)
+	remoteErrs := make(chan string, 16)
+
+	phone := newSender(t)
+	input, err := phone.pc.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var p modStatePacket
+		if json.Unmarshal(data.Data, &p) != nil {
+			return
+		}
+		p.Raw = string(data.Data)
+		switch p.Type {
+		case "modifiers-state":
+			modStates <- p
+		case "remote-error":
+			remoteErrs <- p.Code
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.Control && state.InputChannel && state.RemoteEnabled
+	})
+
+	// 1. Initial takeover releases residual desktop modifiers and sends modifiers: [] (not null).
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected initial release-mods, got %q", got)
+	}
+	initState := receive(t, loop.ctx, modStates)
+	if initState.Modifiers == nil || len(initState.Modifiers) != 0 || !strings.Contains(initState.Raw, `"modifiers":[]`) {
+		t.Fatalf("expected non-null empty modifiers-state on takeover, got %+v", initState)
+	}
+
+	sendCtrl := func(raw string) {
+		t.Helper()
+		if err := phone.control.SendText(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Press shift+cmd -> desktop normalizes to [cmd, shift] and replies with authoritative state.
+	sendCtrl(`{"type":"modifiers","modifiers":["shift","cmd"]}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[cmd shift]" {
+		t.Fatalf("got %q, want set:[cmd shift]", got)
+	}
+	if st := receive(t, loop.ctx, modStates); !slices.Equal(st.Modifiers, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteShift}) {
+		t.Fatalf("got modifiers-state %+v", st)
+	}
+
+	// 3. Watchdog renewal on input/mouse/scroll activity keeps modifiers alive past one timeout window.
+	for range 3 {
+		time.Sleep(55 * time.Millisecond)
+		if err := input.SendText(`{"t":"m","dx":1,"dy":0}`); err != nil {
+			t.Fatal(err)
+		}
+		_ = receive(t, loop.ctx, desk.calls)
+	}
+	select {
+	case st := <-modStates:
+		t.Fatalf("watchdog fired despite activity: %+v", st)
+	default:
+	}
+
+	// 4. Watchdog expiry automatically releases modifiers and pushes modifiers-state: [].
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected watchdog release-mods, got %q", got)
+	}
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 || !strings.Contains(st.Raw, `"modifiers":[]`) {
+		t.Fatalf("expected empty modifiers-state after watchdog, got %+v", st)
+	}
+
+	// 5. Explicit release via omitted modifiers field.
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	sendCtrl(`{"type":"modifiers"}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[]" {
+		t.Fatalf("expected set:[], got %q", got)
+	}
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 {
+		t.Fatalf("expected empty modifiers-state, got %+v", st)
+	}
+
+	// 6. Backend failure or permission error returns modifiers-state: [] (never lies to UI).
+	desk.mu.Lock()
+	desk.setErr = errors.New("event failed")
+	desk.mu.Unlock()
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 {
+		t.Fatalf("expected empty modifiers-state on backend failure, got %+v", st)
+	}
+	desk.mu.Lock()
+	desk.setErr = domain.ErrPermissionRequired
+	desk.mu.Unlock()
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	if code := receive(t, loop.ctx, remoteErrs); code != "permission_required" {
+		t.Fatalf("expected permission_required, got %q", code)
+	}
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 {
+		t.Fatalf("expected empty modifiers-state on ErrPermissionRequired, got %+v", st)
+	}
+	desk.mu.Lock()
+	desk.setErr = nil
+	desk.mu.Unlock()
+
+	// 7. Accessibility disabled rejects modifiers and replies with [].
+	service.SetRemoteState(true, false)
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"]}`)
+	if code := receive(t, loop.ctx, remoteErrs); code != "permission_required" {
+		t.Fatalf("expected permission_required, got %q", code)
+	}
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 {
+		t.Fatalf("expected empty modifiers-state when AX disabled, got %+v", st)
+	}
+	service.SetRemoteState(true, true)
+
+	// 8. Entering app-switch begin releases held modifiers BEFORE AppSwitchBegin runs.
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	sendCtrl(`{"type":"app-switch","id":1,"seq":1,"action":"begin"}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected release-mods before app-switch begin, got %q", got)
+	}
+	if st := receive(t, loop.ctx, modStates); st.Modifiers == nil || len(st.Modifiers) != 0 {
+		t.Fatalf("expected empty modifiers-state before app-switch begin, got %+v", st)
+	}
+	if got := receive(t, loop.ctx, desk.switchCalls); got != "begin" {
+		t.Fatalf("expected app-switch begin to succeed after modifier release, got %q", got)
+	}
+	sendCtrl(`{"type":"app-switch","id":1,"seq":2,"action":"commit"}`)
+	receive(t, loop.ctx, desk.switchCalls)
+
+	// 9. Service.Close immediately releases held modifiers.
+	sendCtrl(`{"type":"modifiers","modifiers":["opt"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	service.Close()
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected release-mods on Service.Close, got %q", got)
+	}
+}
+
+func TestRemoteModifiersHandoverAndDisconnect(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	desk := newFakeModifierRemote()
+	defer close(desk.resume)
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	first := loop.joinPhone(t, "one", "a")
+	first.wait(t, 1, "a", "")
+	// Initial takeover released residual modifiers.
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("got %q, want release-mods", got)
+	}
+	first.expect(t, "modifiers-state")
+
+	second := loop.joinPhone(t, "two", "b")
+	first.wait(t, 2, "a", "")
+	second.wait(t, 2, "a", "")
+
+	// First controller holds cmd, then yields control to second controller.
+	first.send(t, `{"type":"modifiers","modifiers":["cmd"]}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[cmd]" {
+		t.Fatalf("got %q, want set:[cmd]", got)
+	}
+	first.expect(t, "modifiers-state")
+
+	first.send(t, `{"type":"yield-control"}`)
+	// Desktop releases held modifiers on old controller reset, and again idempotently on new controller takeover.
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("handover did not release held modifiers: got %q", got)
+	}
+	// Outgoing controller gets modifiers-state: [] while its control channel is still open.
+	first.expect(t, "modifiers-state")
+	// Incoming controller gets control and initial modifiers-state: [].
+	second.wait(t, 2, "b", "")
+	second.expect(t, "modifiers-state")
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected takeover release-mods, got %q", got)
+	}
+
+	// Second controller holds shift, then disconnects via control reset.
+	second.send(t, `{"type":"modifiers","modifiers":["shift"]}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[shift]" {
+		t.Fatalf("got %q, want set:[shift]", got)
+	}
+	second.expect(t, "modifiers-state")
+
+	loop.send(t, signalMessage{ClientID: "two", Type: "control", Action: "reset"})
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("disconnect did not release held modifiers: got %q", got)
 	}
 }

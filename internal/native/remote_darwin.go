@@ -17,6 +17,7 @@ import (
 )
 
 var _ domain.RemoteDesktop = (*bridge)(nil)
+var _ domain.RemoteModifierController = (*bridge)(nil)
 var _ domain.ScreenGeometryDesktop = (*bridge)(nil)
 var errRemote = errors.New("invalid remote input")
 var errEvent = errors.New("could not create remote event")
@@ -58,6 +59,9 @@ type mouseState struct {
 	mu                  sync.Mutex
 	api                 *mouseAPI
 	leftDown, rightDown bool
+	modMu               sync.Mutex
+	heldMods            uint64
+	heldModList         []domain.RemoteModifier
 }
 
 func (b *bridge) remote(ctx context.Context) (*macDesktop, error) {
@@ -73,6 +77,7 @@ func (b *bridge) remote(ctx context.Context) (*macDesktop, error) {
 		desk.mouse.mu.Lock()
 		desk.mouse.leftDown, desk.mouse.rightDown = false, false
 		desk.mouse.mu.Unlock()
+		desk.clearHeldModifiers()
 		return nil, domain.ErrPermissionRequired
 	}
 	return desk, nil
@@ -151,6 +156,9 @@ func (desk *macDesktop) postMouse(api *mouseAPI, kind, button uint32, click int6
 		api.setInt(event, 1, click)
 	}
 	api.setInt(event, cgEventSourceUserData, domain.InjectedEventMarker)
+	if held := desk.heldModifiersMask(); held != 0 && desk.api.setFlags != nil {
+		desk.api.setFlags(event, desk.physicalFlags()|held)
+	}
 	desk.api.postEvent(0, event)
 	return nil
 }
@@ -238,6 +246,9 @@ func (b *bridge) ScrollWheel(ctx context.Context, dx, dy float64) error {
 		}
 		defer desk.api.release(event)
 		api.setInt(event, cgEventSourceUserData, domain.InjectedEventMarker)
+		if held := desk.heldModifiersMask(); held != 0 && desk.api.setFlags != nil {
+			desk.api.setFlags(event, desk.physicalFlags()|held)
+		}
 		desk.api.postEvent(0, event)
 		return nil
 	})
@@ -305,6 +316,239 @@ var keyCodes = map[string]uint16{
 }
 var modifierMasks = map[domain.RemoteModifier]uint64{"cmd": 1 << 20, "opt": 1 << 19, "ctrl": 1 << 18, "shift": 1 << 17}
 
+const (
+	cgFlagMaskDeviceLeftCtrl  uint64 = 0x01 // NX_DEVICELCTLKEYMASK
+	cgFlagMaskDeviceLeftShift uint64 = 0x02 // NX_DEVICELSHIFTKEYMASK
+	cgFlagMaskDeviceLeftOpt   uint64 = 0x20 // NX_DEVICELALTKEYMASK
+	cgFlagMaskAllDeviceMods   uint64 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x2000
+	cgFlagMaskAllManagedMods  uint64 = cgFlagMaskModifiers | cgFlagMaskAllDeviceMods
+
+	keyCodeLeftShift uint16 = 56
+	keyCodeLeftOpt   uint16 = 58
+	keyCodeLeftCtrl  uint16 = 59
+)
+
+type remoteModifierSpec struct {
+	mod        domain.RemoteModifier
+	keyCode    uint16
+	stdMask    uint64
+	deviceMask uint64
+}
+
+func (s remoteModifierSpec) fullMask() uint64 {
+	return s.stdMask | s.deviceMask
+}
+
+var remoteModifierOrder = [...]remoteModifierSpec{
+	{mod: domain.RemoteCmd, keyCode: keyCodeLeftCmd, stdMask: cgFlagMaskCommand, deviceMask: cgFlagMaskDeviceLeftCmd},
+	{mod: domain.RemoteOpt, keyCode: keyCodeLeftOpt, stdMask: cgFlagMaskOption, deviceMask: cgFlagMaskDeviceLeftOpt},
+	{mod: domain.RemoteCtrl, keyCode: keyCodeLeftCtrl, stdMask: cgFlagMaskControl, deviceMask: cgFlagMaskDeviceLeftCtrl},
+	{mod: domain.RemoteShift, keyCode: keyCodeLeftShift, stdMask: cgFlagMaskShift, deviceMask: cgFlagMaskDeviceLeftShift},
+}
+
+func remoteModifierSpecByMod(mod domain.RemoteModifier) (remoteModifierSpec, bool) {
+	for _, spec := range remoteModifierOrder {
+		if spec.mod == mod {
+			return spec, true
+		}
+	}
+	return remoteModifierSpec{}, false
+}
+
+func normalizeRemoteModifiers(mods []domain.RemoteModifier) (uint64, []domain.RemoteModifier, error) {
+	var mask uint64
+	for _, mod := range mods {
+		spec, ok := remoteModifierSpecByMod(mod)
+		if !ok {
+			return 0, nil, errRemote
+		}
+		mask |= spec.fullMask()
+	}
+	ordered := make([]domain.RemoteModifier, 0, len(remoteModifierOrder))
+	for _, spec := range remoteModifierOrder {
+		if mask&spec.stdMask != 0 {
+			ordered = append(ordered, spec.mod)
+		}
+	}
+	return mask, ordered, nil
+}
+
+func (desk *macDesktop) physicalFlags() uint64 {
+	if desk.api == nil || desk.api.sourceFlagsState == nil {
+		return 0
+	}
+	return desk.api.sourceFlagsState(cgEventSourceStateHIDSystem)
+}
+
+func (desk *macDesktop) createModifierSource() uintptr {
+	if desk.api == nil || desk.api.createSource == nil {
+		return 0
+	}
+	source := desk.api.createSource(cgEventSourceStateCombinedSession)
+	if source == 0 {
+		source = desk.api.createSource(cgEventSourceStatePrivate)
+	}
+	return source
+}
+
+func (desk *macDesktop) postFlagsChanged(source uintptr, keyCode uint16, down bool, flags uint64) error {
+	ev := desk.api.createKey(source, keyCode, down)
+	if ev == 0 {
+		return errEvent
+	}
+	defer desk.api.release(ev)
+	if desk.api.setEventType != nil {
+		desk.api.setEventType(ev, cgEventFlagsChanged)
+	}
+	if desk.api.setFlags != nil {
+		desk.api.setFlags(ev, flags)
+	}
+	if desk.api.setInt != nil {
+		desk.api.setInt(ev, cgEventSourceUserData, domain.InjectedEventMarker)
+	}
+	desk.api.postEvent(cgEventTapHID, ev)
+	return nil
+}
+
+func (desk *macDesktop) heldModifiersMask() uint64 {
+	desk.mouse.modMu.Lock()
+	mask := desk.mouse.heldMods
+	desk.mouse.modMu.Unlock()
+	return mask
+}
+
+func (desk *macDesktop) clearHeldModifiers() {
+	desk.mouse.modMu.Lock()
+	desk.mouse.heldMods = 0
+	desk.mouse.heldModList = nil
+	desk.mouse.modMu.Unlock()
+}
+
+func (desk *macDesktop) syncHeldModifiersLocked(mask uint64) {
+	desk.mouse.heldMods = mask
+	if mask == 0 {
+		desk.mouse.heldModList = nil
+		return
+	}
+	list := make([]domain.RemoteModifier, 0, len(remoteModifierOrder))
+	for _, spec := range remoteModifierOrder {
+		if mask&spec.stdMask != 0 {
+			list = append(list, spec.mod)
+		}
+	}
+	desk.mouse.heldModList = list
+}
+
+func (desk *macDesktop) cloneHeldModifiersLocked() []domain.RemoteModifier {
+	if len(desk.mouse.heldModList) == 0 {
+		return []domain.RemoteModifier{}
+	}
+	return slices.Clone(desk.mouse.heldModList)
+}
+
+func (b *bridge) SetRemoteModifiers(ctx context.Context, mods []domain.RemoteModifier) ([]domain.RemoteModifier, error) {
+	desk, err := b.remote(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if desk.appSwitch != nil && desk.appSwitch.Active() {
+		return nil, domain.ErrBusy
+	}
+	targetMask, _, err := normalizeRemoteModifiers(mods)
+	if err != nil {
+		return nil, err
+	}
+
+	desk.mouse.modMu.Lock()
+	defer desk.mouse.modMu.Unlock()
+
+	if desk.mouse.heldMods == targetMask {
+		return desk.cloneHeldModifiersLocked(), nil
+	}
+
+	nonManaged := desk.physicalFlags() &^ cgFlagMaskAllManagedMods
+	source := desk.createModifierSource()
+	if source != 0 {
+		defer desk.api.release(source)
+	}
+
+	currentMask := desk.mouse.heldMods
+	// Release removed modifiers first (reverse canonical order).
+	for i := len(remoteModifierOrder) - 1; i >= 0; i-- {
+		spec := remoteModifierOrder[i]
+		if currentMask&spec.stdMask != 0 && targetMask&spec.stdMask == 0 {
+			nextMask := currentMask &^ spec.fullMask()
+			if err := desk.postFlagsChanged(source, spec.keyCode, false, nonManaged|nextMask); err != nil {
+				desk.syncHeldModifiersLocked(currentMask)
+				return desk.cloneHeldModifiersLocked(), err
+			}
+			currentMask = nextMask
+		}
+	}
+	// Press newly added modifiers in canonical order.
+	for _, spec := range remoteModifierOrder {
+		if currentMask&spec.stdMask == 0 && targetMask&spec.stdMask != 0 {
+			nextMask := currentMask | spec.fullMask()
+			if err := desk.postFlagsChanged(source, spec.keyCode, true, nonManaged|nextMask); err != nil {
+				desk.syncHeldModifiersLocked(currentMask)
+				return desk.cloneHeldModifiersLocked(), err
+			}
+			currentMask = nextMask
+		}
+	}
+	desk.syncHeldModifiersLocked(currentMask)
+	return desk.cloneHeldModifiersLocked(), nil
+}
+
+// ReleaseRemoteModifiers idempotently releases all remotely held modifiers.
+// It ignores caller context cancellation and clears local state even when
+// Accessibility permission has been revoked so cleanup can never block or stick.
+func (b *bridge) ReleaseRemoteModifiers(_ context.Context) error {
+	backend, err := b.platform()
+	if err != nil {
+		return nil
+	}
+	desk, ok := backend.(*macDesktop)
+	if !ok {
+		return nil
+	}
+
+	desk.mouse.modMu.Lock()
+	defer desk.mouse.modMu.Unlock()
+
+	if desk.mouse.heldMods == 0 {
+		desk.mouse.heldModList = nil
+		return nil
+	}
+	if !desk.api.axTrusted() {
+		desk.mouse.heldMods = 0
+		desk.mouse.heldModList = nil
+		return nil
+	}
+
+	nonManaged := desk.physicalFlags() &^ cgFlagMaskAllManagedMods
+	source := desk.createModifierSource()
+	if source != 0 {
+		defer desk.api.release(source)
+	}
+
+	currentMask := desk.mouse.heldMods
+	var releaseErr error
+	for i := len(remoteModifierOrder) - 1; i >= 0; i-- {
+		spec := remoteModifierOrder[i]
+		if currentMask&spec.stdMask != 0 {
+			nextMask := currentMask &^ spec.fullMask()
+			if err := desk.postFlagsChanged(source, spec.keyCode, false, nonManaged|nextMask); err != nil {
+				releaseErr = errors.Join(releaseErr, err)
+			}
+			currentMask = nextMask
+		}
+	}
+	desk.mouse.heldMods = 0
+	desk.mouse.heldModList = nil
+	return releaseErr
+}
+
 func (b *bridge) PressKey(ctx context.Context, key string, mods []domain.RemoteModifier) error {
 	desk, err := b.remote(ctx)
 	if err != nil {
@@ -322,6 +566,7 @@ func (b *bridge) PressKey(ctx context.Context, key string, mods []domain.RemoteM
 		}
 		flags |= mask
 	}
+	flags |= desk.heldModifiersMask()
 	return desk.postKey(0, code, flags, nil)
 }
 

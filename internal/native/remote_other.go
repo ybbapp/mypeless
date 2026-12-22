@@ -10,6 +10,7 @@ import (
 )
 
 var _ domain.RemoteDesktop = (*bridge)(nil)
+var _ domain.RemoteModifierController = (*bridge)(nil)
 
 func (*bridge) MoveMouse(context.Context, float64, float64) error   { return errors.ErrUnsupported }
 func (*bridge) ScrollWheel(context.Context, float64, float64) error { return errors.ErrUnsupported }
@@ -21,6 +22,10 @@ func (*bridge) MouseDown(context.Context, domain.RemoteMouseButton) error {
 }
 func (*bridge) MouseUp(context.Context, domain.RemoteMouseButton) error { return errors.ErrUnsupported }
 func (*bridge) ReleaseMouseButtons(context.Context) error               { return errors.ErrUnsupported }
+func (*bridge) SetRemoteModifiers(context.Context, []domain.RemoteModifier) ([]domain.RemoteModifier, error) {
+	return nil, errors.ErrUnsupported
+}
+func (*bridge) ReleaseRemoteModifiers(context.Context) error { return errors.ErrUnsupported }
 func (*bridge) PressKey(context.Context, string, []domain.RemoteModifier) error {
 	return errors.ErrUnsupported
 }
