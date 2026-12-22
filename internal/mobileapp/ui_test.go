@@ -140,7 +140,7 @@ func TestTouchTapAndArrow(t *testing.T) {
 	area := view.bounds("触控板")
 	center := area.Center()
 	view.tap(center)
-	view.Advance(320 * time.Millisecond)
+	view.Advance(370 * time.Millisecond)
 	if view.last().Count != 1 {
 		t.Fatal(view.messages)
 	}
@@ -151,7 +151,7 @@ func TestTouchTapAndArrow(t *testing.T) {
 	}
 	view.click("方向键 · 开")
 	view.tap(center)
-	view.Advance(320 * time.Millisecond)
+	view.Advance(370 * time.Millisecond)
 	if view.last().Type != "mouse-click" || !view.remote.prefs.EdgeArrowsEnabled {
 		t.Fatal("quick pause must leave the saved setting enabled", view.messages)
 	}
@@ -346,6 +346,26 @@ func TestTouchSystemAppSwitcherHUDAndUpwardCancel(t *testing.T) {
 	}
 	view.FingerUp(start)
 	view.Frame()
+
+	// 4. Remote app-switch-state error(busy) shows status hint, resets pad, and does not block next hold.
+	view.remote.status = ""
+	view.FingerDown(start)
+	view.Advance(appSwitchHoldDelay + 20*time.Millisecond)
+	busyID := view.last().ID
+	view.remote.receive(event{Type: "app-switch-state", SwitchID: busyID, SwitchState: "error", Reason: "busy"})
+	view.Frame()
+	if view.remote.SystemSwitcherActive() || view.remote.status == "" {
+		t.Fatalf("expected error(busy) to clear active switcher and set status hint: active=%v status=%q", view.remote.SystemSwitcherActive(), view.remote.status)
+	}
+	view.FingerUp(start)
+	view.Frame()
+	view.FingerDown(start)
+	view.Advance(appSwitchHoldDelay + 20*time.Millisecond)
+	if !view.remote.SystemSwitcherActive() {
+		t.Fatal("expected next long-press to work cleanly after error(busy)")
+	}
+	view.FingerUp(start)
+	view.Frame()
 }
 
 func TestToolbars(t *testing.T) {
@@ -358,8 +378,8 @@ func TestToolbars(t *testing.T) {
 		view.Frame()
 	}
 
-	// Verify exact 5-key toolbar order: [ ⌨ ] [ ⇅ 导航 ] [ ⌫· ] [ Esc· ] [ ⌘Z· ]
-	labels := []string{"展开键盘", "导航", "⌫", "Esc", "⌘Z"}
+	// Verify exact 5-key toolbar order: [ ⌨ ] [ ✛ 导航 ] [ ⌫· ] [ Esc· ] [ ⌘ ]
+	labels := []string{"展开键盘", "导航", "⌫", "Esc", "⌘"}
 	rects := make([]ui.Rect, len(labels))
 	for i, lbl := range labels {
 		rects[i] = view.bounds(lbl)
@@ -437,26 +457,78 @@ func TestToolbars(t *testing.T) {
 		t.Fatal("not collapsed")
 	}
 
-	// Hold ⌘Z opens 撤销 subrow WITHOUT firing cmd+z on release.
-	countBefore = len(view.messages)
-	hold("⌘Z")
+	// Tap ⌘ immediately sends modifiers:["cmd"] and opens 命令 subrow with 6 Command combos.
+	view.messages = nil
+	view.click("⌘")
 	view.Advance(160 * time.Millisecond)
-	if view.remote.tools != "撤销" || len(view.messages) != countBefore {
-		t.Fatalf("holding ⌘Z must open 撤销 without sending key: tools=%q msgs=%+v", view.remote.tools, view.messages)
+	if view.remote.modifierState("cmd") != "once" || view.remote.tools != "命令" {
+		t.Fatalf("tapping ⌘ must arm cmd=once and open 命令 subrow: state=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
 	}
-	for _, key := range []string{"⇧⌘Z", "⌘C", "⌘V", "⌘A"} {
+	if last := view.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"cmd"}) || last.Mode != "once" {
+		t.Fatalf("expected modifiers [cmd] once, got %+v", view.messages)
+	}
+	for _, key := range []string{"⌘C", "⌘V", "⌘A", "⌘Z", "⇧⌘Z", "⌘W"} {
 		view.bounds(key)
+	}
+	// Top modifier capsule stays hidden while 命令 subrow is expanded to avoid duplicate clutter.
+	if _, found := view.Find("⌘ 已按下 · 点此松开"); found {
+		t.Fatal("trackpad modifier capsule should hide while 命令 subrow is expanded")
+	}
+	// Closing 命令 subrow keeps cmd active and surfaces the top trackpad modifier capsule.
+	view.click("关闭")
+	if view.remote.tools != "" || view.remote.modifierState("cmd") != "once" {
+		t.Fatalf("closing 命令 subrow should keep cmd active: tools=%q cmd=%q", view.remote.tools, view.remote.modifierState("cmd"))
+	}
+	view.bounds("⌘ 已按下 · 点此松开")
+	view.click("⌘ 已按下 · 点此松开")
+	if view.remote.modifierState("cmd") != "" {
+		t.Fatalf("clicking capsule should release cmd, got %q", view.remote.modifierState("cmd"))
+	}
+
+	// Single tap ⌘ -> click ⌘C sends cmd+c, automatically releases desktop cmd, and closes 命令 subrow.
+	view.messages = nil
+	view.click("⌘")
+	view.Advance(160 * time.Millisecond)
+	view.click("⌘C")
+	if view.remote.modifierState("cmd") != "" || view.remote.tools != "" {
+		t.Fatalf("clicking ⌘C in once mode must release cmd and close 命令: cmd=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
+	}
+	if len(view.messages) < 3 ||
+		view.messages[1].Type != "key" || view.messages[1].Key != "c" || !slices.Equal(view.messages[1].Modifiers, []string{"cmd"}) ||
+		view.messages[2].Type != "modifiers" || len(view.messages[2].Modifiers) != 0 {
+		t.Fatalf("expected modifiers[cmd] -> key(cmd+c) -> modifiers[], got %+v", view.messages)
+	}
+
+	// Double-tap ⌘ within 400ms locks ⌘· and keeps 命令 subrow open across consecutive shortcuts.
+	view.messages = nil
+	view.click("⌘")
+	view.Advance(120 * time.Millisecond)
+	view.click("⌘")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" || !view.HasText("⌘·") {
+		t.Fatalf("double-tap ⌘ must lock ⌘· and keep 命令 open: state=%q tools=%q texts=%v", view.remote.modifierState("cmd"), view.remote.tools, view.Texts())
+	}
+	view.click("⌘A")
+	if view.last().Key != "a" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) || view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" {
+		t.Fatalf("locked ⌘A must stay locked and open: last=%+v state=%q tools=%q", view.last(), view.remote.modifierState("cmd"), view.remote.tools)
+	}
+	view.click("⌘C")
+	if view.last().Key != "c" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) || view.remote.modifierState("cmd") != "locked" || view.remote.tools != "命令" {
+		t.Fatalf("locked ⌘C must stay locked and open: last=%+v state=%q tools=%q", view.last(), view.remote.modifierState("cmd"), view.remote.tools)
 	}
 	view.click("⇧⌘Z")
 	if view.last().Key != "z" || !slices.Equal(view.last().Modifiers, []string{"shift", "cmd"}) {
 		t.Fatalf("expected shift+cmd+z, got %+v", view.last())
 	}
-	view.click("关闭")
+	view.click("⌘W")
+	if view.last().Key != "w" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+w, got %+v", view.last())
+	}
 
-	// Quick tap ⌘Z sends cmd+z.
-	view.click("⌘Z")
-	if view.last().Key != "z" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
-		t.Fatalf("expected cmd+z on tap, got %+v", view.last())
+	// Authoritative desktop modifiers-state [] clears ⌘ highlight and closes 命令 subrow.
+	view.message(`{"type":"modifiers-state","modifiers":[]}`)
+	if view.remote.modifierState("cmd") != "" || view.remote.tools != "" || view.HasText("⌘·") {
+		t.Fatalf("modifiers-state [] must unhighlight ⌘ and close 命令: state=%q tools=%q", view.remote.modifierState("cmd"), view.remote.tools)
 	}
 
 	// Hold 回车 opens 回车 subrow WITHOUT firing enter on release.
@@ -1240,7 +1312,7 @@ func TestTrackpadModifierCapsuleVisibilityAndRelease(t *testing.T) {
 
 	v.messages = nil
 	v.tap(v.bounds("触控板").Center())
-	v.Advance(320 * time.Millisecond)
+	v.Advance(370 * time.Millisecond)
 	if !slices.Equal(v.remote.activeModifiers(), []string{"shift"}) {
 		t.Fatalf("expected cmd consumed and shift still locked, got %v", v.remote.activeModifiers())
 	}

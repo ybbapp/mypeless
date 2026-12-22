@@ -4,9 +4,10 @@ export const MAX_TRACKPAD_SENSITIVITY = 2.5;
 export const DEFAULT_EDGE_WIDTH_PX = 28;
 export const DEFAULT_TAP_MOVE_THRESHOLD_PX = 6;
 export const DEFAULT_TAP_MAX_DURATION_MS = 240;
-export const DEFAULT_DOUBLE_TAP_WINDOW_MS = 220;
+export const DEFAULT_DOUBLE_TAP_WINDOW_MS = 350;
 export const DEFAULT_DOUBLE_TAP_RADIUS_PX = 36;
 export const DEFAULT_DRAG_HOLD_MS = 160;
+export const BRAKE_MIN_SPEED_PX_S = 120;
 export const DEFAULT_TWO_FINGER_TAP_MAX_MS = 280;
 export const DEFAULT_APP_SWITCH_HOLD_MS = 360;
 export const DEFAULT_APP_SWITCH_STEP_PX = 46;
@@ -1071,10 +1072,23 @@ export function createTrackpadController({
       onActivity();
       updatePadSizeFromBounds(bounds);
 
-      // Touch-to-Stop: any fresh contact immediately brakes active coasting.
+      // Touch-to-Stop: high-speed coasting brakes and swallows the tap;
+      // low-speed residual glide (< 120px/s) zeroes velocity without blocking tap/double-tap drag,
+      // while still honoring D-pad cooldown from the motion that just ended.
+      const prevCoastKind = coastKind;
+      const coastSpeedPxPerSec = prevCoastKind !== null
+        ? (Math.hypot(coastStepX, coastStepY) * 1000) / NOMINAL_FRAME_MS
+        : 0;
       const wasCoasting = stopCoasting({ emit: false, time });
       if (wasCoasting) {
-        brakedCoastTouch = true;
+        if (coastSpeedPxPerSec >= BRAKE_MIN_SPEED_PX_S) {
+          brakedCoastTouch = true;
+        } else {
+          armDpadCooldown(
+            time + (prevCoastKind === 'scroll' ? resolvedScrollCooldownMs : resolvedMoveCooldownMs),
+            time,
+          );
+        }
       }
 
       if (mode === 'dragging') {

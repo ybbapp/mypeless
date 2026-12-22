@@ -266,7 +266,7 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
   const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
   const mainIds = [...toolbar.matchAll(/<button[^>]*id="([^"]+)"[^>]*aria-label="[^"]+"[^>]*title="[^"]+"/g)].map(m => m[1]);
-  assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-undo']);
+  assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-cmd']);
   assert.match(css, /content: attr\(data-replicated-value\)/);
   assert.match(css, /--composer-max-h:\s*92px/);
   assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*var\(--radius-stage\)/);
@@ -936,4 +936,171 @@ test('web modifier lease sends 1500ms keepalive, releases on visibilitychange/bl
   const countAfterReconcile = sent.length;
   context.mock.timers.tick(MODIFIER_KEEPALIVE_MS * 3);
   assert.equal(sent.length, countAfterReconcile);
+});
+
+test('voice 5th key Command syncs modifiers, expands 6-key subrow, auto-releases once, locks double-tap, and reconciles []', () => {
+  const sent = [];
+  const makeEl = (dataset = {}) => Object.assign(new EventTarget(), {
+    dataset: { ...dataset },
+    hidden: false,
+    textContent: '',
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    closest() { return null; },
+  });
+  const workspace = makeEl({ imeOpen: 'false' });
+  const microStripEl = makeEl({ expanded: 'none' });
+  const microMainEl = makeEl();
+  const microCmdEl = makeEl();
+  microCmdEl.hidden = true;
+  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', state: 'off' });
+  voiceCmdBtn.textContent = '⌘';
+  const trackpadModPill = makeEl();
+  trackpadModPill.hidden = true;
+  const trackpadModText = makeEl();
+  const input = Object.assign(new EventTarget(), {
+    value: '', selectionStart: 0, selectionEnd: 0, placeholder: '', focus() {}, blur() {},
+  });
+  const modifiers = createModifierController();
+  const env = {
+    kbdModButtons: [],
+    kbdInput: input,
+    kbdSendBtn: makeEl(),
+    kbdToggleBtn: makeEl(),
+    kbdPasteBtn: makeEl(),
+    kbdInputWrap: { dataset: {} },
+    remoteWorkspaceEl: workspace,
+    composerCard: { dataset: {} },
+    voiceKbdBtn: makeEl(),
+    microStripEl,
+    microMainEl,
+    microMediaEl: makeEl(),
+    microSpacesEl: makeEl(),
+    microNavEl: makeEl(),
+    microDeleteEl: makeEl(),
+    microSystemEl: makeEl(),
+    microCmdEl,
+    microEnterEl: makeEl(),
+    navToggleBtn: makeEl(),
+    backspaceBtn: makeEl(),
+    escapeBtn: makeEl(),
+    voiceCmdBtn,
+    enterBtn: makeEl(),
+    trackpadEl: { dataset: {}, getBoundingClientRect: () => ({ width: 360, height: 220 }) },
+    trackpadDragBadge: { hidden: true },
+    trackpadScrollBadge: { hidden: true, textContent: '' },
+    trackpadModPill,
+    trackpadModText,
+    remoteState: { enabled: true, accessibility: true, appSwitcher: false },
+    controlState: { isController: true },
+    phase: 'connected',
+    oledActive: false,
+    settingsDrawer: { hidden: true },
+    naturalScrollEnabled: true,
+    cardinalDpadEnabled: false,
+    session: null,
+    requireControl: () => env.controlState.isController,
+    sendControlRaw: msg => { sent.push(msg); return true; },
+    sendControl: msg => { sent.push(msg); return true; },
+    buildModifiersKeepaliveMessage,
+    buildModifiersMessage,
+    buildMouseClickMessage,
+    buildMouseButtonMessage,
+    buildKeyMessage,
+    buildTextMessages,
+    buildMediaMessage: action => ({ type: 'media', action }),
+    MODIFIER_KEEPALIVE_MS,
+    MODIFIER_IDLE_ONCE_MS,
+    MODIFIER_IDLE_LOCKED_MS,
+    createModifierController: () => modifiers,
+    createRemoteAppSwitchController: () => ({ isActive: () => false, cancel() {} }),
+    createInputFrameCoalescer: () => ({ queueMove() {}, queueScroll() {}, clear() {} }),
+    createTrackpadController: () => ({ setPadSize() {}, setCardinalDpadEnabled() {}, forceReleaseDrag() {} }),
+    createKeyRepeater: () => ({ start: () => false, stop() {} }),
+    syncViewportMetrics() {},
+    syncPadSize() {},
+    noteRemoteActivity() {},
+    haptics: { tapLight() {}, impactMedium() {}, selectionTick() {}, dragStart() {}, edgeBump() {} },
+    document: { activeElement: null, hidden: false, visibilityState: 'visible' },
+    window: { addEventListener() {} },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+
+  runInNewContext(
+    section('const remoteAppSwitch =', 'function renderRemoteBanner') +
+    section('const MICRO_PANELS =', 'function syncDictationAndCaptionSkip(') +
+    section('const MICRO_LONG_PRESS_MS =', 'function triggerVoiceAction('),
+    env,
+  );
+
+  const clickTarget = (elObj, selectors) => {
+    elObj.closest = sel => (selectors.includes(sel) ? elObj : null);
+    const ev = new Event('click', { cancelable: true });
+    Object.defineProperty(ev, 'target', { value: elObj });
+    workspace.dispatchEvent(ev);
+  };
+
+  // 1) Tap ⌘ -> sends modifiers:["cmd"] once, opens #micro-cmd, hides top mod pill
+  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  assert.equal(voiceCmdBtn.dataset.state, 'once');
+  assert.equal(voiceCmdBtn.textContent, '⌘');
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  assert.equal(microCmdEl.hidden, false);
+  assert.equal(trackpadModPill.hidden, true);
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
+
+  // 2) Tap ⌘C -> sends cmd+c, auto-releases cmd and closes #micro-cmd
+  sent.length = 0;
+  const cmdCBtn = makeEl({ remoteKey: 'c', remoteMods: 'cmd', cmdSubkey: 'true' });
+  clickTarget(cmdCBtn, ['[data-remote-key]', '#micro-strip']);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'c', modifiers: ['cmd'] },
+    { type: 'modifiers', modifiers: [] },
+  ]);
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(microCmdEl.hidden, true);
+
+  // 3) Double-tap ⌘ -> locks to ⌘·, keeps #micro-cmd open across ⌘A and ⌘C
+  sent.length = 0;
+  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  clickTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  assert.equal(voiceCmdBtn.dataset.state, 'locked');
+  assert.equal(voiceCmdBtn.textContent, '⌘·');
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+
+  sent.length = 0;
+  const cmdABtn = makeEl({ remoteKey: 'a', remoteMods: 'cmd', cmdSubkey: 'true' });
+  clickTarget(cmdABtn, ['[data-remote-key]', '#micro-strip']);
+  clickTarget(cmdCBtn, ['[data-remote-key]', '#micro-strip']);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'a', modifiers: ['cmd'] },
+    { type: 'key', key: 'c', modifiers: ['cmd'] },
+  ]);
+  assert.equal(voiceCmdBtn.dataset.state, 'locked');
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+
+  // 4) Closing #micro-cmd while locked reveals top #trackpad-mod-pill
+  const closeBtn = makeEl();
+  clickTarget(closeBtn, ['[data-micro-close]', '#micro-strip']);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(voiceCmdBtn.dataset.state, 'locked');
+  assert.equal(trackpadModPill.hidden, false);
+  assert.equal(trackpadModText.textContent, '⌘ 已按下 · 点此松开');
+
+  // 5) Re-open via reconcile + desktop modifiers-state [] -> unhighlights ⌘ and closes #micro-cmd
+  env.setMicroPanel('cmd');
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  assert.equal(modifiers.reconcile([]), true);
+  env.renderModifiers();
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
+  assert.equal(voiceCmdBtn.textContent, '⌘');
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(microCmdEl.hidden, true);
+  assert.equal(trackpadModPill.hidden, true);
+  env.stopModifierTimers();
 });

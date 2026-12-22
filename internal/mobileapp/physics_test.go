@@ -541,7 +541,7 @@ func TestEdgeArrowCooldownAndBurst(t *testing.T) {
 	up := point{180, 16}
 	tap := func(at time.Time) { pad.press(up, at); pad.release(at, false) }
 	tap(now)
-	pad.frame(now.Add(310 * time.Millisecond))
+	pad.frame(now.Add(360 * time.Millisecond))
 	if decodePreferences(nil).EdgeArrowsEnabled || record.last().Type != "mouse-click" {
 		t.Fatal(record.messages)
 	}
@@ -567,10 +567,14 @@ func TestEdgeArrowCooldownAndBurst(t *testing.T) {
 		t.Fatal("swipe retained burst")
 	}
 	tap(now.Add(749 * time.Millisecond))
+	if record.last().Key == "up" && len(record.messages) > 0 && pad.released.IsZero() {
+		t.Fatal("cooldown tap should queue delayed left click, not arrow key", record.messages)
+	}
+	pad.frame(now.Add(749*time.Millisecond + doubleTapWindow + 10*time.Millisecond))
 	if record.last().Type != "mouse-click" || record.last().Button != "left" {
 		t.Fatal(record.messages)
 	}
-	tap(now.Add(750 * time.Millisecond))
+	tap(now.Add(1200 * time.Millisecond))
 	if record.last().Key != "up" {
 		t.Fatal(record.messages)
 	}
@@ -624,7 +628,125 @@ func TestEdgeArrowAfterDrag(t *testing.T) {
 	}
 	pad.press(point{180, 16}, now.Add(700*time.Millisecond))
 	pad.release(now.Add(780*time.Millisecond), false)
+	pad.frame(now.Add(780*time.Millisecond + doubleTapWindow + 10*time.Millisecond))
 	if record.last().Type != "mouse-click" || record.last().Button != "left" {
 		t.Fatal("tap began during drag cooldown", record.messages)
 	}
+}
+
+func TestDoubleTapDragAfterLowSpeedGlideAndTolerance(t *testing.T) {
+	t.Run("low speed residual glide does not block double tap drag", func(t *testing.T) {
+		for _, scroll := range []bool{false, true} {
+			pad, record := setupPad()
+			now := time.Now()
+			if scroll {
+				pad.scrollVelocity = point{0, 80}
+			} else {
+				pad.velocity = point{85, 0}
+			}
+			center := point{180, 250}
+			pad.press(center, now)
+			if pad.braking {
+				t.Fatal("low-speed residual glide (<120px/s) must not set braking")
+			}
+			pad.release(now.Add(40*time.Millisecond), false)
+			if pad.released.IsZero() {
+				t.Fatal("first tap after low-speed glide must arm double-tap window")
+			}
+			pad.press(center, now.Add(140*time.Millisecond))
+			if !pad.second {
+				t.Fatal("expected second tap armed for drag")
+			}
+			pad.move(point{180, 290}, now.Add(220*time.Millisecond))
+			pad.release(now.Add(280*time.Millisecond), false)
+
+			got := record.snapshot()
+			if len(got) < 3 || got[0].Type != "mouse-down" || got[1].Type != "m" || got[len(got)-1].Type != "mouse-up" {
+				t.Fatalf("expected mouse-down -> m -> mouse-up, got %+v", got)
+			}
+		}
+	})
+
+	t.Run("350ms and 36px double tap drag tolerance", func(t *testing.T) {
+		pad, record := setupPad()
+		now := time.Now()
+		first := point{180, 250}
+		// 32px drift and 330ms gap (within 36px / 350ms)
+		second := point{212, 250}
+		pad.press(first, now)
+		pad.release(now.Add(30*time.Millisecond), false)
+		pad.press(second, now.Add(360*time.Millisecond))
+		if !pad.second {
+			t.Fatal("expected double-tap recognized at 330ms / 32px")
+		}
+		pad.hold(now.Add(510 * time.Millisecond))
+		if !pad.dragging {
+			t.Fatal("expected hold on second tap to start dragging")
+		}
+		pad.move(point{240, 270}, now.Add(560*time.Millisecond))
+		pad.release(now.Add(600*time.Millisecond), false)
+
+		got := record.snapshot()
+		if len(got) < 3 || got[0].Type != "mouse-down" || got[1].Type != "m" || got[len(got)-1].Type != "mouse-up" {
+			t.Fatalf("expected mouse-down -> m -> mouse-up within tolerance, got %+v", got)
+		}
+	})
+
+	t.Run("double tap drag inside direction zone during cooldown", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.directions = true
+		now := time.Now()
+		// Swipe to trigger moveCooldown (pause briefly before release so no high-speed flick inertia remains).
+		pad.press(point{180, 200}, now)
+		pad.move(point{180, 220}, now.Add(40*time.Millisecond))
+		pad.release(now.Add(130*time.Millisecond), false)
+		record.mu.Lock()
+		record.messages = nil
+		record.mu.Unlock()
+
+		// Double-tap & drag inside top arrow zone while cooling down.
+		topZone := point{180, 16}
+		pad.press(topZone, now.Add(200*time.Millisecond))
+		pad.release(now.Add(240*time.Millisecond), false)
+		if pad.released.IsZero() {
+			t.Fatal("cooldown tap in direction zone must enter delayed double-tap window")
+		}
+		pad.press(point{184, 18}, now.Add(360*time.Millisecond))
+		pad.move(point{184, 52}, now.Add(440*time.Millisecond))
+		pad.release(now.Add(500*time.Millisecond), false)
+
+		got := record.snapshot()
+		if len(got) < 3 || got[0].Type != "mouse-down" || got[1].Type != "m" || got[len(got)-1].Type != "mouse-up" {
+			t.Fatalf("expected mouse-down -> m -> mouse-up in direction cooldown zone, got %+v", got)
+		}
+	})
+
+	t.Run("app switch state error resets pad without blocking next long press", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		now := time.Now()
+		center := point{180, 250}
+		pad.press(center, now)
+		pad.hold(now.Add(appSwitchHoldDelay))
+		if !pad.SystemSwitcherActive || !pad.switching {
+			t.Fatal("expected active system switcher")
+		}
+		id := record.last().ID
+		if !pad.handleSwitchState(id, "error", "busy") {
+			t.Fatal("expected handleSwitchState to return true for active error")
+		}
+		if pad.SystemSwitcherActive || pad.switching || pad.SwitchCancelActive {
+			t.Fatal("expected switcher state completely reset on error")
+		}
+		pad.release(now.Add(appSwitchHoldDelay+50*time.Millisecond), false)
+
+		// Next long-press must work cleanly without getting stuck.
+		next := now.Add(time.Second)
+		pad.press(center, next)
+		pad.hold(next.Add(appSwitchHoldDelay))
+		if !pad.SystemSwitcherActive {
+			t.Fatal("subsequent long-press must not be blocked after error reset")
+		}
+		pad.release(next.Add(appSwitchHoldDelay+50*time.Millisecond), false)
+	})
 }

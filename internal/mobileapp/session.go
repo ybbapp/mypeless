@@ -673,6 +673,7 @@ func (remote *app) expireModifierLease(gen uint64, send func(command) bool, onUI
 		return
 	}
 	if onUIThread {
+		remote.syncCommandTools()
 		remote.syncModifiers()
 		remote.refresh()
 	} else if send != nil {
@@ -754,12 +755,28 @@ func (remote *app) tapModifier(mod string) {
 		remote.refresh()
 		return
 	}
+	remote.syncCommandTools()
 	remote.syncModifierLease(true)
 	remote.lastActivity = now
 	if remote.pad.haptic != nil {
 		remote.pad.haptic.Selection()
 	}
 	remote.refresh()
+}
+
+func (remote *app) syncCommandTools() {
+	if remote.tools == "命令" && remote.modifierState("cmd") == "" {
+		remote.setTools("")
+	}
+}
+
+func (remote *app) tapVoiceCommandKey() {
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "" {
+		remote.setTools("命令")
+	} else if remote.tools == "命令" {
+		remote.setTools("")
+	}
 }
 
 func (remote *app) modifierState(mod string) string {
@@ -816,6 +833,7 @@ func (remote *app) consumeOnceModifiers() {
 	lease.stateMu.Unlock()
 
 	if changed {
+		remote.syncCommandTools()
 		remote.syncModifiers()
 		remote.syncModifierLease(true)
 		remote.refresh()
@@ -832,6 +850,7 @@ func (remote *app) clearModifiers() {
 	remote.modStates = nil
 	remote.modLastTap = nil
 	lease.stateMu.Unlock()
+	remote.syncCommandTools()
 	if had {
 		remote.refresh()
 	}
@@ -845,6 +864,7 @@ func (remote *app) releaseModifiers() {
 	remote.modStates = nil
 	remote.modLastTap = nil
 	lease.stateMu.Unlock()
+	remote.syncCommandTools()
 	if had {
 		remote.syncModifiers()
 		remote.refresh()
@@ -893,6 +913,7 @@ func (remote *app) applyRemoteModifiersState(mods []string) bool {
 	}
 	lease.stateMu.Unlock()
 
+	remote.syncCommandTools()
 	remote.syncModifierLease(changed)
 	if changed {
 		remote.refresh()

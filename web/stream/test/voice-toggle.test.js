@@ -486,14 +486,15 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     nav: makeEl(),
     delete: makeEl(),
     system: makeEl(),
-    edit: makeEl(),
+    cmd: makeEl(),
     enter: makeEl(),
   };
   for (const p of Object.values(panels)) p.hidden = true;
   const navToggleBtn = makeEl({ microToggle: 'nav', active: 'false' });
   const backspaceBtn = makeEl({ remoteKey: 'backspace', longPressPanel: 'delete', active: 'false' });
   const escapeBtn = makeEl({ remoteKey: 'escape', longPressPanel: 'system', active: 'false' });
-  const undoBtn = makeEl({ remoteKey: 'z', remoteMods: 'cmd', longPressPanel: 'edit', active: 'false' });
+  const voiceCmdBtn = makeEl({ voiceMod: 'cmd', state: 'off' });
+  voiceCmdBtn.textContent = '⌘';
   const enterBtn = makeEl({ remoteKey: 'enter', longPressPanel: 'enter', active: 'false' });
   enterBtn.id = 'key-enter';
   const modifiers = createModifierController();
@@ -505,12 +506,12 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     'micro-nav': panels.nav,
     'micro-delete': panels.delete,
     'micro-system': panels.system,
-    'micro-edit': panels.edit,
+    'micro-cmd': panels.cmd,
     'micro-enter': panels.enter,
     'nav-toggle': navToggleBtn,
     'key-backspace': backspaceBtn,
     'key-escape': escapeBtn,
-    'key-undo': undoBtn,
+    'key-cmd': voiceCmdBtn,
     'key-enter': enterBtn,
   };
   const env = {
@@ -522,19 +523,26 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     microNavEl: panels.nav,
     microDeleteEl: panels.delete,
     microSystemEl: panels.system,
-    microEditEl: panels.edit,
+    microCmdEl: panels.cmd,
     microEnterEl: panels.enter,
     navToggleBtn,
     backspaceBtn,
     escapeBtn,
-    undoBtn,
+    voiceCmdBtn,
     enterBtn,
     window: { addEventListener() {} },
     keyboardOpen: false,
     document: { activeElement: null },
     kbdInput: null,
     modifierController: modifiers,
-    renderModifiers() {},
+    renderModifiers() {
+      const cmdState = modifiers.getStates().cmd ?? 'off';
+      voiceCmdBtn.dataset.state = cmdState;
+      voiceCmdBtn.textContent = cmdState === 'locked' ? '⌘·' : '⌘';
+      if (cmdState === 'off' && microStripEl.dataset.expanded === 'cmd') {
+        env.setMicroPanel('none');
+      }
+    },
     buildKeyMessage,
     buildModifiersMessage,
     buildMediaMessage: action => ({ type: 'media', action }),
@@ -579,11 +587,10 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   assert.equal(panels.nav.hidden, true);
   assert.deepEqual(sent, []);
 
-  // 2) Long-press >=320ms on Backspace / Esc / Cmd+Z / Enter opens sub-row and NEVER fires the key
+  // 2) Long-press >=320ms on Backspace / Esc / Enter opens sub-row and NEVER fires the key
   const cases = [
     [backspaceBtn, 'delete'],
     [escapeBtn, 'system'],
-    [undoBtn, 'edit'],
     [enterBtn, 'enter'],
   ];
   for (const [btn, expectedPanel] of cases) {
@@ -618,11 +625,10 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   ]);
   assert.deepEqual(modifiers.getActiveModifiers(), []);
 
-  // 4) Short tap on Backspace / Esc / Undo
+  // 4) Short tap on Backspace / Esc, and tap on real-time ⌘ key
   for (const [btn, expected] of [
     [backspaceBtn, { type: 'key', key: 'backspace', modifiers: [] }],
     [escapeBtn, { type: 'key', key: 'escape', modifiers: [] }],
-    [undoBtn, { type: 'key', key: 'z', modifiers: ['cmd'] }],
   ]) {
     sent.length = 0;
     const t = makeTarget(btn, ['[data-long-press-panel]', '[data-remote-key]', '#micro-strip']);
@@ -632,6 +638,22 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     dispatchOn('click', t);
     assert.deepEqual(sent, [expected]);
   }
+  sent.length = 0;
+  const cmdTarget = makeTarget(voiceCmdBtn, ['[data-voice-mod]', '#micro-strip']);
+  dispatchOn('click', cmdTarget);
+  assert.equal(microStripEl.dataset.expanded, 'cmd');
+  assert.equal(panels.cmd.hidden, false);
+  assert.equal(voiceCmdBtn.dataset.state, 'once');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'], mode: 'once', lease: true }]);
+  const cmdC = makeTarget(makeEl({ remoteKey: 'c', remoteMods: 'cmd', cmdSubkey: 'true' }), ['[data-remote-key]', '#micro-strip']);
+  sent.length = 0;
+  dispatchOn('click', cmdC);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'c', modifiers: ['cmd'] },
+    { type: 'modifiers', modifiers: [] },
+  ]);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(voiceCmdBtn.dataset.state, 'off');
 
   // 5) System -> Media / Spaces chaining, Escape collapses, blank area collapses, close button collapses
   sent.length = 0;
@@ -653,7 +675,7 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   assert.equal(panels.spaces.hidden, false);
   dispatchOn('click', closeBtn);
   assert.equal(microStripEl.dataset.expanded, 'none');
-  env.setMicroPanel('edit');
+  env.setMicroPanel('cmd');
   dispatchOn('click', blankTarget);
   assert.equal(microStripEl.dataset.expanded, 'none');
   assert.deepEqual(sent, []);
@@ -672,16 +694,20 @@ test('drawMeter drives 5 voice wave CSS variables safely without inline style mu
 test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, floating sub-rows, and equal-height breakpoints', () => {
   assert.match(html, /id="composer-card"[^>]*data-mode="voice"/);
   const microMainMarkup = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-undo"/);
+  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*class="icon-dpad"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-cmd"/);
   assert.doesNotMatch(microMainMarkup, /id="key-enter"/, 'Enter button must be moved out of #micro-main into #voice-deck');
   const subNavIdx = html.indexOf('id="micro-nav"');
   const subDeleteIdx = html.indexOf('id="micro-delete"');
   const subSystemIdx = html.indexOf('id="micro-system"');
-  const subEditIdx = html.indexOf('id="micro-edit"');
+  const subCmdIdx = html.indexOf('id="micro-cmd"');
   const subEnterIdx = html.indexOf('id="micro-enter"');
   const mainIdx = html.indexOf('id="micro-main"');
-  for (const idx of [subNavIdx, subDeleteIdx, subSystemIdx, subEditIdx, subEnterIdx]) {
+  for (const idx of [subNavIdx, subDeleteIdx, subSystemIdx, subCmdIdx, subEnterIdx]) {
     assert.ok(idx > 0 && idx < mainIdx, 'all 5 new sub-rows must sit above #micro-main');
+  }
+  const cmdMarkup = html.slice(subCmdIdx, subEnterIdx);
+  for (const combo of ['⌘C', '⌘V', '⌘A', '⌘Z', '⇧⌘Z', '⌘W']) {
+    assert.ok(cmdMarkup.includes(`>${combo}<`), `#micro-cmd must include ${combo}`);
   }
   const navMarkup = html.slice(subNavIdx, subDeleteIdx);
   assert.equal((navMarkup.match(/data-key-repeat="true"/g) ?? []).length, 4);
