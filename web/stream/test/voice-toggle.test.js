@@ -16,6 +16,20 @@ import {
 } from '../public/remote.js';
 import { createInputFrameCoalescer, createTrackpadController } from '../public/trackpad.js';
 import { activeBarCount, createVoiceGuideController, getVoiceCopy } from '../public/ui-state.js';
+import {
+  buildTouchBarCommand,
+  createTouchBarController,
+  renderTouchBarStrip,
+} from '../public/touchbar.js';
+import {
+  buildInputMirrorRequest,
+  createInputMirrorController,
+} from '../public/input-mirror.js';
+import {
+  CLIPBOARD_SYNC_MODES,
+  buildClipboardPushMessage,
+  createClipboardSyncController,
+} from '../public/clipboard-sync.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
 const app = read('app.js');
@@ -1125,4 +1139,228 @@ test('W14-v5 unified topbar & pre-connect device switcher dropdown sorts online 
   assert.equal(statusPillBtn.getAttribute('aria-expanded'), 'true');
   assert.equal(preDeviceSwitcherListEl.children[0].className, 'device-switcher-empty');
   assert.match(preDeviceSwitcherListEl.children[0].textContent, /暂无已保存/);
+});
+
+test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/collapse, and routes local + remote actions', () => {
+  const sent = [];
+  const localCalls = [];
+  const hapticsTicks = [];
+
+  const makeNode = (tag = 'div', dataset = {}) => {
+    const node = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      type: '',
+      value: '',
+      dataset: { ...dataset },
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      children: [],
+      attributes: new Map(),
+      ownerDocument: null,
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      appendChild(child) {
+        if (child?.tagName === 'FRAG') {
+          this.children.push(...child.children);
+          child.children = [];
+        } else {
+          this.children.push(child);
+        }
+        return child;
+      },
+      append(...items) {
+        for (const item of items) this.appendChild(item);
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        for (const item of items) this.appendChild(item);
+      },
+    });
+    return node;
+  };
+
+  const doc = {
+    activeElement: null,
+    createElement(tag) {
+      const n = makeNode(tag);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createDocumentFragment() {
+      const n = makeNode('frag');
+      n.ownerDocument = doc;
+      return n;
+    },
+  };
+  const touchBarDockEl = doc.createElement('section');
+  const touchBarAppPillEl = doc.createElement('span');
+  const touchBarTabAppBtn = Object.assign(doc.createElement('button'), { dataset: { touchbarTab: 'app' } });
+  const touchBarTabAiBtn = Object.assign(doc.createElement('button'), { dataset: { touchbarTab: 'mypeless' } });
+  const touchBarLayoutBtn = Object.assign(doc.createElement('button'), { dataset: { layoutMode: 'single' } });
+  const touchBarCollapseBtn = doc.createElement('button');
+  const touchBarStripEl = doc.createElement('div');
+  const clipboardPanelEl = doc.createElement('div');
+  clipboardPanelEl.hidden = true;
+
+  const env = {
+    document: doc,
+    window: { innerWidth: 393, innerHeight: 852 },
+    navigator: { userAgent: 'iPhone', clipboard: {} },
+    phase: 'connected',
+    oledActive: false,
+    session: { id: 's1', muted: false },
+    controlState: { isController: true },
+    requireControl: () => env.controlState.isController,
+    sendControl: msg => { sent.push(msg); return true; },
+    showDropToast() {},
+    haptics: { selectionTick() { hapticsTicks.push('tick'); }, impactMedium() {} },
+    noteRemoteActivity() {},
+    safeLocalStorage: () => null,
+    setTimeout,
+    clearTimeout,
+    kbdInput: { value: '', focus() {}, setSelectionRange() {} },
+    keyboardOpen: false,
+    composerMode: 'voice',
+    composing: false,
+    deviceSwitcherOpen: false,
+    setDeviceSwitcherOpen() {},
+    clipboardPanelOpen: false,
+    clipboardBannerTimer: null,
+    prevMirrorMode: 'fallback',
+    savedFallbackDraft: null,
+    pendingMirrorSelection: null,
+    applyingMirrorRemote: false,
+    touchBarController: null,
+    inputMirrorController: null,
+    clipboardSyncController: null,
+    buildTouchBarCommand,
+    createTouchBarController,
+    renderTouchBarStrip,
+    buildInputMirrorRequest,
+    createInputMirrorController,
+    CLIPBOARD_SYNC_MODES,
+    buildClipboardPushMessage,
+    createClipboardSyncController,
+    touchBarDockEl,
+    touchBarAppPillEl,
+    touchBarTabAppBtn,
+    touchBarTabAiBtn,
+    touchBarLayoutBtn,
+    touchBarCollapseBtn,
+    touchBarStripEl,
+    inputMirrorBarEl: makeNode('div'),
+    inputMirrorBadgeEl: makeNode('span'),
+    inputMirrorHintEl: makeNode('span'),
+    topbarClipboardBtn: makeNode('button'),
+    clipboardPanelEl,
+    clipboardPanelCloseBtn: makeNode('button'),
+    clipboardModeButtons: [],
+    clipboardPushBtn: makeNode('button'),
+    clipboardManualWrapEl: makeNode('div'),
+    clipboardManualInputEl: makeNode('input'),
+    clipboardManualSendBtn: makeNode('button'),
+    clipboardHandoffHintEl: makeNode('p'),
+    clipboardHistoryListEl: makeNode('div'),
+    clipboardHistoryEmptyEl: makeNode('p'),
+    clipboardBannerEl: makeNode('div'),
+    clipboardBannerTextEl: makeNode('span'),
+    clipboardBannerCopyBtn: makeNode('button'),
+    clipboardBannerHistoryBtn: makeNode('button'),
+    clipboardBannerCloseBtn: makeNode('button'),
+    lastCaptionVm: { phase: 'idle' },
+    setComposerMode: mode => localCalls.push(['mode', mode]),
+    triggerVoiceAction: action => { localCalls.push(['voice', action]); return true; },
+    toggleRemoteScreenWatch: () => { localCalls.push(['screen']); return true; },
+    openFileDropPicker: () => { localCalls.push(['file_drop']); return true; },
+  };
+
+  runInNewContext(
+    app.slice(app.indexOf('// === Dynamic Touch Bar, Apple TV Input Mirror & Cross-Device Clipboard Sync ===')),
+    env,
+  );
+
+  // 1) Older Mac without touchbar-state still shows built-in fallback items (zero blank space)
+  assert.equal(touchBarDockEl.hidden, false);
+  assert.equal(touchBarAppPillEl.textContent, '通用快捷');
+  assert.equal(touchBarStripEl.children.length, 1, 'compact single-row default on narrow phone');
+  assert.ok(touchBarStripEl.children[0].children.length >= 4);
+
+  // Switch to AI tab, then dual mode, then collapse & expand
+  touchBarTabAiBtn.dispatchEvent(new Event('click'));
+  assert.equal(touchBarStripEl.children[0].dataset.touchbarRow, 'mypeless');
+  touchBarLayoutBtn.dispatchEvent(new Event('click'));
+  assert.equal(touchBarStripEl.children.length, 2, 'dual mode shows both App and AI rows');
+  touchBarCollapseBtn.dispatchEvent(new Event('click'));
+  assert.equal(touchBarDockEl.dataset.collapsed, 'true');
+  assert.equal(touchBarStripEl.children.length, 0);
+  touchBarCollapseBtn.dispatchEvent(new Event('click'));
+  assert.equal(touchBarDockEl.dataset.collapsed, 'false');
+  assert.equal(touchBarStripEl.children.length, 2);
+
+  // 2) Receiving live touchbar-state from VS Code updates pill & items and executes remote + local actions
+  env.touchBarController.applyState({
+    type: 'touchbar-state',
+    enabled: true,
+    appName: 'VS Code',
+    bundleId: 'com.microsoft.VSCode',
+    appItems: [
+      { id: 'cmd-p', label: '快速打开', kind: 'key', key: 'p', modifiers: ['cmd'], hint: '⌘P' },
+      { id: 'act-voice', label: '语音', kind: 'action', action: 'voice' },
+      { id: 'act-screen', label: '看屏', kind: 'action', action: 'screen' },
+      { id: 'act-drop', label: '传图', kind: 'action', action: 'file_drop' },
+      { id: 'act-clip', label: '剪贴板', kind: 'action', action: 'clipboard_sync' },
+    ],
+    mypelessItems: [
+      { id: 'ai-polish', label: '润色', kind: 'ai', action: 'polish', tone: 'ai' },
+    ],
+  });
+  assert.equal(touchBarAppPillEl.textContent, 'VS Code');
+  const appButtons = touchBarStripEl.children[0].children;
+  const aiButtons = touchBarStripEl.children[1].children;
+
+  // Remote key & AI action
+  appButtons[0].dispatchEvent(new Event('click'));
+  aiButtons[0].dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'p', modifiers: ['cmd'] },
+    { type: 'touchbar-action', kind: 'ai', action: 'polish' },
+  ]);
+
+  // Local frontend actions: voice, screen, file_drop, clipboard_sync
+  sent.length = 0;
+  appButtons[1].dispatchEvent(new Event('click'));
+  appButtons[2].dispatchEvent(new Event('click'));
+  appButtons[3].dispatchEvent(new Event('click'));
+  appButtons[4].dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [], 'local Touch Bar actions must execute locally without wire error');
+  assert.deepEqual(localCalls, [['voice', 'start'], ['screen'], ['file_drop']]);
+  assert.equal(clipboardPanelEl.hidden, false, 'clipboard_sync Touch Bar action opens clipboard panel');
+  assert.ok(hapticsTicks.length >= 6);
+
+  // 3) Losing control or desktop disabled hides Touch Bar cleanly
+  env.controlState.isController = false;
+  env.renderTouchBar();
+  assert.equal(touchBarDockEl.hidden, true);
+  env.controlState.isController = true;
+  env.touchBarController.applyState({ type: 'touchbar-state', enabled: false, appItems: [], mypelessItems: [] });
+  assert.equal(touchBarDockEl.hidden, true);
+});
+
+test('mounted Touch Bar, Input Mirror, and Clipboard Sync markup/CSS/JS preserve strict CSP and OLED blackout safety', () => {
+  assert.match(html, /id="touchbar-dock"[^>]*data-keep-kbd="true"/);
+  assert.match(html, /id="touchbar-app-pill"/);
+  assert.match(html, /id="touchbar-strip"/);
+  assert.match(html, /id="input-mirror-bar"[^>]*hidden/);
+  assert.match(html, /id="clipboard-banner"[^>]*hidden/);
+  assert.match(html, /id="clipboard-panel"[^>]*hidden/);
+  assert.match(html, /id="topbar-clipboard"/);
+  assert.doesNotMatch(html, /\sstyle=|<style\b|<script(?![^>]*\bsrc=)/i);
+  assert.match(app, /from '\.\/touchbar\.js'/);
+  assert.match(app, /from '\.\/input-mirror\.js'/);
+  assert.match(app, /from '\.\/clipboard-sync\.js'/);
+  assert.doesNotMatch(app, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
+  assert.match(css, /\.remote-workspace\[data-ime-open="true"\]\s+\.touchbar-dock/);
+  assert.match(css, /html\.oled-blackout\s+\.clipboard-banner/);
 });

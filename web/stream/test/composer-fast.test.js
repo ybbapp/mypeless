@@ -18,6 +18,20 @@ import {
 import { createCaptionInbox } from '../public/caption.js';
 import { createKeyRepeater, handleControlMessage, initialControlState } from '../public/ui-state.js';
 import { allowCandidate, lanSDP } from '../public/lan.js';
+import {
+  buildTouchBarCommand,
+  createTouchBarController,
+  renderTouchBarStrip,
+} from '../public/touchbar.js';
+import {
+  buildInputMirrorRequest,
+  createInputMirrorController,
+} from '../public/input-mirror.js';
+import {
+  CLIPBOARD_SYNC_MODES,
+  buildClipboardPushMessage,
+  createClipboardSyncController,
+} from '../public/clipboard-sync.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
 const app = read('app.js');
@@ -1161,5 +1175,574 @@ test('remote-state syncs threeFingerDrag and doubleTapDrag to trackpad with true
 
   deliver({ type: 'remote-state', enabled: true, accessibility: true, threeFingerDrag: true, doubleTapDrag: false });
   assert.deepEqual({ ...dragCalls.at(-1) }, { threeFingerDrag: true, doubleTapDrag: false });
+  close();
+});
+
+test('Apple TV input mirror syncs text/selection, respects IME composition, protects password fields, and restores fallback draft', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const toasts = [];
+  const makeNode = (dataset = {}) => Object.assign(new EventTarget(), {
+    dataset: { ...dataset },
+    hidden: false,
+    disabled: false,
+    textContent: '',
+    value: '',
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    replaceChildren() {},
+    appendChild() {},
+    append() {},
+  });
+  const selectionCalls = [];
+  const input = Object.assign(new EventTarget(), {
+    value: '本地草稿',
+    selectionStart: 4,
+    selectionEnd: 4,
+    placeholder: '',
+    focused: false,
+    focus() {
+      this.focused = true;
+      documentMock.activeElement = input;
+    },
+    blur() {
+      this.focused = false;
+      if (documentMock.activeElement === input) documentMock.activeElement = null;
+    },
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+      selectionCalls.push([start, end]);
+    },
+    setRangeText(text, start, end) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + text.length;
+    },
+  });
+  const documentMock = {
+    activeElement: null,
+    adoptedStyleSheets: [],
+    createElement: () => makeNode(),
+    createDocumentFragment: () => ({ appendChild() {} }),
+  };
+  const inputMirrorBarEl = makeNode({ mode: 'fallback' });
+  inputMirrorBarEl.hidden = true;
+  const inputMirrorBadgeEl = makeNode();
+  const inputMirrorHintEl = makeNode();
+  const composerCard = makeNode({ mode: 'voice', kbdOpen: 'false', dictating: 'false', hasDraft: 'true' });
+  composerCard.getBoundingClientRect = () => ({ height: 102 });
+  const voiceKbdBtn = makeNode();
+  const kbdSendBtn = makeNode({ empty: 'false' });
+  const kbdToggleBtn = makeNode();
+  const kbdPasteBtn = makeNode();
+  const kbdInputWrap = { dataset: {} };
+  const workspace = makeNode({ imeOpen: 'false' });
+  const modifiers = createModifierController();
+  const env = {
+    kbdInput: input,
+    kbdSendBtn,
+    kbdToggleBtn,
+    kbdPasteBtn,
+    kbdInputWrap,
+    kbdModButtons: [],
+    remoteWorkspaceEl: workspace,
+    remoteTopbarEl: { getBoundingClientRect: () => ({ height: 44 }) },
+    screenSlot: { dataset: { visible: 'false' } },
+    composerCard,
+    voiceDeck: { hidden: false },
+    keyboardDeck: { hidden: true },
+    voiceKbdBtn,
+    kbdToolbar: { hidden: true },
+    microStripEl: { hidden: false, dataset: { expanded: 'none' }, getBoundingClientRect: () => ({ height: 36 }) },
+    setMicroPanel() {},
+    settingsDrawer: { hidden: true },
+    settingsOpenBtn: makeNode(),
+    preSettingsOpenBtn: makeNode(),
+    settingsCloseBtn: { focus() {} },
+    trackpad: { setPadSize() {}, setCardinalDpadEnabled() {} },
+    trackpadEl: { dataset: {}, getBoundingClientRect: () => ({ width: 360, height: 180 }) },
+    DEFAULT_EDGE_WIDTH_PX: 28,
+    cardinalDpadEnabled: false,
+    phase: 'connected',
+    oledActive: false,
+    session: { id: 's1', muted: false },
+    controlState: { isController: true },
+    requireControl: () => true,
+    syncScreenStageAspect() {},
+    screenController: { setViewportWidth() {}, toggleWatch: () => ({ ok: true }) },
+    document: documentMock,
+    window: { innerWidth: 393, innerHeight: 852, addEventListener() {}, visualViewport: null },
+    navigator: { userAgent: 'iPhone', clipboard: {} },
+    safeLocalStorage: () => null,
+    showDropToast(text, tone) { toasts.push({ text, tone }); },
+    modifierController: modifiers,
+    createModifierController: () => modifiers,
+    createKeyRepeater,
+    buildKeyMessage,
+    buildModifiersKeepaliveMessage,
+    buildModifiersMessage,
+    buildMouseButtonMessage,
+    buildMouseClickMessage,
+    buildTextMessages,
+    parseModifiersStateMessage,
+    MODIFIER_KEEPALIVE_MS,
+    MODIFIER_IDLE_ONCE_MS,
+    MODIFIER_IDLE_LOCKED_MS,
+    sendControl: msg => { sent.push(msg); return true; },
+    haptics: { selectionTick() {}, impactMedium() {} },
+    noteRemoteActivity() {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    viewportSheet: null,
+    // TouchBar / InputMirror / Clipboard wiring globals
+    buildTouchBarCommand,
+    createTouchBarController,
+    renderTouchBarStrip,
+    buildInputMirrorRequest,
+    createInputMirrorController,
+    CLIPBOARD_SYNC_MODES,
+    buildClipboardPushMessage,
+    createClipboardSyncController,
+    touchBarDockEl: makeNode(),
+    touchBarAppPillEl: makeNode(),
+    touchBarTabAppBtn: makeNode(),
+    touchBarTabAiBtn: makeNode(),
+    touchBarLayoutBtn: makeNode(),
+    touchBarCollapseBtn: makeNode(),
+    touchBarStripEl: makeNode(),
+    inputMirrorBarEl,
+    inputMirrorBadgeEl,
+    inputMirrorHintEl,
+    topbarClipboardBtn: makeNode(),
+    clipboardPanelEl: makeNode(),
+    clipboardPanelCloseBtn: makeNode(),
+    clipboardModeButtons: [],
+    clipboardPushBtn: makeNode(),
+    clipboardManualWrapEl: makeNode(),
+    clipboardManualInputEl: makeNode(),
+    clipboardManualSendBtn: makeNode(),
+    clipboardHandoffHintEl: makeNode(),
+    clipboardHistoryListEl: makeNode(),
+    clipboardHistoryEmptyEl: makeNode(),
+    clipboardBannerEl: makeNode(),
+    clipboardBannerTextEl: makeNode(),
+    clipboardBannerCopyBtn: makeNode(),
+    clipboardBannerHistoryBtn: makeNode(),
+    clipboardBannerCloseBtn: makeNode(),
+    deviceSwitcherOpen: false,
+    setDeviceSwitcherOpen() {},
+    clipboardPanelOpen: false,
+    clipboardBannerTimer: null,
+    prevMirrorMode: 'fallback',
+    savedFallbackDraft: null,
+    pendingMirrorSelection: null,
+    applyingMirrorRemote: false,
+    touchBarController: null,
+    inputMirrorController: null,
+    clipboardSyncController: null,
+    lastCaptionVm: { phase: 'idle' },
+    triggerVoiceAction: () => true,
+    toggleRemoteScreenWatch: () => true,
+    openFileDropPicker: () => true,
+  };
+
+  runInNewContext(
+    section('const modifierController =', 'function renderRemoteBanner') +
+    section('function syncViewportMetrics(', 'trackpadEl.addEventListener') +
+    section('kbdToggleBtn.addEventListener', 'for (const btn of themeToggleButtons)') +
+    app.slice(app.indexOf('// === Dynamic Touch Bar, Apple TV Input Mirror & Cross-Device Clipboard Sync ===')),
+    env,
+  );
+
+  // Open keyboard mode so mirror selection applies immediately
+  env.setKeyboardOpen(true);
+  assert.equal(input.value, '本地草稿');
+
+  // 1) Desktop focuses editable Safari input -> mirrors text & selection, saves fallback draft
+  env.inputMirrorController.applyRemoteState({
+    type: 'input-mirror-state',
+    active: true,
+    editable: true,
+    secure: false,
+    text: 'hello world',
+    selStart: 6,
+    selEnd: 11,
+    appName: 'Safari',
+    bundleId: 'com.apple.Safari',
+    revision: 3,
+  });
+  assert.equal(inputMirrorBarEl.hidden, false);
+  assert.equal(inputMirrorBarEl.dataset.mode, 'mirror');
+  assert.equal(inputMirrorBadgeEl.textContent, '🔗 已同步 · Safari 输入框');
+  assert.equal(input.value, 'hello world');
+  assert.deepEqual(selectionCalls.at(-1), [6, 11]);
+
+  // 2) User edits mirrored text -> debounced ~90ms input-mirror-edit sent back to Mac
+  input.value = 'hello mac';
+  input.selectionStart = 9;
+  input.selectionEnd = 9;
+  input.dispatchEvent(new Event('input'));
+  assert.deepEqual(sent, []);
+  context.mock.timers.tick(90);
+  assert.deepEqual(sent, [
+    { type: 'input-mirror-edit', text: 'hello mac', selStart: 9, selEnd: 9, baseRev: 3 },
+  ]);
+
+  // 3) IME composition is never clobbered by remote update
+  sent.length = 0;
+  input.dispatchEvent(new Event('compositionstart'));
+  input.value = 'hello mac ni';
+  input.selectionStart = 12;
+  input.selectionEnd = 12;
+  input.dispatchEvent(Object.assign(new Event('input'), { isComposing: true }));
+  env.inputMirrorController.applyRemoteState({
+    type: 'input-mirror-state',
+    active: true,
+    editable: true,
+    secure: false,
+    text: 'stale desktop text',
+    selStart: 0,
+    selEnd: 0,
+    appName: 'Safari',
+    bundleId: 'com.apple.Safari',
+    revision: 4,
+  });
+  assert.equal(input.value, 'hello mac ni', 'remote update must not clobber active IME composition');
+  input.value = 'hello mac 你好';
+  input.selectionStart = 12;
+  input.selectionEnd = 12;
+  input.dispatchEvent(new Event('compositionend'));
+  context.mock.timers.tick(90);
+  assert.deepEqual(sent, [
+    { type: 'input-mirror-edit', text: 'hello mac 你好', selStart: 12, selEnd: 12, baseRev: 4 },
+  ]);
+
+  // 4) Clicking send in mirror mode flushes pending edit and sends Enter (no duplicate buildTextMessages)
+  sent.length = 0;
+  input.value = 'hello mac 你好!';
+  input.selectionStart = 13;
+  input.selectionEnd = 13;
+  input.dispatchEvent(new Event('input'));
+  kbdSendBtn.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [
+    { type: 'input-mirror-edit', text: 'hello mac 你好!', selStart: 13, selEnd: 13, baseRev: 4 },
+    { type: 'key', key: 'enter', modifiers: [] },
+  ]);
+
+  // 5) Password field (secure: true) clears plaintext, shows secure badge, and uses one-way send
+  sent.length = 0;
+  env.inputMirrorController.applyRemoteState({
+    type: 'input-mirror-state',
+    active: true,
+    editable: true,
+    secure: true,
+    text: 'should-never-appear',
+    selStart: 0,
+    selEnd: 5,
+    appName: 'Safari',
+    bundleId: 'com.apple.Safari',
+    revision: 5,
+  });
+  assert.equal(input.value, '');
+  assert.equal(inputMirrorBarEl.hidden, false);
+  assert.equal(inputMirrorBarEl.dataset.mode, 'secure');
+  assert.equal(inputMirrorBadgeEl.textContent, '🔒 电脑密码框 · 安全输入');
+  input.value = 's3cr3t';
+  input.selectionStart = 6;
+  input.selectionEnd = 6;
+  input.dispatchEvent(new Event('input'));
+  context.mock.timers.tick(200);
+  assert.deepEqual(sent, [], 'secure password field must never stream input-mirror-edit');
+  kbdSendBtn.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [{ type: 'text', text: 's3cr3t' }]);
+  assert.equal(input.value, '');
+
+  // 6) Focus leaves desktop input -> hides mirror bar and restores preserved fallback draft
+  env.inputMirrorController.applyRemoteState({
+    type: 'input-mirror-state',
+    active: false,
+    editable: false,
+    secure: false,
+    text: '',
+    selStart: 0,
+    selEnd: 0,
+    revision: 6,
+  });
+  assert.equal(inputMirrorBarEl.hidden, true);
+  assert.equal(input.value, '本地草稿');
+});
+
+test('cross-device clipboard sync banner, 10s auto-hide, auto-write fallback, history ring, and push-to-Mac wiring', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const toasts = [];
+  let writeBehavior = 'ok';
+  let writtenText = '';
+  let readBehavior = 'ok';
+  let localClipboardText = '手机剪贴板内容';
+
+  const makeNode = (tag = 'div', dataset = {}) => {
+    const node = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      type: '',
+      value: '',
+      dataset: { ...dataset },
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      children: [],
+      attributes: new Map(),
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      appendChild(child) { this.children.push(child); return child; },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      focus() {},
+    });
+    return node;
+  };
+
+  const clipboardBannerEl = makeNode('div', { visible: 'false', tone: 'offer' });
+  clipboardBannerEl.hidden = true;
+  const clipboardBannerTextEl = makeNode('span');
+  const clipboardBannerCopyBtn = makeNode('button');
+  const clipboardBannerHistoryBtn = makeNode('button');
+  const clipboardBannerCloseBtn = makeNode('button');
+  const topbarClipboardBtn = makeNode('button', { hasOffer: 'false' });
+  const clipboardPanelEl = makeNode('div');
+  clipboardPanelEl.hidden = true;
+  const clipboardPanelCloseBtn = makeNode('button');
+  const clipboardPushBtn = makeNode('button');
+  const clipboardManualWrapEl = makeNode('div');
+  clipboardManualWrapEl.hidden = true;
+  const clipboardManualInputEl = makeNode('input');
+  const clipboardManualSendBtn = makeNode('button');
+  const clipboardHandoffHintEl = makeNode('p');
+  clipboardHandoffHintEl.hidden = true;
+  const clipboardHistoryListEl = makeNode('div');
+  const clipboardHistoryEmptyEl = makeNode('p');
+  const modeSmart = makeNode('button', { clipMode: 'smart' });
+  const modeAuto = makeNode('button', { clipMode: 'auto' });
+
+  const env = {
+    document: {
+      activeElement: null,
+      createElement: tag => makeNode(tag),
+      createDocumentFragment: () => makeNode('frag'),
+    },
+    window: { innerWidth: 393, innerHeight: 852 },
+    navigator: {
+      userAgent: 'Android',
+      clipboard: {
+        async writeText(text) {
+          if (writeBehavior === 'reject') throw new Error('NotAllowedError');
+          writtenText = text;
+        },
+        async readText() {
+          if (readBehavior === 'reject') throw new Error('NotAllowedError');
+          return localClipboardText;
+        },
+      },
+    },
+    phase: 'connected',
+    oledActive: false,
+    session: { id: 's1', muted: false },
+    controlState: { isController: true },
+    requireControl: () => true,
+    sendControl: msg => { sent.push(msg); return true; },
+    showDropToast(text, tone) { toasts.push({ text, tone }); },
+    haptics: { selectionTick() {}, impactMedium() {} },
+    noteRemoteActivity() {},
+    safeLocalStorage: () => null,
+    setTimeout,
+    clearTimeout,
+    kbdInput: { value: '', focus() {}, setSelectionRange() {} },
+    keyboardOpen: false,
+    composerMode: 'voice',
+    composing: false,
+    deviceSwitcherOpen: false,
+    setDeviceSwitcherOpen() {},
+    clipboardPanelOpen: false,
+    clipboardBannerTimer: null,
+    prevMirrorMode: 'fallback',
+    savedFallbackDraft: null,
+    pendingMirrorSelection: null,
+    applyingMirrorRemote: false,
+    touchBarController: null,
+    inputMirrorController: null,
+    clipboardSyncController: null,
+    buildTouchBarCommand,
+    createTouchBarController,
+    renderTouchBarStrip,
+    buildInputMirrorRequest,
+    createInputMirrorController,
+    CLIPBOARD_SYNC_MODES,
+    buildClipboardPushMessage,
+    createClipboardSyncController,
+    touchBarDockEl: makeNode('section'),
+    touchBarAppPillEl: makeNode('span'),
+    touchBarTabAppBtn: makeNode('button'),
+    touchBarTabAiBtn: makeNode('button'),
+    touchBarLayoutBtn: makeNode('button'),
+    touchBarCollapseBtn: makeNode('button'),
+    touchBarStripEl: makeNode('div'),
+    inputMirrorBarEl: makeNode('div'),
+    inputMirrorBadgeEl: makeNode('span'),
+    inputMirrorHintEl: makeNode('span'),
+    topbarClipboardBtn,
+    clipboardPanelEl,
+    clipboardPanelCloseBtn,
+    clipboardModeButtons: [modeSmart, modeAuto],
+    clipboardPushBtn,
+    clipboardManualWrapEl,
+    clipboardManualInputEl,
+    clipboardManualSendBtn,
+    clipboardHandoffHintEl,
+    clipboardHistoryListEl,
+    clipboardHistoryEmptyEl,
+    clipboardBannerEl,
+    clipboardBannerTextEl,
+    clipboardBannerCopyBtn,
+    clipboardBannerHistoryBtn,
+    clipboardBannerCloseBtn,
+    lastCaptionVm: { phase: 'idle' },
+    triggerVoiceAction: () => true,
+    toggleRemoteScreenWatch: () => true,
+    openFileDropPicker: () => true,
+  };
+
+  runInNewContext(
+    app.slice(app.indexOf('// === Dynamic Touch Bar, Apple TV Input Mirror & Cross-Device Clipboard Sync ===')),
+    env,
+  );
+
+  // 1) Smart mode offer displays banner and auto-hides after 10 seconds
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-offer',
+    id: 'c1',
+    text: 'hello from MacBook',
+    preview: 'hello from MacBook',
+    originName: 'MacBook Pro',
+    originPlatform: 'macos',
+  });
+  assert.equal(clipboardBannerEl.hidden, false);
+  assert.equal(clipboardBannerEl.dataset.visible, 'true');
+  assert.equal(clipboardBannerTextEl.textContent, '📋 来自 MacBook Pro: hello from MacBook');
+  context.mock.timers.tick(10_000);
+  assert.equal(clipboardBannerEl.hidden, true);
+  assert.equal(clipboardBannerEl.dataset.visible, 'false');
+
+  // 2) Offer copy button copies to local clipboard and hides banner
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-offer',
+    id: 'c2',
+    text: 'copy me please',
+    originName: 'Studio Mac',
+    originPlatform: 'macos',
+  });
+  assert.equal(clipboardBannerEl.hidden, false);
+  clipboardBannerCopyBtn.dispatchEvent(new Event('click'));
+  await flush();
+  assert.equal(writtenText, 'copy me please');
+  assert.equal(clipboardBannerEl.hidden, true);
+  assert.equal(toasts.at(-1)?.text, '已同步到本机剪贴板');
+
+  // 3) Auto mode silently writes clipboard and shows success toast; rejection degrades gracefully to offer banner
+  modeAuto.dispatchEvent(new Event('click'));
+  toasts.length = 0;
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-sync',
+    id: 'c3',
+    text: 'auto synced text',
+    originName: 'Mac Mini',
+    originPlatform: 'macos',
+  });
+  assert.equal(writtenText, 'auto synced text');
+  assert.equal(clipboardBannerEl.hidden, true);
+  assert.equal(toasts.at(-1)?.text, '已同步到本机剪贴板');
+
+  writeBehavior = 'reject';
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-sync',
+    id: 'c4',
+    text: 'fallback offer text',
+    originName: 'Mac Mini',
+    originPlatform: 'macos',
+  });
+  assert.equal(clipboardBannerEl.hidden, false, 'auto-write failure must gracefully degrade to one-tap copy banner');
+  assert.match(clipboardBannerTextEl.textContent, /来自 Mac Mini: fallback offer text/);
+
+  // 4) Muted or OLED blackout suppresses popup banner
+  clipboardBannerCloseBtn.dispatchEvent(new Event('click'));
+  env.oledActive = true;
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-offer',
+    id: 'c5',
+    text: 'silent during oled',
+    originName: 'Mac Mini',
+    originPlatform: 'macos',
+  });
+  assert.equal(clipboardBannerEl.hidden, true);
+  env.oledActive = false;
+
+  // 5) Push phone clipboard to Mac sends clipboard-push; denied readText falls back to manual paste input
+  clipboardPushBtn.dispatchEvent(new Event('click'));
+  await flush();
+  assert.equal(sent.at(-1)?.type, 'clipboard-push');
+  assert.equal(sent.at(-1)?.text, '手机剪贴板内容');
+  assert.equal(sent.at(-1)?.manual, true);
+
+  readBehavior = 'reject';
+  clipboardPushBtn.dispatchEvent(new Event('click'));
+  await flush();
+  assert.equal(clipboardManualWrapEl.hidden, false);
+  clipboardManualInputEl.value = '手动粘贴内容';
+  clipboardManualSendBtn.dispatchEvent(new Event('click'));
+  assert.equal(sent.at(-1)?.type, 'clipboard-push');
+  assert.equal(sent.at(-1)?.text, '手动粘贴内容');
+  assert.equal(clipboardManualWrapEl.hidden, true);
+});
+
+test('control channel routes touchbar-state, input-mirror-state, and clipboard messages to mounted controllers', async context => {
+  const { env, close } = await dial(context);
+  const received = { touchbar: [], mirror: [], clipboard: [] };
+  Object.assign(env, {
+    performance,
+    handleControlMessage,
+    controlState: initialControlState(),
+    applyControlState(_, { state }) { env.controlState = state; },
+    parseClusterStateMessage: () => null,
+    parseClusterSwitchMessage: () => null,
+    handleCaptionMessage() {},
+    screenController: { handleScreenState() {}, handleRemoteError() {} },
+    parseRemoteStateMessage: () => null,
+    parseRemoteErrorMessage: () => null,
+    parseAppsMessage: () => null,
+    parseModifiersStateMessage,
+    modifierController: createModifierController(),
+    renderModifiers() {},
+    touchBarController: { applyState(msg) { received.touchbar.push(msg); } },
+    inputMirrorController: { applyRemoteState(msg) { received.mirror.push(msg); } },
+    handleClipboardControlMessage(msg) { received.clipboard.push(msg); return Promise.resolve(); },
+  });
+  const { control, pcm } = env.session.peer;
+  pcm.readyState = 'open';
+  const deliver = message => control.onmessage({ data: JSON.stringify(message) });
+
+  deliver({ type: 'touchbar-state', enabled: true, appName: 'Safari', appItems: [], mypelessItems: [] });
+  deliver({ type: 'input-mirror-state', active: true, editable: true, secure: false, text: 'hi', revision: 1 });
+  deliver({ type: 'clipboard-sync', id: 'x1', text: 'synced', originName: 'Mac' });
+  deliver({ type: 'clipboard-offer', id: 'x2', preview: 'offered', originName: 'Mac' });
+  deliver({ type: 'clipboard-history', items: [] });
+
+  assert.equal(received.touchbar.length, 1);
+  assert.equal(received.touchbar[0].appName, 'Safari');
+  assert.equal(received.mirror.length, 1);
+  assert.equal(received.mirror[0].text, 'hi');
+  assert.deepEqual(received.clipboard.map(m => m.type), ['clipboard-sync', 'clipboard-offer', 'clipboard-history']);
   close();
 });

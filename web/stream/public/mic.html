@@ -285,6 +285,13 @@
             </span>
           </div>
           <div class="topbar-actions">
+            <button id="topbar-clipboard" type="button" class="topbar-btn topbar-clipboard" data-keep-kbd="true" data-has-offer="false" aria-expanded="false" aria-controls="clipboard-panel" aria-label="跨端剪贴板" title="跨端剪贴板">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="8" y="2" width="8" height="4" rx="1"/>
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+              </svg>
+              <span class="clipboard-dot" aria-hidden="true"></span>
+            </button>
             <button id="topbar-screen" type="button" class="topbar-btn topbar-screen" data-keep-kbd="true" aria-pressed="false" aria-label="看桌面" title="看桌面">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="20" height="14" rx="2"/>
@@ -332,6 +339,28 @@
               </button>
             </div>
           </div>
+          <div id="clipboard-panel" class="clipboard-panel" data-keep-kbd="true" role="region" aria-label="跨端剪贴板同步与历史" hidden>
+            <div class="clipboard-panel-head">
+              <span class="clipboard-panel-title">跨端剪贴板</span>
+              <div class="clipboard-mode-group" role="radiogroup" aria-label="剪贴板同步模式">
+                <button type="button" class="clipboard-mode-btn" data-clip-mode="smart" role="radio" aria-checked="true">智能</button>
+                <button type="button" class="clipboard-mode-btn" data-clip-mode="auto" role="radio" aria-checked="false">自动</button>
+                <button type="button" class="clipboard-mode-btn" data-clip-mode="manual" role="radio" aria-checked="false">手动</button>
+                <button type="button" class="clipboard-mode-btn" data-clip-mode="off" role="radio" aria-checked="false">关闭</button>
+              </div>
+              <button id="clipboard-panel-close" type="button" class="clipboard-panel-close" aria-label="关闭剪贴板面板" title="关闭">×</button>
+            </div>
+            <div class="clipboard-panel-actions">
+              <button id="clipboard-push-btn" type="button" class="clipboard-push-btn">发送手机剪贴板到电脑</button>
+            </div>
+            <div id="clipboard-manual-wrap" class="clipboard-manual-wrap" hidden>
+              <input id="clipboard-manual-input" type="text" class="clipboard-manual-input" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="在此粘贴要发送到电脑的文字…">
+              <button id="clipboard-manual-send" type="button" class="clipboard-manual-send">发送</button>
+            </div>
+            <p id="clipboard-handoff-hint" class="clipboard-handoff-hint" hidden></p>
+            <div id="clipboard-history-list" class="clipboard-history-list" role="list" aria-label="最近 10 条剪贴板记录"></div>
+            <p id="clipboard-history-empty" class="clipboard-history-empty">暂无剪贴板同步记录</p>
+          </div>
         </header>
 
         <div id="control-banner" class="control-banner" hidden>
@@ -342,6 +371,15 @@
         <button id="remote-resume-banner" type="button" class="btn btn-attention btn-block remote-resume-banner" hidden>
           <span id="remote-resume-label">轻点一下，开启麦克风并激活屏幕常亮</span>
         </button>
+
+        <div id="clipboard-banner" class="clipboard-banner" data-visible="false" data-tone="offer" data-keep-kbd="true" role="status" aria-live="polite" aria-hidden="true" hidden>
+          <span id="clipboard-banner-text" class="clipboard-banner-text"></span>
+          <div class="clipboard-banner-actions">
+            <button id="clipboard-banner-copy" type="button" class="clipboard-banner-btn clipboard-banner-copy" data-keep-kbd="true">复制</button>
+            <button id="clipboard-banner-history" type="button" class="clipboard-banner-btn" data-keep-kbd="true" aria-label="展开剪贴板历史">历史</button>
+            <button id="clipboard-banner-close" type="button" class="clipboard-banner-close" data-keep-kbd="true" aria-label="关闭剪贴板提示" title="关闭">×</button>
+          </div>
+        </div>
 
         <!-- Compact Real-time Caption Slot -->
         <div id="caption-slot" class="caption-slot" data-visible="false" aria-hidden="true">
@@ -489,6 +527,25 @@
             <div id="apps-list" class="apps-list" role="list"></div>
             <span id="apps-empty" class="apps-empty">等待电脑同步常用应用…</span>
           </div>
+
+          <section id="touchbar-dock" class="touchbar-dock" data-keep-kbd="true" data-collapsed="false" data-layout-mode="single" data-active-tab="app" data-fallback="true" aria-label="动态 Touch Bar 快捷栏">
+            <div class="touchbar-header">
+              <span id="touchbar-app-pill" class="touchbar-app-pill">通用快捷</span>
+              <div class="touchbar-controls" role="group" aria-label="Touch Bar 切换">
+                <div class="touchbar-tabs" role="tablist" aria-label="Touch Bar 排切换">
+                  <button id="touchbar-tab-app" type="button" class="touchbar-tab" role="tab" data-touchbar-tab="app" aria-selected="true">App</button>
+                  <button id="touchbar-tab-ai" type="button" class="touchbar-tab" role="tab" data-touchbar-tab="mypeless" aria-selected="false">AI</button>
+                </div>
+                <button id="touchbar-layout-btn" type="button" class="touchbar-ctrl-btn" data-layout-mode="single" aria-pressed="false" aria-label="切换双排显示" title="切换单排/双排">双排</button>
+                <button id="touchbar-collapse-btn" type="button" class="touchbar-ctrl-btn touchbar-collapse-btn" aria-expanded="true" aria-controls="touchbar-strip" aria-label="折叠 Touch Bar" title="折叠/展开">
+                  <svg class="touchbar-collapse-chevron" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 8 4 4 4-4"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div id="touchbar-strip" class="touchbar-strip" data-layout-mode="single" data-active-tab="app" data-collapsed="false"></div>
+          </section>
 
           <div class="micro-strip" id="micro-strip" data-keep-kbd="true" data-expanded="none" aria-label="快捷工具与折叠控制">
             <div class="micro-row micro-row-sub micro-row-media" id="micro-media" role="group" aria-label="音量与媒体控制" hidden>
@@ -744,6 +801,10 @@
             </div>
 
             <div id="keyboard-deck" class="keyboard-deck" data-keep-kbd="true" hidden>
+            <div id="input-mirror-bar" class="input-mirror-bar" data-mode="fallback" data-keep-kbd="true" role="status" aria-live="polite" hidden>
+              <span id="input-mirror-badge" class="input-mirror-badge"></span>
+              <span id="input-mirror-hint" class="input-mirror-hint"></span>
+            </div>
             <label class="sr-only" for="kbd-input">输入文字或指令</label>
             <div class="kbd-input-wrap" id="kbd-input-wrap" data-replicated-value="">
               <textarea id="kbd-input" class="kbd-input" rows="1" data-keep-kbd="false" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字或指令"></textarea>
