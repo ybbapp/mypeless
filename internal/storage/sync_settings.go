@@ -43,6 +43,8 @@ func portable(settings *domain.Settings) map[string]any {
 		"contextAdaptation": &settings.ContextAdaptation, "useSelectedText": &settings.UseSelectedText, "translationLanguage": &settings.TranslationLanguage,
 		"translationTargets": &settings.TranslationTargets, "bindings": &settings.Hotkeys.Bindings,
 		"phoneTrackpad": &settings.PhoneTrackpad,
+		"touchBar":      &settings.TouchBar,
+		"clipboardSync": &settings.ClipboardSync,
 	}
 	if portableEndpoint(settings.STT.BaseURL, settings.STT.CredentialKey, "stt") {
 		fields["stt"] = &settings.STT
@@ -101,12 +103,19 @@ func applySetting(ctx context.Context, tx *sql.Tx, event Event) error {
 		settings.LLM = domain.LLMConfig{}
 	case "phoneTrackpad":
 		settings.PhoneTrackpad = domain.RemoteTrackpadSettings{}
+	case "touchBar":
+		settings.TouchBar = domain.TouchBarSettings{}
+	case "clipboardSync":
+		settings.ClipboardSync = domain.ClipboardSyncSettings{}
 	}
 	if err = json.Unmarshal(event.Data, target); err != nil {
 		return err
 	}
 	if event.Key == "phoneTrackpad" {
 		settings.PhoneTrackpad = settings.PhoneTrackpad.Normalized()
+	}
+	if event.Key == "clipboardSync" {
+		settings.ClipboardSync = settings.ClipboardSync.Normalized()
 	}
 	if portable(&settings)[event.Key] == nil {
 		return domain.ErrInvalidConfig

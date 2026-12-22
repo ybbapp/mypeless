@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -154,10 +155,14 @@ type remoteSession struct {
 	screen                 screenSession
 	controlEpoch           atomic.Uint64
 	appSwitch              appSwitchCoordinator
+	inputMirror            inputMirrorCoordinator
+	touchBar               touchBarCoordinator
+	clipSync               clipboardCoordinator
 	mu                     sync.Mutex
 	desktop                domain.RemoteDesktop
 	dictate                func(context.Context, domain.RemoteDictationAction) error
 	control                *webrtc.DataChannel
+	mirrorControl          *webrtc.DataChannel
 	input                  bool
 	enabled, accessibility bool
 	trackpad               domain.RemoteTrackpadSettings
@@ -185,6 +190,8 @@ func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.C
 	remote.reset()
 	remote.desktop, remote.dictate = desktop, dictate
 	remote.appSwitch.setBackend(desktop)
+	remote.inputMirror.SetBackend(desktop)
+	remote.inputMirror.SetEnabled(remote.enabled, remote.accessibility)
 	s.syncRemoteLocked(true)
 }
 
@@ -204,6 +211,10 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 		remote.release()
 	}
 	remote.enabled, remote.accessibility = enabled, accessibility
+	remote.inputMirror.SetEnabled(enabled, accessibility)
+	if !enabled || !accessibility {
+		remote.mirrorControl = nil
+	}
 	s.mu.Lock()
 	s.state.RemoteEnabled = enabled
 	s.notifyLocked()
@@ -466,6 +477,12 @@ func (remote *remoteSession) release() {
 
 func (remote *remoteSession) reset() {
 	remote.appRevision++
+	remote.touchBar.revision++
+	remote.touchBar.hasState = false
+	remote.touchBar.lastState = domain.TouchBarState{}
+	remote.inputMirror.Stop()
+	remote.mirrorControl = nil
+	remote.clipSync.stop()
 	remote.appSwitch.cancelAndNotify("disconnected", false)
 	remote.release()
 	remote.control = nil
@@ -515,10 +532,15 @@ func (s *Service) syncRemoteLocked(changed bool) {
 		remote.release()
 	}
 	remote.input = input
+	remote.syncInputMirrorLocked(current)
+	s.syncClipboardWatcherLocked(current)
 	if changed {
 		s.broadcastRemoteStateLocked(remote)
 		if takeover {
 			sendModifiersState(remote.control, nil)
+			if remote.enabled && remote.clipSync.mode() != domain.ClipboardSyncOff {
+				s.sendClipboardHistory(remote.control)
+			}
 		}
 		s.refreshAppsLocked(current.ctx)
 		s.mu.Lock()
@@ -539,6 +561,7 @@ func (remote *remoteSession) stateMessage() map[string]any {
 		"enabled":         remote.enabled,
 		"accessibility":   remote.accessibility,
 		"appSwitcher":     remote.appSwitch.available(remote.enabled, remote.accessibility),
+		"inputMirror":     remote.inputMirror.Available(remote.enabled, remote.accessibility),
 		"threeFingerDrag": trackpad.ThreeFingerDragEnabled(),
 		"doubleTapDrag":   trackpad.DoubleTapDragEnabled(),
 	}
@@ -599,6 +622,10 @@ func (s *Service) replayObserver(channel *webrtc.DataChannel) {
 		data, _ := json.Marshal(map[string]any{"type": "apps", "items": s.remote.apps})
 		_ = channel.SendText(string(data))
 	}
+	s.replayTouchBarLocked(channel)
+	if s.remote.enabled && s.remote.clipSync.mode() != domain.ClipboardSyncOff {
+		s.sendClipboardHistory(channel)
+	}
 	s.mu.Lock()
 	snapshot := s.clusterSnapshot
 	s.mu.Unlock()
@@ -636,10 +663,18 @@ func (s *Service) refreshAppsLocked(ctx context.Context) {
 		items = apps
 	}
 	if remote.apps != nil && slices.Equal(remote.apps, items) {
+		if remote.enabled && !remote.touchBar.hasState {
+			s.refreshTouchBarLocked(ctx, items, true)
+		}
 		return
 	}
 	if s.broadcast(map[string]any{"type": "apps", "items": items}) == nil {
 		remote.apps = append([]domain.RemoteAppInfo{}, items...)
+	}
+	if remote.enabled {
+		s.refreshTouchBarLocked(ctx, items, false)
+	} else {
+		remote.touchBar.hasState = false
 	}
 }
 
@@ -678,6 +713,9 @@ type remoteCommand struct {
 	SwitchSeq                   uint32
 	SwitchDelta                 int
 	ControlEpoch                uint64
+	MirrorEdit                  domain.InputMirrorEdit
+	TouchBarKind                string
+	ClipPush                    clipboardPushCommand
 }
 
 type fields map[string]jsontext.Value
@@ -691,7 +729,10 @@ func (values fields) take(name string, target any) bool {
 func parseControl(data []byte) (remoteCommand, bool) {
 	var values fields
 	var msg remoteCommand
-	if len(data) > 4096 || json.Unmarshal(data, &values) != nil || !values.take("type", &msg.Type) {
+	if len(data) > maxExtendedControlBytes || json.Unmarshal(data, &values) != nil || !values.take("type", &msg.Type) {
+		return msg, false
+	}
+	if len(data) > 4096 && msg.Type != "clipboard-push" && msg.Type != "input-mirror-edit" {
 		return msg, false
 	}
 	valid := false
@@ -808,6 +849,83 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		if _, exists := values["reason"]; exists {
 			valid = valid && values.take("reason", &msg.Reason) && (msg.Reason == "" || msg.Reason == "manual" || msg.Reason == "sensor" || msg.Reason == "edge")
 		}
+	case "input-mirror-request":
+		valid = true
+	case "input-mirror-edit":
+		if values.take("text", &msg.MirrorEdit.Text) &&
+			utf8.ValidString(msg.MirrorEdit.Text) &&
+			!strings.ContainsRune(msg.MirrorEdit.Text, 0) &&
+			utf8.RuneCountInString(msg.MirrorEdit.Text) <= domain.MaxInputMirrorRunes {
+			valid = true
+			if _, exists := values["selStart"]; exists {
+				valid = valid && values.take("selStart", &msg.MirrorEdit.SelStart) && msg.MirrorEdit.SelStart >= 0
+			}
+			if valid {
+				if _, exists := values["selEnd"]; exists {
+					valid = valid && values.take("selEnd", &msg.MirrorEdit.SelEnd) && msg.MirrorEdit.SelEnd >= 0
+				}
+			}
+			if valid {
+				if _, exists := values["baseRev"]; exists {
+					valid = valid && values.take("baseRev", &msg.MirrorEdit.BaseRevision)
+				}
+			}
+		}
+	case "touchbar-action":
+		if values.take("kind", &msg.TouchBarKind) && values.take("action", &msg.Action) {
+			switch domain.TouchBarItemKind(msg.TouchBarKind) {
+			case domain.TouchBarKindAI:
+				valid = domain.ValidTouchBarAIAction(msg.Action)
+			case domain.TouchBarKindAction:
+				valid = domain.ValidTouchBarAction(msg.Action)
+			}
+		}
+	case "clipboard-push":
+		if values.take("text", &msg.ClipPush.Text) &&
+			!strings.ContainsRune(msg.ClipPush.Text, 0) &&
+			domain.ValidClipboardSyncText(msg.ClipPush.Text) {
+			valid = true
+			if _, exists := values["originName"]; exists {
+				valid = valid && values.take("originName", &msg.ClipPush.OriginName) && len(msg.ClipPush.OriginName) <= 128 && !strings.ContainsRune(msg.ClipPush.OriginName, 0)
+			}
+			if valid {
+				if _, exists := values["originPlatform"]; exists {
+					valid = valid && values.take("originPlatform", &msg.ClipPush.OriginPlatform) && len(msg.ClipPush.OriginPlatform) <= 32 && !strings.ContainsRune(msg.ClipPush.OriginPlatform, 0)
+				}
+			}
+			if valid {
+				if _, exists := values["manual"]; exists {
+					valid = valid && values.take("manual", &msg.ClipPush.Manual)
+				}
+			}
+			if valid {
+				if _, exists := values["sha256"]; exists {
+					valid = valid && values.take("sha256", &msg.ClipPush.SHA256) && len(msg.ClipPush.SHA256) <= 64 && !strings.ContainsRune(msg.ClipPush.SHA256, 0)
+				}
+			}
+			if valid {
+				if _, exists := values["id"]; exists {
+					valid = valid && values.take("id", &msg.ClipPush.ID) && len(msg.ClipPush.ID) <= 128 && !strings.ContainsRune(msg.ClipPush.ID, 0)
+				}
+			}
+			if valid {
+				if _, exists := values["originDeviceId"]; exists {
+					valid = valid && values.take("originDeviceId", &msg.ClipPush.OriginDeviceID) && len(msg.ClipPush.OriginDeviceID) <= 128 && !strings.ContainsRune(msg.ClipPush.OriginDeviceID, 0)
+				}
+			}
+			if valid {
+				if _, exists := values["createdAtMs"]; exists {
+					valid = valid && values.take("createdAtMs", &msg.ClipPush.CreatedAtMs) && msg.ClipPush.CreatedAtMs >= 0
+				}
+			}
+			if valid {
+				if _, exists := values["byteLen"]; exists {
+					valid = valid && values.take("byteLen", &msg.ClipPush.ByteLen) && msg.ClipPush.ByteLen >= 0
+				}
+			}
+		}
+	case "clipboard-pull":
+		valid = true
 	}
 	return msg, valid && len(values) == 0
 }
@@ -928,10 +1046,52 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		}
 		return
 	}
+	if msg.Type == "clipboard-push" {
+		remote.mu.Unlock()
+		s.handleClipboardPush(sender, msg.ClipPush)
+		remote.mu.Lock()
+		return
+	}
+	if msg.Type == "clipboard-pull" {
+		remote.mu.Unlock()
+		s.handleClipboardPull(sender, control)
+		remote.mu.Lock()
+		return
+	}
 	if msg.Type != "dictation" && remote.appSwitch.isActive() {
 		if msg.Type == "modifiers" {
 			sendModifiersState(control, nil)
 		}
+		return
+	}
+	if msg.Type == "input-mirror-request" {
+		if !remote.accessibility {
+			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+			return
+		}
+		remote.mu.Unlock()
+		err := remote.inputMirror.ForceSync()
+		remote.mu.Lock()
+		if errors.Is(err, domain.ErrPermissionRequired) && remote.control == control && remote.enabled {
+			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+		}
+		return
+	}
+	if msg.Type == "input-mirror-edit" {
+		if !remote.accessibility {
+			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+			return
+		}
+		remote.mu.Unlock()
+		_, err := remote.inputMirror.ApplyEdit(sender.ctx, msg.MirrorEdit)
+		remote.mu.Lock()
+		if errors.Is(err, domain.ErrPermissionRequired) && remote.control == control && remote.enabled {
+			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+		}
+		return
+	}
+	if msg.Type == "touchbar-action" {
+		remote.dispatchTouchBarActionLocked(sender, msg)
 		return
 	}
 	if msg.Type == "modifiers" {

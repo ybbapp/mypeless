@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/agentcli"
@@ -238,6 +239,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	phoneMic.SetCompute(ctrl)
 	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), trials.dispatch)
+	phoneMic.SetTouchBarActionHandler(phoneTouchBarAction(ctrl, bridge, llmClient, trials.dispatch))
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go refreshHostScreen(ctx, bridge, phoneMic)
 	if vocabStore != nil {
@@ -794,6 +796,129 @@ func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteD
 	}
 }
 
+func phoneTouchBarAction(
+	ctrl *pipeline.Controller,
+	bridge domain.NativeBridge,
+	llmClient domain.LLMClient,
+	dictate func(context.Context, domain.RemoteDictationAction) error,
+) func(context.Context, string, string) error {
+	return func(ctx context.Context, kind, action string) error {
+		switch domain.TouchBarItemKind(kind) {
+		case domain.TouchBarKindAction:
+			switch action {
+			case domain.TouchBarActionVoice:
+				if dictate == nil {
+					return domain.ErrInvalidConfig
+				}
+				if ctrl != nil && ctrl.Snapshot().Capsule.Phase == domain.CapsuleListening {
+					return dictate(ctx, domain.RemoteStop)
+				}
+				return dictate(ctx, domain.RemoteStart)
+			case domain.TouchBarActionScreen, domain.TouchBarActionFileDrop,
+				domain.TouchBarActionClipboardSync, domain.TouchBarActionInputMirror:
+				return nil
+			default:
+				return domain.ErrInvalidConfig
+			}
+		case domain.TouchBarKindAI:
+			if ctrl == nil || bridge == nil {
+				return domain.ErrInvalidConfig
+			}
+			target, err := bridge.ActiveApp(ctx)
+			if err != nil {
+				return err
+			}
+			selected, err := bridge.SelectedText(ctx, target)
+			if err != nil {
+				return err
+			}
+			selected = strings.TrimSpace(selected)
+			if selected == "" {
+				return nil
+			}
+			settings := ctrl.Snapshot().Settings
+			llmCfg, err := settings.ResolveLLM(settings.LLM)
+			if err != nil {
+				llmCfg = settings.LLM
+			}
+			var out string
+			switch action {
+			case domain.TouchBarAIPolishSelection:
+				res, err := ctrl.RemoteCompute(ctx, domain.ComputeRequest{
+					Text:           selected,
+					AppName:        target.AppName,
+					ExplicitPolish: true,
+				})
+				if err != nil {
+					return err
+				}
+				out = strings.TrimSpace(res.FinalText)
+				if out == "" {
+					out = strings.TrimSpace(res.PolishedText)
+				}
+			case domain.TouchBarAITranslateSelection:
+				if llmClient == nil {
+					return domain.ErrInvalidConfig
+				}
+				targetLang := strings.TrimSpace(settings.TranslationLanguage)
+				if targetLang == "" {
+					if containsHan(selected) {
+						targetLang = "en"
+					} else {
+						targetLang = "zh-Hans"
+					}
+				}
+				out, err = llmClient.Translate(ctx, llmCfg, domain.TranslateRequest{
+					Text:           selected,
+					TargetLanguage: targetLang,
+				})
+				if err != nil {
+					return err
+				}
+			case domain.TouchBarAISummarizeSelection:
+				if llmClient == nil {
+					return domain.ErrInvalidConfig
+				}
+				out, err = llmClient.Complete(ctx, llmCfg, domain.CompletionRequest{
+					Instructions: "Summarize the selected text concisely in its original language. Output ONLY the summary without extra framing.",
+					Messages: []domain.CompletionMessage{{
+						Role: domain.CompletionRoleUser,
+						Text: selected,
+					}},
+				})
+				if err != nil {
+					return err
+				}
+			default:
+				return domain.ErrInvalidConfig
+			}
+			out = strings.TrimSpace(out)
+			if out == "" {
+				return nil
+			}
+			_, err = bridge.InjectText(ctx, domain.InjectionRequest{
+				Target:           target,
+				Text:             out,
+				Mode:             domain.InjectReplaceSelection,
+				Method:           settings.OutputMethod,
+				ProtectClipboard: settings.ProtectClipboard,
+			})
+			return err
+		default:
+			return domain.ErrInvalidConfig
+		}
+	}
+}
+
+func containsHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
 func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phonemic.Service) {
 	ticker := time.NewTicker(1000 * time.Millisecond)
 	defer ticker.Stop()
@@ -813,6 +938,8 @@ func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phon
 func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
 	phoneMic.SetRemoteState(!snapshot.Settings.DisablePhoneRemote, snapshot.Permissions.Accessibility == domain.PermissionGranted)
 	phoneMic.SetRemoteTrackpad(snapshot.Settings.PhoneTrackpad)
+	phoneMic.SetTouchBarSettings(snapshot.Settings.TouchBar)
+	phoneMic.SetClipboardSyncSettings(snapshot.Settings.ClipboardSync)
 	phoneMic.SetScreenPermission(snapshot.Permissions.ScreenRecording == domain.PermissionGranted)
 }
 

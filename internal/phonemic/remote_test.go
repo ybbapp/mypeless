@@ -145,7 +145,13 @@ func TestRemoteLoopback(t *testing.T) {
 		}
 		phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
 			var msg packet
-			if json.Unmarshal(data.Data, &msg) == nil && msg.Type != "host-info" && msg.Type != "control-state" {
+			if json.Unmarshal(data.Data, &msg) == nil &&
+				msg.Type != "host-info" &&
+				msg.Type != "control-state" &&
+				msg.Type != "touchbar-state" &&
+				msg.Type != "clipboard-history" &&
+				msg.Type != "clipboard-sync" &&
+				msg.Type != "input-mirror-state" {
 				packets <- msg
 			}
 		})

@@ -339,6 +339,8 @@ type Settings struct {
 	Sync                   SyncSettings             `json:"sync"`
 	DisablePhoneRemote     bool                     `json:"disablePhoneRemote,omitempty"`
 	PhoneTrackpad          RemoteTrackpadSettings   `json:"phoneTrackpad,omitempty"`
+	TouchBar               TouchBarSettings         `json:"touchBar,omitempty"`
+	ClipboardSync          ClipboardSyncSettings    `json:"clipboardSync,omitempty"`
 	Language               Language                 `json:"language"`
 	Theme                  Theme                    `json:"theme"`
 	Hotkeys                HotkeyConfig             `json:"hotkeys"`
@@ -415,6 +417,7 @@ func (s *Settings) Normalize() {
 		return
 	}
 	s.PhoneTrackpad = s.PhoneTrackpad.Normalized()
+	s.ClipboardSync = s.ClipboardSync.Normalized()
 }
 
 func (settings *Settings) UnmarshalJSON(data []byte) error {
@@ -458,6 +461,8 @@ func DefaultSettings() Settings {
 		CostSafety:      CostSafetyConfig{DailyBudgetUSD: 1},
 		Sync:            SyncSettings{Enabled: true},
 		PhoneTrackpad:   RemoteTrackpadSettings{DragMode: TrackpadDragBoth},
+		TouchBar:        TouchBarSettings{},
+		ClipboardSync:   ClipboardSyncSettings{Mode: ClipboardSyncSmart},
 		Language:        LanguageEnglish,
 		Theme:           ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{
