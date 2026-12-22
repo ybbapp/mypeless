@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -41,6 +42,10 @@ type desktop interface {
 	permission(domain.Permission) domain.PermissionState
 	requestPermission(context.Context, domain.Permission) (domain.PermissionState, error)
 	openSettings(domain.Permission) error
+}
+
+type softNewlineTyper interface {
+	typeSoftNewline(pid int) error
 }
 
 type bridge struct {
@@ -134,7 +139,43 @@ func liveTarget(d desktop, target domain.ActiveAppContext) (domain.ActiveAppCont
 	return actual, validateTarget(target, actual)
 }
 
-const maxAutoKeyboardUTF16Units = 400
+const maxAutoKeyboardUTF16Units = 1200
+
+func isOpenCodeTarget(contexts ...domain.ActiveAppContext) bool {
+	for _, app := range contexts {
+		if strings.Contains(strings.ToLower(app.AppName), "opencode") ||
+			strings.Contains(strings.ToLower(app.BundleID), "opencode") ||
+			strings.Contains(strings.ToLower(app.WindowTitle), "opencode") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSoftNewlineText(text string) (string, bool) {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	units := 0
+	hasNewline := false
+	for _, c := range normalized {
+		if c == '\n' {
+			hasNewline = true
+			units++
+		} else if unicode.IsControl(c) || c == '\u2028' || c == '\u2029' {
+			return "", false
+		} else if c > 0xffff {
+			units += 2
+		} else {
+			units++
+		}
+		if units > maxAutoKeyboardUTF16Units {
+			return "", false
+		}
+	}
+	if !hasNewline {
+		return "", false
+	}
+	return normalized, true
+}
 
 func outputMethod(method domain.OutputMethod, text string) (domain.OutputMethod, error) {
 	switch method {
@@ -231,6 +272,14 @@ func (b *bridge) InjectText(ctx context.Context, req domain.InjectionRequest) (d
 	if d.permission(domain.PermissionAccessibility) != domain.PermissionGranted {
 		return failedOutput(domain.ErrPermissionRequired, false)
 	}
+	if method == domain.OutputClipboardPaste && (req.Method == "" || req.Method == domain.OutputAuto) {
+		if typer, ok := d.(softNewlineTyper); ok && isOpenCodeTarget(req.Target, actual) {
+			if normalized, ok := normalizeSoftNewlineText(req.Text); ok {
+				req.Text = normalized
+				return typeTextWithSoftNewlines(ctx, d, typer, req)
+			}
+		}
+	}
 	if method == domain.OutputClipboardPaste {
 		return b.pasteText(ctx, d, req)
 	}
@@ -238,6 +287,10 @@ func (b *bridge) InjectText(ctx context.Context, req domain.InjectionRequest) (d
 }
 
 func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	return typeTextWithSoftNewlines(ctx, d, nil, req)
+}
+
+func typeTextWithSoftNewlines(ctx context.Context, d desktop, typer softNewlineTyper, req domain.InjectionRequest) (domain.InjectionResult, error) {
 	const maxUnicodeUnits = 20
 	if err := ctx.Err(); err != nil {
 		return failedOutput(err, false)
@@ -250,44 +303,60 @@ func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (doma
 			return failedOutput(domain.ErrSecureField, false)
 		}
 	}
-	if err := d.prepare(req); err != nil {
+	handleTypeErr := func(err error, sent bool) (domain.InjectionResult, error) {
 		if v != nil && isSecureInputDiagnosticErr(err) && v.secureInputEnabled() {
+			status := domain.OutputFailed
+			if sent {
+				status = domain.OutputPartial
+			}
 			return domain.InjectionResult{
-				Status:      domain.OutputFailed,
+				Status:      status,
 				Message:     domain.Message{Key: "errors.secure_input"},
 				SecureInput: true,
 			}, errors.Join(domain.ErrSecureInput, err)
 		}
-		return failedOutput(err, false)
+		return failedOutput(err, sent)
+	}
+	if err := d.prepare(req); err != nil {
+		return handleTypeErr(err, false)
+	}
+	segments := []string{req.Text}
+	if typer != nil {
+		segments = strings.Split(req.Text, "\n")
 	}
 	sent := false
-	units := utf16.Encode([]rune(req.Text))
-	for len(units) != 0 {
-		if err := ctx.Err(); err != nil {
-			return failedOutput(err, sent)
-		}
-		if _, err := liveTarget(d, req.Target); err != nil {
-			return failedOutput(err, sent)
-		}
-		n := min(maxUnicodeUnits, len(units))
-		if units[n-1] >= 0xd800 && units[n-1] <= 0xdbff {
-			n--
-		}
-		if err := d.typeText(req.Target.ProcessID, units[:n]); err != nil {
-			if v != nil && isSecureInputDiagnosticErr(err) && v.secureInputEnabled() {
-				status := domain.OutputFailed
-				if sent {
-					status = domain.OutputPartial
+	for i, segment := range segments {
+		if segment != "" {
+			units := utf16.Encode([]rune(segment))
+			for len(units) != 0 {
+				if err := ctx.Err(); err != nil {
+					return failedOutput(err, sent)
 				}
-				return domain.InjectionResult{
-					Status:      status,
-					Message:     domain.Message{Key: "errors.secure_input"},
-					SecureInput: true,
-				}, errors.Join(domain.ErrSecureInput, err)
+				if _, err := liveTarget(d, req.Target); err != nil {
+					return failedOutput(err, sent)
+				}
+				n := min(maxUnicodeUnits, len(units))
+				if units[n-1] >= 0xd800 && units[n-1] <= 0xdbff {
+					n--
+				}
+				if err := d.typeText(req.Target.ProcessID, units[:n]); err != nil {
+					return handleTypeErr(err, sent)
+				}
+				sent, units = true, units[n:]
 			}
-			return failedOutput(err, sent)
 		}
-		sent, units = true, units[n:]
+		if i < len(segments)-1 {
+			if err := ctx.Err(); err != nil {
+				return failedOutput(err, sent)
+			}
+			if _, err := liveTarget(d, req.Target); err != nil {
+				return failedOutput(err, sent)
+			}
+			if err := typer.typeSoftNewline(req.Target.ProcessID); err != nil {
+				return handleTypeErr(err, sent)
+			}
+			sent = true
+		}
 	}
 	return domain.InjectionResult{Status: domain.OutputInserted}, nil
 }

@@ -432,7 +432,13 @@ func TestSceneCodeCommentFormattingAndDevInstructionRules(t *testing.T) {
 	}
 	for _, want := range []string{
 		"AI coding agents",
-		"2 or more distinct points",
+		"~120 chars",
+		"ONE single paragraph",
+		"NO blank lines",
+		"120+ chars",
+		"split into paragraphs",
+		"2 or more distinct independent requirements",
+		"3+ items",
 		`\n\n`,
 		"bullets (- )",
 		"numbered items (1. ",
@@ -443,6 +449,9 @@ func TestSceneCodeCommentFormattingAndDevInstructionRules(t *testing.T) {
 		if !strings.Contains(scene.Prompt, want) {
 			t.Fatalf("SceneCodeComment prompt missing %q:\n%s", want, scene.Prompt)
 		}
+	}
+	if strings.Contains(scene.Prompt, "50+ chars") {
+		t.Fatalf("SceneCodeComment prompt should no longer split aggressively at 50+ chars:\n%s", scene.Prompt)
 	}
 
 	// Verify ToolGuidance keeps formatting guidance while stripping single-shot "Output ONLY".
