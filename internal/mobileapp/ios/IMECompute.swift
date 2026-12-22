@@ -154,6 +154,78 @@ final class IMERouteTask {
     }
 }
 
+struct IMEStreamTelemetry: Equatable {
+    var stt: String?
+    var sttModel: String?
+    var sttLabel: String?
+    var aiConfigured: Bool?
+    var aiProvider: String?
+    var aiModel: String?
+    var aiModelFull: String?
+    var aiSessionTurns: Int?
+    var aiSessionInputTokens: Int?
+    var aiSessionCachePct: Int?
+    var capsulePhase: String?
+    var capsuleStage: String?
+    var capsuleStageDetail: String?
+    var sharedMicActive: Bool?
+
+    var isEmpty: Bool {
+        stt == nil && sttModel == nil && sttLabel == nil && aiConfigured == nil &&
+        aiProvider == nil && aiModel == nil && aiModelFull == nil &&
+        aiSessionTurns == nil && aiSessionInputTokens == nil && aiSessionCachePct == nil &&
+        capsulePhase == nil && capsuleStage == nil && capsuleStageDetail == nil &&
+        sharedMicActive == nil
+    }
+
+    static func parse(from json: [String: Any]) -> IMEStreamTelemetry {
+        func nonEmptyString(_ key: String) -> String? {
+            guard let raw = json[key] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        func optionalInt(_ key: String) -> Int? {
+            if let v = json[key] as? Int { return v }
+            if let n = json[key] as? NSNumber, !(json[key] is Bool) { return n.intValue }
+            return nil
+        }
+        let aiCfg = (json["aiConfigured"] as? Bool) ?? (json["ai"] as? Bool)
+        return IMEStreamTelemetry(
+            stt: nonEmptyString("stt"),
+            sttModel: nonEmptyString("sttModel"),
+            sttLabel: nonEmptyString("sttLabel"),
+            aiConfigured: aiCfg,
+            aiProvider: nonEmptyString("aiProvider"),
+            aiModel: nonEmptyString("aiModel"),
+            aiModelFull: nonEmptyString("aiModelFull"),
+            aiSessionTurns: optionalInt("aiSessionTurns"),
+            aiSessionInputTokens: optionalInt("aiSessionInputTokens"),
+            aiSessionCachePct: optionalInt("aiSessionCachePct"),
+            capsulePhase: nonEmptyString("capsulePhase"),
+            capsuleStage: nonEmptyString("capsuleStage"),
+            capsuleStageDetail: nonEmptyString("capsuleStageDetail"),
+            sharedMicActive: json["sharedMicActive"] as? Bool
+        )
+    }
+
+    mutating func merge(_ other: IMEStreamTelemetry) {
+        if let v = other.stt { stt = v }
+        if let v = other.sttModel { sttModel = v }
+        if let v = other.sttLabel { sttLabel = v }
+        if let v = other.aiConfigured { aiConfigured = v }
+        if let v = other.aiProvider { aiProvider = v }
+        if let v = other.aiModel { aiModel = v }
+        if let v = other.aiModelFull { aiModelFull = v }
+        if let v = other.aiSessionTurns { aiSessionTurns = v }
+        if let v = other.aiSessionInputTokens { aiSessionInputTokens = v }
+        if let v = other.aiSessionCachePct { aiSessionCachePct = v }
+        if let v = other.capsulePhase { capsulePhase = v }
+        if let v = other.capsuleStage { capsuleStage = v }
+        if let v = other.capsuleStageDetail { capsuleStageDetail = v }
+        if let v = other.sharedMicActive { sharedMicActive = v }
+    }
+}
+
 enum IMEStreamEvent {
     case phase(name: String, rawText: String?, aiModel: String?)
     case delta(String)
@@ -165,8 +237,10 @@ struct IMEStreamResult {
     let aiModel: String?
     let polished: Bool
     let rawJSON: [String: Any]
+    let telemetry: IMEStreamTelemetry
 
-    static func parse(from json: [String: Any], fallbackRawText: String?, fallbackAIModel: String?, sawDelta: Bool) -> IMEStreamResult? {
+    static func parse(from json: [String: Any], fallbackRawText: String?, fallbackAIModel: String?,
+                      sawDelta: Bool, fallbackTelemetry: IMEStreamTelemetry = IMEStreamTelemetry()) -> IMEStreamResult? {
         let finalText = (json["finalText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let plainText = (json["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         guard let resolved = finalText ?? plainText else { return nil }
@@ -180,11 +254,14 @@ struct IMEStreamResult {
         } else {
             polished = false
         }
-        return IMEStreamResult(text: resolved, rawText: raw, aiModel: model, polished: polished, rawJSON: json)
+        var mergedTelemetry = fallbackTelemetry
+        mergedTelemetry.merge(IMEStreamTelemetry.parse(from: json))
+        return IMEStreamResult(text: resolved, rawText: raw, aiModel: model, polished: polished, rawJSON: json, telemetry: mergedTelemetry)
     }
 }
 
 final class IMECompute: NSObject, URLSessionTaskDelegate {
+    typealias Route = IMEEndpoint
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -201,10 +278,12 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
 
     @discardableResult func sendStream(_ config: [String: Any], text: String? = nil, audio: Data? = nil,
                                        onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                                       onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
                                        done: @escaping (IMEStreamResult?) -> Void) -> IMERouteTask? {
         var latestRaw: String?
         var latestModel: String?
         var sawDelta = false
+        var latestTelemetry = IMEStreamTelemetry()
         let wrappedEvent: (IMEStreamEvent) -> Void = { event in
             switch event {
             case .phase(_, let rawText, let aiModel):
@@ -215,9 +294,13 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             }
             onEvent?(event)
         }
-        return request(config, text: text, audio: audio, preview: false, onEvent: wrappedEvent) { json in
+        let wrappedTelemetry: (IMEStreamTelemetry) -> Void = { patch in
+            latestTelemetry.merge(patch)
+            onTelemetry?(patch)
+        }
+        return request(config, text: text, audio: audio, preview: false, onEvent: wrappedEvent, onTelemetry: wrappedTelemetry) { json in
             guard let json else { done(nil); return }
-            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta))
+            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta, fallbackTelemetry: latestTelemetry))
         }
     }
 
@@ -228,10 +311,12 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
 
     @discardableResult func sharedStream(_ config: [String: Any], _ action: String, id: String? = nil,
                                          onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                                         onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
                                          done: @escaping (IMEStreamResult?) -> Void) -> IMERouteTask? {
         var latestRaw: String?
         var latestModel: String?
         var sawDelta = false
+        var latestTelemetry = IMEStreamTelemetry()
         let wrappedEvent: (IMEStreamEvent) -> Void = { event in
             switch event {
             case .phase(_, let rawText, let aiModel):
@@ -242,9 +327,13 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             }
             onEvent?(event)
         }
-        return request(config, preview: action == "preview", action: action, id: id, onEvent: wrappedEvent) { json in
+        let wrappedTelemetry: (IMEStreamTelemetry) -> Void = { patch in
+            latestTelemetry.merge(patch)
+            onTelemetry?(patch)
+        }
+        return request(config, preview: action == "preview", action: action, id: id, onEvent: wrappedEvent, onTelemetry: wrappedTelemetry) { json in
             guard let json else { done(nil); return }
-            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta))
+            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta, fallbackTelemetry: latestTelemetry))
         }
     }
 
@@ -252,6 +341,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
                          action: String? = nil, id: String? = nil,
                          delta: ((String) -> Void)? = nil,
                          onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                         onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
                          done: @escaping ([String: Any]?) -> Void) -> IMERouteTask? {
         let route = IMERouteTask()
         func submit(_ ip: String) {
@@ -262,7 +352,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             var target = config
             target["ip"] = ip
             route.selected = self.submit(target, text: text, audio: audio, preview: preview,
-                                         action: action, id: id, delta: delta, onEvent: onEvent, done: done)
+                                         action: action, id: id, delta: delta, onEvent: onEvent, onTelemetry: onTelemetry, done: done)
         }
         guard let primary = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String else { done(nil); return nil }
@@ -311,6 +401,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
                          action: String? = nil, id: String? = nil,
                          delta: ((String) -> Void)? = nil,
                          onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                         onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
                          done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
         guard let ip = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String, let device = config["deviceID"] as? String else { done(nil); return nil }
@@ -342,9 +433,9 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             payload["text"] = text
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
-        if delta != nil || onEvent != nil {
+        if delta != nil || onEvent != nil || onTelemetry != nil {
             request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
-            let receiver = IMEStream(delta: delta, onEvent: onEvent, done: done)
+            let receiver = IMEStream(delta: delta, onEvent: onEvent, onTelemetry: onTelemetry, done: done)
             let session = URLSession(configuration: .ephemeral, delegate: receiver, delegateQueue: .main)
             let task = session.dataTask(with: request)
             task.resume()
@@ -373,11 +464,14 @@ private final class IMEStream: NSObject, URLSessionDataDelegate {
     private var invalid = false
     private let delta: ((String) -> Void)?
     private let onEvent: ((IMEStreamEvent) -> Void)?
+    private let onTelemetry: ((IMEStreamTelemetry) -> Void)?
     private let done: ([String: Any]?) -> Void
 
-    init(delta: ((String) -> Void)?, onEvent: ((IMEStreamEvent) -> Void)?, done: @escaping ([String: Any]?) -> Void) {
+    init(delta: ((String) -> Void)?, onEvent: ((IMEStreamEvent) -> Void)?,
+         onTelemetry: ((IMEStreamTelemetry) -> Void)?, done: @escaping ([String: Any]?) -> Void) {
         self.delta = delta
         self.onEvent = onEvent
+        self.onTelemetry = onTelemetry
         self.done = done
     }
 
@@ -406,11 +500,19 @@ private final class IMEStream: NSObject, URLSessionDataDelegate {
             return
         }
         if let ok = json["ok"] as? Bool {
-            if ok { result = json } else { invalid = true }
+            if ok {
+                let patch = IMEStreamTelemetry.parse(from: json)
+                if !patch.isEmpty { onTelemetry?(patch) }
+                result = json
+            } else {
+                invalid = true
+            }
         } else if let chunk = json["delta"] as? String {
             delta?(chunk)
             onEvent?(.delta(chunk))
         } else if let phase = json["phase"] as? String, !phase.isEmpty {
+            let patch = IMEStreamTelemetry.parse(from: json)
+            if !patch.isEmpty { onTelemetry?(patch) }
             let rawText = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let aiModel = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             onEvent?(.phase(name: phase, rawText: rawText, aiModel: aiModel))
@@ -486,6 +588,91 @@ struct IMEEndpoint {
     let local: Bool
     let milliseconds: Int
     let ai: Bool?
+    let stt: String
+    let sttModel: String
+    let sttLabel: String
+    let aiProvider: String
+    let aiModel: String
+    let aiModelFull: String
+    let aiSessionTurns: Int
+    let aiSessionInputTokens: Int
+    let aiSessionCachePct: Int
+    let capsulePhase: String
+    let capsuleStage: String
+    let capsuleStageDetail: String
+    let sharedMicActive: Bool
+
+    init(
+        index: Int,
+        config: [String: Any],
+        local: Bool,
+        milliseconds: Int,
+        ai: Bool?,
+        stt: String = "",
+        sttModel: String = "",
+        sttLabel: String = "",
+        aiProvider: String = "",
+        aiModel: String = "",
+        aiModelFull: String = "",
+        aiSessionTurns: Int = 0,
+        aiSessionInputTokens: Int = 0,
+        aiSessionCachePct: Int = -1,
+        capsulePhase: String = "",
+        capsuleStage: String = "",
+        capsuleStageDetail: String = "",
+        sharedMicActive: Bool = false
+    ) {
+        self.index = index
+        self.config = config
+        self.local = local
+        self.milliseconds = milliseconds
+        self.ai = ai
+        self.stt = stt
+        self.sttModel = sttModel
+        self.sttLabel = sttLabel
+        self.aiProvider = aiProvider
+        self.aiModel = aiModel
+        self.aiModelFull = aiModelFull
+        self.aiSessionTurns = aiSessionTurns
+        self.aiSessionInputTokens = aiSessionInputTokens
+        self.aiSessionCachePct = aiSessionCachePct
+        self.capsulePhase = capsulePhase
+        self.capsuleStage = capsuleStage
+        self.capsuleStageDetail = capsuleStageDetail
+        self.sharedMicActive = sharedMicActive
+    }
+
+    init(index: Int, config: [String: Any], local: Bool, milliseconds: Int, pingJSON json: [String: Any]) {
+        func str(_ key: String) -> String {
+            (json[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        func optInt(_ key: String) -> Int? {
+            if let v = json[key] as? Int { return v }
+            if let n = json[key] as? NSNumber, !(json[key] is Bool) { return n.intValue }
+            return nil
+        }
+        let aiConfigured = (json["aiConfigured"] as? Bool) ?? (json["ai"] as? Bool)
+        self.init(
+            index: index,
+            config: config,
+            local: local,
+            milliseconds: milliseconds,
+            ai: aiConfigured,
+            stt: str("stt"),
+            sttModel: str("sttModel"),
+            sttLabel: str("sttLabel"),
+            aiProvider: str("aiProvider"),
+            aiModel: str("aiModel"),
+            aiModelFull: str("aiModelFull"),
+            aiSessionTurns: max(0, optInt("aiSessionTurns") ?? 0),
+            aiSessionInputTokens: max(0, optInt("aiSessionInputTokens") ?? 0),
+            aiSessionCachePct: optInt("aiSessionCachePct") ?? -1,
+            capsulePhase: str("capsulePhase"),
+            capsuleStage: str("capsuleStage"),
+            capsuleStageDetail: str("capsuleStageDetail"),
+            sharedMicActive: json["sharedMicActive"] as? Bool ?? false
+        )
+    }
 
     func precedes(_ other: Self) -> Bool {
         if local != other.local { return local }
@@ -570,16 +757,15 @@ extension IMECompute {
                         let check = session.dataTask(with: request) { data, response, _ in
                             defer { group.leave() }
                             guard !batch.finished, (response as? HTTPURLResponse)?.statusCode == 200,
-                                  let data, data.count <= 8192,
+                                  let data, data.count <= 16384,
                                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                                   json["ok"] as? Bool == true else { return }
-                            let ai = json["aiConfigured"] as? Bool
                             var target = config
                             target["ip"] = ip
                             target["ips"] = [ip]
                             target["verifyRoute"] = true
                             let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                            let found = IMEEndpoint(index: index, config: target, local: IMEEndpoint.onLink(ip), milliseconds: ms, ai: ai)
+                            let found = IMEEndpoint(index: index, config: target, local: IMEEndpoint.onLink(ip), milliseconds: ms, pingJSON: json)
                             resultsLock.lock()
                             results.append(found)
                             resultsLock.unlock()

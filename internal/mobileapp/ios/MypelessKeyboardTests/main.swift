@@ -2384,3 +2384,215 @@ do {
     check(scrollEdgeCount == 5)
 }
 print("Scheme B inline voice (VoicePopQueue, NDJSON phases, skip polish, inline markedText, recovery bar & revert-to-raw) tests passed")
+
+// MARK: - 22. Voice Deck Redesign: Telemetry Parsing, Width-Tier Formatter, CachePct -1 vs 0% & Background Mic Guide
+
+do {
+    // 22.1 Full new Mac /api/compute/ping telemetry parsing
+    let pingJSON: [String: Any] = [
+        "ok": true,
+        "aiConfigured": true,
+        "stt": "sglang_omni",
+        "sttModel": "Qwen3-ASR-1.7B-4bit",
+        "sttLabel": "sglang-omni · Qwen3-ASR 1.7B",
+        "aiProvider": "Codex",
+        "aiModel": "GPT-6 Luna",
+        "aiModelFull": "GPT-6 Luna · Codex",
+        "aiSessionTurns": 3,
+        "aiSessionInputTokens": 4800,
+        "aiSessionCachePct": 96,
+        "capsulePhase": "idle",
+        "capsuleStage": "ready",
+        "capsuleStageDetail": "就绪 · 待命",
+        "sharedMicActive": true
+    ]
+    var parsed = VoiceDeckRouteTelemetry.parse(from: pingJSON)
+    check(parsed.stt == "sglang_omni")
+    check(parsed.sttModel == "Qwen3-ASR-1.7B-4bit")
+    check(parsed.sttLabel == "sglang-omni · Qwen3-ASR 1.7B")
+    check(parsed.aiConfigured == true)
+    check(parsed.aiProvider == "Codex")
+    check(parsed.aiModel == "GPT-6 Luna")
+    check(parsed.aiModelFull == "GPT-6 Luna · Codex")
+    check(parsed.aiSessionTurns == 3)
+    check(parsed.aiSessionInputTokens == 4800)
+    check(parsed.aiSessionCachePct == 96)
+    check(parsed.capsulePhase == "idle")
+    check(parsed.capsuleStage == "ready")
+    check(parsed.capsuleStageDetail == "就绪 · 待命")
+    check(parsed.sharedMicActive == true)
+
+    // Merging NDJSON / shared-dictate preview incremental telemetry updates
+    parsed.merge(from: [
+        "aiSessionTurns": 4,
+        "aiSessionInputTokens": 6200,
+        "aiSessionCachePct": 0
+    ])
+    check(parsed.aiSessionTurns == 4 && parsed.aiSessionInputTokens == 6200 && parsed.aiSessionCachePct == 0)
+    check(parsed.sttLabel == "sglang-omni · Qwen3-ASR 1.7B") // preserved across partial patch
+
+    // 22.2 Legacy Mac compatibility (no new telemetry fields; stt/ai fallback; missing cachePct defaults to -1)
+    let legacySglang = VoiceDeckRouteTelemetry.parse(from: [
+        "ok": true,
+        "stt": "sglang_omni",
+        "ai": true
+    ])
+    check(legacySglang.aiConfigured == true)
+    check(legacySglang.aiSessionCachePct == -1)
+    check(VoiceDeckTelemetryFormatter.formatSTTPill(
+        telemetry: legacySglang, hasFullAccess: true, hasHosts: true, isConnected: true, maxCols: 28
+    ) == "sglang-omni")
+    check(VoiceDeckTelemetryFormatter.formatAIHUD(
+        telemetry: legacySglang, isConnected: true, maxCols: 30
+    ) == VoiceDeckTelemetryFormatter.AIHUDResult(text: "✦ AI 润色就绪", isActive: true))
+
+    let legacyApple = VoiceDeckRouteTelemetry.parse(from: [
+        "ok": true,
+        "stt": "apple_speech",
+        "aiConfigured": false
+    ])
+    check(legacyApple.aiConfigured == false && legacyApple.aiSessionCachePct == -1)
+    check(VoiceDeckTelemetryFormatter.formatSTTPill(
+        telemetry: legacyApple, hasFullAccess: true, hasHosts: true, isConnected: true, maxCols: 28
+    ) == "Apple 语音")
+    check(VoiceDeckTelemetryFormatter.formatAIHUD(
+        telemetry: legacyApple, isConnected: true, maxCols: 30
+    ) == VoiceDeckTelemetryFormatter.AIHUDResult(text: "仅转写", isActive: false))
+
+    let legacyMinimal = VoiceDeckRouteTelemetry.parse(from: ["ok": true])
+    check(legacyMinimal.aiConfigured == nil && legacyMinimal.aiSessionCachePct == -1)
+    check(VoiceDeckTelemetryFormatter.formatSTTPill(
+        telemetry: legacyMinimal, hasFullAccess: true, hasHosts: true, isConnected: true, maxCols: 28
+    ) == "电脑语音引擎")
+
+    // 22.3 VoiceDeckTelemetryFormatter: AI HUD progressive 4-tier width degradation & cachePct == -1 vs 0%
+    let fullHUDTelemetry = VoiceDeckRouteTelemetry.parse(from: pingJSON)
+    // Tier 1 (wide): full identity + turns + tokens + cachePct
+    let tier1 = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: fullHUDTelemetry, isConnected: true, maxCols: 44)
+    check(tier1 == VoiceDeckTelemetryFormatter.AIHUDResult(text: "✦ GPT-6 Luna · Codex · 3 轮 · 4.8k · 96%", isActive: true))
+    // Tier 2 (medium): drops " · Codex", keeps model + turns + tokens + cachePct
+    let tier2 = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: fullHUDTelemetry, isConnected: true, maxCols: 34)
+    check(tier2 == VoiceDeckTelemetryFormatter.AIHUDResult(text: "✦ GPT-6 Luna · 3 轮 · 4.8k · 96%", isActive: true))
+    // Tier 3 (narrow): keeps model + cachePct
+    let tier3 = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: fullHUDTelemetry, isConnected: true, maxCols: 20)
+    check(tier3 == VoiceDeckTelemetryFormatter.AIHUDResult(text: "✦ GPT-6 Luna · 96%", isActive: true))
+    // Tier 4 (very narrow): model only
+    let tier4 = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: fullHUDTelemetry, isConnected: true, maxCols: 14)
+    check(tier4 == VoiceDeckTelemetryFormatter.AIHUDResult(text: "✦ GPT-6 Luna", isActive: true))
+
+    // Strict distinction: cachePct == -1 (unknown -> OMITTED) vs cachePct == 0 (known -> "0%")
+    var unknownCache = fullHUDTelemetry
+    unknownCache.aiSessionCachePct = -1
+    let unknownHUD = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: unknownCache, isConnected: true, maxCols: 44)
+    check(unknownHUD.text == "✦ GPT-6 Luna · Codex · 3 轮 · 4.8k")
+    check(!unknownHUD.text.contains("%"))
+    // Narrow with unknown cache falls back to model + turns before model-only
+    let unknownNarrow = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: unknownCache, isConnected: true, maxCols: 20)
+    check(unknownNarrow.text == "✦ GPT-6 Luna · 3 轮")
+
+    var zeroCache = fullHUDTelemetry
+    zeroCache.aiSessionCachePct = 0
+    let zeroHUD = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: zeroCache, isConnected: true, maxCols: 44)
+    check(zeroHUD.text == "✦ GPT-6 Luna · Codex · 3 轮 · 4.8k · 0%")
+    let zeroNarrow = VoiceDeckTelemetryFormatter.formatAIHUD(telemetry: zeroCache, isConnected: true, maxCols: 20)
+    check(zeroNarrow.text == "✦ GPT-6 Luna · 0%")
+
+    // Token compact formatting
+    check(VoiceDeckTelemetryFormatter.formatCompactTokens(0) == "")
+    check(VoiceDeckTelemetryFormatter.formatCompactTokens(820) == "820")
+    check(VoiceDeckTelemetryFormatter.formatCompactTokens(1000) == "1k")
+    check(VoiceDeckTelemetryFormatter.formatCompactTokens(4800) == "4.8k")
+    check(VoiceDeckTelemetryFormatter.formatCompactTokens(125_000) == "125k")
+
+    // 22.4 Host pill & STT pill formatting across states and widths
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: "elo", hasFullAccess: true, hasHosts: true, isConnected: true, isDiscovering: false, isLocal: true, latencyMs: 4, maxCols: 30
+    ) == "elo · 局域网直连 · 4ms")
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: "elo", hasFullAccess: true, hasHosts: true, isConnected: true, isDiscovering: false, isLocal: true, latencyMs: 4, maxCols: 18
+    ) == "elo · 局域网 · 4ms")
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: "elo", hasFullAccess: true, hasHosts: true, isConnected: true, isDiscovering: false, isLocal: true, latencyMs: 4, maxCols: 12
+    ) == "elo · 局域网")
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: "elo", hasFullAccess: true, hasHosts: true, isConnected: true, isDiscovering: false, isLocal: false, latencyMs: 28, maxCols: 28
+    ) == "elo · 在线 · 28ms")
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: "elo", hasFullAccess: true, hasHosts: true, isConnected: false, isDiscovering: false, isLocal: false, latencyMs: 0, maxCols: 28
+    ) == "elo · 离线")
+    check(VoiceDeckTelemetryFormatter.formatHostPill(
+        hostName: nil, hasFullAccess: false, hasHosts: false, isConnected: false, isDiscovering: false, isLocal: false, latencyMs: 0, maxCols: 28
+    ) == "未开启完全访问")
+    check(VoiceDeckTelemetryFormatter.formatSTTPill(
+        telemetry: fullHUDTelemetry, hasFullAccess: true, hasHosts: true, isConnected: true, maxCols: 32
+    ) == "sglang-omni · Qwen3-ASR 1.7B")
+    check(VoiceDeckTelemetryFormatter.formatSTTPill(
+        telemetry: fullHUDTelemetry, hasFullAccess: true, hasHosts: true, isConnected: true, maxCols: 16
+    ) == "Qwen3-ASR 1.7B")
+
+    // 22.5 BackgroundMicGuideSpec first-entry / dismiss / armed / sharedActive visibility logic
+    check(BackgroundMicGuideSpec.defaultsKey == "voiceDeckBgMicGuideSeen")
+    // First entry with full access & paired hosts, not armed, not shared -> SHOW
+    check(BackgroundMicGuideSpec.shouldShow(hasSeenGuide: false, isArmed: false, sharedActive: false, hasFullAccess: true, hasHosts: true))
+    // After user dismissed or tapped background mic (hasSeenGuide = true) -> HIDE
+    check(!BackgroundMicGuideSpec.shouldShow(hasSeenGuide: true, isArmed: false, sharedActive: false, hasFullAccess: true, hasHosts: true))
+    // Once background mic is armed -> AUTO HIDE
+    check(!BackgroundMicGuideSpec.shouldShow(hasSeenGuide: false, isArmed: true, sharedActive: false, hasFullAccess: true, hasHosts: true))
+    // When shared mic is already online -> AUTO HIDE
+    check(!BackgroundMicGuideSpec.shouldShow(hasSeenGuide: false, isArmed: false, sharedActive: true, hasFullAccess: true, hasHosts: true))
+    // Missing Full Access or unpaired -> HIDE (setup guide handles those)
+    check(!BackgroundMicGuideSpec.shouldShow(hasSeenGuide: false, isArmed: false, sharedActive: false, hasFullAccess: false, hasHosts: true))
+    check(!BackgroundMicGuideSpec.shouldShow(hasSeenGuide: false, isArmed: false, sharedActive: false, hasFullAccess: true, hasHosts: false))
+
+    // 22.6 Streaming cadence & PC-synced live-caption stage transitions (.spectrum -> .liveCaption -> .recovery)
+    check(VoiceDeckStreamingSpec.sharedMicPreviewInterval >= 0.50 && VoiceDeckStreamingSpec.sharedMicPreviewInterval <= 0.70)
+    check(VoiceDeckStreamingSpec.localMicPreviewInterval <= 0.85)
+    check(VoiceDeckStreamingSpec.hostMicPreviewInterval <= 0.85)
+    check(VoiceDeckStreamingSpec.recordingTickInterval <= 0.25)
+
+    // Standby or pre-speech recording shows full 21-bar .spectrum
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: false, liveCaptionText: "", hasPending: false, hasBuffered: false, needsGuide: false, hasIdleFeedback: false
+    ) == .spectrum)
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: true, liveCaptionText: "   ", hasPending: false, hasBuffered: false, needsGuide: false, hasIdleFeedback: false
+    ) == .spectrum)
+    // Instant transition to .liveCaption (compact wave ribbon + scrolling subtitle) once text flows in
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: true, liveCaptionText: "今天天气不错", hasPending: false, hasBuffered: false, needsGuide: false, hasIdleFeedback: false
+    ) == .liveCaption)
+    // Pending recovery / setup guide / offline buffer / idle error always take .recovery
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: false, liveCaptionText: "今天天气不错", hasPending: true, hasBuffered: false, needsGuide: false, hasIdleFeedback: false
+    ) == .recovery)
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: true, liveCaptionText: "暂存", hasPending: false, hasBuffered: true, needsGuide: false, hasIdleFeedback: false
+    ) == .recovery)
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: false, liveCaptionText: "", hasPending: false, hasBuffered: false, needsGuide: true, hasIdleFeedback: false
+    ) == .recovery)
+    check(VoiceDeckStageSpec.resolveMode(
+        isActiveSession: false, liveCaptionText: "", hasPending: false, hasBuffered: false, needsGuide: false, hasIdleFeedback: true
+    ) == .recovery)
+
+    // 22.7 Source & wiring sanity checks (VoiceDeckView, 21-bar LiquidSpectrumView, IMECompute.Route)
+    let iosRootDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let deckSrc = try String(contentsOf: iosRootDir.appendingPathComponent("MypelessKeyboard/VoiceDeckView.swift"), encoding: .utf8)
+    let computeSrc = try String(contentsOf: iosRootDir.appendingPathComponent("IMECompute.swift"), encoding: .utf8)
+    check(deckSrc.contains("final class LiquidSpectrumView: UIView"))
+    check(deckSrc.contains("static let barCount = 21"))
+    check(deckSrc.contains("layoutLiveCaptionStage"))
+    check(deckSrc.contains("⚡ 后台麦"))
+    check(deckSrc.contains("后台麦就绪"))
+    check(deckSrc.contains("跳过润色"))
+    check(deckSrc.contains("重说"))
+    check(deckSrc.contains(".disableKeyboardScrollEdgeEffects()"))
+    check(!deckSrc.contains("UIPasteControl"))
+    check(computeSrc.contains("typealias Route = IMEEndpoint"))
+    check(computeSrc.contains("aiSessionCachePct"))
+    check(computeSrc.contains("sttLabel"))
+    check(computeSrc.contains("sharedMicActive"))
+}
+print("Voice Deck telemetry, 4-tier AI HUD formatting, cachePct -1 vs 0%, PC-synced live caption, and BackgroundMicGuideSpec tests passed")

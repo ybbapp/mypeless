@@ -1351,6 +1351,7 @@ private final class HostVoiceBridge {
     private var currentRawText = ""
     private var currentAIModel = ""
     private var currentPolishedDraft = ""
+    private var currentTelemetry = IMEStreamTelemetry()
     private var previewBytesSent = 0
     private var lastPreviewAt = Date.distantPast
     private var previewTask: IMERouteTask?
@@ -1969,7 +1970,7 @@ private final class HostVoiceBridge {
 
     private func requestLivePreviewIfDue(sessionID: String) {
         guard previewTask == nil, let config = activeConfig,
-              Date().timeIntervalSince(lastPreviewAt) >= 1.2 else { return }
+              Date().timeIntervalSince(lastPreviewAt) >= 0.75 else { return }
         let snapshot: Data = audioLock.withLock {
             guard pcmBuffer.count > previewBytesSent else { return Data() }
             previewBytesSent = pcmBuffer.count
@@ -2054,6 +2055,7 @@ private final class HostVoiceBridge {
         currentRawText = liveText
         currentAIModel = ""
         currentPolishedDraft = ""
+        currentTelemetry = IMEStreamTelemetry()
         publishVoiceState(sessionID: sid, phase: "transcribing", rms: 0, text: liveText, final: false,
                           error: "", context: context, rawText: liveText, aiModel: "", polished: false)
         refreshCardUI(overrideSubtitle: "电脑正在转写与润色…")
@@ -2094,10 +2096,17 @@ private final class HostVoiceBridge {
                                            rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
                 }
             }
+        }, onTelemetry: { [weak self] patch in
+            guard let self, self.activeSessionID == sid else { return }
+            self.currentTelemetry.merge(patch)
         }, done: { [weak self] result in
             guard let self, self.activeSessionID == sid else { return }
             let fallbackRaw = self.currentRawText.isEmpty ? self.liveText : self.currentRawText
             let fallbackModel = self.currentAIModel
+            if let result, !result.telemetry.isEmpty {
+                self.currentTelemetry.merge(result.telemetry)
+            }
+            let finalTelemetry = self.currentTelemetry
             self.submitTask = nil
             self.activeSessionID = nil
             self.activeConfig = nil
@@ -2107,6 +2116,7 @@ private final class HostVoiceBridge {
             self.currentRawText = ""
             self.currentAIModel = ""
             self.currentPolishedDraft = ""
+            self.currentTelemetry = IMEStreamTelemetry()
             guard let result, !result.text.isEmpty else {
                 self.publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                                        error: "请检查电脑连接", context: context)
@@ -2133,8 +2143,10 @@ private final class HostVoiceBridge {
                 }
                 self.refreshCardUI(overrideSubtitle: "已写回 · 点击左上角返回原应用，后续可免跳转说话")
             } else {
+                self.currentTelemetry = finalTelemetry
                 self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result.text, final: true,
                                        error: "", context: context, rawText: rawText, aiModel: aiModel, polished: result.polished)
+                self.currentTelemetry = IMEStreamTelemetry()
                 self.refreshCardUI()
             }
         })
@@ -2219,7 +2231,7 @@ private final class HostVoiceBridge {
         stateSeq &+= 1
         let seq = stateSeq
         let elapsed = isRecording ? max(0, Date().timeIntervalSince(recordStartedAt)) : 0
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "sessionId": sessionID,
             "phase": phase,
             "rms": rms,
@@ -2234,6 +2246,13 @@ private final class HostVoiceBridge {
             "seq": seq,
             "time": Date().timeIntervalSince1970
         ]
+        if let v = currentTelemetry.sttLabel { payload["sttLabel"] = v }
+        if let v = currentTelemetry.sttModel { payload["sttModel"] = v }
+        if let v = currentTelemetry.aiModelFull { payload["aiModelFull"] = v }
+        if let v = currentTelemetry.aiProvider { payload["aiProvider"] = v }
+        if let v = currentTelemetry.aiSessionTurns { payload["aiSessionTurns"] = v }
+        if let v = currentTelemetry.aiSessionInputTokens { payload["aiSessionInputTokens"] = v }
+        if let v = currentTelemetry.aiSessionCachePct { payload["aiSessionCachePct"] = v }
         storeQueue.async {
             try? IMEStore.save(payload, account: Self.stateAccount)
             CFNotificationCenterPostNotification(

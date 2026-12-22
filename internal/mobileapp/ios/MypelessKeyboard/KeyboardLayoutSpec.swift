@@ -1259,3 +1259,371 @@ struct RevertToRawState: Equatable, Sendable {
         return (finalText.count, rawText)
     }
 }
+
+// MARK: - Voice Deck Telemetry, Desktop-Capsule Sync Formatting & First-Time Background Mic Guide
+
+struct VoiceDeckRouteTelemetry: Equatable, Sendable {
+    var stt: String = ""
+    var sttModel: String = ""
+    var sttLabel: String = ""
+    var aiConfigured: Bool? = nil
+    var aiProvider: String = ""
+    var aiModel: String = ""
+    var aiModelFull: String = ""
+    var aiSessionTurns: Int = 0
+    var aiSessionInputTokens: Int = 0
+    var aiSessionCachePct: Int = -1
+    var capsulePhase: String = ""
+    var capsuleStage: String = ""
+    var capsuleStageDetail: String = ""
+    var sharedMicActive: Bool = false
+
+    static func parse(from json: [String: Any]) -> VoiceDeckRouteTelemetry {
+        func str(_ key: String) -> String {
+            (json[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        func optInt(_ key: String) -> Int? {
+            if let v = json[key] as? Int { return v }
+            if let n = json[key] as? NSNumber, !(json[key] is Bool) { return n.intValue }
+            return nil
+        }
+        return VoiceDeckRouteTelemetry(
+            stt: str("stt"),
+            sttModel: str("sttModel"),
+            sttLabel: str("sttLabel"),
+            aiConfigured: (json["aiConfigured"] as? Bool) ?? (json["ai"] as? Bool),
+            aiProvider: str("aiProvider"),
+            aiModel: str("aiModel"),
+            aiModelFull: str("aiModelFull"),
+            aiSessionTurns: max(0, optInt("aiSessionTurns") ?? 0),
+            aiSessionInputTokens: max(0, optInt("aiSessionInputTokens") ?? 0),
+            aiSessionCachePct: optInt("aiSessionCachePct") ?? -1,
+            capsulePhase: str("capsulePhase"),
+            capsuleStage: str("capsuleStage"),
+            capsuleStageDetail: str("capsuleStageDetail"),
+            sharedMicActive: json["sharedMicActive"] as? Bool ?? false
+        )
+    }
+
+    mutating func merge(from json: [String: Any]) {
+        func nonEmpty(_ key: String) -> String? {
+            guard let raw = json[key] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        func optInt(_ key: String) -> Int? {
+            if let v = json[key] as? Int { return v }
+            if let n = json[key] as? NSNumber, !(json[key] is Bool) { return n.intValue }
+            return nil
+        }
+        if let v = nonEmpty("stt") { stt = v }
+        if let v = nonEmpty("sttModel") { sttModel = v }
+        if let v = nonEmpty("sttLabel") { sttLabel = v }
+        if let v = (json["aiConfigured"] as? Bool) ?? (json["ai"] as? Bool) { aiConfigured = v }
+        if let v = nonEmpty("aiProvider") { aiProvider = v }
+        if let v = nonEmpty("aiModel") { aiModel = v }
+        if let v = nonEmpty("aiModelFull") { aiModelFull = v }
+        if let v = optInt("aiSessionTurns") { aiSessionTurns = max(0, v) }
+        if let v = optInt("aiSessionInputTokens") { aiSessionInputTokens = max(0, v) }
+        if let v = optInt("aiSessionCachePct") { aiSessionCachePct = v }
+        if let v = nonEmpty("capsulePhase") { capsulePhase = v }
+        if let v = nonEmpty("capsuleStage") { capsuleStage = v }
+        if let v = nonEmpty("capsuleStageDetail") { capsuleStageDetail = v }
+        if let v = json["sharedMicActive"] as? Bool { sharedMicActive = v }
+    }
+}
+
+enum BackgroundMicGuideSpec {
+    static let defaultsKey = "voiceDeckBgMicGuideSeen"
+
+    static func shouldShow(
+        hasSeenGuide: Bool,
+        isArmed: Bool,
+        sharedActive: Bool,
+        hasFullAccess: Bool,
+        hasHosts: Bool
+    ) -> Bool {
+        guard hasFullAccess, hasHosts else { return false }
+        guard !hasSeenGuide, !isArmed, !sharedActive else { return false }
+        return true
+    }
+}
+
+enum VoiceDeckTelemetryFormatter {
+    struct AIHUDResult: Equatable, Sendable {
+        let text: String
+        let isActive: Bool
+    }
+
+    static func normalizeSTTEngine(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        switch trimmed.lowercased() {
+        case "sglang_omni", "sglang-omni", "sglang":
+            return "sglang-omni"
+        case "apple_speech", "apple-speech", "apple", "applespeech":
+            return "Apple 语音"
+        case "omlx":
+            return "oMLX"
+        case "whisper_cpp", "whisper.cpp", "whisper":
+            return "Whisper"
+        case "sherpa_onnx", "sherpa-onnx", "sherpa":
+            return "Sherpa ONNX"
+        case "openai_compatible", "compatible", "openai":
+            return "云端语音"
+        default:
+            return trimmed
+        }
+    }
+
+    static func formatCompactTokens(_ tokens: Int) -> String {
+        guard tokens > 0 else { return "" }
+        if tokens < 1000 {
+            return "\(tokens)"
+        }
+        if tokens < 100_000 {
+            let k = Double(tokens) / 1000.0
+            let formatted = String(format: "%.1fk", k)
+            if formatted.hasSuffix(".0k") {
+                return "\(tokens / 1000)k"
+            }
+            return formatted
+        }
+        if tokens < 1_000_000 {
+            return "\(tokens / 1000)k"
+        }
+        return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
+    }
+
+    static func formatHostPill(
+        hostName: String?,
+        hasFullAccess: Bool,
+        hasHosts: Bool,
+        isConnected: Bool,
+        isDiscovering: Bool,
+        isLocal: Bool,
+        latencyMs: Int,
+        maxCols: Int = 28
+    ) -> String {
+        guard hasFullAccess else { return "未开启完全访问" }
+        guard hasHosts else { return "未配对电脑" }
+        let cleanName = (hostName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "电脑"
+        guard isConnected else {
+            return isDiscovering ? "\(cleanName) · 探测中" : "\(cleanName) · 离线"
+        }
+        let routeWide = isLocal ? "局域网直连" : "在线"
+        let routeShort = isLocal ? "局域网" : "在线"
+        let lat = latencyMs > 0 ? "\(latencyMs)ms" : ""
+
+        var candidates = [String]()
+        if !lat.isEmpty {
+            candidates.append("\(cleanName) · \(routeWide) · \(lat)")
+            candidates.append("\(cleanName) · \(routeShort) · \(lat)")
+        }
+        candidates.append("\(cleanName) · \(routeWide)")
+        candidates.append("\(cleanName) · \(routeShort)")
+        candidates.append(cleanName)
+
+        guard maxCols > 0 else { return candidates[0] }
+        for c in candidates where VoicePopQueue.visualColumns(c) <= maxCols {
+            return c
+        }
+        return candidates.last ?? cleanName
+    }
+
+    static func resolveSTTDisplay(_ telemetry: VoiceDeckRouteTelemetry) -> String {
+        let explicit = telemetry.sttLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        let engine = normalizeSTTEngine(telemetry.stt)
+        let model = telemetry.sttModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !engine.isEmpty && !model.isEmpty {
+            if engine.caseInsensitiveCompare(model) == .orderedSame {
+                return engine
+            }
+            return "\(engine) · \(model)"
+        }
+        if !model.isEmpty { return model }
+        if !engine.isEmpty { return engine }
+        return ""
+    }
+
+    static func formatSTTPill(
+        telemetry: VoiceDeckRouteTelemetry,
+        hasFullAccess: Bool,
+        hasHosts: Bool,
+        isConnected: Bool,
+        maxCols: Int = 28
+    ) -> String {
+        guard hasFullAccess, hasHosts else { return "未连接语音引擎" }
+        let resolved = resolveSTTDisplay(telemetry)
+        let full = resolved.isEmpty ? (isConnected ? "电脑语音引擎" : "等待连接") : resolved
+        guard maxCols > 0, VoicePopQueue.visualColumns(full) > maxCols else { return full }
+        if let dotRange = full.range(of: " · ") {
+            let modelPart = String(full[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !modelPart.isEmpty && VoicePopQueue.visualColumns(modelPart) <= maxCols {
+                return modelPart
+            }
+            let enginePart = String(full[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !enginePart.isEmpty && VoicePopQueue.visualColumns(enginePart) <= maxCols {
+                return enginePart
+            }
+            if !modelPart.isEmpty { return modelPart }
+        }
+        return full
+    }
+
+    // Mirrors desktop canvas_line.go formatCodexHUD 4-tier progressive width adaptation:
+    // Tier 1 (wide):          ✦ GPT-6 Luna · Codex · 3 轮 · 4.8k · 96%
+    // Tier 2 (medium):        ✦ GPT-6 Luna · 3 轮 · 4.8k · 96%
+    // Tier 3 (medium-narrow): ✦ GPT-6 Luna · 96%
+    // Tier 4 (narrow):        ✦ GPT-6 Luna
+    // Strictly distinguishes aiSessionCachePct == -1 (unknown -> omitted) vs 0 (known -> "0%").
+    static func formatAIHUD(
+        telemetry: VoiceDeckRouteTelemetry,
+        isConnected: Bool,
+        maxCols: Int = 44
+    ) -> AIHUDResult {
+        if telemetry.aiConfigured == false {
+            return AIHUDResult(text: "仅转写", isActive: false)
+        }
+
+        let cleanFull = telemetry.aiModelFull.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = telemetry.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProvider = telemetry.aiProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let identityWithProv: String
+        let modelOnly: String
+        if !cleanModel.isEmpty && !cleanProvider.isEmpty &&
+            cleanModel.caseInsensitiveCompare(cleanProvider) != .orderedSame {
+            identityWithProv = "\(cleanModel) · \(cleanProvider)"
+            modelOnly = cleanModel
+        } else if !cleanFull.isEmpty {
+            identityWithProv = cleanFull
+            if let dotRange = cleanFull.range(of: " · ") {
+                let head = String(cleanFull[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                modelOnly = head.isEmpty ? cleanFull : head
+            } else {
+                modelOnly = cleanFull
+            }
+        } else if !cleanModel.isEmpty {
+            identityWithProv = cleanModel
+            modelOnly = cleanModel
+        } else if !cleanProvider.isEmpty {
+            identityWithProv = cleanProvider
+            modelOnly = cleanProvider
+        } else {
+            if telemetry.aiConfigured == true {
+                let wide = "✦ AI 润色就绪"
+                let short = "✦ AI 就绪"
+                if maxCols > 0 && VoicePopQueue.visualColumns(wide) > maxCols {
+                    return AIHUDResult(text: short, isActive: true)
+                }
+                return AIHUDResult(text: wide, isActive: true)
+            }
+            return AIHUDResult(text: isConnected ? "AI 状态未知" : "仅转写", isActive: false)
+        }
+
+        let turnsText = telemetry.aiSessionTurns > 0 ? "\(telemetry.aiSessionTurns) 轮" : ""
+        let tokensText = formatCompactTokens(telemetry.aiSessionInputTokens)
+        // Strict unknown (-1) vs known 0% distinction
+        let cacheText: String
+        if telemetry.aiSessionCachePct >= 0 {
+            let clamped = min(100, telemetry.aiSessionCachePct)
+            cacheText = "\(clamped)%"
+        } else {
+            cacheText = ""
+        }
+
+        func joinParts(_ parts: [String]) -> String {
+            "✦ " + parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+
+        var tiers = [String]()
+        // Tier 1: full identity + all available session metrics
+        tiers.append(joinParts([identityWithProv, turnsText, tokensText, cacheText]))
+        // Tier 2: drop provider, keep model + all available session metrics
+        if modelOnly != identityWithProv {
+            tiers.append(joinParts([modelOnly, turnsText, tokensText, cacheText]))
+        }
+        // Tier 3: model + cache% (or model + turns when cache unknown)
+        if !cacheText.isEmpty {
+            tiers.append(joinParts([modelOnly, cacheText]))
+        } else if !turnsText.isEmpty {
+            tiers.append(joinParts([modelOnly, turnsText]))
+        }
+        // Tier 4: model only
+        tiers.append(joinParts([modelOnly]))
+
+        guard maxCols > 0 else {
+            return AIHUDResult(text: tiers[0], isActive: true)
+        }
+        for candidate in tiers where VoicePopQueue.visualColumns(candidate) <= maxCols {
+            return AIHUDResult(text: candidate, isActive: true)
+        }
+        return AIHUDResult(text: tiers.last ?? "✦ \(modelOnly)", isActive: true)
+    }
+
+    static func shortSTTModel(from telemetry: VoiceDeckRouteTelemetry) -> String {
+        let model = telemetry.sttModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !model.isEmpty { return model }
+        let label = resolveSTTDisplay(telemetry)
+        if let dotRange = label.range(of: " · ") {
+            let right = String(label[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !right.isEmpty { return right }
+        }
+        return label
+    }
+
+    static func shortAIModel(from telemetry: VoiceDeckRouteTelemetry, overrideModel: String? = nil) -> String {
+        if let ov = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
+            if let dotRange = ov.range(of: " · ") {
+                let left = String(ov[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty { return left }
+            }
+            return ov
+        }
+        let m = telemetry.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !m.isEmpty { return m }
+        let full = telemetry.aiModelFull.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dotRange = full.range(of: " · ") {
+            let left = String(full[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty { return left }
+        }
+        return full
+    }
+}
+
+enum VoiceDeckStreamingSpec {
+    // High-frequency preview cadence keeping phone caption streaming aligned with PC capsule.
+    static let sharedMicPreviewInterval: TimeInterval = 0.55
+    static let localMicPreviewInterval: TimeInterval = 0.75
+    static let hostMicPreviewInterval: TimeInterval = 0.75
+    static let recordingTickInterval: TimeInterval = 0.20
+}
+
+enum VoiceDeckStageMode: Equatable, Sendable {
+    case spectrum
+    case liveCaption
+    case recovery
+}
+
+enum VoiceDeckStageSpec {
+    static func resolveMode(
+        isActiveSession: Bool,
+        liveCaptionText: String,
+        hasPending: Bool,
+        hasBuffered: Bool,
+        needsGuide: Bool,
+        hasIdleFeedback: Bool
+    ) -> VoiceDeckStageMode {
+        if hasPending || hasBuffered || needsGuide || hasIdleFeedback {
+            return .recovery
+        }
+        if isActiveSession && !liveCaptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .liveCaption
+        }
+        return .spectrum
+    }
+}

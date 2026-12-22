@@ -120,37 +120,6 @@ enum Palette {
     static let mint = rgb(0x34d399), coral = rgb(0xfb7185), indigo = rgb(0x818cf8), amber = rgb(0xfbbf24)
 }
 
-private class Key: UIButton {
-    var isTool = false
-    var normalFill: UIColor = Palette.surface { didSet { if isTool && !isHighlighted { backgroundColor = normalFill } } }
-    var pressedFill: UIColor = Palette.pressed
-    override var isHighlighted: Bool {
-        didSet {
-            if isTool { backgroundColor = isHighlighted ? pressedFill : normalFill }
-            guard !UIAccessibility.isReduceMotionEnabled else { transform = .identity; return }
-            UIView.animate(withDuration: isHighlighted ? 0.10 : 0.22, delay: 0,
-                           usingSpringWithDamping: 0.76, initialSpringVelocity: 0,
-                           options: [.beginFromCurrentState, .allowUserInteraction]) {
-                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
-            }
-        }
-    }
-}
-
-// The stack resizes the key as actions appear. A backing gradient always
-// follows the final bounds and stays behind the symbol and title.
-private final class VoiceKey: Key {
-    override class var layerClass: AnyClass { CAGradientLayer.self }
-    var gradient: CAGradientLayer { layer as! CAGradientLayer }
-}
-
-// A keyboard extension must not let the preview become first responder, or it
-// steals the host field and can summon a nested keyboard.
-private final class TranscriptView: UITextView {
-    override var canBecomeFirstResponder: Bool { false }
-    @discardableResult override func becomeFirstResponder() -> Bool { false }
-}
-
 // Thread-safe holder so UserLexiconStore is initialized off the main thread
 // without blocking first-frame keyboard startup, while reads stay non-blocking.
 private final class UserLexiconBox {
@@ -403,13 +372,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var web: WKWebView?
     private var audio = Data()
     private let pendingAutoVoiceKey = "mypeless.ime.pendingAutoVoiceAt"
+    private let pendingReopenVoiceDeckKey = "mypeless.ime.pendingReopenVoiceDeckAt"
     private var clock: Timer?
     private var started = Date()
     private var lastChunk = Date()
     private var visible = false
-    private var previewSignature = ""
-    private var previewNeedsBottom = false
     private var attention = false
+    private var liveTelemetryPatch = IMEStreamTelemetry()
+    private var textPolishPreview = ""
 
     // Scheme B inline voice caption state (markedText + pop queue + post-polish revert)
     private var voicePopQueue = VoicePopQueue()
@@ -432,16 +402,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private let drawerPanel = DrawerPanelView()
     private let popupOverlay = KeyPopupView()
 
-    // Voice panel UI (inside body)
-    private let previewCard = UIView(), preview = TranscriptView()
-    private let actions = UIStackView(), voicePanel = UIStackView()
-    private let discard = Key(), copyRecovery = Key(), insert = Key()
-    private let voice = VoiceKey(), guide = Key()
-    private let spinner = UIActivityIndicatorView(style: .medium)
-    private var gradient: CAGradientLayer { voice.gradient }
-    private let wave = UIStackView()
-    private var heights: [NSLayoutConstraint] = []
-    private var previewWidth: CGFloat = 0
+    // Redesigned Voice Deck UI (inside body)
+    private let voiceDeck = VoiceDeckView()
 
     // Zero-conflict integration hooks for external personal lexicon / local learning units.
     var onCandidateBoost: ((_ raw: String, _ candidates: [PinyinCandidate], _ previous: String) -> [PinyinCandidate])?
@@ -621,7 +583,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         body.addSubview(grid)
         body.addSubview(oneHandedRail)
 
-        for child in [candidateGrid, drawerPanel] {
+        for child in [candidateGrid, drawerPanel, voiceDeck] {
             body.addSubview(child)
             child.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -631,14 +593,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 child.trailingAnchor.constraint(equalTo: body.trailingAnchor)
             ])
         }
-        body.addSubview(voicePanel)
-        voicePanel.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            voicePanel.topAnchor.constraint(equalTo: body.topAnchor, constant: 4),
-            voicePanel.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -4),
-            voicePanel.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 6),
-            voicePanel.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -6)
-        ])
 
         view.addSubview(popupOverlay)
         let safe = view.safeAreaLayoutGuide
@@ -676,162 +630,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func setupVoicePanel() {
-        previewCard.backgroundColor = Palette.surface
-        previewCard.layer.cornerRadius = 16
-        previewCard.layer.cornerCurve = .continuous
-        previewCard.clipsToBounds = true
-        previewCard.setContentHuggingPriority(.defaultLow, for: .vertical)
-        previewCard.setContentCompressionResistancePriority(UILayoutPriority(rawValue: 1), for: .vertical)
-        preview.translatesAutoresizingMaskIntoConstraints = false
-        preview.isEditable = false
-        preview.isSelectable = false
-        preview.backgroundColor = .clear
-        preview.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 12, right: 10)
-        preview.textContainer.lineFragmentPadding = 0
-        preview.textContainer.widthTracksTextView = true
-        preview.scrollsToTop = false
-        preview.disableKeyboardScrollEdgeEffects()
-        preview.setContentHuggingPriority(UILayoutPriority(rawValue: 1), for: .vertical)
-        preview.setContentCompressionResistancePriority(UILayoutPriority(rawValue: 1), for: .vertical)
-        preview.font = .systemFont(ofSize: 16, weight: .regular)
-        preview.textColor = Palette.primary
-        preview.tintColor = Palette.indigo
-        preview.alwaysBounceVertical = true
-        preview.showsVerticalScrollIndicator = true
-        preview.indicatorStyle = .default
-        preview.keyboardDismissMode = .none
-        preview.dataDetectorTypes = []
-        preview.isScrollEnabled = true
-        preview.accessibilityLabel = "语音输入内容"
-        previewCard.addSubview(preview)
-
-        insert.setImage(UIImage(systemName: "checkmark",
-                                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)),
-                        for: .normal)
-        insert.setTitle(" 插入", for: .normal)
-        insert.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
-        insert.backgroundColor = Palette.mint
-        insert.setTitleColor(Palette.rgb(0x042f2e), for: .normal)
-        insert.tintColor = Palette.rgb(0x042f2e)
-        insert.layer.cornerRadius = 16
-        insert.layer.cornerCurve = .continuous
-        insert.addTarget(self, action: #selector(accept), for: .touchUpInside)
-
-        discard.setImage(UIImage(systemName: "xmark",
-                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
-                         for: .normal)
-        discard.setTitle(" 放弃", for: .normal)
-        discard.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        discard.setTitleColor(Palette.secondary, for: .normal)
-        discard.tintColor = Palette.secondary
-        discard.normalFill = Palette.surface
-        discard.pressedFill = Palette.pressed
-        discard.backgroundColor = Palette.surface
-        discard.layer.cornerRadius = 16
-        discard.layer.cornerCurve = .continuous
-        discard.isTool = true
-        discard.accessibilityLabel = "放弃"
-        discard.addTarget(self, action: #selector(reject), for: .touchUpInside)
-
-        copyRecovery.setImage(UIImage(systemName: "doc.on.doc",
-                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)),
-                              for: .normal)
-        copyRecovery.setTitle(" 复制", for: .normal)
-        copyRecovery.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        copyRecovery.setTitleColor(Palette.primary, for: .normal)
-        copyRecovery.tintColor = Palette.primary
-        copyRecovery.normalFill = Palette.surface
-        copyRecovery.pressedFill = Palette.pressed
-        copyRecovery.backgroundColor = Palette.surface
-        copyRecovery.layer.cornerRadius = 16
-        copyRecovery.layer.cornerCurve = .continuous
-        copyRecovery.isTool = true
-        copyRecovery.isHidden = true
-        copyRecovery.accessibilityLabel = "复制识别内容"
-        copyRecovery.addTarget(self, action: #selector(copyPendingText), for: .touchUpInside)
-
-        voice.layer.cornerRadius = 16
-        voice.layer.cornerCurve = .continuous
-        voice.layer.shadowRadius = 14
-        voice.layer.shadowOffset = CGSize(width: 0, height: 4)
-        gradient.endPoint = CGPoint(x: 0.8, y: 1)
-        gradient.startPoint = CGPoint(x: 0.2, y: 0)
-        voice.tintColor = .white
-        voice.setTitleColor(.white, for: .normal)
-        voice.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
-        voice.clipsToBounds = false
-        voice.addTarget(self, action: #selector(dictate), for: .touchUpInside)
-
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        spinner.color = .white
-        spinner.isUserInteractionEnabled = false
-        voice.addSubview(spinner)
-
-        wave.translatesAutoresizingMaskIntoConstraints = false
-        wave.isUserInteractionEnabled = false
-        wave.alignment = .center
-        wave.spacing = 3
-        for _ in 0..<5 {
-            let bar = UIView()
-            bar.isUserInteractionEnabled = false
-            bar.backgroundColor = UIColor.white.withAlphaComponent(0.94)
-            bar.layer.cornerRadius = 1.5
-            wave.addArrangedSubview(bar)
-            bar.widthAnchor.constraint(equalToConstant: 3).isActive = true
-            let h = bar.heightAnchor.constraint(equalToConstant: 5)
-            h.isActive = true
-            heights.append(h)
-        }
-        voice.addSubview(wave)
-
-        guide.backgroundColor = Palette.surface
-        guide.setTitleColor(Palette.primary, for: .normal)
-        guide.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        guide.layer.cornerRadius = 16
-        guide.layer.cornerCurve = .continuous
-        guide.titleLabel?.numberOfLines = 2
-        guide.titleLabel?.textAlignment = .center
-        guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
-
-        actions.axis = .horizontal
-        actions.alignment = .fill
-        actions.spacing = 8
-        actions.addArrangedSubview(discard)
-        actions.addArrangedSubview(copyRecovery)
-        actions.addArrangedSubview(guide)
-        actions.addArrangedSubview(voice)
-        actions.addArrangedSubview(insert)
-
-        voicePanel.axis = .vertical
-        voicePanel.spacing = 6
-        voicePanel.isHidden = true
-        voicePanel.addArrangedSubview(previewCard)
-        voicePanel.addArrangedSubview(actions)
-
-        let previewMinimum = previewCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 72)
-        previewMinimum.priority = UILayoutPriority(rawValue: 250)
-        NSLayoutConstraint.activate([
-            actions.heightAnchor.constraint(equalToConstant: 52),
-            previewMinimum,
-            discard.widthAnchor.constraint(equalToConstant: 72),
-            copyRecovery.widthAnchor.constraint(equalToConstant: 76),
-            preview.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 2),
-            preview.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -2),
-            preview.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 1),
-            preview.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -1),
-            spinner.centerXAnchor.constraint(equalTo: voice.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
-            wave.trailingAnchor.constraint(equalTo: voice.trailingAnchor, constant: -8),
-            wave.centerYAnchor.constraint(equalTo: voice.centerYAnchor)
-        ])
-        discard.setContentHuggingPriority(.required, for: .horizontal)
-        discard.setContentCompressionResistancePriority(.required, for: .horizontal)
-        copyRecovery.setContentHuggingPriority(.required, for: .horizontal)
-        copyRecovery.setContentCompressionResistancePriority(.required, for: .horizontal)
-        insert.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        insert.setContentCompressionResistancePriority(.required, for: .horizontal)
-        voice.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        voice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        voiceDeck.isHidden = true
+        voiceDeck.onTapHostPill = { [weak self] in self?.toggleDrawerInVoice() }
+        voiceDeck.onTapBackgroundMic = { [weak self] in self?.activateBackgroundMicFromDeck() }
+        voiceDeck.onAcceptBgMicGuide = { [weak self] in self?.activateBackgroundMicFromDeck() }
+        voiceDeck.onDismissBgMicGuide = { [weak self] in self?.dismissBackgroundMicGuide() }
+        voiceDeck.onPrimaryAction = { [weak self] in self?.dictate() }
+        voiceDeck.onOpenGuide = { [weak self] in self?.openApp() }
+        voiceDeck.onBackToKeyboard = { [weak self] in self?.reject() }
+        voiceDeck.onCancel = { [weak self] in self?.reject() }
+        voiceDeck.onRedo = { [weak self] in self?.redoVoice() }
+        voiceDeck.onReturnKey = { [weak self] in self?.handleVoiceDeckReturnKey() }
+        voiceDeck.onCopyPending = { [weak self] in self?.copyPendingText() }
+        voiceDeck.onInsertPending = { [weak self] in self?.accept() }
+        voiceDeck.onSkipPolish = { [weak self] in self?.skipPolish() }
     }
 
     deinit {
@@ -935,6 +747,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         pending = nil
         pendingMeta = nil
         textPolishActive = false
+        textPolishPreview = ""
+        liveTelemetryPatch = IMEStreamTelemetry()
         drawerOpen = false
         candidateExpanded = false
         closeCapture()
@@ -1046,9 +860,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
                 self.receive()
                 if armed && !self.secure && self.hasFullAccess && !loadedHosts.isEmpty &&
-                    self.phase == .idle && self.pending == nil && !self.session.composing &&
-                    self.consumeFreshPendingAutoVoice() {
-                    self.startVoice()
+                    self.phase == .idle && self.pending == nil && !self.session.composing {
+                    if self.consumeFreshPendingAutoVoice() {
+                        self.startVoice()
+                    } else if self.consumeFreshPendingReopenVoiceDeck() {
+                        self.openVoiceDeckStandby()
+                    }
                 }
             }
         }
@@ -1060,6 +877,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         sharedDefaults.removeObject(forKey: pendingAutoVoiceKey)
         let age = Date().timeIntervalSince1970 - ts
         return age >= 0 && age <= HostVoiceBridgeSpec.autoResumeWindowSeconds
+    }
+
+    private func consumeFreshPendingReopenVoiceDeck() -> Bool {
+        let ts = sharedDefaults.double(forKey: pendingReopenVoiceDeckKey)
+        guard ts > 0 else { return false }
+        sharedDefaults.removeObject(forKey: pendingReopenVoiceDeckKey)
+        let age = Date().timeIntervalSince1970 - ts
+        return age >= 0 && age <= HostVoiceBridgeSpec.autoResumeWindowSeconds
+    }
+
+    private func openVoiceDeckStandby() {
+        dismissRevertToRaw(syncStrip: false)
+        guard prepareVoice() else { return }
+        showingVoice = true
+        feedbackMessage = nil
+        needsVoiceArm = false
+        fallback = false
+        render()
     }
 
     private func scheduleDeferredClipboardProbe(appearGeneration: Int) {
@@ -1107,6 +942,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.setNeedsLayout()
         drawerPanel.setNeedsLayout()
         candidateGrid.setNeedsLayout()
+        voiceDeck.setNeedsLayout()
         view.setNeedsLayout()
     }
 
@@ -1115,13 +951,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         updateHeights()
         layoutOneHanded()
         if visible { grid.syncGlobe() }
-        if preview.bounds.width > 0, preview.bounds.width != previewWidth {
-            previewWidth = preview.bounds.width
-            previewNeedsBottom = true
-        }
-        if previewNeedsBottom {
-            scrollPreviewToBottom()
-        }
     }
 
     private func setupOneHandedRail() {
@@ -1400,7 +1229,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         pendingHeightSync = false
         updateHeights()
         syncTopStripMode()
-        if isViewLoaded { refreshLayers() }
+        if isViewLoaded && showingVoice { render() }
     }
 
     // MARK: - Local Self-Learning User Lexicon Wiring
@@ -2329,11 +2158,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             drawerPanel.isHidden = false
             grid.isHidden = true
             oneHandedRail.isHidden = true
-            voicePanel.isHidden = true
+            voiceDeck.isHidden = true
         } else {
             drawerPanel.isHidden = true
             grid.isHidden = showingVoice || candidateExpanded
-            voicePanel.isHidden = !showingVoice
+            voiceDeck.isHidden = !showingVoice
             layoutOneHanded()
         }
         syncTopStripMode()
@@ -2446,6 +2275,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         choice = index
         fallback = false
+        liveTelemetryPatch = IMEStreamTelemetry()
         host = route?.config
         setDrawerOpen(false)
         if showingVoice {
@@ -2515,6 +2345,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if self.host == nil || self.phase == .idle {
                 self.routes = endpoints
                 self.host = self.route?.config
+                if self.phase == .idle {
+                    self.liveTelemetryPatch = IMEStreamTelemetry()
+                }
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
                 }
@@ -2654,6 +2487,120 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         dictate()
     }
 
+    private var hasSeenBgMicGuide: Bool {
+        get { sharedDefaults.bool(forKey: BackgroundMicGuideSpec.defaultsKey) }
+        set { sharedDefaults.set(newValue, forKey: BackgroundMicGuideSpec.defaultsKey) }
+    }
+
+    private func currentDeckTelemetry() -> VoiceDeckRouteTelemetry {
+        var t = VoiceDeckRouteTelemetry()
+        if let r = route {
+            t = VoiceDeckRouteTelemetry(
+                stt: r.stt,
+                sttModel: r.sttModel,
+                sttLabel: r.sttLabel,
+                aiConfigured: r.ai,
+                aiProvider: r.aiProvider,
+                aiModel: r.aiModel,
+                aiModelFull: r.aiModelFull,
+                aiSessionTurns: r.aiSessionTurns,
+                aiSessionInputTokens: r.aiSessionInputTokens,
+                aiSessionCachePct: r.aiSessionCachePct,
+                capsulePhase: r.capsulePhase,
+                capsuleStage: r.capsuleStage,
+                capsuleStageDetail: r.capsuleStageDetail,
+                sharedMicActive: r.sharedMicActive
+            )
+        }
+        if let v = liveTelemetryPatch.stt { t.stt = v }
+        if let v = liveTelemetryPatch.sttModel { t.sttModel = v }
+        if let v = liveTelemetryPatch.sttLabel { t.sttLabel = v }
+        if let v = liveTelemetryPatch.aiConfigured { t.aiConfigured = v }
+        if let v = liveTelemetryPatch.aiProvider { t.aiProvider = v }
+        if let v = liveTelemetryPatch.aiModel { t.aiModel = v }
+        if let v = liveTelemetryPatch.aiModelFull { t.aiModelFull = v }
+        if let v = liveTelemetryPatch.aiSessionTurns { t.aiSessionTurns = max(0, v) }
+        if let v = liveTelemetryPatch.aiSessionInputTokens { t.aiSessionInputTokens = max(0, v) }
+        if let v = liveTelemetryPatch.aiSessionCachePct { t.aiSessionCachePct = v }
+        if let v = liveTelemetryPatch.capsulePhase { t.capsulePhase = v }
+        if let v = liveTelemetryPatch.capsuleStage { t.capsuleStage = v }
+        if let v = liveTelemetryPatch.capsuleStageDetail { t.capsuleStageDetail = v }
+        if let v = liveTelemetryPatch.sharedMicActive { t.sharedMicActive = v }
+        if !voicePopQueue.aiModel.isEmpty {
+            if t.aiModelFull.isEmpty { t.aiModelFull = voicePopQueue.aiModel }
+            if t.aiModel.isEmpty { t.aiModel = VoiceDeckTelemetryFormatter.shortAIModel(from: t, overrideModel: voicePopQueue.aiModel) }
+        }
+        return t
+    }
+
+    private func activateBackgroundMicFromDeck() {
+        hasSeenBgMicGuide = true
+        let sharedOnline = sharedID != nil || route?.sharedMicActive == true
+        if hostVoiceArmed || sharedOnline {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            render()
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if phase == .recording || phase == .opening {
+            generation += 1
+            expiry?.invalidate()
+            voicePopTimer?.invalidate(); voicePopTimer = nil
+            let clearActions = inlineTracker.cancel(
+                currentDocumentID: textDocumentProxy.documentIdentifier,
+                matchesOrigin: matchesVoiceOrigin(),
+                hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+            )
+            executeProxyActions(clearActions)
+            voicePopQueue.reset()
+            closeCapture()
+            phase = .idle
+            liveText = ""
+            showingVoice = true
+        }
+        openVoiceArm(autoStart: false, resumeDictation: false)
+    }
+
+    private func dismissBackgroundMicGuide() {
+        hasSeenBgMicGuide = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        render()
+    }
+
+    private func redoVoice() {
+        guard phase == .recording, !secure, hasFullAccess, !hosts.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        generation += 1
+        expiry?.invalidate()
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        submission?.cancel(); submission = nil
+        buffered = nil
+        let clearActions = inlineTracker.cancel(
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            matchesOrigin: matchesVoiceOrigin(),
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+        executeProxyActions(clearActions)
+        voicePopQueue.reset()
+        closeCapture()
+        phase = .idle
+        liveText = ""
+        textPolishActive = false
+        textPolishPreview = ""
+        showingVoice = true
+        feedbackMessage = nil
+        dictate()
+    }
+
+    private func handleVoiceDeckReturnKey() {
+        guard !secure, phase == .idle, pending == nil else { return }
+        UIDevice.current.playInputClick()
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.20
+        textDocumentProxy.insertText("\n")
+        rememberDocument()
+        updatePolish()
+    }
+
     private func render(_ message: String? = nil) {
         showingVoice = showingVoice || phase != .idle || pending != nil
         if showingVoice {
@@ -2661,7 +2608,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             grid.suspend()
         }
         grid.isHidden = showingVoice || drawerOpen || candidateExpanded
-        voicePanel.isHidden = !showingVoice || drawerOpen
+        voiceDeck.isHidden = !showingVoice || drawerOpen
         drawerPanel.isHidden = !drawerOpen
         candidateGrid.isHidden = !candidateExpanded || showingVoice || drawerOpen
         layoutOneHanded()
@@ -2672,7 +2619,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let needsGuide = !hasFullAccess || hosts.isEmpty || ((fallback || needsVoiceArm) && phase == .idle)
         attention = needsGuide || (!waiting && pending == nil && phase == .idle && message != nil)
 
-        let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
+        let label = (host ?? choice.map { hosts[$0] } ?? hosts.first)?["hostName"] as? String
         let hostTitle = hosts.isEmpty ? "Mypeless" : (choice == nil ? (label ?? "自动") : (label ?? "电脑"))
 
         let isPolishing = phase == .processing && voicePopQueue.stage == .polishing
@@ -2695,7 +2642,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             status: statusText,
             statusColor: attention ? Palette.warning : Palette.primary,
             hostTitle: hostTitle,
-            showHostButton: !hosts.isEmpty && phase == .idle && pending == nil,
+            showHostButton: false,
             showSkipPolish: showSkipPolish,
             showSparkLead: showSparkLead
         )
@@ -2703,41 +2650,87 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.setVoiceEnabled(!secure)
         topStrip.setVoiceArmed(hostVoiceArmed && hasFullAccess && !secure)
         syncTopStripMode()
-
-        let isRecoveryBar = pending != nil
-        let guideIconName = needsVoiceArm ? "waveform.circle.fill" : (fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill")
-        let guideTitle = needsVoiceArm ? "  激活后台语音" : "  打开主 App"
-        guide.setImage(UIImage(systemName: guideIconName), for: .normal)
-        guide.setTitle(guideTitle, for: .normal)
-        guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : hosts.isEmpty ? "打开主 App 配对电脑" : needsVoiceArm ? "前往主 App 激活后台语音通道" : "打开主 App 录音"
-        guide.isHidden = !needsGuide || isRecoveryBar
-        voice.isHidden = needsGuide || isRecoveryBar
-        wave.isHidden = !recording || (hostBridgeSessionID == nil && sharedID == nil && web == nil)
-        if !recording { heights.forEach { $0.constant = 5 } }
         updatePolish()
-        voice.isEnabled = recording || (!waiting && pending == nil)
-        voice.alpha = pending == nil || recording ? 1 : 0.45
-        guide.isEnabled = pending == nil
-        refreshLayers()
-        insert.isHidden = !isRecoveryBar
-        insert.isEnabled = textDocumentProxy.selectedText?.isEmpty != false
-        copyRecovery.isHidden = !isRecoveryBar
-        copyRecovery.isEnabled = isRecoveryBar
-        discard.isHidden = !isRecoveryBar && phase == .idle
-        discard.setTitle(phase == .idle ? " 放弃" : " 取消", for: .normal)
-        discard.accessibilityLabel = phase == .idle ? "放弃" : "取消"
+
+        let telemetry = currentDeckTelemetry()
+        let sharedOnline = sharedID != nil || telemetry.sharedMicActive
+        let isRecoveryBar = pending != nil
+        let deckPhase: VoiceDeckView.DeckPhase
+        if isRecoveryBar {
+            deckPhase = .recovery
+        } else if recording {
+            deckPhase = .recording
+        } else if phase == .opening {
+            deckPhase = .opening
+        } else if isPolishing {
+            deckPhase = .polishing
+        } else if phase == .processing {
+            deckPhase = .transcribing
+        } else {
+            deckPhase = .idle
+        }
+
+        let elapsed = recording ? max(0, Int(Date().timeIntervalSince(started))) : 0
         let interrupted = recording && hostBridgeSessionID == nil && sharedID == nil && web == nil && !audio.isEmpty
-        let send = interrupted && host != nil
-        let symbol = UIImage(systemName: send ? "paperplane.fill" : recording ? "stop.fill" : "mic.fill",
-                             withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold))
-        voice.setImage(waiting ? nil : symbol, for: .normal)
-        let title = waiting ? nil : send ? "发送" : recording ? "停止" : "听写"
-        voice.setTitle(title.map { "  " + $0 }, for: .normal)
-        voice.setTitleColor(.white, for: .normal)
-        voice.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
-        if waiting { spinner.startAnimating() } else { spinner.stopAnimating() }
-        voice.accessibilityLabel = send ? "发送已录部分" : waiting ? "正在处理" : recording ? "停止录音并上屏" : "开始语音输入"
-        updatePreview(message, recording: recording, waiting: waiting, needsGuide: needsGuide)
+        let sendBuffered = interrupted && host != nil
+
+        let recoveryInfo = resolveDeckStageContent(
+            message: message,
+            recording: recording,
+            waiting: waiting,
+            needsGuide: needsGuide,
+            telemetry: telemetry
+        )
+
+        let showGuideBanner = BackgroundMicGuideSpec.shouldShow(
+            hasSeenGuide: hasSeenBgMicGuide,
+            isArmed: hostVoiceArmed,
+            sharedActive: sharedOnline,
+            hasFullAccess: hasFullAccess,
+            hasHosts: !hosts.isEmpty
+        )
+
+        let guideIconName = needsVoiceArm ? "waveform.circle.fill" : (fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill")
+        let guideTitle = needsVoiceArm ? "激活后台语音" : "打开主 App"
+        let guideA11y = !hasFullAccess ? "打开主 App，键盘需完全访问"
+            : hosts.isEmpty ? "打开主 App 配对电脑"
+            : needsVoiceArm ? "前往主 App 激活后台语音通道"
+            : "打开主 App 录音"
+
+        let deckState = VoiceDeckView.State(
+            phase: deckPhase,
+            stageMode: recoveryInfo.stageMode,
+            hasFullAccess: hasFullAccess,
+            hasHosts: !hosts.isEmpty,
+            hostCount: hosts.count,
+            hostName: label,
+            isConnected: route != nil,
+            isDiscovering: discovery != nil,
+            isLocalRoute: route?.local ?? false,
+            latencyMs: route?.milliseconds ?? 0,
+            telemetry: telemetry,
+            hostVoiceArmed: hostVoiceArmed,
+            sharedMicActive: sharedOnline,
+            showBgMicGuide: showGuideBanner,
+            elapsedSeconds: elapsed,
+            stageStatusText: recoveryInfo.stageStatus,
+            stageStatusIsWarning: recoveryInfo.stageWarning,
+            stageStatusSparkAccent: recoveryInfo.stageSpark,
+            showSkipPolish: showSkipPolish,
+            recoveryHeader: recoveryInfo.recoveryHeader,
+            transcriptText: recoveryInfo.transcriptText,
+            transcriptTone: recoveryInfo.transcriptTone,
+            needsGuideAction: needsGuide && !isRecoveryBar,
+            guideSymbolName: guideIconName,
+            guideTitle: guideTitle,
+            guideAccessibilityLabel: guideA11y,
+            guideIsMint: fallback || needsVoiceArm,
+            interruptedReadyToSend: sendBuffered,
+            canInsertPending: textDocumentProxy.selectedText?.isEmpty != false,
+            returnKeyDisplay: InputFieldProfile.returnKeyDisplay(for: textDocumentProxy.returnKeyType ?? .default),
+            attention: attention
+        )
+        voiceDeck.apply(deckState)
     }
 
     private func statusTitle(recording: Bool, needsGuide: Bool) -> String {
@@ -2762,125 +2755,171 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return route.ai == nil ? "AI 状态未知" : route.ai == true ? "已就绪 · AI" : "就绪 · 未配置 AI"
     }
 
-    private func updatePreview(_ message: String?, recording: Bool, waiting: Bool, needsGuide: Bool) {
-        if buffered != nil {
-            setPreview((reachedLimit ? "已达 60 秒上限，录音已停止。" : "已停止。") + "等待连接后转写，最多等待 30 秒。", tone: .preview)
-            return
-        }
-        if let pending {
-            setPreview(textDocumentProxy.selectedText?.isEmpty == false ? "请先取消选区，再点插入。\n" + pending : pending, tone: .final)
-            return
-        }
-        // When Scheme B inline markedText is actively streaming into the host input box,
-        // keep the keyboard voice card clean and non-duplicative.
-        if !textPolishActive, (phase == .recording || phase == .processing), inlineTracker.inlineEligible {
-            let hasDisplayed = !voicePopQueue.displayedText.isEmpty || inlineTracker.markedActive
-            if phase == .processing {
-                if voicePopQueue.stage == .polishing {
-                    let tip = hasDisplayed ? "AI 正在润色，完成后自动替换…" : "AI 正在润色…"
-                    setPreview(tip, tone: .placeholder)
-                } else {
-                    let tip = hasDisplayed ? "正在补全识别原稿…" : "电脑正在转写…"
-                    setPreview(tip, tone: .placeholder)
-                }
-                return
-            }
-            if phase == .recording && hasDisplayed {
-                setPreview("正在输入框内实时出字…", tone: .placeholder)
-                return
-            }
-        }
-        let activeDisplay = !voicePopQueue.displayedText.isEmpty ? voicePopQueue.displayedText : liveText
-        if !activeDisplay.isEmpty, phase != .idle {
-            setPreview(activeDisplay, tone: phase == .recording ? .live : .preview)
-            return
-        }
-        if let message, !waiting, phase == .idle {
-            setPreview(message, tone: message == "就绪" || message == "已就绪" ? .placeholder : .feedback)
-            return
-        }
-        if needsGuide {
-            setPreview(!hasFullAccess ? "开启完全访问后，本键盘即可直接语音输入，并在原输入框安全预览与替换文字。"
-                        : hosts.isEmpty ? "请先打开主 App 并配对一台电脑，再返回键盘开始语音输入。"
-                        : needsVoiceArm ? "首次使用需前往 Mypeless Remote 激活一次后台麦克风，激活后 15 分钟内免跳转秒开语音。"
-                        : "当前麦克风暂不可用，可轻点下方按钮前往主 App 激活后台语音。", tone: .placeholder)
-            return
-        }
-        if recording, activeDisplay.isEmpty, let message, !Self.isClock(message) {
-            setPreview(message, tone: .feedback)
-            return
-        }
-        if recording {
-            setPreview("正在聆听，请开始说话…", tone: .placeholder)
-            return
-        }
-        if phase == .opening {
-            setPreview(message ?? "正在连接语音通道…", tone: .placeholder)
-            return
-        }
-        if phase == .processing {
-            setPreview(message ?? "正在处理…", tone: .placeholder)
-            return
-        }
-        setPreview(message ?? (hostVoiceArmed ? "后台语音已就绪，轻点「听写」立即说话" : "轻点「听写」开始说话"),
-                   tone: message == nil ? .placeholder : .feedback)
+    private struct DeckStageContent {
+        var stageMode: VoiceDeckStageMode
+        var recoveryHeader: String?
+        var transcriptText: String
+        var transcriptTone: VoiceDeckView.RecoveryTone
+        var stageStatus: String
+        var stageWarning: Bool
+        var stageSpark: Bool
     }
 
-    private enum PreviewTone { case placeholder, live, preview, final, feedback }
-
-    private func setPreview(_ text: String, tone: PreviewTone) {
-        let signature = "\(tone):\(text)"
-        if signature == previewSignature { return }
-        previewSignature = signature
-        let font: UIFont
-        let color: UIColor
-        switch tone {
-        case .placeholder:
-            font = .systemFont(ofSize: 15, weight: .regular)
-            color = Palette.placeholder
-        case .live:
-            font = .systemFont(ofSize: 16, weight: .regular)
-            color = Palette.primary
-        case .preview:
-            font = .systemFont(ofSize: 16, weight: .regular)
-            color = Palette.secondary
-        case .final:
-            font = .systemFont(ofSize: 16, weight: .medium)
-            color = Palette.primary
-        case .feedback:
-            font = .systemFont(ofSize: 15, weight: .medium)
-            color = Palette.warning
+    private func resolveDeckStageContent(
+        message: String?,
+        recording: Bool,
+        waiting: Bool,
+        needsGuide: Bool,
+        telemetry: VoiceDeckRouteTelemetry
+    ) -> DeckStageContent {
+        if buffered != nil {
+            let text = (reachedLimit ? "已达 60 秒上限，录音已停止。" : "已停止。") + "等待连接后转写，最多等待 30 秒。"
+            return DeckStageContent(
+                stageMode: .recovery, recoveryHeader: "离线暂存 · 等待重连",
+                transcriptText: text, transcriptTone: .preview,
+                stageStatus: "等待连接", stageWarning: true, stageSpark: false
+            )
         }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
-        paragraph.lineBreakMode = .byWordWrapping
-        preview.textColor = color
-        preview.attributedText = NSAttributedString(string: text, attributes: [
-            .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: paragraph
-        ])
-        preview.accessibilityLabel = text
-        previewNeedsBottom = true
-        if preview.bounds.width > 0, preview.bounds.height > 0 { scrollPreviewToBottom() }
+        if let pending {
+            let hasSel = textDocumentProxy.selectedText?.isEmpty == false
+            return DeckStageContent(
+                stageMode: .recovery,
+                recoveryHeader: hasSel ? "请先取消选区，再点插入" : "待插入 · 切换输入框已为你保留",
+                transcriptText: pending,
+                transcriptTone: .final,
+                stageStatus: "待插入",
+                stageWarning: hasSel,
+                stageSpark: false
+            )
+        }
+        if needsGuide {
+            let text = !hasFullAccess
+                ? "开启完全访问后，本键盘即可直接语音输入，并在原输入框实时出字与润色。"
+                : hosts.isEmpty
+                    ? "请先打开主 App 并配对一台电脑，再返回键盘开始语音输入。"
+                    : needsVoiceArm
+                        ? "点下方按钮将短暂拉起 Mypeless Remote 激活后台麦并自动返回，之后秒开语音免等待。"
+                        : "当前麦克风暂不可用，可轻点下方按钮前往主 App 激活后台语音。"
+            return DeckStageContent(
+                stageMode: .recovery,
+                recoveryHeader: nil,
+                transcriptText: text,
+                transcriptTone: .placeholder,
+                stageStatus: "需要设置",
+                stageWarning: true,
+                stageSpark: false
+            )
+        }
+        let hasIdleError: Bool = {
+            guard let message, !waiting, phase == .idle else { return false }
+            return message != "就绪" && message != "已就绪"
+        }()
+        if hasIdleError, let message {
+            return DeckStageContent(
+                stageMode: .recovery,
+                recoveryHeader: nil,
+                transcriptText: message,
+                transcriptTone: .feedback,
+                stageStatus: message,
+                stageWarning: true,
+                stageSpark: false
+            )
+        }
+
+        // Resolve live caption text (synced with PC desktop capsule: pops live ASR during listening/transcribing,
+        // and streams live AI polish draft during polishing while keeping host setMarkedText flicker-free!)
+        let activeCaptionText: String
+        let activeCaptionTone: VoiceDeckView.RecoveryTone
+        if textPolishActive && !textPolishPreview.isEmpty {
+            activeCaptionText = textPolishPreview
+            activeCaptionTone = .preview
+        } else if phase == .processing && voicePopQueue.stage == .polishing && !voicePopQueue.polishedDraft.isEmpty {
+            activeCaptionText = voicePopQueue.polishedDraft
+            activeCaptionTone = .preview
+        } else {
+            let popOrLive = !voicePopQueue.displayedText.isEmpty ? voicePopQueue.displayedText : liveText
+            activeCaptionText = popOrLive
+            activeCaptionTone = recording ? .live : .preview
+        }
+
+        let resolvedMode = VoiceDeckStageSpec.resolveMode(
+            isActiveSession: phase != .idle,
+            liveCaptionText: activeCaptionText,
+            hasPending: false,
+            hasBuffered: false,
+            needsGuide: false,
+            hasIdleFeedback: false
+        )
+
+        if recording {
+            if let message, !Self.isClock(message) {
+                return DeckStageContent(
+                    stageMode: resolvedMode, recoveryHeader: nil,
+                    transcriptText: activeCaptionText, transcriptTone: activeCaptionTone,
+                    stageStatus: message, stageWarning: true, stageSpark: false
+                )
+            }
+            let st: String
+            if host == nil {
+                st = "离线缓存中 · 恢复连接后自动转写"
+            } else if resolvedMode == .liveCaption {
+                st = inlineTracker.inlineEligible ? "实时出字 · 同步写入输入框" : "实时转写中"
+            } else if sharedID != nil {
+                st = "共享麦聆听中 · 文字实时写入输入框"
+            } else {
+                st = "正在聆听 · 文字实时写入输入框"
+            }
+            return DeckStageContent(
+                stageMode: resolvedMode, recoveryHeader: nil,
+                transcriptText: activeCaptionText, transcriptTone: activeCaptionTone,
+                stageStatus: st, stageWarning: false, stageSpark: false
+            )
+        }
+        if phase == .opening {
+            return DeckStageContent(
+                stageMode: .spectrum, recoveryHeader: nil,
+                transcriptText: "", transcriptTone: .placeholder,
+                stageStatus: message ?? "正在连接语音通道…", stageWarning: false, stageSpark: false
+            )
+        }
+        if phase == .processing {
+            if voicePopQueue.stage == .polishing || textPolishActive {
+                let modelShort = VoiceDeckTelemetryFormatter.shortAIModel(from: telemetry, overrideModel: voicePopQueue.aiModel)
+                let label = modelShort.isEmpty ? "✦ 正在润色 · 完成后自动替换" : "✦ 正在润色 · \(modelShort)"
+                return DeckStageContent(
+                    stageMode: resolvedMode, recoveryHeader: nil,
+                    transcriptText: activeCaptionText, transcriptTone: activeCaptionTone,
+                    stageStatus: label, stageWarning: false, stageSpark: true
+                )
+            }
+            let sttShort = VoiceDeckTelemetryFormatter.shortSTTModel(from: telemetry)
+            let label = sttShort.isEmpty ? "正在语音转写…" : "正在转写 · \(sttShort)"
+            return DeckStageContent(
+                stageMode: resolvedMode, recoveryHeader: nil,
+                transcriptText: activeCaptionText, transcriptTone: activeCaptionTone,
+                stageStatus: label, stageWarning: false, stageSpark: false
+            )
+        }
+        // Idle standby -> full 21-bar liquid spectrum stage
+        if !telemetry.capsuleStageDetail.isEmpty {
+            return DeckStageContent(
+                stageMode: .spectrum, recoveryHeader: nil,
+                transcriptText: "", transcriptTone: .placeholder,
+                stageStatus: telemetry.capsuleStageDetail, stageWarning: false, stageSpark: false
+            )
+        }
+        let idleStatus = hostVoiceArmed
+            ? "就绪 · 后台麦已待命，轻点下方开始说话"
+            : (sharedID != nil || telemetry.sharedMicActive ? "就绪 · 共享麦在线，轻点下方开始说话" : "就绪 · 轻点下方开始说话")
+        return DeckStageContent(
+            stageMode: .spectrum, recoveryHeader: nil,
+            transcriptText: "", transcriptTone: .placeholder,
+            stageStatus: idleStatus, stageWarning: false, stageSpark: false
+        )
     }
 
     private static func isClock(_ message: String) -> Bool {
         ["共享音频", "缓存中 · ", "录音中 · ", "共享 · ", "后台麦 · "].contains(where: message.hasPrefix) || (message.count == 5 && message.dropFirst(2).first == ":")
-    }
-
-    private func scrollPreviewToBottom() {
-        let height = preview.bounds.height
-        guard height > 1 else { return }
-        preview.layoutIfNeeded()
-        let inset = preview.adjustedContentInset
-        let target = max(-inset.top, preview.contentSize.height + inset.bottom - height)
-        if abs(preview.contentOffset.y - target) < 1 {
-            previewNeedsBottom = false
-            return
-        }
-        preview.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-        previewNeedsBottom = abs(preview.contentOffset.y - target) >= 1
     }
 
     private var accent: UIColor {
@@ -2894,42 +2933,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         guard isViewLoaded, traitCollection.hasDifferentColorAppearance(comparedTo: previous) else { return }
-        preview.indicatorStyle = traitCollection.userInterfaceStyle == .dark ? .white : .black
-        previewSignature = ""
-        refreshLayers()
         render()
-    }
-
-    private func refreshLayers() {
-        let dark = traitCollection.userInterfaceStyle == .dark
-        let guideColor = (fallback || needsVoiceArm) ? Palette.mint : Palette.amber
-        guide.tintColor = guideColor
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        for item in [previewCard, guide, discard, copyRecovery] {
-            var border = Palette.border
-            if item === guide { border = guideColor.withAlphaComponent(0.55) }
-            if item === previewCard {
-                let tone: UIColor = pending != nil ? Palette.mint : attention ? Palette.amber : phase == .idle ? Palette.border : accent
-                border = phase == .idle && pending == nil && !attention ? Palette.border : tone.withAlphaComponent(0.55)
-            }
-            item.layer.borderWidth = item === previewCard && (pending != nil || phase != .idle || attention) ? 1 : 0.5
-            item.layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
-            item.layer.shadowColor = Palette.rgb(0x0f172a).cgColor
-            item.layer.shadowOpacity = item === previewCard ? (dark ? 0 : 0.04) : 0
-            item.layer.shadowOffset = CGSize(width: 0, height: 2)
-            item.layer.shadowRadius = item === previewCard ? 5 : 0
-        }
-        let end: Int
-        switch phase {
-        case .idle: end = 0x059669
-        case .recording: end = 0xe11d48
-        case .opening, .processing: end = 0x4f46e5
-        }
-        voice.layer.shadowColor = accent.cgColor
-        voice.layer.shadowOpacity = dark ? 0.30 : 0.20
-        gradient.colors = [accent.cgColor, Palette.rgb(end).cgColor]
     }
 
     @objc private func receive() {
@@ -3020,10 +3024,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             applyInlineMarkedTextIfEligible(displayed)
         }
         if step.changed || !displayed.isEmpty {
-            updatePreview(feedbackMessage,
-                          recording: phase == .recording,
-                          waiting: phase == .processing || phase == .opening,
-                          needsGuide: false)
+            render()
         }
         if let delay = step.nextDelay {
             voicePopTimer = Timer.scheduledTimer(withTimeInterval: max(0.016, delay), repeats: false) { [weak self] _ in
@@ -3125,6 +3126,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         phase = .idle
         liveText = ""
         textPolishActive = false
+        textPolishPreview = ""
         voicePopQueue.reset()
         inlineTracker.reset()
         setDrawerOpen(false)
@@ -3228,6 +3230,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         phase = .idle
         liveText = ""
         textPolishActive = false
+        textPolishPreview = ""
         setDrawerOpen(false)
         showingVoice = false
         feedbackMessage = nil
@@ -3254,8 +3257,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func requestPreview() {
         let current = generation
+        let minInterval = sharedID != nil
+            ? VoiceDeckStreamingSpec.sharedMicPreviewInterval
+            : VoiceDeckStreamingSpec.localMicPreviewInterval
         guard previewTask == nil, let host,
-              Date().timeIntervalSince(lastPreview) >= (sharedID == nil ? 1.2 : 1) else { return }
+              Date().timeIntervalSince(lastPreview) >= minInterval else { return }
         if let id = sharedID {
             lastPreview = Date()
             previewTask = IMECompute().shared(host, "preview", id: id, done: { [weak self] result in
@@ -3263,6 +3269,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 self.previewTask = nil
                 guard let result, self.hasFullAccess else { return }
                 self.lastChunk = Date()
+                let patch = IMEStreamTelemetry.parse(from: result)
+                if !patch.isEmpty {
+                    self.liveTelemetryPatch.merge(patch)
+                    self.render()
+                }
                 self.updateWave(result["rms"] as? Double ?? 0)
                 if let text = result["text"] as? String, !text.isEmpty { self.applyTranscript(text, final: false) }
                 if result["active"] as? Bool == false { self.dictate() }
@@ -3301,6 +3312,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let current = generation, context = origin
         let isTextPolish = text != nil
         textPolishActive = isTextPolish
+        textPolishPreview = ""
         phase = .processing
         if isTextPolish {
             voicePopQueue.enterPolishing(aiModel: nil, now: ProcessInfo.processInfo.systemUptime)
@@ -3310,6 +3322,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             render()
         }
         var polishDraft = ""
+        let handleTelemetry: (IMEStreamTelemetry) -> Void = { [weak self] patch in
+            guard let self, self.generation == current else { return }
+            self.liveTelemetryPatch.merge(patch)
+            if self.showingVoice { self.render() }
+        }
         let handleEvent: (IMEStreamEvent) -> Void = { [weak self] event in
             guard let self, self.generation == current, self.phase == .processing else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -3334,7 +3351,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             case .delta(let chunk):
                 if isTextPolish {
                     polishDraft += chunk
-                    self.setPreview(polishDraft, tone: .preview)
+                    self.textPolishPreview = polishDraft
+                    self.render()
                 } else {
                     self.voicePopQueue.appendPolishDelta(chunk, now: now)
                     self.driveVoicePopStep()
@@ -3348,6 +3366,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.voicePopTimer?.invalidate(); self.voicePopTimer = nil
             self.phase = .idle
             self.retry?.invalidate()
+            if let result, !result.telemetry.isEmpty {
+                self.liveTelemetryPatch.merge(result.telemetry)
+            }
             self.refreshRoutes()
             guard self.hasFullAccess, !self.secure else { self.reject(); return }
             guard let result, !result.text.isEmpty else { self.fail("请检查电脑连接"); return }
@@ -3371,9 +3392,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
         }
         if let shared {
-            submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, done: complete)
+            submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
         } else {
-            submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, done: complete)
+            submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
         }
     }
 
@@ -3388,6 +3409,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         executeProxyActions(clearActions)
         voicePopQueue.reset()
         textPolishActive = false
+        textPolishPreview = ""
         phase = .idle
         showingVoice = true
         feedbackMessage = reason
@@ -3418,7 +3440,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return hosts.first
     }
 
-    private func openVoiceArm(autoStart: Bool = false) {
+    private func openVoiceArm(autoStart: Bool = false, resumeDictation: Bool = true) {
         guard hasFullAccess else {
             feedbackMessage = "请先打开「Mypeless Remote」App 并在系统设置中开启完全访问"
             render()
@@ -3435,7 +3457,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if let token = targetConfig?["computeToken"] as? String { payload["target"] = token }
         try? IMEStore.save(payload, account: "request")
         if !autoStart {
-            sharedDefaults.set(Date().timeIntervalSince1970, forKey: pendingAutoVoiceKey)
+            if resumeDictation {
+                sharedDefaults.set(Date().timeIntervalSince1970, forKey: pendingAutoVoiceKey)
+                sharedDefaults.removeObject(forKey: pendingReopenVoiceDeckKey)
+            } else {
+                sharedDefaults.set(Date().timeIntervalSince1970, forKey: pendingReopenVoiceDeckKey)
+                sharedDefaults.removeObject(forKey: pendingAutoVoiceKey)
+            }
         }
 
         let query = autoStart ? "?start=1" : ""
@@ -3582,7 +3610,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.lastPreview = self.started
             self.lastChunk = self.started
             self.phase = .recording
-            self.clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+            self.clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             self.render("共享 · 00:00")
         })
@@ -3694,7 +3722,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         page.loadHTMLString(Self.capturePage, baseURL: URL(string: "https://localhost/"))
         started = Date()
         clock?.invalidate()
-        clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
         let current = generation
         localCaptureWatchdog = Timer.scheduledTimer(withTimeInterval: HostVoiceBridgeSpec.localCaptureWatchdogSeconds, repeats: false) { [weak self] _ in
             guard let self, self.visible, self.generation == current, self.phase == .opening, self.web === page else { return }
@@ -3844,14 +3872,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if hostVoiceArmed != armed {
             hostVoiceArmed = armed
             topStrip.setVoiceArmed(armed && hasFullAccess && !secure)
-            if armed && needsVoiceArm && phase == .idle {
-                needsVoiceArm = false
-                feedbackMessage = nil
-                if consumeFreshPendingAutoVoice() && !secure && hasFullAccess && !hosts.isEmpty && pending == nil {
-                    dictate()
-                    return
+            if armed && phase == .idle {
+                if needsVoiceArm {
+                    needsVoiceArm = false
+                    feedbackMessage = nil
+                    if consumeFreshPendingAutoVoice() && !secure && hasFullAccess && !hosts.isEmpty && pending == nil {
+                        dictate()
+                        return
+                    }
                 }
-                render()
+                if showingVoice {
+                    render()
+                }
             }
         }
         // Priority 1b pong arrived within 300ms ping window -> start background host recording immediately (0 jump)!
@@ -3883,6 +3915,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard seq >= lastHostBridgeSeq else { return }
         lastHostBridgeSeq = seq
 
+        let telemetryPatch = IMEStreamTelemetry.parse(from: state)
+        if !telemetryPatch.isEmpty {
+            liveTelemetryPatch.merge(telemetryPatch)
+        }
+
         let text = state["text"] as? String ?? ""
         let rawText = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let aiModel = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -3899,7 +3936,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 phase = .recording
                 started = lastChunk
                 clock?.invalidate()
-                clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+                clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 render("后台麦 · 00:00")
             }
@@ -4007,6 +4044,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 showSkipPolish: false,
                 showSparkLead: false
             )
+            voiceDeck.updateRecordingTimer(elapsedSeconds: elapsed)
         }
     }
 
@@ -4056,13 +4094,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func updateWave(_ rms: Double) {
-        let peaks: [CGFloat] = [4, 8, 12, 7, 5]
-        let level = CGFloat(min(1, max(0, rms) * 9))
-        for (i, h) in heights.enumerated() {
-            let current = h.constant
-            h.constant = current + (3 + level * peaks[i] - current) * 0.38
-        }
-        UIView.animate(withDuration: 0.08, delay: 0, options: .beginFromCurrentState) { self.wave.layoutIfNeeded() }
+        voiceDeck.feedRMS(rms)
     }
 
     // No external resources. WebKit may deny capture even with Full Access; the 3.5s watchdog
