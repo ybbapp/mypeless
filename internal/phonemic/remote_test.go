@@ -972,3 +972,199 @@ func TestRemoteTrackpadStateDefaultAndBroadcast(t *testing.T) {
 		}
 	}
 }
+
+type fakeVolumeRemote struct {
+	fakeRemote
+	mu    sync.Mutex
+	level float64
+	muted bool
+	err   error
+}
+
+func (f *fakeVolumeRemote) SendMediaKey(_ context.Context, action domain.RemoteMediaAction) error {
+	f.mu.Lock()
+	switch action {
+	case domain.RemoteVolumeUp:
+		f.level = min(1, f.level+0.1)
+		f.muted = false
+	case domain.RemoteVolumeDown:
+		f.level = max(0, f.level-0.1)
+	case domain.RemoteMute:
+		f.muted = !f.muted
+	}
+	f.mu.Unlock()
+	f.calls <- string(action)
+	return nil
+}
+
+func (f *fakeVolumeRemote) SystemVolume(context.Context) (domain.RemoteVolumeStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return domain.RemoteVolumeStatus{}, f.err
+	}
+	return domain.RemoteVolumeStatus{Level: f.level, Muted: f.muted}, nil
+}
+
+func TestRemoteVolumeStateBroadcastAndFallback(t *testing.T) {
+	t.Run("RemoteVolumeReader pushes volume-state for vol-up, vol-down, mute and skips play-pause or error", func(t *testing.T) {
+		loop := newLoopback(t)
+		service := loop.svc
+		service.remote.mu.Lock()
+		service.remote.volReadDelay = 10 * time.Millisecond
+		service.remote.mu.Unlock()
+
+		desk := &fakeVolumeRemote{
+			fakeRemote: fakeRemote{calls: make(chan string, 32), resume: make(chan struct{})},
+			level:      0.5,
+		}
+		defer close(desk.resume)
+		service.SetRemote(desk, nil)
+		service.SetRemoteState(true, true)
+
+		type volPacket struct {
+			Raw   string
+			Type  string   `json:"type"`
+			Level *float64 `json:"level"`
+			Muted bool     `json:"muted"`
+			Code  string   `json:"code"`
+		}
+		volStates := make(chan volPacket, 16)
+		remoteErrs := make(chan string, 16)
+
+		phone := newSender(t)
+		phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+			var p volPacket
+			if json.Unmarshal(data.Data, &p) != nil {
+				return
+			}
+			p.Raw = string(data.Data)
+			switch p.Type {
+			case "volume-state":
+				volStates <- p
+			case "remote-error":
+				remoteErrs <- p.Code
+			}
+		})
+		loop.send(t, signalMessage{Type: "ready"})
+		loop.negotiate(t, phone)
+		waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+			return state.Control && state.RemoteEnabled
+		})
+
+		sendCtrl := func(raw string) {
+			t.Helper()
+			if err := phone.control.SendText(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// vol-up -> level 0.6, muted false.
+		sendCtrl(`{"type":"media","action":"vol-up"}`)
+		if got := receive(t, loop.ctx, desk.calls); got != "vol-up" {
+			t.Fatalf("got %q want vol-up", got)
+		}
+		pkt := receive(t, loop.ctx, volStates)
+		if pkt.Level == nil || *pkt.Level != 0.6 || pkt.Muted || !strings.Contains(pkt.Raw, `"muted":false`) {
+			t.Fatalf("unexpected vol-up volume-state: %+v", pkt)
+		}
+
+		// vol-down -> level 0.5, muted false.
+		sendCtrl(`{"type":"media","action":"vol-down"}`)
+		if got := receive(t, loop.ctx, desk.calls); got != "vol-down" {
+			t.Fatalf("got %q want vol-down", got)
+		}
+		pkt = receive(t, loop.ctx, volStates)
+		if pkt.Level == nil || *pkt.Level != 0.5 || pkt.Muted {
+			t.Fatalf("unexpected vol-down volume-state: %+v", pkt)
+		}
+
+		// mute -> level 0.5, muted true.
+		sendCtrl(`{"type":"media","action":"mute"}`)
+		if got := receive(t, loop.ctx, desk.calls); got != "mute" {
+			t.Fatalf("got %q want mute", got)
+		}
+		pkt = receive(t, loop.ctx, volStates)
+		if pkt.Level == nil || *pkt.Level != 0.5 || !pkt.Muted {
+			t.Fatalf("unexpected mute volume-state: %+v", pkt)
+		}
+
+		// play-pause does NOT trigger volume-state.
+		sendCtrl(`{"type":"media","action":"play-pause"}`)
+		if got := receive(t, loop.ctx, desk.calls); got != "play-pause" {
+			t.Fatalf("got %q want play-pause", got)
+		}
+		select {
+		case unexpected := <-volStates:
+			t.Fatalf("play-pause must not emit volume-state: %+v", unexpected)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// SystemVolume returning ErrUnsupported skips silently without sending remote-error.
+		desk.mu.Lock()
+		desk.err = errors.ErrUnsupported
+		desk.mu.Unlock()
+		sendCtrl(`{"type":"media","action":"vol-up"}`)
+		if got := receive(t, loop.ctx, desk.calls); got != "vol-up" {
+			t.Fatalf("got %q want vol-up", got)
+		}
+		select {
+		case unexpected := <-volStates:
+			t.Fatalf("unsupported volume read must not emit volume-state: %+v", unexpected)
+		case code := <-remoteErrs:
+			t.Fatalf("unsupported volume read must not emit remote-error: %q", code)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		service.Close()
+	})
+
+	t.Run("desktop without RemoteVolumeReader silently skips with zero errors", func(t *testing.T) {
+		loop := newLoopback(t)
+		service := loop.svc
+		desk := &fakeRemote{calls: make(chan string, 16), resume: make(chan struct{})}
+		defer close(desk.resume)
+		service.SetRemote(desk, nil)
+		service.SetRemoteState(true, true)
+
+		volStates := make(chan string, 8)
+		remoteErrs := make(chan string, 8)
+		phone := newSender(t)
+		phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+			var p struct {
+				Type string `json:"type"`
+				Code string `json:"code"`
+			}
+			if json.Unmarshal(data.Data, &p) != nil {
+				return
+			}
+			switch p.Type {
+			case "volume-state":
+				volStates <- string(data.Data)
+			case "remote-error":
+				remoteErrs <- p.Code
+			}
+		})
+		loop.send(t, signalMessage{Type: "ready"})
+		loop.negotiate(t, phone)
+		waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+			return state.Control && state.RemoteEnabled
+		})
+
+		for _, act := range []string{"vol-up", "vol-down", "mute"} {
+			if err := phone.control.SendText(fmt.Sprintf(`{"type":"media","action":%q}`, act)); err != nil {
+				t.Fatal(err)
+			}
+			if got := receive(t, loop.ctx, desk.calls); got != act {
+				t.Fatalf("got %q want %q", got, act)
+			}
+		}
+		select {
+		case msg := <-volStates:
+			t.Fatalf("unexpected volume-state without RemoteVolumeReader: %s", msg)
+		case code := <-remoteErrs:
+			t.Fatalf("unexpected remote-error without RemoteVolumeReader: %q", code)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+}

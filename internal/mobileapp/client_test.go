@@ -226,6 +226,30 @@ func TestAppSwitchAndFileResultEventDecoding(t *testing.T) {
 	if msEmpty.Type != "modifiers-state" || len(msEmpty.Modifiers) != 0 {
 		t.Fatalf("unexpected empty modifiers-state: %+v", msEmpty)
 	}
+
+	var vs event
+	if err := json.Unmarshal([]byte(`{"type":"volume-state","level":0.62,"muted":false}`), &vs); err != nil {
+		t.Fatal(err)
+	}
+	if vs.Type != "volume-state" || vs.VolumeLevel == nil || *vs.VolumeLevel != 0.62 || vs.Muted {
+		t.Fatalf("unexpected volume-state: %+v", vs)
+	}
+
+	var vsZero event
+	if err := json.Unmarshal([]byte(`{"type":"volume-state","level":0,"muted":true}`), &vsZero); err != nil {
+		t.Fatal(err)
+	}
+	if vsZero.Type != "volume-state" || vsZero.VolumeLevel == nil || *vsZero.VolumeLevel != 0 || !vsZero.Muted {
+		t.Fatalf("unexpected zero muted volume-state: %+v", vsZero)
+	}
+
+	var vsNoLevel event
+	if err := json.Unmarshal([]byte(`{"type":"volume-state","muted":true}`), &vsNoLevel); err != nil {
+		t.Fatal(err)
+	}
+	if vsNoLevel.Type != "volume-state" || vsNoLevel.VolumeLevel != nil || !vsNoLevel.Muted {
+		t.Fatalf("unexpected volume-state without level: %+v", vsNoLevel)
+	}
 }
 
 type transport func(*http.Request) (*http.Response, error)

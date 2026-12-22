@@ -1356,3 +1356,109 @@ func TestThreeFingerDragHUDAndHint(t *testing.T) {
 		t.Fatalf("expected three-finger drag ended: active=%v last=%+v", v.remote.pad.threeFingerDragging, v.last())
 	}
 }
+
+func TestVolumeHUDOverlayTrackpadAndFullscreen(t *testing.T) {
+	v := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		a.remoteEnabled = true
+		a.remoteAccessibility = true
+	})
+	v.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+
+	// 1. Hardware volume up pops 0ms fallback HUD immediately with consecutive streak accumulation.
+	if !v.remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected handleVolumeKey(volume-up) handled")
+	}
+	v.Frame()
+	hudBounds := v.bounds("电脑音量")
+	if hudBounds.Y < 96 || !v.HasText("电脑音量 +") || v.HasText("+2") {
+		t.Fatalf("expected 0ms fallback HUD '电脑音量 +' below top bar: bounds=%+v texts=%v", hudBounds, v.Texts())
+	}
+	v.Advance(150 * time.Millisecond)
+	if !v.remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected 2nd volume-up handled")
+	}
+	v.Frame()
+	if !v.HasText("电脑音量 +") || !v.HasText("+2") {
+		t.Fatalf("expected streak '+2' on consecutive vol-up, got %v", v.Texts())
+	}
+
+	// 2. Receiving desktop volume-state refreshes HUD to real percentage progress bar.
+	v.message(`{"type":"volume-state","level":0.62,"muted":false}`)
+	if !v.HasText("62%") || v.HasText("电脑音量 +") {
+		t.Fatalf("expected percentage HUD '62%%', got %v", v.Texts())
+	}
+	barRect := v.bounds("电脑音量进度条")
+	// Left portion of the bar (at ~25% of width) should be filled with accent blue, while right portion (~90%) is track.
+	filledPx := v.Image().RGBAAt(int(barRect.X+barRect.W*0.25), int(barRect.Y+barRect.H/2))
+	emptyPx := v.Image().RGBAAt(int(barRect.X+barRect.W*0.90), int(barRect.Y+barRect.H/2))
+	if filledPx.B <= filledPx.R+40 || filledPx == emptyPx {
+		t.Fatalf("expected filled accent progress bar at 62%%: filled=%+v empty=%+v", filledPx, emptyPx)
+	}
+
+	// Muted volume-state updates label to 静音 without dropping the bar container.
+	v.message(`{"type":"volume-state","level":0.62,"muted":true}`)
+	if !v.HasText("静音") {
+		t.Fatalf("expected muted label '静音', got %v", v.Texts())
+	}
+
+	// 3. Pointer-pass-through: tapping through the HUD still reaches the trackpad underneath.
+	padRect := v.bounds("触控板")
+	if hudBounds.Y < padRect.Y+padRect.H {
+		// Tap at center of trackpad (and also verify HUD center does not eat pointer events if overlapping pad).
+		tapPt := padRect.Center()
+		if hudBounds.Y+hudBounds.H > padRect.Y+4 {
+			tapPt = ui.Point{X: hudBounds.Center().X, Y: max(padRect.Y+6, hudBounds.Y+hudBounds.H/2)}
+		}
+		msgsBefore := len(v.messages)
+		v.tap(tapPt)
+		v.Advance(370 * time.Millisecond)
+		if len(v.messages) <= msgsBefore || v.last().Type != "mouse-click" {
+			t.Fatalf("expected pointer pass-through tap to reach trackpad: hud=%+v pad=%+v msgs=%+v", hudBounds, padRect, v.messages[msgsBefore:])
+		}
+	}
+
+	// 4. Renewal + 1.2s auto-hide: pressing at 800ms extends lifetime so it stays visible past initial 1.2s, then hides 1.2s after last press.
+	v.message(`{"type":"volume-state","level":0.40,"muted":false}`)
+	v.Advance(800 * time.Millisecond)
+	if !v.HasText("40%") {
+		t.Fatalf("HUD should remain visible at 800ms, got %v", v.Texts())
+	}
+	if !v.remote.handleVolumeKey("volume-down") {
+		t.Fatal("expected volume-down renewal")
+	}
+	v.Frame()
+	v.Advance(800 * time.Millisecond)
+	if !v.HasText("40%") {
+		t.Fatalf("renewed HUD should remain visible 800ms after 2nd press, got %v", v.Texts())
+	}
+	v.Advance(450 * time.Millisecond)
+	if _, found := v.Find("电脑音量"); found || v.HasText("40%") {
+		t.Fatalf("HUD should auto-hide after 1.2s inactivity, got %v", v.Texts())
+	}
+
+	// 5. Fullscreen desktop stream view also renders the floating volume HUD clearly and auto-hides after 1.2s.
+	v.remote.desktop.open = true
+	v.remote.desktop.full = true
+	v.remote.refresh()
+	v.Frame()
+	if !v.remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected volume-up in fullscreen desktop mode")
+	}
+	v.Frame()
+	fullHUD := v.bounds("电脑音量")
+	if fullHUD.Y < 48 || fullHUD.Y > 80 || !v.HasText("40%") {
+		t.Fatalf("expected top-centered HUD below safe area in fullscreen desktop view: bounds=%+v texts=%v", fullHUD, v.Texts())
+	}
+	v.message(`{"type":"volume-state","level":0.85,"muted":false}`)
+	if !v.HasText("85%") {
+		t.Fatalf("expected fullscreen HUD updated to 85%%, got %v", v.Texts())
+	}
+
+	// 6. Disconnect immediately clears HUD and cached level.
+	v.remote.disconnect()
+	v.Frame()
+	if _, found := v.Find("电脑音量"); found || v.HasText("85%") || v.remote.volumeHUD.hasLevel {
+		t.Fatalf("disconnect must immediately clear HUD: hasLevel=%v texts=%v", v.remote.volumeHUD.hasLevel, v.Texts())
+	}
+}

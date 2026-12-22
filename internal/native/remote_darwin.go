@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -18,6 +19,7 @@ import (
 
 var _ domain.RemoteDesktop = (*bridge)(nil)
 var _ domain.RemoteModifierController = (*bridge)(nil)
+var _ domain.RemoteVolumeReader = (*bridge)(nil)
 var _ domain.ScreenGeometryDesktop = (*bridge)(nil)
 var errRemote = errors.New("invalid remote input")
 var errEvent = errors.New("could not create remote event")
@@ -661,6 +663,105 @@ func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaActi
 		desk.api.postEvent(0, cg)
 	}
 	return nil
+}
+
+const (
+	audioSystemObject            uint32 = 1
+	audioScopeGlobal             uint32 = 0x676c6f62 // 'glob'
+	audioScopeOutput             uint32 = 0x6f757470 // 'outp'
+	audioElementMain             uint32 = 0
+	audioPropDefaultOutputDevice uint32 = 0x644f7574 // 'dOut'
+	audioPropVirtualMainVolume   uint32 = 0x766d7663 // 'vmvc'
+	audioPropVolumeScalar        uint32 = 0x766f6c6d // 'volm'
+	audioPropMute                uint32 = 0x6d757465 // 'mute'
+)
+
+type audioPropertyAddress struct {
+	selector uint32
+	scope    uint32
+	element  uint32
+}
+
+type audioVolumeAPI struct {
+	getProperty func(uint32, *audioPropertyAddress, uint32, unsafe.Pointer, *uint32, unsafe.Pointer) int32
+}
+
+var loadAudioVolume = sync.OnceValues(func() (*audioVolumeAPI, error) {
+	ca, err := loadFramework("CoreAudio")
+	if err != nil {
+		return nil, err
+	}
+	// Load AudioToolbox so the VirtualMainVolume HAL property is registered.
+	_, _ = loadFramework("AudioToolbox")
+	api := new(audioVolumeAPI)
+	purego.RegisterLibFunc(&api.getProperty, ca, "AudioObjectGetPropertyData")
+	return api, nil
+})
+
+func (api *audioVolumeAPI) getUint32(object, selector, scope, element uint32) (uint32, bool) {
+	var value uint32
+	size := uint32(unsafe.Sizeof(value))
+	addr := audioPropertyAddress{selector: selector, scope: scope, element: element}
+	if api.getProperty(object, &addr, 0, nil, &size, unsafe.Pointer(&value)) != 0 || size < uint32(unsafe.Sizeof(value)) {
+		return 0, false
+	}
+	return value, true
+}
+
+func (api *audioVolumeAPI) getFloat32(object, selector, scope, element uint32) (float32, bool) {
+	var value float32
+	size := uint32(unsafe.Sizeof(value))
+	addr := audioPropertyAddress{selector: selector, scope: scope, element: element}
+	if api.getProperty(object, &addr, 0, nil, &size, unsafe.Pointer(&value)) != 0 || size < uint32(unsafe.Sizeof(value)) {
+		return 0, false
+	}
+	return value, true
+}
+
+func (api *audioVolumeAPI) readSystemVolume() (domain.RemoteVolumeStatus, error) {
+	if api == nil || api.getProperty == nil {
+		return domain.RemoteVolumeStatus{}, errors.ErrUnsupported
+	}
+	deviceID, ok := api.getUint32(audioSystemObject, audioPropDefaultOutputDevice, audioScopeGlobal, audioElementMain)
+	if !ok || deviceID == 0 {
+		return domain.RemoteVolumeStatus{}, errors.ErrUnsupported
+	}
+	vol, ok := api.getFloat32(deviceID, audioPropVirtualMainVolume, audioScopeOutput, audioElementMain)
+	if !ok {
+		for _, elem := range []uint32{audioElementMain, 1, 2} {
+			if v, valid := api.getFloat32(deviceID, audioPropVolumeScalar, audioScopeOutput, elem); valid {
+				vol, ok = v, true
+				break
+			}
+		}
+	}
+	if !ok {
+		return domain.RemoteVolumeStatus{}, errors.ErrUnsupported
+	}
+	level := float64(vol)
+	if math.IsNaN(level) || math.IsInf(level, 0) {
+		return domain.RemoteVolumeStatus{}, errors.ErrUnsupported
+	}
+	level = max(0, min(1, level))
+
+	muted := false
+	if m, ok := api.getUint32(deviceID, audioPropMute, audioScopeOutput, audioElementMain); ok {
+		muted = m != 0
+	} else if m, ok := api.getUint32(deviceID, audioPropMute, audioScopeOutput, 1); ok {
+		muted = m != 0
+	}
+	return domain.RemoteVolumeStatus{Level: level, Muted: muted}, nil
+}
+
+func (b *bridge) SystemVolume(ctx context.Context) (domain.RemoteVolumeStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.RemoteVolumeStatus{}, err
+	}
+	api, err := loadAudioVolume()
+	if err != nil {
+		return domain.RemoteVolumeStatus{}, errors.ErrUnsupported
+	}
+	return api.readSystemVolume()
 }
 
 type windowOrderAPI struct {

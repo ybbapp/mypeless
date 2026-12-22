@@ -236,6 +236,7 @@ type event struct {
 	Hosts                                                           []host
 	Items                                                           []application
 	Modifiers                                                       []string `json:"modifiers,omitempty"`
+	VolumeLevel                                                     *float64 `json:"level,omitempty"`
 }
 
 func (e *event) UnmarshalJSON(data []byte) error {

@@ -23,6 +23,7 @@ const (
 	defaultModifierLeaseTimeout      = 4 * time.Second
 	defaultModifierOnceIdleTimeout   = 8 * time.Second
 	defaultModifierLockedIdleTimeout = 25 * time.Second
+	defaultVolumeReadDelay           = 25 * time.Millisecond
 
 	modifierModeOnce   = "once"
 	modifierModeLocked = "locked"
@@ -45,6 +46,38 @@ func sendModifiersState(dc *webrtc.DataChannel, mods []domain.RemoteModifier) bo
 		Modifiers: mods,
 	})
 	return err == nil && dc.SendText(string(data)) == nil
+}
+
+type volumeStateMessage struct {
+	Type  string  `json:"type"`
+	Level float64 `json:"level"`
+	Muted bool    `json:"muted"`
+}
+
+func sendVolumeState(dc *webrtc.DataChannel, status domain.RemoteVolumeStatus) bool {
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	level := status.Level
+	if math.IsNaN(level) || math.IsInf(level, 0) {
+		return false
+	}
+	level = math.Round(max(0, min(1, level))*1000) / 1000
+	data, err := json.Marshal(volumeStateMessage{
+		Type:  "volume-state",
+		Level: level,
+		Muted: status.Muted,
+	})
+	return err == nil && dc.SendText(string(data)) == nil
+}
+
+func isVolumeMediaAction(action domain.RemoteMediaAction) bool {
+	switch action {
+	case domain.RemoteVolumeUp, domain.RemoteVolumeDown, domain.RemoteMute:
+		return true
+	default:
+		return false
+	}
 }
 
 type textInjector interface {
@@ -140,6 +173,9 @@ type remoteSession struct {
 	modIdleGen             uint64
 	modOnceIdleDur         time.Duration
 	modLockedIdleDur       time.Duration
+	volTimer               *time.Timer
+	volGen                 uint64
+	volReadDelay           time.Duration
 }
 
 func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.Context, domain.RemoteDictationAction) error) {
@@ -377,7 +413,50 @@ func (remote *remoteSession) handleModifiersKeepaliveLocked() {
 	remote.renewModifierLeaseLocked()
 }
 
+func (remote *remoteSession) volumeReadDelay() time.Duration {
+	if remote.volReadDelay > 0 {
+		return remote.volReadDelay
+	}
+	return defaultVolumeReadDelay
+}
+
+func (remote *remoteSession) stopVolumeTimerLocked() {
+	remote.volGen++
+	if remote.volTimer != nil {
+		remote.volTimer.Stop()
+		remote.volTimer = nil
+	}
+}
+
+func (remote *remoteSession) scheduleVolumeStateLocked(ctx context.Context, control *webrtc.DataChannel) {
+	reader, ok := remote.desktop.(domain.RemoteVolumeReader)
+	if !ok || control == nil || !remote.enabled || ctx.Err() != nil {
+		return
+	}
+	remote.volGen++
+	gen := remote.volGen
+	if remote.volTimer != nil {
+		remote.volTimer.Stop()
+	}
+	remote.volTimer = time.AfterFunc(remote.volumeReadDelay(), func() {
+		if ctx.Err() != nil {
+			return
+		}
+		status, err := reader.SystemVolume(ctx)
+		if err != nil {
+			return
+		}
+		remote.mu.Lock()
+		defer remote.mu.Unlock()
+		if remote.volGen != gen || !remote.enabled || remote.control != control || ctx.Err() != nil {
+			return
+		}
+		sendVolumeState(control, status)
+	})
+}
+
 func (remote *remoteSession) release() {
+	remote.stopVolumeTimerLocked()
 	remote.appSwitch.cancelAndNotify("released", false)
 	remote.releaseModifiersLocked(false, true)
 	if remote.desktop != nil && remote.control != nil {
@@ -891,6 +970,8 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 			})
 		}
 		s.refreshAppsLocked(sender.ctx)
+	} else if err == nil && msg.Type == "media" && isVolumeMediaAction(domain.RemoteMediaAction(msg.Action)) {
+		remote.scheduleVolumeStateLocked(sender.ctx, control)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -526,5 +527,102 @@ func TestRemoteModifiers(t *testing.T) {
 	}
 	if len(posted) != 0 || desk.heldModifiersMask() != 0 {
 		t.Fatalf("ReleaseRemoteModifiers without AX posted=%d held=%#x", len(posted), desk.heldModifiersMask())
+	}
+}
+
+func TestAudioVolumeBindingsAndReadSystemVolume(t *testing.T) {
+	if _, err := loadAudioVolume(); err != nil {
+		t.Fatalf("loadAudioVolume failed: %v", err)
+	}
+
+	b := &bridge{}
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.SystemVolume(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SystemVolume(canceled) = %v, want context.Canceled", err)
+	}
+	if status, err := b.SystemVolume(t.Context()); err == nil {
+		if status.Level < 0 || status.Level > 1 || math.IsNaN(status.Level) {
+			t.Fatalf("SystemVolume returned out-of-range level: %+v", status)
+		}
+	} else if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SystemVolume returned unexpected error: %v", err)
+	}
+
+	// Fake CoreAudio property reader covering VirtualMainVolume, fallback scalar, mute, clamping, and errors.
+	makeAPI := func(deviceID uint32, props map[audioPropertyAddress]any) *audioVolumeAPI {
+		return &audioVolumeAPI{
+			getProperty: func(obj uint32, addr *audioPropertyAddress, _ uint32, _ unsafe.Pointer, size *uint32, out unsafe.Pointer) int32 {
+				if obj == audioSystemObject && addr.selector == audioPropDefaultOutputDevice && addr.scope == audioScopeGlobal {
+					if deviceID == 0 {
+						return -1
+					}
+					*(*uint32)(out) = deviceID
+					*size = 4
+					return 0
+				}
+				if obj != deviceID {
+					return -1
+				}
+				val, ok := props[*addr]
+				if !ok {
+					return -1
+				}
+				switch v := val.(type) {
+				case float32:
+					*(*float32)(out) = v
+					*size = 4
+					return 0
+				case uint32:
+					*(*uint32)(out) = v
+					*size = 4
+					return 0
+				default:
+					return -1
+				}
+			},
+		}
+	}
+
+	// 1. VirtualMainVolume + Mute.
+	api := makeAPI(42, map[audioPropertyAddress]any{
+		{selector: audioPropVirtualMainVolume, scope: audioScopeOutput, element: audioElementMain}: float32(0.625),
+		{selector: audioPropMute, scope: audioScopeOutput, element: audioElementMain}:              uint32(1),
+	})
+	st, err := api.readSystemVolume()
+	if err != nil || math.Abs(st.Level-0.625) > 1e-6 || !st.Muted {
+		t.Fatalf("VirtualMainVolume read = %+v, %v", st, err)
+	}
+
+	// 2. Fallback to per-channel VolumeScalar when VirtualMainVolume is unsupported, mute property absent -> Muted: false.
+	api = makeAPI(7, map[audioPropertyAddress]any{
+		{selector: audioPropVolumeScalar, scope: audioScopeOutput, element: 1}: float32(0.4),
+	})
+	st, err = api.readSystemVolume()
+	if err != nil || math.Abs(st.Level-0.4) > 1e-6 || st.Muted {
+		t.Fatalf("VolumeScalar fallback = %+v, %v", st, err)
+	}
+
+	// 3. Out-of-range volume clamps into [0, 1]; NaN returns ErrUnsupported.
+	api = makeAPI(7, map[audioPropertyAddress]any{
+		{selector: audioPropVirtualMainVolume, scope: audioScopeOutput, element: audioElementMain}: float32(1.4),
+	})
+	st, err = api.readSystemVolume()
+	if err != nil || st.Level != 1 {
+		t.Fatalf("clamped high volume = %+v, %v", st, err)
+	}
+	api = makeAPI(7, map[audioPropertyAddress]any{
+		{selector: audioPropVirtualMainVolume, scope: audioScopeOutput, element: audioElementMain}: float32(math.NaN()),
+	})
+	if _, err := api.readSystemVolume(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("NaN volume err = %v, want ErrUnsupported", err)
+	}
+
+	// 4. Missing output device or unsupported volume property returns ErrUnsupported.
+	if _, err := makeAPI(0, nil).readSystemVolume(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("missing device err = %v, want ErrUnsupported", err)
+	}
+	if _, err := makeAPI(7, map[audioPropertyAddress]any{}).readSystemVolume(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("unsupported volume err = %v, want ErrUnsupported", err)
 	}
 }

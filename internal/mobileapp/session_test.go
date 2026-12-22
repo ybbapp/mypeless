@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -1247,5 +1248,111 @@ func TestVolumeKeyControlRoutingAndLifecycle(t *testing.T) {
 	remote.disconnect()
 	if volumeStates[len(volumeStates)-1] {
 		t.Fatalf("disconnect must call setVolumeControl(false), got %v", volumeStates)
+	}
+}
+
+func TestVolumeHUDStateAndSessionReset(t *testing.T) {
+	record := new(recorder)
+	remote := newApp(record, record.send)
+	now := time.Unix(98_000, 0)
+	remote.now = func() time.Time { return now }
+	remote.connected = true
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+
+	// 1. Hardware volume up shows HUD at 0ms in fallback mode and accumulates streak on consecutive presses.
+	if !remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected volume-up handled")
+	}
+	if !remote.volumeHUD.visible || remote.volumeHUD.hasLevel || remote.volumeHUD.action != "vol-up" || remote.volumeHUD.streak != 1 || remote.volumeHUD.streakBadge() != "" {
+		t.Fatalf("unexpected HUD after 1st vol-up: %+v", remote.volumeHUD)
+	}
+	now = now.Add(300 * time.Millisecond)
+	if !remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected 2nd volume-up handled")
+	}
+	if remote.volumeHUD.streak != 2 || remote.volumeHUD.streakBadge() != "+2" {
+		t.Fatalf("expected streak +2, got %+v", remote.volumeHUD)
+	}
+
+	// Switching direction resets streak to 1 and updates action immediately.
+	now = now.Add(200 * time.Millisecond)
+	if !remote.handleVolumeKey("volume-down") || !remote.handleVolumeKey("volume-down") {
+		t.Fatal("expected volume-down handled")
+	}
+	if remote.volumeHUD.action != "vol-down" || remote.volumeHUD.streak != 2 || remote.volumeHUD.streakBadge() != "-2" {
+		t.Fatalf("expected streak -2 after 2x vol-down, got %+v", remote.volumeHUD)
+	}
+
+	// Quick toolbar mute triggers fallback mute HUD.
+	now = now.Add(100 * time.Millisecond)
+	if !remote.triggerVolumeMedia("mute") {
+		t.Fatal("expected quick toolbar mute handled")
+	}
+	if remote.volumeHUD.action != "mute" || remote.volumeHUD.fallbackText() != "电脑已静音" || remote.volumeHUD.iconKind() != "vol-mute" {
+		t.Fatalf("unexpected mute HUD state: %+v", remote.volumeHUD)
+	}
+
+	// 2. Receiving desktop volume-state switches to real percentage mode with clamping.
+	lvl := 0.624
+	remote.receive(event{Type: "volume-state", VolumeLevel: &lvl, Muted: false})
+	if !remote.volumeHUD.visible || !remote.volumeHUD.hasLevel || remote.volumeHUD.percent() != 62 || remote.volumeHUD.percentText() != "62%" || remote.volumeHUD.iconKind() != "vol-up" {
+		t.Fatalf("unexpected volume-state HUD: %+v", remote.volumeHUD)
+	}
+	// NaN level is ignored safely without corrupting cached state.
+	nan := math.NaN()
+	remote.receive(event{Type: "volume-state", VolumeLevel: &nan, Muted: true})
+	if remote.volumeHUD.percent() != 62 || remote.volumeHUD.muted {
+		t.Fatalf("NaN volume-state corrupted HUD: %+v", remote.volumeHUD)
+	}
+
+	// 3. Auto-hide at 1.2s; stepping before deadline keeps it visible, stepping at >=1.2s hides it.
+	if _, more := remote.volumeHUD.step(now.Add(1100 * time.Millisecond)); !more || !remote.volumeHUD.visible {
+		t.Fatalf("HUD hid too early at 1100ms: %+v", remote.volumeHUD)
+	}
+	if changed, more := remote.volumeHUD.step(now.Add(volumeHUDDuration)); !changed || more || remote.volumeHUD.visible {
+		t.Fatalf("HUD must hide at 1.2s: changed=%v more=%v state=%+v", changed, more, remote.volumeHUD)
+	}
+	// Cached desktop volume level persists across hides within same session until disconnect/reset.
+	if !remote.volumeHUD.hasLevel {
+		t.Fatal("expected hasLevel preserved within active session after auto-hide")
+	}
+
+	// 4. Control loss, background hide, cluster-switch, remote-state disabled, and disconnect all clear HUD + cached level.
+	for _, tc := range []struct {
+		name  string
+		reset func()
+	}{
+		{"control loss", func() {
+			remote.updateControl(event{Type: "control-state", IsController: false}, now)
+			remote.updateControl(event{Type: "control-state", IsController: true}, now)
+		}},
+		{"hide", func() {
+			remote.hide()
+			remote.backgrounded = false
+		}},
+		{"cluster-switch", func() {
+			remote.receive(event{Type: "cluster-switch", FromHostID: "a", ToHostID: "b", Edge: "right"})
+		}},
+		{"remote-state disabled", func() {
+			remote.receive(event{Type: "remote-state", Enabled: false, Accessibility: true})
+			remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+		}},
+		{"disconnect", func() {
+			remote.disconnect()
+			remote.connected = true
+			remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := 0.75
+			remote.receive(event{Type: "volume-state", VolumeLevel: &v, Muted: false})
+			if !remote.volumeHUD.visible || !remote.volumeHUD.hasLevel {
+				t.Fatalf("expected active volume HUD before %s", tc.name)
+			}
+			tc.reset()
+			if remote.volumeHUD.visible || remote.volumeHUD.hasLevel || remote.volumeHUD.streak != 0 {
+				t.Fatalf("%s did not clear volume HUD: %+v", tc.name, remote.volumeHUD)
+			}
+		})
 	}
 }
