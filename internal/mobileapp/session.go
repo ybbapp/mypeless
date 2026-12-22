@@ -1056,12 +1056,14 @@ func (remote *app) syncCommandTools() {
 }
 
 func (remote *app) tapVoiceCommandKey() {
-	remote.tapModifier("cmd")
-	if remote.modifierState("cmd") != "" {
-		remote.setTools("命令")
-	} else if remote.tools == "命令" {
+	if remote.tools == "命令" {
 		remote.setTools("")
+		if remote.pad.haptic != nil {
+			remote.pad.haptic.Selection()
+		}
+		return
 	}
+	remote.tapModifier("cmd")
 }
 
 func (remote *app) modifierState(mod string) string {
@@ -1199,7 +1201,9 @@ func (remote *app) applyRemoteModifiersState(mods []string) bool {
 	}
 	lease.stateMu.Unlock()
 
-	remote.syncCommandTools()
+	if changed {
+		remote.syncCommandTools()
+	}
 	remote.syncModifierLease(changed)
 	if changed {
 		remote.refresh()
