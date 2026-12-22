@@ -1075,3 +1075,177 @@ func TestModifierLeaseKeepaliveBackgroundAndIdleFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteStateDragOptionsAndThreeFingerSession(t *testing.T) {
+	record := new(recorder)
+	remote := newApp(record, record.send)
+	now := time.Unix(90_000, 0)
+	remote.now = func() time.Time { return now }
+	remote.connected = true
+	remote.pad.size = point{390, 500}
+
+	// Legacy remote-state omitting drag flags keeps both enabled by default.
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+	if !remote.pad.threeFingerDragEnabled() || !remote.pad.doubleTapDragEnabled() {
+		t.Fatal("legacy remote-state must default both drag options to true")
+	}
+
+	// Three-finger drag consumes once modifier on end and ignores stray twoFingers during drag/cooldown.
+	remote.tapModifier("cmd")
+	record.mu.Lock()
+	record.messages = nil
+	record.mu.Unlock()
+
+	remote.threeFingers(now, "begin", point{})
+	remote.twoFingers(now.Add(10*time.Millisecond), point{}, true) // stray right click must be ignored
+	remote.threeFingers(now.Add(20*time.Millisecond), "move", point{16, 4})
+	remote.threeFingers(now.Add(40*time.Millisecond), "end", point{})
+
+	msgs := record.snapshot()
+	if len(msgs) < 4 || msgs[0].Type != "mouse-down" || msgs[1].Type != "m" || msgs[2].Type != "mouse-up" || msgs[3].Type != "modifiers" || len(msgs[3].Modifiers) != 0 {
+		t.Fatalf("unexpected three-finger + once modifier wire sequence: %+v", msgs)
+	}
+	if remote.modifierState("cmd") != "" {
+		t.Fatalf("expected once modifier consumed after three-finger drag end, got %q", remote.modifierState("cmd"))
+	}
+
+	// Mid-drag disable via remote-state immediately emits mouse-up.
+	f := false
+	tr := true
+	now = now.Add(time.Second)
+	remote.threeFingers(now, "begin", point{})
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true, ThreeFingerDrag: &f, DoubleTapDrag: &tr})
+	if remote.pad.threeFingerDragging || remote.pad.threeFingerDragEnabled() || record.last().Type != "mouse-up" {
+		t.Fatalf("expected immediate mouse-up when remote-state disables threeFingerDrag: dragging=%v enabled=%v last=%+v",
+			remote.pad.threeFingerDragging, remote.pad.threeFingerDragEnabled(), record.last())
+	}
+
+	// Re-enable, begin drag, then verify hide / control loss / cluster-switch / resetPeer each release left button cleanly.
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true, ThreeFingerDrag: &tr, DoubleTapDrag: &tr})
+	for _, tc := range []struct {
+		name  string
+		breakFn func()
+	}{
+		{"hide", func() { remote.hide(); remote.backgrounded = false }},
+		{"lose control", func() {
+			remote.updateControl(event{Type: "control-state", IsController: false}, now)
+			remote.updateControl(event{Type: "control-state", IsController: true}, now)
+		}},
+		{"cluster-switch", func() {
+			remote.receive(event{Type: "cluster-switch", FromHostID: "a", ToHostID: "b", Edge: "right"})
+		}},
+		{"resetPeer", func() {
+			remote.resetPeer()
+			remote.connected = true
+			remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now = now.Add(time.Second)
+			remote.threeFingers(now, "begin", point{})
+			if !remote.pad.threeFingerDragging {
+				t.Fatal("expected threeFingerDragging active")
+			}
+			tc.breakFn()
+			if remote.pad.threeFingerDragging || remote.pad.dragging {
+				t.Fatalf("%s left dragging stuck", tc.name)
+			}
+			if !slices.ContainsFunc(record.snapshot(), func(c command) bool { return c.Type == "mouse-up" && c.Button == "left" }) {
+				t.Fatalf("%s did not send mouse-up", tc.name)
+			}
+		})
+	}
+}
+
+func TestVolumeKeyControlRoutingAndLifecycle(t *testing.T) {
+	record := new(recorder)
+	remote := newApp(record, record.send)
+	now := time.Unix(95_000, 0)
+	remote.now = func() time.Time { return now }
+
+	var volumeStates []bool
+	remote.setVolumeControlFn = func(enabled bool) {
+		volumeStates = append(volumeStates, enabled)
+	}
+
+	// Disconnected -> blocked and stays disabled.
+	if remote.handleVolumeKey("volume-up") {
+		t.Fatal("volume key must not fire while disconnected")
+	}
+
+	// Connected + controller, but remoteEnabled still false -> blocked.
+	remote.connected = true
+	remote.syncVolumeControl()
+	if remote.handleVolumeKey("volume-up") {
+		t.Fatal("volume key must not fire when remoteEnabled is false")
+	}
+	if len(volumeStates) != 1 || volumeStates[0] {
+		t.Fatalf("expected initial syncVolumeControl(false), got %v", volumeStates)
+	}
+
+	// remote-state enabled=true -> activates volume interception and routes volume-up/down to desktop wire vol-up/vol-down.
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+	if len(volumeStates) != 2 || !volumeStates[1] {
+		t.Fatalf("expected syncVolumeControl(true) once connected+controller+remoteEnabled+foreground, got %v", volumeStates)
+	}
+	if !remote.handleVolumeKey("volume-up") || !remote.handleVolumeKey("volume-down") {
+		t.Fatal("expected volume-up and volume-down handled when active")
+	}
+	msgs := record.snapshot()
+	if len(msgs) != 2 || msgs[0].Type != "media" || msgs[0].Action != "vol-up" || msgs[1].Type != "media" || msgs[1].Action != "vol-down" {
+		t.Fatalf("expected media vol-up/vol-down commands, got %+v", msgs)
+	}
+	if remote.lastActivity != now || len(record.feedback) != 2 || record.feedback[0] != "light" || record.feedback[1] != "light" {
+		t.Fatalf("expected lastActivity refreshed and light haptics, activity=%v haptics=%v", remote.lastActivity, record.feedback)
+	}
+
+	// Unknown action is ignored safely.
+	if remote.handleVolumeKey("unknown") {
+		t.Fatal("unknown volume action must be rejected")
+	}
+
+	// Backgrounding immediately disables volume control and blocks keys.
+	remote.hide()
+	if volumeStates[len(volumeStates)-1] {
+		t.Fatalf("background hide must call setVolumeControl(false), got %v", volumeStates)
+	}
+	if remote.handleVolumeKey("volume-up") {
+		t.Fatal("volume key must be ignored while backgrounded")
+	}
+
+	// Returning to foreground re-enables volume control.
+	remote.backgrounded = false
+	remote.syncVolumeControl()
+	if !volumeStates[len(volumeStates)-1] {
+		t.Fatalf("foreground resume must re-enable volume control, got %v", volumeStates)
+	}
+
+	// Losing control immediately disables volume control and blocks keys.
+	remote.updateControl(event{Type: "control-state", IsController: false}, now)
+	if volumeStates[len(volumeStates)-1] {
+		t.Fatalf("losing control must call setVolumeControl(false), got %v", volumeStates)
+	}
+	if remote.handleVolumeKey("volume-down") {
+		t.Fatal("volume key must be ignored when not controller")
+	}
+
+	// Regaining control re-enables volume control; remote-state disabled turns it off.
+	remote.updateControl(event{Type: "control-state", IsController: true}, now)
+	if !volumeStates[len(volumeStates)-1] {
+		t.Fatalf("regaining control must call setVolumeControl(true), got %v", volumeStates)
+	}
+	remote.receive(event{Type: "remote-state", Enabled: false, Accessibility: true})
+	if volumeStates[len(volumeStates)-1] {
+		t.Fatalf("remote-state enabled=false must call setVolumeControl(false), got %v", volumeStates)
+	}
+
+	// Disconnect disables volume control cleanly.
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true})
+	if !volumeStates[len(volumeStates)-1] {
+		t.Fatalf("expected re-enabled before disconnect, got %v", volumeStates)
+	}
+	remote.disconnect()
+	if volumeStates[len(volumeStates)-1] {
+		t.Fatalf("disconnect must call setVolumeControl(false), got %v", volumeStates)
+	}
+}

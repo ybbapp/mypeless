@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1325,5 +1326,33 @@ func TestTrackpadModifierCapsuleVisibilityAndRelease(t *testing.T) {
 	v.message(`{"type":"modifiers-state","modifiers":[]}`)
 	if _, found := v.Find("⇧ 已按下 · 点此松开"); found {
 		t.Fatal("modifier capsule must disappear immediately when desktop reports modifiers-state []")
+	}
+}
+
+func TestThreeFingerDragHUDAndHint(t *testing.T) {
+	v := render(t, nil)
+	v.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+	if hint := voiceGuideCopy(nil, "padHint"); !strings.Contains(hint, "三指") {
+		t.Fatalf("expected padHint to mention three-finger drag, got %q", hint)
+	}
+	beforeImg := v.Image()
+
+	v.remote.threeFingers(v.remote.now(), "begin", point{})
+	v.Advance(16 * time.Millisecond)
+	if !v.remote.pad.threeFingerDragging || v.last().Type != "mouse-down" {
+		t.Fatalf("expected three-finger drag active: active=%v last=%+v", v.remote.pad.threeFingerDragging, v.last())
+	}
+	dragImg := v.Image()
+	padRect := v.bounds("触控板")
+	pillX := int(padRect.X + (padRect.W-padEdgeWidth)/2)
+	pillY := int(padRect.Y + 20)
+	if beforeImg.RGBAAt(pillX, pillY) == dragImg.RGBAAt(pillX, pillY) {
+		t.Fatalf("expected three-finger drag HUD capsule rendered at (%d,%d)", pillX, pillY)
+	}
+
+	v.remote.threeFingers(v.remote.now().Add(20*time.Millisecond), "end", point{})
+	v.Advance(16 * time.Millisecond)
+	if v.remote.pad.threeFingerDragging || v.last().Type != "mouse-up" {
+		t.Fatalf("expected three-finger drag ended: active=%v last=%+v", v.remote.pad.threeFingerDragging, v.last())
 	}
 }

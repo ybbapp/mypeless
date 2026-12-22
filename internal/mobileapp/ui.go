@@ -1852,7 +1852,7 @@ func (remote *app) trackpad() {
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		more := pad.frame(frame.Now)
 		if pad.directions {
-			cooling := frame.Now.Before(pad.coolUntil) || pad.velocity.length() > 0 || pad.scrollVelocity.length() > 0 || (pad.down && (pad.moved || pad.dragging || pad.braking))
+			cooling := frame.Now.Before(pad.coolUntil) || pad.velocity.length() > 0 || pad.scrollVelocity.length() > 0 || pad.threeFingerDragging || (pad.down && (pad.moved || pad.dragging || pad.braking))
 			elapsed := frame.Now.Sub(lastFrame).Seconds()
 			if lastFrame.IsZero() {
 				elapsed = 0
@@ -1930,6 +1930,9 @@ func (remote *app) trackpad() {
 		remote.padLoop.Start()
 	})
 	area.Draw(func(painter *ui.Painter, rect ui.Rect) {
+		if pad.size == (point{}) && rect.W > 0 && rect.H > 0 {
+			pad.size = point{float64(rect.W), float64(rect.H)}
+		}
 		th := remotePalette(painter.Theme().Dark)
 		usableW := max(float32(1), rect.W-padEdgeWidth)
 		center := ui.Point{X: rect.X + usableW/2, Y: rect.Y + rect.H/2}
@@ -1970,7 +1973,9 @@ func (remote *app) trackpad() {
 			}
 		}
 		hud := ""
-		if pad.dragging {
+		if pad.threeFingerDragging {
+			hud = "三指拖拽中 · 松开结束"
+		} else if pad.dragging {
 			hud = "拖拽中 · 松开结束"
 		} else if pad.edgeScrolling() {
 			hud = "右缘滚动"
@@ -1978,9 +1983,11 @@ func (remote *app) trackpad() {
 			hud = "双指滚动"
 		}
 		if hud != "" {
-			pill := ui.Rect{X: center.X - 68, Y: rect.Y + 12, W: 136, H: 28}
+			maxPillW := max(float32(136), usableW-24)
+			layout := context.ShapeText(hud, s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), maxPillW-20)
+			pillW := min(maxPillW, max(float32(136), layout.Width+24))
+			pill := ui.Rect{X: center.X - pillW/2, Y: rect.Y + 12, W: pillW, H: 28}
 			painter.Fill(pill, th.Accent.Alpha(0.92), 14)
-			layout := context.ShapeText(hud, s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), pill.W-12)
 			painter.Text(layout, pill.X+(pill.W-layout.Width)/2, pill.Y+(pill.H-layout.Height)/2, th.White)
 		}
 		if pad.down {

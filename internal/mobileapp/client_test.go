@@ -182,8 +182,16 @@ func TestAppSwitchAndFileResultEventDecoding(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"type":"remote-state","enabled":true,"accessibility":true,"appSwitcher":true}`), &rs); err != nil {
 		t.Fatal(err)
 	}
-	if !rs.Enabled || !rs.Accessibility || !rs.AppSwitcher {
+	if !rs.Enabled || !rs.Accessibility || !rs.AppSwitcher || rs.ThreeFingerDrag != nil || rs.DoubleTapDrag != nil {
 		t.Fatalf("unexpected remote-state: %+v", rs)
+	}
+
+	var rsDrag event
+	if err := json.Unmarshal([]byte(`{"type":"remote-state","enabled":true,"accessibility":true,"threeFingerDrag":false,"doubleTapDrag":true}`), &rsDrag); err != nil {
+		t.Fatal(err)
+	}
+	if rsDrag.ThreeFingerDrag == nil || *rsDrag.ThreeFingerDrag || rsDrag.DoubleTapDrag == nil || !*rsDrag.DoubleTapDrag {
+		t.Fatalf("unexpected remote-state drag options: %+v", rsDrag)
 	}
 
 	var sw event

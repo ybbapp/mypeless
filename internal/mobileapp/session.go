@@ -150,8 +150,11 @@ func (remote *app) hide() {
 	}
 	remote.pad.release(now, true)
 	remote.pad.velocity = point{}
+	remote.pad.smoothVel = point{}
+	remote.pad.travelDist = 0
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
+	remote.syncVolumeControl()
 	remote.lock()
 	remote.closeCamera()
 	remote.refresh()
@@ -218,6 +221,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.setMuted(remote.muted)
 	}
 	remote.syncMic()
+	remote.syncVolumeControl()
 }
 
 func (remote *app) remaining(now time.Time) int {
@@ -252,6 +256,9 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() {
 		return
 	}
+	if remote.pad.threeFingerDragging || now.Before(remote.pad.threeFingerCoolUntil) {
+		return
+	}
 	remote.lastActivity = now
 	remote.suppressUntil = now.Add(180 * time.Millisecond)
 	remote.pad.release(now, true)
@@ -263,6 +270,82 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	if remote.padLoop != nil {
 		remote.padLoop.Start()
 	}
+}
+
+func (remote *app) threeFingers(now time.Time, phase string, delta point) {
+	if phase == "end" {
+		if remote.pad.threeFingerDragging {
+			remote.lastActivity = now
+			if suppress := now.Add(180 * time.Millisecond); suppress.After(remote.suppressUntil) {
+				remote.suppressUntil = suppress
+			}
+			remote.pad.threeFingerDrag("end", point{}, now)
+			if remote.padLoop != nil {
+				remote.padLoop.Start()
+			}
+		}
+		return
+	}
+	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() || !remote.pad.threeFingerDragEnabled() {
+		return
+	}
+	if remote.pad.switching || remote.pad.SystemSwitcherActive || remote.pad.SwitchCancelActive {
+		return
+	}
+	remote.lastActivity = now
+	remote.suppressUntil = now.Add(180 * time.Millisecond)
+	remote.pad.threeFingerDrag(phase, delta, now)
+	if remote.padLoop != nil {
+		remote.padLoop.Start()
+	}
+}
+
+func (remote *app) wantVolumeControl() bool {
+	return remote.connected && !remote.reconnecting && remote.hasControl() && remote.remoteEnabled && !remote.backgrounded
+}
+
+func (remote *app) syncVolumeControl() {
+	want := remote.wantVolumeControl()
+	if remote.volumeControlSynced && remote.volumeControlActive == want {
+		return
+	}
+	remote.volumeControlSynced = true
+	remote.volumeControlActive = want
+	if remote.setVolumeControlFn != nil {
+		remote.setVolumeControlFn(want)
+		return
+	}
+	if remote.window != nil {
+		go mygo.Native("remoteinput").Call(context.Background(), "setVolumeControl", map[string]bool{"enabled": want}, nil)
+	}
+}
+
+func normalizeVolumeMediaAction(action string) string {
+	switch action {
+	case "vol-up", "volume-up":
+		return "vol-up"
+	case "vol-down", "volume-down":
+		return "vol-down"
+	default:
+		return ""
+	}
+}
+
+func (remote *app) handleVolumeKey(action string) bool {
+	wireAction := normalizeVolumeMediaAction(action)
+	if wireAction == "" || !remote.wantVolumeControl() || remote.pad.send == nil {
+		return false
+	}
+	if !remote.pad.send(command{Type: "media", Action: wireAction}) {
+		return false
+	}
+	if remote.now != nil {
+		remote.lastActivity = remote.now()
+	}
+	if remote.pad.haptic != nil {
+		remote.pad.haptic.Light()
+	}
+	return true
 }
 
 const (
@@ -874,6 +957,7 @@ func (remote *app) releaseModifiers() {
 func (remote *app) releaseModifiersOnBackground() {
 	remote.backgrounded = true
 	remote.releaseModifiers()
+	remote.syncVolumeControl()
 }
 
 func (remote *app) applyRemoteModifiersState(mods []string) bool {

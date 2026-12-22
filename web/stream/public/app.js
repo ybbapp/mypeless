@@ -404,7 +404,7 @@ let oledShiftSeed = 0;
 let oledShiftStep = 0;
 let suppressClicksUntil = 0;
 let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
-let remoteState = { enabled: true, accessibility: true, appSwitcher: false };
+let remoteState = { enabled: true, accessibility: true, appSwitcher: false, threeFingerDrag: true, doubleTapDrag: true };
 let remoteErrorCode = null;
 let controlState = initialControlState();
 let controlTimer = null;
@@ -958,6 +958,7 @@ const trackpad = createTrackpadController({
   onStateChange: state => {
     trackpadEl.dataset.touching = String(Boolean(state.touching));
     trackpadEl.dataset.dragging = String(Boolean(state.dragging));
+    trackpadEl.dataset.threeFingerDragging = String(Boolean(state.threeFingerDragging));
     trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
     trackpadEl.dataset.edgeScroll = String(Boolean(state.edgeScroll));
     trackpadEl.dataset.appSwitching = String(Boolean(state.appSwitching));
@@ -967,6 +968,7 @@ const trackpad = createTrackpadController({
     trackpadEl.dataset.dpadEnabled = String(Boolean(state.cardinalDpadEnabled));
     trackpadEl.dataset.dpadCooldown = String(Boolean(state.dpadCooldown));
     trackpadEl.dataset.activeDir = state.activeDir ?? '';
+    trackpadDragBadge.textContent = state.threeFingerDragging ? '三指拖拽中 · 松开结束' : '拖拽中 · 松开结束';
     trackpadDragBadge.hidden = !state.dragging;
     trackpadScrollBadge.textContent = state.edgeScroll ? '右缘滚动' : '双指滚动';
     trackpadScrollBadge.hidden = !state.scrolling;
@@ -1760,7 +1762,8 @@ function resetRemoteUiState() {
   remoteAppSwitch?.resetChannel?.();
   trackpad.forceReleaseDrag();
   trackpad.setHostScreen(DEFAULT_HOST_SCREEN);
-  remoteState = { enabled: true, accessibility: true, appSwitcher: false };
+  trackpad.setDragOptions?.({ threeFingerDrag: true, doubleTapDrag: true });
+  remoteState = { enabled: true, accessibility: true, appSwitcher: false, threeFingerDrag: true, doubleTapDrag: true };
   remoteErrorCode = null;
   remoteApps = [];
   clusterState = { enabled: false, activeHostId: '', hosts: [] };
@@ -2404,8 +2407,8 @@ function syncTrackpadDpadUI() {
   }
   if (trackpadHintTextEl) {
     trackpadHintTextEl.textContent = cardinalDpadEnabled
-      ? '轻点四边方向键 · 双击拖拽 · 长按切应用 · 右缘单指滚动'
-      : '轻点左键 · 双击拖拽 · 长按切应用 · 右缘单指滚动';
+      ? '轻点四边方向键 · 三指/双击拖拽 · 长按切应用 · 右缘单指滚动'
+      : '轻点左键 · 三指/双击拖拽 · 长按切应用 · 右缘单指滚动';
   }
 }
 
@@ -3285,11 +3288,20 @@ function preparePeer(current, includeVideo = true) {
       }
       const nextRemoteState = parseRemoteStateMessage(message);
       if (nextRemoteState) {
+        const threeFingerDrag = typeof message.threeFingerDrag === 'boolean'
+          ? message.threeFingerDrag
+          : (typeof nextRemoteState.threeFingerDrag === 'boolean' ? nextRemoteState.threeFingerDrag : true);
+        const doubleTapDrag = typeof message.doubleTapDrag === 'boolean'
+          ? message.doubleTapDrag
+          : (typeof nextRemoteState.doubleTapDrag === 'boolean' ? nextRemoteState.doubleTapDrag : true);
         remoteState = {
           enabled: nextRemoteState.enabled,
           accessibility: nextRemoteState.accessibility,
           appSwitcher: Boolean(nextRemoteState.appSwitcher),
+          threeFingerDrag,
+          doubleTapDrag,
         };
+        trackpad.setDragOptions?.({ threeFingerDrag, doubleTapDrag });
         remoteErrorCode = null;
         if (!remoteState.enabled || !remoteState.accessibility) {
           if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: true });

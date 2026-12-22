@@ -22,6 +22,8 @@ export const DEFAULT_CARDINAL_BAND_MAX_PX = 52;
 export const DEFAULT_CARDINAL_CORNER_MARGIN = 0.22;
 export const DEFAULT_MOVE_DEADZONE_PX = 0.25;
 export const DEFAULT_INPUT_MAX_BUFFERED_BYTES = 16 * 1024;
+export const DEFAULT_THREE_FINGER_DRAG_THRESHOLD_PX = 3;
+export const DEFAULT_THREE_FINGER_COOLDOWN_MS = 120;
 
 export const DEFAULT_HOST_SCREEN = Object.freeze({ width: 1920, height: 1080 });
 export const DEFAULT_PAD_SIZE = Object.freeze({ width: 320, height: 320 });
@@ -30,8 +32,11 @@ export const FAST_SPEED_THRESHOLD_PX_S = 420;
 export const MAX_EVENT_DELTA_PX = 360;
 export const MAX_COALESCED_DELTA_PX = 380;
 
+export const SPEED_EWMA_TAU_MS = 35;
+export const FIRST_FRAME_MIN_DT_MS = 12;
 export const VELOCITY_EWMA_TAU_MS = 50;
-export const VELOCITY_STALE_MS = 55;
+export const VELOCITY_STALE_MS = 50;
+export const MOVE_COAST_MIN_TRAVEL_PX = 28;
 export const MOVE_COAST_MIN_SPEED_PX_S = 620;
 export const MOVE_COAST_STOP_DELTA_PX = 1.2;
 export const MOVE_COAST_TAU_MS = 65;
@@ -106,17 +111,27 @@ export function normalizeHostScreen(screen) {
   };
 }
 
+function xBoostForSpeed(speed, {
+  padWidth = DEFAULT_PAD_SIZE.width, padHeight = DEFAULT_PAD_SIZE.height,
+  hostScreenWidth = DEFAULT_HOST_SCREEN.width, hostScreenHeight = DEFAULT_HOST_SCREEN.height,
+}) {
+  const mismatch = Math.max(1, Math.min(2.8, (hostScreenWidth / padWidth) / (hostScreenHeight / padHeight)));
+  const maxBoost = Math.min(2.35, mismatch ** 0.78);
+  const progress = Math.max(0, Math.min(1, (speed - 45) / 315));
+  const blend = progress * progress * (3 - 2 * progress);
+  return 1 + (maxBoost - 1) * (0.18 + 0.82 * blend);
+}
+
 function pointerMotion(vx, vy, {
   padWidth = DEFAULT_PAD_SIZE.width, padHeight = DEFAULT_PAD_SIZE.height,
   hostScreenWidth = DEFAULT_HOST_SCREEN.width, hostScreenHeight = DEFAULT_HOST_SCREEN.height,
 }) {
   const narrowness = Math.max(1, Math.min(1.65, padHeight / padWidth));
   const speed = Math.hypot(vx * narrowness, vy);
-  const mismatch = Math.max(1, Math.min(2.8, (hostScreenWidth / padWidth) / (hostScreenHeight / padHeight)));
-  const maxBoost = Math.min(2.35, mismatch ** 0.78);
-  const progress = Math.max(0, Math.min(1, (speed - 45) / 315));
-  const blend = progress * progress * (3 - 2 * progress);
-  return { speed, xBoost: 1 + (maxBoost - 1) * (0.18 + 0.82 * blend) };
+  return {
+    speed,
+    xBoost: xBoostForSpeed(speed, { padWidth, padHeight, hostScreenWidth, hostScreenHeight }),
+  };
 }
 
 function clampVectorMagnitude(dx, dy, maxMagnitude) {
@@ -380,6 +395,10 @@ export function createTrackpadController({
   naturalScroll = true,
   edgeArrowsEnabled = false,
   cardinalDpadEnabled = edgeArrowsEnabled,
+  threeFingerDragEnabled = true,
+  doubleTapDragEnabled = true,
+  threeFingerDragThresholdPx = DEFAULT_THREE_FINGER_DRAG_THRESHOLD_PX,
+  threeFingerCooldownMs = DEFAULT_THREE_FINGER_COOLDOWN_MS,
   moveCooldownMs = DEFAULT_MOVE_COOLDOWN_MS,
   scrollCooldownMs = DEFAULT_SCROLL_COOLDOWN_MS,
   brakeCooldownMs = DEFAULT_BRAKE_COOLDOWN_MS,
@@ -422,6 +441,14 @@ export function createTrackpadController({
   let currentSensitivity = clampSensitivity(sensitivity);
   let currentNaturalScroll = Boolean(naturalScroll);
   let currentCardinalDpadEnabled = Boolean(cardinalDpadEnabled);
+  let currentThreeFingerDragEnabled = Boolean(threeFingerDragEnabled);
+  let currentDoubleTapDragEnabled = Boolean(doubleTapDragEnabled);
+  const resolvedThreeFingerThresholdPx = Number.isFinite(threeFingerDragThresholdPx) && threeFingerDragThresholdPx >= 0
+    ? threeFingerDragThresholdPx
+    : DEFAULT_THREE_FINGER_DRAG_THRESHOLD_PX;
+  const resolvedThreeFingerCooldownMs = Number.isFinite(threeFingerCooldownMs) && threeFingerCooldownMs >= 0
+    ? threeFingerCooldownMs
+    : DEFAULT_THREE_FINGER_COOLDOWN_MS;
   const resolvedMoveCooldownMs = Number.isFinite(moveCooldownMs) && moveCooldownMs >= 0
     ? moveCooldownMs
     : DEFAULT_MOVE_COOLDOWN_MS;
@@ -444,7 +471,7 @@ export function createTrackpadController({
   const moveSubPixel = createSubPixelAccumulator();
   const scrollSubPixel = createSubPixelAccumulator();
 
-  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-scroll' | 'app-switch' | 'two-finger' | 'cooldown'
+  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'three-finger-drag' | 'edge-scroll' | 'app-switch' | 'two-finger' | 'cooldown'
   let activePointerId = null;
   let startX = 0;
   let startY = 0;
@@ -478,10 +505,20 @@ export function createTrackpadController({
   let twoFingerTapEligible = false;
   let rightClickEmitted = false;
 
-  // EWMA velocity vectors (CSS px/s) for ballistic coasting
+  let threeFingerStartMidX = 0;
+  let threeFingerStartMidY = 0;
+  let threeFingerLastMidX = 0;
+  let threeFingerLastMidY = 0;
+  let threeFingerLastMoveTime = 0;
+  let threeFingerMouseDownSent = false;
+  let threeFingerCoolUntil = -Infinity;
+
+  // EWMA velocity vectors (CSS px/s) and smoothed pointer speed for precision & coasting
   let moveVx = 0;
   let moveVy = 0;
   let moveVelTime = 0;
+  let moveSmoothSpeed = 0;
+  let moveTravelDist = 0;
   let scrollVx = 0;
   let scrollVy = 0;
   let scrollVelTime = 0;
@@ -499,6 +536,8 @@ export function createTrackpadController({
     moveVx = 0;
     moveVy = 0;
     moveVelTime = 0;
+    moveSmoothSpeed = 0;
+    moveTravelDist = 0;
   }
 
   function resetScrollVelocity() {
@@ -507,19 +546,22 @@ export function createTrackpadController({
     scrollVelTime = 0;
   }
 
-  function updateMoveVelocity(dx, dy, dtMs, time) {
+  function updateMoveVelocity(dx, dy, dtMs, time, { firstFrame = false } = {}) {
     const safeDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
-    const instVx = dx / (safeDt / 1000);
-    const instVy = dy / (safeDt / 1000);
+    const velDt = firstFrame ? Math.max(FIRST_FRAME_MIN_DT_MS, safeDt) : safeDt;
+    const instVx = dx / (velDt / 1000);
+    const instVy = dy / (velDt / 1000);
     if (moveVelTime === 0 || (time - moveVelTime) > VELOCITY_STALE_MS) {
-      moveVx = instVx;
-      moveVy = instVy;
+      const alpha = 1 - Math.exp(-safeDt / SPEED_EWMA_TAU_MS);
+      moveVx = instVx * alpha;
+      moveVy = instVy * alpha;
     } else {
       const alpha = 1 - Math.exp(-safeDt / VELOCITY_EWMA_TAU_MS);
       moveVx += (instVx - moveVx) * alpha;
       moveVy += (instVy - moveVy) * alpha;
     }
     moveVelTime = time;
+    moveTravelDist += Math.hypot(dx, dy);
   }
 
   function updateScrollVelocity(dx, dy, dtMs, time) {
@@ -575,6 +617,7 @@ export function createTrackpadController({
     if (brakedCoastTouch) return true;
     if (mode === 'move'
       || mode === 'dragging'
+      || mode === 'three-finger-drag'
       || mode === 'edge-scroll'
       || mode === 'app-switch'
       || (mode === 'two-finger' && twoFingerMoved)
@@ -665,6 +708,7 @@ export function createTrackpadController({
 
   function maybeStartMoveCoasting(releaseTime) {
     if (moveVelTime === 0 || (releaseTime - moveVelTime) > VELOCITY_STALE_MS) return false;
+    if (moveTravelDist < MOVE_COAST_MIN_TRAVEL_PX) return false;
     const options = getAccelOptions();
     const { speed, xBoost } = pointerMotion(moveVx, moveVy, options);
     if (!Number.isFinite(speed) || speed < MOVE_COAST_MIN_SPEED_PX_S) return false;
@@ -734,16 +778,19 @@ export function createTrackpadController({
     setPadSize({ width: usableW, height: bounds.height });
   }
 
-  function emitPointerDelta(rawDx, rawDy, dtMs) {
-    const delta = computePointerDelta(
-      rawDx,
-      rawDy,
-      dtMs,
-      currentSensitivity,
-      moveDeadzonePx,
-      getAccelOptions(),
-    );
-    if (delta.suppressed) return false;
+  function emitPointerDelta(rawDx, rawDy, dtMs, { firstFrame = false } = {}) {
+    if (!Number.isFinite(rawDx) || !Number.isFinite(rawDy)) return false;
+    const dist = Math.hypot(rawDx, rawDy);
+    if (dist < moveDeadzonePx) return false;
+    const safeDtMs = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
+    const speedDtMs = firstFrame ? Math.max(FIRST_FRAME_MIN_DT_MS, safeDtMs) : safeDtMs;
+    const options = getAccelOptions();
+    const { speed: instSpeed } = pointerMotion(rawDx * 1000 / speedDtMs, rawDy * 1000 / speedDtMs, options);
+    const alpha = 1 - Math.exp(-safeDtMs / SPEED_EWMA_TAU_MS);
+    moveSmoothSpeed += (instSpeed - moveSmoothSpeed) * alpha;
+    const xBoost = xBoostForSpeed(moveSmoothSpeed, options);
+    const gain = computePointerAcceleration(moveSmoothSpeed, options) * currentSensitivity;
+    const delta = roundedMove(rawDx * gain * xBoost, rawDy * gain, MAX_EVENT_DELTA_PX);
     const emitted = moveSubPixel.consume(delta.dx, delta.dy, MAX_EVENT_DELTA_PX);
     if (emitted.dx !== 0 || emitted.dy !== 0) {
       onMove(emitted.dx, emitted.dy);
@@ -794,9 +841,13 @@ export function createTrackpadController({
   }
 
   function emitState() {
+    const threeDragging = mode === 'three-finger-drag' && threeFingerMouseDownSent;
     onStateChange({
       touching: pointers.size > 0,
-      dragging: mode === 'dragging',
+      dragging: mode === 'dragging' || threeDragging,
+      threeFingerDragging: threeDragging,
+      threeFingerDragEnabled: currentThreeFingerDragEnabled,
+      doubleTapDragEnabled: currentDoubleTapDragEnabled,
       scrolling: (mode === 'two-finger' && twoFingerMoved) || mode === 'edge-scroll',
       edgeScroll: mode === 'edge-scroll',
       appSwitching: mode === 'app-switch',
@@ -828,9 +879,21 @@ export function createTrackpadController({
     };
   }
 
+  function getThreeFingerMidpoint() {
+    const iter = pointers.values();
+    const a = iter.next().value;
+    const b = iter.next().value;
+    const c = iter.next().value;
+    if (!a || !b || !c) return null;
+    return {
+      x: (a.x + b.x + c.x) / 3,
+      y: (a.y + b.y + c.y) / 3,
+    };
+  }
+
   function promoteToDrag() {
     clearDragHoldTimer();
-    if (mode !== 'second-tap-candidate' || pointers.size !== 1) return;
+    if (!currentDoubleTapDragEnabled || mode !== 'second-tap-candidate' || pointers.size !== 1) return;
     mode = 'dragging';
     resetMoveVelocity();
     onMouseDown('left');
@@ -865,6 +928,15 @@ export function createTrackpadController({
       onMouseUp('left');
       return true;
     }
+    if (mode === 'three-finger-drag') {
+      const hadDown = threeFingerMouseDownSent;
+      threeFingerMouseDownSent = false;
+      mode = 'idle';
+      if (hadDown) {
+        onMouseUp('left');
+        return true;
+      }
+    }
     return false;
   }
 
@@ -875,6 +947,25 @@ export function createTrackpadController({
     if (!cancelled && Number.isFinite(x) && Number.isFinite(y)) {
       ptr.x = x;
       ptr.y = y;
+    }
+
+    if (mode === 'three-finger-drag') {
+      pointers.delete(id);
+      const hadDown = threeFingerMouseDownSent;
+      threeFingerMouseDownSent = false;
+      resetMoveVelocity();
+      resetScrollVelocity();
+      dpadBurstUntil = -Infinity;
+      armDpadCooldown(time + resolvedMoveCooldownMs, time);
+      if (hadDown) {
+        threeFingerCoolUntil = time + resolvedThreeFingerCooldownMs;
+      }
+      mode = pointers.size === 0 ? 'idle' : 'cooldown';
+      if (hadDown) {
+        onMouseUp('left');
+      }
+      emitState();
+      return;
     }
 
     if (mode === 'two-finger') {
@@ -1055,8 +1146,38 @@ export function createTrackpadController({
       return currentCardinalDpadEnabled;
     },
 
+    setDragOptions({ threeFingerDrag, doubleTapDrag } = {}) {
+      if (typeof threeFingerDrag === 'boolean') {
+        currentThreeFingerDragEnabled = threeFingerDrag;
+        if (!currentThreeFingerDragEnabled && mode === 'three-finger-drag') {
+          const hadDown = threeFingerMouseDownSent;
+          threeFingerMouseDownSent = false;
+          mode = pointers.size > 0 ? 'cooldown' : 'idle';
+          if (hadDown) onMouseUp('left');
+        }
+      }
+      if (typeof doubleTapDrag === 'boolean') {
+        currentDoubleTapDragEnabled = doubleTapDrag;
+        if (!currentDoubleTapDragEnabled) {
+          clearDragHoldTimer();
+          if (mode === 'dragging') {
+            mode = pointers.size > 0 ? 'cooldown' : 'idle';
+            onMouseUp('left');
+          }
+        }
+      }
+      emitState();
+    },
+
+    getDragOptions() {
+      return {
+        threeFingerDrag: currentThreeFingerDragEnabled,
+        doubleTapDrag: currentDoubleTapDragEnabled,
+      };
+    },
+
     isDragging() {
-      return mode === 'dragging';
+      return mode === 'dragging' || (mode === 'three-finger-drag' && threeFingerMouseDownSent);
     },
 
     isCoasting() {
@@ -1130,13 +1251,61 @@ export function createTrackpadController({
         return;
       }
 
-      if (pointers.size > 2) {
+      if (pointers.size === 3) {
+        clearDragHoldTimer();
+        clearAppSwitchTimer();
+        clearPendingTap();
+        activeDir = null;
+        cancelAppSwitchIfActive();
+        twoFingerTapEligible = false;
+        twoFingerMoved = false;
+        rightClickEmitted = true;
+        moveSubPixel.reset();
+        scrollSubPixel.reset();
+        resetMoveVelocity();
+        resetScrollVelocity();
+        activePointerId = null;
+        if (currentThreeFingerDragEnabled && mode !== 'cooldown') {
+          mode = 'three-finger-drag';
+          threeFingerMouseDownSent = false;
+          const mid = getThreeFingerMidpoint();
+          if (mid) {
+            threeFingerStartMidX = mid.x;
+            threeFingerStartMidY = mid.y;
+            threeFingerLastMidX = mid.x;
+            threeFingerLastMidY = mid.y;
+          }
+          threeFingerLastMoveTime = time;
+          emitState();
+          return;
+        }
+        mode = 'cooldown';
+        emitState();
+        return;
+      }
+
+      if (pointers.size > 3) {
         clearDragHoldTimer();
         clearAppSwitchTimer();
         activeDir = null;
         cancelAppSwitchIfActive();
         resetMoveVelocity();
         resetScrollVelocity();
+        if (mode === 'three-finger-drag') {
+          const hadDown = threeFingerMouseDownSent;
+          threeFingerMouseDownSent = false;
+          mode = 'cooldown';
+          if (hadDown) onMouseUp('left');
+          emitState();
+          return;
+        }
+        mode = 'cooldown';
+        emitState();
+        return;
+      }
+
+      if (time < threeFingerCoolUntil) {
+        activePointerId = null;
         mode = 'cooldown';
         emitState();
         return;
@@ -1165,7 +1334,9 @@ export function createTrackpadController({
           mode = 'second-tap-candidate';
           clearDragHoldTimer();
           clearAppSwitchTimer();
-          dragHoldTimer = scheduleFn(() => promoteToDrag(), dragHoldMs);
+          if (currentDoubleTapDragEnabled) {
+            dragHoldTimer = scheduleFn(() => promoteToDrag(), dragHoldMs);
+          }
           emitState();
           return;
         }
@@ -1192,6 +1363,33 @@ export function createTrackpadController({
       const ptr = pointers.get(id);
       ptr.x = x;
       ptr.y = y;
+
+      if (mode === 'three-finger-drag') {
+        if (pointers.size !== 3) return;
+        const mid = getThreeFingerMidpoint();
+        if (!mid) return;
+        const dtMs = time - threeFingerLastMoveTime;
+        if (!threeFingerMouseDownSent) {
+          const totalDx = mid.x - threeFingerStartMidX;
+          const totalDy = mid.y - threeFingerStartMidY;
+          if (Math.hypot(totalDx, totalDy) < resolvedThreeFingerThresholdPx) return;
+          threeFingerMouseDownSent = true;
+          threeFingerLastMidX = mid.x;
+          threeFingerLastMidY = mid.y;
+          threeFingerLastMoveTime = time;
+          onMouseDown('left');
+          emitState();
+          emitPointerDelta(totalDx, totalDy, dtMs, { firstFrame: true });
+          return;
+        }
+        const rawDx = mid.x - threeFingerLastMidX;
+        const rawDy = mid.y - threeFingerLastMidY;
+        threeFingerLastMidX = mid.x;
+        threeFingerLastMidY = mid.y;
+        threeFingerLastMoveTime = time;
+        emitPointerDelta(rawDx, rawDy, dtMs);
+        return;
+      }
 
       if (mode === 'two-finger') {
         if (pointers.size !== 2) return;
@@ -1251,8 +1449,9 @@ export function createTrackpadController({
 
         mode = 'move';
         emitState();
-        updateMoveVelocity(totalDx, totalDy, dtMs, time);
-        emitPointerDelta(totalDx, totalDy, dtMs);
+        const moveDtMs = Math.max(dtMs, time - downTime);
+        updateMoveVelocity(totalDx, totalDy, moveDtMs, time, { firstFrame: true });
+        emitPointerDelta(totalDx, totalDy, moveDtMs, { firstFrame: true });
         return;
       }
 
@@ -1285,8 +1484,16 @@ export function createTrackpadController({
         const totalDx = x - startX;
         const totalDy = y - startY;
         if (Math.hypot(totalDx, totalDy) < tapMoveThresholdPx) return;
-        promoteToDrag();
-        emitPointerDelta(totalDx, totalDy, dtMs);
+        const moveDtMs = Math.max(dtMs, time - downTime);
+        if (currentDoubleTapDragEnabled) {
+          promoteToDrag();
+          emitPointerDelta(totalDx, totalDy, moveDtMs, { firstFrame: true });
+          return;
+        }
+        mode = 'move';
+        emitState();
+        updateMoveVelocity(totalDx, totalDy, moveDtMs, time, { firstFrame: true });
+        emitPointerDelta(totalDx, totalDy, moveDtMs, { firstFrame: true });
         return;
       }
 
@@ -1332,6 +1539,7 @@ export function createTrackpadController({
       activeDir = null;
       dpadCooldownUntil = -Infinity;
       dpadBurstUntil = -Infinity;
+      threeFingerCoolUntil = -Infinity;
       brakedCoastTouch = false;
       pointers.clear();
       activePointerId = null;
@@ -1356,6 +1564,7 @@ export function createTrackpadController({
       activeDir = null;
       dpadCooldownUntil = -Infinity;
       dpadBurstUntil = -Infinity;
+      threeFingerCoolUntil = -Infinity;
       brakedCoastTouch = false;
       pointers.clear();
       activePointerId = null;

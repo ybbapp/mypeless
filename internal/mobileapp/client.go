@@ -228,6 +228,8 @@ type event struct {
 	Enabled                                                         bool
 	Accessibility                                                   bool
 	AppSwitcher                                                     bool
+	ThreeFingerDrag                                                 *bool  `json:"threeFingerDrag,omitempty"`
+	DoubleTapDrag                                                   *bool  `json:"doubleTapDrag,omitempty"`
 	SwitchID                                                        uint32 `json:"-"`
 	SwitchState                                                     string `json:"-"`
 	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
