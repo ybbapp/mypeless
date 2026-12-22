@@ -111,19 +111,36 @@ final class CandidateScrollView: UIScrollView {
     }
 }
 
-// Dedicated expand/collapse toggle button with >=44x44pt effective touch target (via hitOutset)
-// and clear pressed highlight so rapid taps never miss or feel dead.
+// Dedicated expand/collapse toggle button with >=74x66pt effective touch target (via hitOutset),
+// soft translucent rounded-capsule visual backing, and trailing safe margin away from iOS screen edge.
 private final class CandidateExpandButton: UIButton {
     let highlightPill = UIView()
-    var hitOutset = UIEdgeInsets(top: -6, left: -8, bottom: -6, right: -4)
+    var hitOutset = UIEdgeInsets(
+        top: -CandidateBarLayoutSpec.expandHitOutsetTop,
+        left: -CandidateBarLayoutSpec.expandHitOutsetLeft,
+        bottom: -CandidateBarLayoutSpec.expandHitOutsetBottom,
+        right: -CandidateBarLayoutSpec.expandHitOutsetRight
+    )
+
+    var capsuleFrame: CGRect {
+        let vInset: CGFloat = bounds.height < 40 ? 4 : 6
+        let leftInset: CGFloat = 5
+        let rightInset: CGFloat = max(4, CandidateBarLayoutSpec.expandTrailingSafeInset + 2)
+        return CGRect(
+            x: leftInset,
+            y: vInset,
+            width: max(0, bounds.width - leftInset - rightInset),
+            height: max(0, bounds.height - vInset * 2)
+        )
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         highlightPill.isUserInteractionEnabled = false
-        highlightPill.layer.cornerRadius = 9
         highlightPill.layer.cornerCurve = .continuous
-        highlightPill.backgroundColor = .clear
+        highlightPill.layer.borderWidth = 0.5
         addSubview(highlightPill)
+        updateAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -131,11 +148,27 @@ private final class CandidateExpandButton: UIButton {
     override var isHighlighted: Bool {
         didSet {
             guard oldValue != isHighlighted else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            highlightPill.backgroundColor = isHighlighted ? Palette.candidatePressed : .clear
-            CATransaction.commit()
+            updateAppearance()
         }
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            updateAppearance()
+        }
+    }
+
+    private func updateAppearance() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let restingFill = dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.white.withAlphaComponent(0.68)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        highlightPill.backgroundColor = isHighlighted ? Palette.candidatePressed : restingFill
+        highlightPill.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
+        CATransaction.commit()
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -145,8 +178,9 @@ private final class CandidateExpandButton: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let vInset: CGFloat = bounds.height < 40 ? 3 : 5
-        highlightPill.frame = bounds.insetBy(dx: 4, dy: vInset)
+        let rect = capsuleFrame
+        highlightPill.frame = rect
+        highlightPill.layer.cornerRadius = min(13, rect.height / 2)
         sendSubviewToBack(highlightPill)
     }
 }
@@ -260,9 +294,9 @@ final class CandidateBar: UIView {
         expandDivider.isHidden = true
         addSubview(expandDivider)
 
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
         expandChevron.image = UIImage(systemName: "chevron.down", withConfiguration: chevronCfg)
-        expandChevron.tintColor = Palette.secondary
+        expandChevron.tintColor = Palette.primary
         expandChevron.contentMode = .center
         expandChevron.isUserInteractionEnabled = false
         expandButton.addSubview(expandChevron)
@@ -283,15 +317,22 @@ final class CandidateBar: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func hitTestExpandButton(at point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        guard !expandButton.isHidden, expandButton.isUserInteractionEnabled, expandButton.alpha > 0.01 else { return nil }
+        let local = convert(point, to: expandButton)
+        if expandButton.point(inside: local, with: event) {
+            return expandButton
+        }
+        return nil
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
         // Prioritize expand/collapse toggle button (including its expanded hitOutset) so
         // scrollClipView or fade edge can never steal taps meant for the right button.
-        if !expandButton.isHidden && expandButton.isUserInteractionEnabled && expandButton.alpha > 0.01 {
-            let local = convert(point, to: expandButton)
-            if expandButton.point(inside: local, with: event) {
-                return expandButton
-            }
+        if let hit = hitTestExpandButton(at: point, with: event) {
+            return hit
         }
         return super.hitTest(point, with: event)
     }
@@ -511,7 +552,9 @@ final class CandidateBar: UIView {
         expandDivider.isHidden = !showExpandButton
         if showExpandButton {
             expandButton.frame = geom.expandButtonFrame
-            expandChevron.frame = expandButton.bounds
+            let cap = expandButton.capsuleFrame
+            expandChevron.bounds = CGRect(x: 0, y: 0, width: cap.width, height: cap.height)
+            expandChevron.center = CGPoint(x: cap.midX, y: cap.midY)
             let divH: CGFloat = compact ? 16 : 18
             expandDivider.frame = CGRect(x: geom.expandButtonFrame.minX, y: (height - divH) / 2, width: hairline, height: divH)
             bringSubviewToFront(expandButton)
