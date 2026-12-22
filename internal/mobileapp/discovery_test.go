@@ -106,7 +106,7 @@ func TestSwitchPairedRoom(t *testing.T) {
 	defer cancel()
 	target := "https://example.org/m#" + strings.Repeat("a", 32)
 	view := render(t, func(remote *app) {
-		remote.room = pairing{"https://example.org", code}
+		remote.room = pairing{origin: "https://example.org", code: code}
 		current := remote.currentRoomLink()
 		remote.cancel = cancel
 		remote.info.HostName = "Studio"

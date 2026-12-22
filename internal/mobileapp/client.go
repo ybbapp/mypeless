@@ -41,7 +41,22 @@ func pairingBaseURL() string {
 	return base
 }
 
-type pairing struct{ origin, code string }
+type pairing struct {
+	origin, code string
+	lanIPs       []string
+	lanPort      int
+}
+
+func (room pairing) sameRoom(other pairing) bool {
+	return room.origin == other.origin && room.code == other.code
+}
+
+func (room pairing) canonicalLink() string {
+	if room.origin == "" || room.code == "" {
+		return ""
+	}
+	return room.origin + "/m#" + room.code
+}
 
 func parsePairing(raw string) (pairing, error) {
 	raw = strings.TrimSpace(raw)
@@ -63,11 +78,60 @@ func parsePairing(raw string) (pairing, error) {
 		(parsed.Path != "/m" && parsed.Path != "/mic") || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return pairing{}, errors.New("无效的配对链接")
 	}
-	code, err := hex.DecodeString(parsed.Fragment)
+	frag := strings.TrimSpace(parsed.Fragment)
+	var codeStr string
+	var params url.Values
+	if !strings.ContainsAny(frag, "&=") {
+		codeStr = frag
+	} else {
+		first, rest, hasRest := strings.Cut(frag, "&")
+		if !strings.Contains(first, "=") {
+			codeStr = strings.TrimSpace(first)
+			if hasRest {
+				params, _ = url.ParseQuery(rest)
+			}
+		} else {
+			params, _ = url.ParseQuery(frag)
+			codeStr = strings.TrimSpace(params.Get("id"))
+		}
+	}
+	code, err := hex.DecodeString(codeStr)
 	if err != nil || len(code) != 16 {
 		return pairing{}, errors.New("请输入 32 位房间码或完整链接")
 	}
-	return pairing{parsed.Scheme + "://" + parsed.Host, hex.EncodeToString(code)}, nil
+	var lanIPs []string
+	var lanPort int
+	if params != nil {
+		if rawLAN := strings.TrimSpace(params.Get("lan")); rawLAN != "" {
+			seen := make(map[string]struct{}, 4)
+			for _, part := range strings.Split(rawLAN, ",") {
+				ip := net.ParseIP(strings.TrimSpace(part))
+				if !isUsableLANIP(ip) {
+					continue
+				}
+				canon := ip.To4().String()
+				if _, dup := seen[canon]; dup {
+					continue
+				}
+				seen[canon] = struct{}{}
+				lanIPs = append(lanIPs, canon)
+				if len(lanIPs) >= 4 {
+					break
+				}
+			}
+		}
+		if rawPort := strings.TrimSpace(params.Get("p")); rawPort != "" {
+			if p, err := strconv.Atoi(rawPort); err == nil && p >= 1 && p <= 65535 {
+				lanPort = p
+			}
+		}
+	}
+	return pairing{
+		origin:  parsed.Scheme + "://" + parsed.Host,
+		code:    hex.EncodeToString(code),
+		lanIPs:  lanIPs,
+		lanPort: lanPort,
+	}, nil
 }
 
 func (room pairing) endpoint() string {
@@ -261,8 +325,35 @@ func (peer *client) pcm(data []byte) {
 	}
 }
 
+func isFakeOrBenchmarkIP(address net.IP) bool {
+	if ip4 := address.To4(); ip4 != nil {
+		return ip4[0] == 198 && (ip4[1]&0xfe) == 18
+	}
+	return false
+}
+
+func isUsableLANIP(address net.IP) bool {
+	if address == nil {
+		return false
+	}
+	ip4 := address.To4()
+	if ip4 == nil {
+		return false
+	}
+	if isFakeOrBenchmarkIP(ip4) || ip4.IsLinkLocalUnicast() || ip4.IsLoopback() {
+		return false
+	}
+	return ip4.IsPrivate()
+}
+
 func localIP(address net.IP) bool {
-	return address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsLoopback()
+	if address == nil {
+		return false
+	}
+	if isFakeOrBenchmarkIP(address) || address.IsLinkLocalUnicast() {
+		return false
+	}
+	return address.IsPrivate() || address.IsLoopback()
 }
 
 type directTarget struct {

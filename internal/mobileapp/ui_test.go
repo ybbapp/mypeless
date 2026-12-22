@@ -1,7 +1,9 @@
 package mobileapp
 
 import (
+	"crypto/ed25519"
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -960,6 +962,11 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 		{"id":"mac-nearby","name":"MacBook Air (客厅)","host":"MacBook Air (客厅)","ip":"10.0.0.48","ips":["10.0.0.48"],"port":20421,"os":"darwin","channel":"beta","rid":"bbbbbbbbbbbbbbbb","announce":false}
 	]`)
 
+	_, testPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	newView := func(theme string, width, height float32, setup func(*app)) *harness {
 		v := render(t, func(remote *app) {
 			remote.connected = false
@@ -970,6 +977,11 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 			}
 			remote.lan.nativeControl = func(string) error { return nil }
 			remote.lan.resolveName = func() string { return "iPhone 16 Pro" }
+			remote.lan.resolveIdentity = func() (ed25519.PrivateKey, error) { return testPriv, nil }
+			remote.lan.transport = transport(func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})
 			if setup != nil {
 				setup(remote)
 			}
@@ -982,7 +994,7 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 		return v
 	}
 
-	// 1. Pairing page discovery flow: empty state -> refresh -> list -> unpaired guide -> paired connect.
+	// 1. Pairing page discovery flow: empty state -> refresh -> list -> unpaired tap-to-request -> cancel -> paired connect.
 	v := newView("dark", 390, 844, nil)
 	defer v.remote.stopLANDiscovery()
 	v.click("查找设备")
@@ -996,25 +1008,30 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 	v.remote.handleLANDevices(sampleDevicesJSON)
 	v.Frame()
 	v.bounds("连接 Studio Mac")
-	v.bounds("配对 DESKTOP-WIN")
-	v.bounds("配对 MacBook Air (客厅)")
-	if !v.HasText("Mac") || !v.HasText("Windows") || !v.HasText("已配对") || !v.HasText("附近电脑") || !v.HasText("10.0.0.48:20421") {
+	v.bounds("请求连接 DESKTOP-WIN")
+	v.bounds("请求连接 MacBook Air (客厅)")
+	if !v.HasText("Mac") || !v.HasText("Windows") || !v.HasText("连接") || !v.HasText("请求连接") || !v.HasText("10.0.0.48:20421") {
 		t.Fatalf("expected platform/status badges and custom port in discovery list: %v", v.Texts())
 	}
 
-	// Clicking unpaired Windows desktop closes discovery and displays target pairing guide without connecting.
-	v.click("配对 DESKTOP-WIN")
-	if v.remote.lan.open || v.remote.connecting || v.remote.connected {
-		t.Fatalf("unpaired click must close discovery without connecting: open=%v connecting=%v", v.remote.lan.open, v.remote.connecting)
+	// Clicking unpaired Windows desktop enters waiting-for-approval card without auto-connecting.
+	v.click("请求连接 DESKTOP-WIN")
+	if !v.remote.lan.open || v.remote.lan.pendingHost != "DESKTOP-WIN" || v.remote.connecting || v.remote.connected {
+		t.Fatalf("unpaired click must enter pending approval state: open=%v pending=%q connecting=%v", v.remote.lan.open, v.remote.lan.pendingHost, v.remote.connecting)
 	}
-	if !v.HasText("配对「DESKTOP-WIN」") {
-		t.Fatalf("expected target host pairing guide banner, got %v", v.Texts())
+	if !v.HasText("等待「DESKTOP-WIN」允许连接…") || !v.HasText("请在电脑端 Mypeless 点击「允许连接」（60 秒内有效）") {
+		t.Fatalf("expected waiting approval card copy, got %v", v.Texts())
+	}
+	v.bounds("取消")
+	v.bounds("改用扫码")
+
+	// Cancel returns cleanly to device list.
+	v.click("取消")
+	if v.remote.lan.pendingHost != "" || !v.remote.lan.open {
+		t.Fatalf("cancel should exit waiting state and keep discovery list open: pending=%q open=%v", v.remote.lan.pendingHost, v.remote.lan.open)
 	}
 
-	// Reopen and tap paired Mac -> connects directly.
-	v.click("查找设备")
-	v.remote.handleLANDevices(sampleDevicesJSON)
-	v.Frame()
+	// Tap paired Mac -> connects directly with LAN hint.
 	v.click("连接 Studio Mac")
 	if v.remote.lan.open || !v.remote.connecting || v.remote.currentRoomLink() != linkMac {
 		t.Fatalf("paired click should start connecting directly: open=%v connecting=%v link=%q", v.remote.lan.open, v.remote.connecting, v.remote.currentRoomLink())
@@ -1092,7 +1109,7 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 	guideShot.click("查找设备")
 	guideShot.remote.handleLANDevices(sampleDevicesJSON)
 	guideShot.Frame()
-	guideShot.click("配对 DESKTOP-WIN")
+	guideShot.click("请求连接 DESKTOP-WIN")
 	saveShot(guideShot, "06-light-390x844-guide.png")
 	guideShot.remote.stopLANDiscovery()
 }
@@ -1121,6 +1138,7 @@ func TestKeyboardSettingsDeepLink(t *testing.T) {
 		remote.blackout = true
 		remote.lan.open = true
 		remote.lan.guideHost = "Studio Mac"
+		remote.lan.pendingHost = "DESKTOP-WIN"
 		remote.lan.nativeControl = func(string) error { return nil }
 		remote.keyboardOpen.Set(true)
 	})
@@ -1131,9 +1149,9 @@ func TestKeyboardSettingsDeepLink(t *testing.T) {
 	if !view.remote.settings {
 		t.Fatal("expected settings page opened via mypeless-remote://keyboard-settings")
 	}
-	if view.remote.hostMenuOpen || view.remote.blackout || view.remote.lan.open || view.remote.lan.guideHost != "" || view.remote.keyboardOpen.Peek() {
-		t.Fatalf("expected overlays dismissed: hostMenu=%v blackout=%v lanOpen=%v guideHost=%q kbd=%v",
-			view.remote.hostMenuOpen, view.remote.blackout, view.remote.lan.open, view.remote.lan.guideHost, view.remote.keyboardOpen.Peek())
+	if view.remote.hostMenuOpen || view.remote.blackout || view.remote.lan.open || view.remote.lan.guideHost != "" || view.remote.lan.pendingHost != "" || view.remote.keyboardOpen.Peek() {
+		t.Fatalf("expected overlays dismissed: hostMenu=%v blackout=%v lanOpen=%v guideHost=%q pendingHost=%q kbd=%v",
+			view.remote.hostMenuOpen, view.remote.blackout, view.remote.lan.open, view.remote.lan.guideHost, view.remote.lan.pendingHost, view.remote.keyboardOpen.Peek())
 	}
 	if view.remote.status != "" {
 		t.Fatalf("keyboard-settings must not fall through to openPairing error, got status=%q", view.remote.status)

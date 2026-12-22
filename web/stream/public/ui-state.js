@@ -356,6 +356,11 @@ export function parsePairingInput(raw) {
     const fragment = trimmed.slice(hashIndex + 1).trim();
     const directFragment = fragment.toLowerCase();
     if (pairingCode.test(directFragment)) return directFragment;
+    const ampIndex = fragment.indexOf('&');
+    if (ampIndex !== -1) {
+      const head = fragment.slice(0, ampIndex).trim().toLowerCase();
+      if (pairingCode.test(head)) return head;
+    }
     queryCandidates.push(fragment);
   }
   const queryIndex = trimmed.indexOf('?');
