@@ -43,14 +43,17 @@ const (
 	keyCodeLeftArrow  uint16 = 123
 	keyCodeRightArrow uint16 = 124
 
-	appSwitchInactivityTimeout = 1500 * time.Millisecond
-	appSwitchHardLimit         = 30 * time.Second
-	appSwitchMaxStepDelta      = 16
-	appSwitchKeyPressDelay     = 8 * time.Millisecond
-	appSwitchBeginSettleDelay  = 20 * time.Millisecond
-	appSwitchStepHoldDelay     = 10 * time.Millisecond
-	appSwitchStepGapDelay      = 10 * time.Millisecond
-	appSwitchCancelKeyDelay    = 8 * time.Millisecond
+	appSwitchInactivityTimeout  = 1500 * time.Millisecond
+	appSwitchHardLimit          = 30 * time.Second
+	appSwitchMaxStepDelta       = 16
+	appSwitchKeyPressDelay      = 8 * time.Millisecond
+	appSwitchBeginSettleDelay   = 20 * time.Millisecond
+	appSwitchStepHoldDelay      = 10 * time.Millisecond
+	appSwitchStepGapDelay       = 10 * time.Millisecond
+	appSwitchCancelKeyDelay     = 8 * time.Millisecond
+	appSwitchReleaseVerifyDelay = 10 * time.Millisecond
+	appSwitchConflictPollDelay  = 10 * time.Millisecond
+	appSwitchConflictPollMax    = 3
 )
 
 var (
@@ -260,6 +263,21 @@ func (s *appSwitcher) releaseFlags() uint64 {
 	return s.api.sourceFlagsState(cgEventSourceStateHIDSystem) & (cgFlagMaskModifiers &^ cgFlagMaskCommand)
 }
 
+func (s *appSwitcher) hasConflictingModifiersLocked() bool {
+	if s.api.sourceFlagsState(cgEventSourceStateHIDSystem)&cgFlagMaskModifiers == 0 {
+		return false
+	}
+	// Briefly wait for any just-posted synthetic modifier release (e.g. from a
+	// preceding Cancel or ReleaseRemoteModifiers) to propagate through WindowServer.
+	for range appSwitchConflictPollMax {
+		s.clock.Sleep(appSwitchConflictPollDelay)
+		if s.api.sourceFlagsState(cgEventSourceStateHIDSystem)&cgFlagMaskModifiers == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *appSwitcher) Begin() error {
 	if s == nil || s.api == nil {
 		return errors.ErrUnsupported
@@ -274,7 +292,7 @@ func (s *appSwitcher) Begin() error {
 		return errAppSwitchBusy
 	}
 	// Reject starting if the user is already physically holding modifiers.
-	if s.api.sourceFlagsState(cgEventSourceStateHIDSystem)&cgFlagMaskModifiers != 0 {
+	if s.hasConflictingModifiersLocked() {
 		return errAppSwitchConflict
 	}
 
@@ -580,14 +598,38 @@ func (s *appSwitcher) releaseCmdLocked() {
 		s.hardTimer = nil
 	}
 	flags := s.releaseFlags()
-	if s.cmdRelease != 0 {
+	released := false
+	// Prefer a freshly created release event so its CGEvent timestamp is strictly
+	// newer than any preceding Tab/Arrow/Escape events; macOS WindowServer can
+	// reorder or drop a pre-allocated event carrying Begin()'s stale timestamp.
+	if s.source != 0 {
+		if fresh := s.api.createKey(s.source, keyCodeLeftCmd, false); fresh != 0 {
+			s.prepareEvent(fresh, cgEventFlagsChanged, flags)
+			s.postAndRelease(fresh)
+			released = true
+			if s.cmdRelease != 0 {
+				s.api.release(s.cmdRelease)
+				s.cmdRelease = 0
+			}
+		}
+	}
+	if !released && s.cmdRelease != 0 {
 		s.prepareEvent(s.cmdRelease, cgEventFlagsChanged, flags)
 		s.postAndRelease(s.cmdRelease)
 		s.cmdRelease = 0
-	} else if s.source != 0 {
-		if fallback := s.api.createKey(s.source, keyCodeLeftCmd, false); fallback != 0 {
-			s.prepareEvent(fallback, cgEventFlagsChanged, flags)
-			s.postAndRelease(fallback)
+		released = true
+	}
+	// Verify HIDSystem no longer reports Command stuck after release (e.g. after
+	// Cmd+Esc cancel); if it is still set, emit one fresh follow-up flagsChanged.
+	if released {
+		s.clock.Sleep(appSwitchReleaseVerifyDelay)
+		if s.api.sourceFlagsState(cgEventSourceStateHIDSystem)&cgFlagMaskCommand != 0 {
+			retryFlags := s.releaseFlags()
+			if retry := s.api.createKey(s.source, keyCodeLeftCmd, false); retry != 0 {
+				s.prepareEvent(retry, cgEventFlagsChanged, retryFlags)
+				s.postAndRelease(retry)
+				s.clock.Sleep(appSwitchReleaseVerifyDelay)
+			}
 		}
 	}
 	if s.source != 0 {

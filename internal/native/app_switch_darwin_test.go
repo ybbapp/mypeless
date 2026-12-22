@@ -28,6 +28,8 @@ type fakeAppSwitchAPI struct {
 	trusted      bool
 	postAllowed  bool
 	hwFlags      uint64
+	flagsFunc    func() uint64
+	onPost       func(recordedCGEvent)
 	failSource   bool
 	sourceStates []int32
 	failKeyCode  uint16
@@ -77,8 +79,19 @@ func (f *fakeAppSwitchAPI) createSource(stateID int32) uintptr {
 
 func (f *fakeAppSwitchAPI) sourceFlagsState(_ int32) uint64 {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.hwFlags
+	fn := f.flagsFunc
+	flags := f.hwFlags
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return flags
+}
+
+func (f *fakeAppSwitchAPI) setHWFlags(flags uint64) {
+	f.mu.Lock()
+	f.hwFlags = flags
+	f.mu.Unlock()
 }
 
 func (f *fakeAppSwitchAPI) createKey(source uintptr, keyCode uint16, down bool) uintptr {
@@ -145,11 +158,18 @@ func (f *fakeAppSwitchAPI) setInt(ev uintptr, field uint32, value int64) {
 
 func (f *fakeAppSwitchAPI) postEvent(tap uint32, ev uintptr) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	var cp recordedCGEvent
+	var ok bool
 	if obj := f.liveObjects[ev]; obj != nil {
-		cp := *obj
+		cp = *obj
 		cp.tap = tap
 		f.posted = append(f.posted, cp)
+		ok = true
+	}
+	fn := f.onPost
+	f.mu.Unlock()
+	if ok && fn != nil {
+		fn(cp)
 	}
 }
 
@@ -201,10 +221,11 @@ func (t *fakeTimer) Reset(d time.Duration) bool {
 }
 
 type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*fakeTimer
-	sleeps []time.Duration
+	mu      sync.Mutex
+	now     time.Time
+	timers  []*fakeTimer
+	sleeps  []time.Duration
+	onSleep func(time.Duration)
 }
 
 func newFakeClock() *fakeClock {
@@ -228,7 +249,11 @@ func (c *fakeClock) AfterFunc(d time.Duration, fn func()) appSwitchTimer {
 func (c *fakeClock) Sleep(d time.Duration) {
 	c.mu.Lock()
 	c.sleeps = append(c.sleeps, d)
+	fn := c.onSleep
 	c.mu.Unlock()
+	if fn != nil {
+		fn(d)
+	}
 }
 
 func (c *fakeClock) snapshotSleeps() []time.Duration {
@@ -350,9 +375,15 @@ func TestAppSwitchBeginStepCommitSequence(t *testing.T) {
 		appSwitchStepHoldDelay,
 		// Step(-1): down->up
 		appSwitchStepHoldDelay,
+		// Commit: post-release residual self-check
+		appSwitchReleaseVerifyDelay,
 	}
 	if gotSleeps := clock.snapshotSleeps(); !slices.Equal(gotSleeps, wantSleeps) {
 		t.Fatalf("sleeps = %v, want %v", gotSleeps, wantSleeps)
+	}
+	if got[len(got)-1].handle <= got[len(got)-2].handle {
+		t.Fatalf("expected fresh Cmd release handle > last step handle, got release=%#x prev=%#x",
+			got[len(got)-1].handle, got[len(got)-2].handle)
 	}
 	src := got[0].source
 	if src == 0 {
@@ -594,4 +625,240 @@ func TestAppSwitchPermissionsConflictsAndPostKeyShield(t *testing.T) {
 	if err := desk.paste(0); err != nil || keyPosted != 2 {
 		t.Fatalf("expected paste to resume after Cancel, err=%v keyPosted=%d", err, keyPosted)
 	}
+}
+
+func TestAppSwitchCancelReleaseFreshEventAndStickyCmdRecovery(t *testing.T) {
+	t.Run("cancel uses fresh release event, leaks nothing, and allows immediate re-Begin", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("first Begin failed: %v", err)
+		}
+		if err := sw.Cancel(); err != nil {
+			t.Fatalf("Cancel failed: %v", err)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("expected 0 leaked CF objects after Cancel, got %d", api.leakCount())
+		}
+
+		got := api.snapshotPosted()
+		if len(got) != 6 {
+			t.Fatalf("posted %d events, want 6: %+v", len(got), got)
+		}
+		cmdDown := got[0]
+		escUp := got[4]
+		cmdRelease := got[5]
+		if cmdRelease.keyCode != keyCodeLeftCmd || cmdRelease.eventType != cgEventFlagsChanged || cmdRelease.flags != 0 {
+			t.Fatalf("unexpected release event: %+v", cmdRelease)
+		}
+		if cmdRelease.handle <= escUp.handle || cmdRelease.handle <= cmdDown.handle {
+			t.Fatalf("expected fresh release handle > escUp (%#x) and cmdDown (%#x), got %#x",
+				escUp.handle, cmdDown.handle, cmdRelease.handle)
+		}
+
+		wantSleeps := []time.Duration{
+			appSwitchKeyPressDelay,
+			appSwitchKeyPressDelay,
+			appSwitchBeginSettleDelay,
+			appSwitchCancelKeyDelay,
+			appSwitchCancelKeyDelay,
+			appSwitchReleaseVerifyDelay,
+		}
+		if gotSleeps := clock.snapshotSleeps(); !slices.Equal(gotSleeps, wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", gotSleeps, wantSleeps)
+		}
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("immediate second Begin failed: %v", err)
+		}
+		if err := sw.Commit(); err != nil {
+			t.Fatalf("second Commit failed: %v", err)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("expected 0 leaks after second session, got %d", api.leakCount())
+		}
+	})
+
+	t.Run("residual Command after Cancel triggers fresh retry and unblocks next Begin", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		releasePosts := 0
+		api.onPost = func(ev recordedCGEvent) {
+			if ev.keyCode == keyCodeLeftCmd && ev.eventType == cgEventFlagsChanged {
+				if ev.flags&cgFlagMaskCommand != 0 {
+					api.setHWFlags(cgFlagMaskCommand)
+					return
+				}
+				releasePosts++
+				// Simulate WindowServer dropping/ignoring the first release after Cmd+Esc,
+				// then clearing Command on the follow-up fresh retry.
+				if releasePosts >= 2 {
+					api.setHWFlags(0)
+				}
+			}
+		}
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("Begin #1 failed: %v", err)
+		}
+		if err := sw.Cancel(); err != nil {
+			t.Fatalf("Cancel #1 failed: %v", err)
+		}
+		if releasePosts != 2 {
+			t.Fatalf("expected 2 release posts (initial + residual retry), got %d", releasePosts)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("expected 0 leaks after residual retry, got %d", api.leakCount())
+		}
+
+		got := api.snapshotPosted()
+		// 3 Begin + 2 Esc + 2 Cmd release = 7
+		if len(got) != 7 {
+			t.Fatalf("posted %d events, want 7: %+v", len(got), got)
+		}
+		escUp := got[4]
+		firstRelease := got[5]
+		retryRelease := got[6]
+		if firstRelease.handle <= escUp.handle || retryRelease.handle <= firstRelease.handle {
+			t.Fatalf("expected strictly increasing fresh handles: escUp=%#x first=%#x retry=%#x",
+				escUp.handle, firstRelease.handle, retryRelease.handle)
+		}
+		if firstRelease.keyCode != keyCodeLeftCmd || firstRelease.eventType != cgEventFlagsChanged || firstRelease.flags != 0 ||
+			retryRelease.keyCode != keyCodeLeftCmd || retryRelease.eventType != cgEventFlagsChanged || retryRelease.flags != 0 {
+			t.Fatalf("unexpected release events: first=%+v retry=%+v", firstRelease, retryRelease)
+		}
+
+		// Subsequent Begin must succeed immediately because Command was cleared.
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("Begin #2 after Cancel failed: %v", err)
+		}
+		if err := sw.Commit(); err != nil {
+			t.Fatalf("Commit #2 failed: %v", err)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("expected 0 leaks after Begin #2 + Commit #2, got %d", api.leakCount())
+		}
+	})
+
+	t.Run("fresh release allocation failure falls back to pre-allocated event without leak", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("Begin failed: %v", err)
+		}
+		// Calls 1..4 happened in Begin; calls 5..6 are escDown/escUp; call 7 is fresh release.
+		api.failKeyCalls = map[int]bool{7: true}
+		if err := sw.Cancel(); err != nil {
+			t.Fatalf("Cancel failed: %v", err)
+		}
+		if sw.Active() || api.leakCount() != 0 {
+			t.Fatalf("active=%v leaks=%d", sw.Active(), api.leakCount())
+		}
+		got := api.snapshotPosted()
+		if len(got) != 6 {
+			t.Fatalf("posted %d events, want 6: %+v", len(got), got)
+		}
+		cmdDown := got[0]
+		fallbackRelease := got[5]
+		if fallbackRelease.keyCode != keyCodeLeftCmd || fallbackRelease.eventType != cgEventFlagsChanged || fallbackRelease.flags != 0 {
+			t.Fatalf("unexpected fallback release: %+v", fallbackRelease)
+		}
+		if fallbackRelease.handle >= cmdDown.handle {
+			t.Fatalf("expected pre-allocated fallback handle < cmdDown (%#x), got %#x", cmdDown.handle, fallbackRelease.handle)
+		}
+	})
+}
+
+func TestAppSwitchBeginConflictPollTransientVsPhysical(t *testing.T) {
+	t.Run("transient synthetic modifier clearing after 10ms allows Begin", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		api.setHWFlags(cgFlagMaskCommand)
+		pollSleeps := 0
+		clock.onSleep = func(d time.Duration) {
+			if d == appSwitchConflictPollDelay {
+				pollSleeps++
+				if pollSleeps == 1 {
+					api.setHWFlags(0)
+				}
+			}
+		}
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("expected Begin to succeed after transient flag cleared, got %v", err)
+		}
+		if pollSleeps != 1 {
+			t.Fatalf("expected 1 conflict poll sleep, got %d", pollSleeps)
+		}
+		if err := sw.Cancel(); err != nil {
+			t.Fatalf("Cancel failed: %v", err)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("leaks = %d", api.leakCount())
+		}
+	})
+
+	t.Run("transient synthetic modifier clearing on 3rd poll (30ms) still allows Begin", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		api.setHWFlags(cgFlagMaskCommand)
+		pollSleeps := 0
+		clock.onSleep = func(d time.Duration) {
+			if d == appSwitchConflictPollDelay {
+				pollSleeps++
+				if pollSleeps == appSwitchConflictPollMax {
+					api.setHWFlags(0)
+				}
+			}
+		}
+
+		if err := sw.Begin(); err != nil {
+			t.Fatalf("expected Begin to succeed on final poll, got %v", err)
+		}
+		if pollSleeps != appSwitchConflictPollMax {
+			t.Fatalf("expected %d conflict poll sleeps, got %d", appSwitchConflictPollMax, pollSleeps)
+		}
+		if err := sw.Commit(); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+		if api.leakCount() != 0 {
+			t.Fatalf("leaks = %d", api.leakCount())
+		}
+	})
+
+	t.Run("real physical modifier still held after 30ms returns errAppSwitchConflict", func(t *testing.T) {
+		api := newFakeAppSwitchAPI()
+		clock := newFakeClock()
+		sw := newAppSwitcher(api, clock)
+
+		api.setHWFlags(cgFlagMaskCommand)
+		err := sw.Begin()
+		if !errors.Is(err, errAppSwitchConflict) || !errors.Is(err, domain.ErrBusy) {
+			t.Fatalf("expected errAppSwitchConflict, got %v", err)
+		}
+		if sw.Active() {
+			t.Fatal("switcher must remain inactive on physical conflict")
+		}
+		if len(api.snapshotPosted()) != 0 {
+			t.Fatalf("expected 0 posted events on conflict, got %d", len(api.snapshotPosted()))
+		}
+		wantSleeps := []time.Duration{
+			appSwitchConflictPollDelay,
+			appSwitchConflictPollDelay,
+			appSwitchConflictPollDelay,
+		}
+		if gotSleeps := clock.snapshotSleeps(); !slices.Equal(gotSleeps, wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", gotSleeps, wantSleeps)
+		}
+	})
 }
