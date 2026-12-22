@@ -105,6 +105,9 @@ type app struct {
 	remoteEnabled                         bool
 	remoteAccessibility                   bool
 	appSwitcher                           bool
+	volumeControlSynced                   bool
+	volumeControlActive                   bool
+	setVolumeControlFn                    func(bool)
 }
 
 func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
@@ -291,6 +294,24 @@ func Open() {
 			remote.twoFingers(remote.now(), point{gesture.DX, gesture.DY}, gesture.Tap)
 		}
 	})
+	offThree := plugin.On("three", func(raw []byte) {
+		var gesture struct {
+			Phase string  `json:"phase"`
+			DX    float64 `json:"dx"`
+			DY    float64 `json:"dy"`
+		}
+		if json.Unmarshal(raw, &gesture) == nil && (gesture.Phase == "end" || !remote.desktop.blockScroll(remote.now())) {
+			remote.threeFingers(remote.now(), gesture.Phase, point{gesture.DX, gesture.DY})
+		}
+	})
+	offVolumeKey := plugin.On("volumeKey", func(raw []byte) {
+		var payload struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			remote.handleVolumeKey(payload.Action)
+		}
+	})
 	offLAN := plugin.On("lanDevices", func(raw []byte) {
 		remote.handleLANDevices(raw)
 	})
@@ -309,6 +330,7 @@ func Open() {
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
 		remote.syncModifierLease(false)
+		remote.syncVolumeControl()
 		remote.packRefresh(false)
 		remote.refresh()
 		remote.syncPower()
@@ -328,6 +350,8 @@ func Open() {
 		offAudio()
 		offMic()
 		offTwo()
+		offThree()
+		offVolumeKey()
 		offURL()
 		offPower()
 		offCallEnded()
@@ -571,6 +595,7 @@ func (remote *app) disconnect() {
 	remote.resetPeer()
 	remote.hostMenuOpen = false
 	remote.connected, remote.connecting, remote.settings = false, false, false
+	remote.syncVolumeControl()
 	remote.syncPower()
 	remote.status = ""
 	remote.refresh()
@@ -595,11 +620,16 @@ func (remote *app) resetPeer() {
 	}
 	remote.pad.release(now, true)
 	remote.pad.velocity = point{}
+	remote.pad.smoothVel = point{}
+	remote.pad.travelDist = 0
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
+	remote.pad.threeFingerDragDisabled = false
+	remote.pad.doubleTapDragDisabled = false
 	remote.pad.apps = nil
 	remote.remoteEnabled, remote.remoteAccessibility, remote.appSwitcher = false, false, false
 	remote.pad.SystemSwitcherSupported = false
+	remote.syncVolumeControl()
 	remote.control = event{}
 	remote.caption = event{}
 	remote.captionAnim.reset()
@@ -854,6 +884,7 @@ func (remote *app) dial() {
 				remote.lastActivity = remote.now()
 				remote.setMuted(remote.muted)
 				remote.syncMic()
+				remote.syncVolumeControl()
 				go mygo.Native("remoteinput").Call(ctx, "observe", nil, nil)
 			})
 		})
@@ -953,6 +984,7 @@ func (remote *app) receive(message event) {
 		remote.dismissKeyboard()
 		remote.clearModifiers()
 		remote.closeScreen()
+		remote.pad.cancelThreeFingerDrag(remote.now())
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(false)
 		}
@@ -986,6 +1018,22 @@ func (remote *app) receive(message event) {
 	case "remote-state":
 		remote.remoteEnabled = message.Enabled
 		remote.remoteAccessibility = message.Accessibility
+		threeFingerDrag := true
+		if message.ThreeFingerDrag != nil {
+			threeFingerDrag = *message.ThreeFingerDrag
+		}
+		doubleTapDrag := true
+		if message.DoubleTapDrag != nil {
+			doubleTapDrag = *message.DoubleTapDrag
+		}
+		wasDragging := remote.pad.dragging || remote.pad.threeFingerDragging
+		remote.pad.setDragOptions(threeFingerDrag, doubleTapDrag, remote.now())
+		if !message.Enabled || !message.Accessibility {
+			remote.pad.release(remote.now(), true)
+		}
+		if wasDragging && !remote.pad.dragging && !remote.pad.threeFingerDragging && remote.padLoop != nil {
+			remote.padLoop.Start()
+		}
 		supported := message.AppSwitcher && message.Enabled && message.Accessibility
 		remote.appSwitcher = supported
 		remote.pad.SystemSwitcherSupported = supported
@@ -995,6 +1043,7 @@ func (remote *app) receive(message event) {
 				remote.padLoop.Start()
 			}
 		}
+		remote.syncVolumeControl()
 	case "app-switch-state":
 		wasActive := remote.pad.SystemSwitcherActive || remote.pad.switching
 		ended := remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)
@@ -1105,6 +1154,7 @@ func (remote *app) switchHost(id, reason string) {
 	if id != "" && id != remote.cluster.ActiveHostID {
 		remote.dismissKeyboard()
 		remote.releaseModifiers()
+		remote.pad.cancelThreeFingerDrag(remote.now())
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(true)
 		}

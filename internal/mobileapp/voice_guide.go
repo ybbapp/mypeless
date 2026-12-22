@@ -199,9 +199,9 @@ func voiceGuideCopy(ctx *ui.Context, key string) string {
 		return "持续听写中"
 	case "padHint":
 		if en {
-			return "Tap · Double-tap drag · Hold switch apps · Edge scroll"
+			return "Tap · 3-finger / double-tap drag · Hold switch apps"
 		}
-		return "轻点左键 · 双击拖拽 · 长按切应用 · 右缘滚动"
+		return "轻点左键 · 三指/双击拖拽 · 长按切应用"
 	case "switcherHint":
 		if en {
 			return "Slide to pick · Release to switch · ↑ Up to cancel"

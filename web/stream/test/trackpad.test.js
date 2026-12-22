@@ -765,8 +765,10 @@ test('portrait pad boosts horizontal sweeps without distorting fine aim or verti
       const ctrl = createTrackpadController({ ...scheduler, hostScreen: { width: hostScreenWidth, height: hostScreenHeight } });
       ctrl.setPadSize({ width: padWidth, height: 460 });
       ctrl.pointerDown({ id: 1, x: 100, y: 180, time: 100 });
-      ctrl.pointerMove({ id: 1, x: 108, y: 180, time: 116 });
-      ctrl.pointerUp({ id: 1, x: 108, y: 180, time: 120 });
+      for (let step = 1; step <= 4; step += 1) {
+        ctrl.pointerMove({ id: 1, x: 100 + step * 9, y: 180, time: 100 + step * 16 });
+      }
+      ctrl.pointerUp({ id: 1, x: 136, y: 180, time: 168 });
       assert.equal(ctrl.isCoasting(), padWidth === 315);
     }
   }
@@ -1046,15 +1048,17 @@ test('double-tap drag succeeds after low-speed coasting decay, within 350ms/36px
     now: () => fakeNow,
   });
 
-  // 1. Flick then let coasting decay below 120px/s (< 2px/frame) while STILL coasting, then immediately double-tap & drag.
+  // 1. Flick (>= 28px travel) then let coasting decay below 120px/s (< 2px/frame) while STILL coasting, then immediately double-tap & drag.
   fakeNow = 100;
   ctrl.pointerDown({ id: 1, x: 140, y: 200, time: 100, bounds: BOUNDS });
   fakeNow = 116;
   ctrl.pointerMove({ id: 1, x: 152, y: 200, time: 116 });
   fakeNow = 132;
   ctrl.pointerMove({ id: 1, x: 164, y: 200, time: 132 });
-  fakeNow = 140;
-  ctrl.pointerUp({ id: 1, x: 164, y: 200, time: 140 });
+  fakeNow = 148;
+  ctrl.pointerMove({ id: 1, x: 176, y: 200, time: 148 });
+  fakeNow = 156;
+  ctrl.pointerUp({ id: 1, x: 176, y: 200, time: 156 });
   assert.equal(ctrl.isCoasting(), true);
   // Step frames until per-frame coast displacement drops below 2px (<120px/s) while still coasting.
   while (ctrl.isCoasting() && frames.length > 0) {
@@ -1088,4 +1092,147 @@ test('double-tap drag succeeds after low-speed coasting decay, within 350ms/36px
   assert.ok(events.some(e => e[0] === 'm'), 'expected move events during drag');
   assert.deepEqual(events.at(-1), ['up', 'left']);
   assert.equal(events.some(e => e[0] === 'arrow'), false);
+});
+
+test('120Hz micro-brush and short flicks (< 28px) stay calm and never fly off or coast', () => {
+  const sched = createFakeScheduler();
+  let clock = 0;
+  const moves = [];
+  const ctrl = createTrackpadController({
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    now: () => clock,
+  });
+
+  // 1. 120Hz 6px/5ms brush: smoothed speed keeps move small and does not coast.
+  ctrl.pointerDown({ id: 1, x: 160, y: 200, time: (clock = 100), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 1, x: 166, y: 200, time: (clock = 105) });
+  ctrl.pointerUp({ id: 1, x: 166, y: 200, time: (clock = 110) });
+  assert.equal(ctrl.isCoasting(), false, '6px micro-brush must not coast');
+  const totalDx = moves.reduce((sum, m) => sum + m.dx, 0);
+  assert.ok(totalDx < 20, `expected calm micro-brush delta, got ${totalDx}`);
+
+  // 2. Multi-frame short 18px (< 28px) quick flick must not coast.
+  moves.length = 0;
+  ctrl.pointerDown({ id: 2, x: 100, y: 200, time: (clock = 500), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 2, x: 106, y: 200, time: (clock = 508) });
+  ctrl.pointerMove({ id: 2, x: 112, y: 200, time: (clock = 516) });
+  ctrl.pointerMove({ id: 2, x: 118, y: 200, time: (clock = 524) });
+  ctrl.pointerUp({ id: 2, x: 118, y: 200, time: (clock = 530) });
+  assert.equal(ctrl.isCoasting(), false, '18px short flick must not coast');
+});
+
+test('three-finger drag emits mouse-down/move/mouse-up without right-click or coasting and respects threeFingerDrag toggle', () => {
+  const sched = createFakeScheduler();
+  const events = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onClick: (btn, count) => events.push(['click', btn, count]),
+    onScroll: (dx, dy) => events.push(['scroll', dx, dy]),
+    onMouseDown: btn => events.push(['down', btn]),
+    onMove: (dx, dy) => events.push(['move', dx, dy]),
+    onMouseUp: btn => events.push(['up', btn]),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+
+  // 1. 3 fingers land sequentially -> silently cancels two-finger tap (no right-click!) and drags once centroid moves >= 3px.
+  ctrl.pointerDown({ id: 1, x: 100, y: 200, time: 0, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 2, x: 140, y: 200, time: 10, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 3, x: 180, y: 200, time: 20, bounds: BOUNDS });
+  assert.equal(states.at(-1).mode, 'three-finger-drag');
+  assert.equal(ctrl.isDragging(), false, 'must wait for >= 3px centroid movement before mouse-down');
+
+  // Move all 3 fingers right by 10px -> triggers mouse-down + move.
+  ctrl.pointerMove({ id: 1, x: 110, y: 200, time: 36 });
+  ctrl.pointerMove({ id: 2, x: 150, y: 200, time: 36 });
+  ctrl.pointerMove({ id: 3, x: 190, y: 200, time: 36 });
+  assert.equal(ctrl.isDragging(), true);
+  assert.equal(states.at(-1).threeFingerDragging, true);
+
+  // Continue dragging fast -> lifting 1 finger immediately emits mouse-up and NEVER coasts.
+  ctrl.pointerMove({ id: 1, x: 140, y: 210, time: 52 });
+  ctrl.pointerMove({ id: 2, x: 180, y: 210, time: 52 });
+  ctrl.pointerMove({ id: 3, x: 220, y: 210, time: 52 });
+  ctrl.pointerUp({ id: 3, x: 220, y: 210, time: 60 });
+  assert.equal(ctrl.isDragging(), false);
+  assert.equal(ctrl.isCoasting(), false, 'three-finger drag release must never coast');
+  // Lifting remaining fingers does not emit right-click or stray moves.
+  ctrl.pointerUp({ id: 2, x: 180, y: 210, time: 72 });
+  ctrl.pointerUp({ id: 1, x: 140, y: 210, time: 84 });
+  sched.flushAll();
+
+  assert.equal(events[0][0], 'down');
+  assert.equal(events[0][1], 'left');
+  assert.ok(events.some(e => e[0] === 'move'), 'expected move events during three-finger drag');
+  assert.deepEqual(events.at(-1), ['up', 'left']);
+  assert.equal(events.some(e => e[0] === 'click'), false, 'must never emit right or left click');
+
+  // 2. Brief cooldown right after three-finger drag suppresses accidental bounce touch (< 120ms).
+  events.length = 0;
+  ctrl.pointerDown({ id: 4, x: 140, y: 210, time: 100, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 4, x: 140, y: 210, time: 120 });
+  sched.flushAll();
+  assert.deepEqual(events, [], 'bounce tap within 120ms cooldown should be ignored');
+
+  // 3. Disabling threeFingerDrag mid-drag immediately sends mouse-up and blocks future 3-finger drags.
+  events.length = 0;
+  ctrl.pointerDown({ id: 5, x: 100, y: 200, time: 400, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 6, x: 140, y: 200, time: 405, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 7, x: 180, y: 200, time: 410, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 5, x: 115, y: 200, time: 426 });
+  assert.equal(ctrl.isDragging(), true);
+  ctrl.setDragOptions({ threeFingerDrag: false });
+  assert.equal(ctrl.isDragging(), false);
+  assert.deepEqual(events.at(-1), ['up', 'left']);
+  ctrl.pointerUp({ id: 5, x: 115, y: 200, time: 440 });
+  ctrl.pointerUp({ id: 6, x: 140, y: 200, time: 445 });
+  ctrl.pointerUp({ id: 7, x: 180, y: 200, time: 450 });
+
+  events.length = 0;
+  ctrl.pointerDown({ id: 8, x: 100, y: 200, time: 800, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 9, x: 140, y: 200, time: 805, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 10, x: 180, y: 200, time: 810, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 8, x: 130, y: 200, time: 826 });
+  ctrl.pointerUp({ id: 8, x: 130, y: 200, time: 840 });
+  ctrl.pointerUp({ id: 9, x: 140, y: 200, time: 845 });
+  ctrl.pointerUp({ id: 10, x: 180, y: 200, time: 850 });
+  assert.deepEqual(events, [], 'disabled threeFingerDrag must not trigger drag or clicks');
+});
+
+test('doubleTapDrag=false disables double-tap drag while preserving normal left double-click', () => {
+  const sched = createFakeScheduler();
+  const events = [];
+  const ctrl = createTrackpadController({
+    doubleTapDragEnabled: false,
+    onClick: (btn, count) => events.push(['click', btn, count]),
+    onMouseDown: btn => events.push(['down', btn]),
+    onMove: (dx, dy) => events.push(['move', dx, dy]),
+    onMouseUp: btn => events.push(['up', btn]),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+
+  // 1. Double-tap and hold does NOT start drag.
+  ctrl.pointerDown({ id: 1, x: 150, y: 150, time: 0, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 1, x: 150, y: 150, time: 40 });
+  ctrl.pointerDown({ id: 2, x: 151, y: 150, time: 110, bounds: BOUNDS });
+  sched.flushAll();
+  assert.equal(ctrl.isDragging(), false);
+  // Moving on second tap moves cursor normally without mouse-down/up.
+  ctrl.pointerMove({ id: 2, x: 180, y: 165, time: 240 });
+  ctrl.pointerUp({ id: 2, x: 180, y: 165, time: 300 });
+  assert.equal(events.some(e => e[0] === 'down' || e[0] === 'up'), false);
+  assert.ok(events.some(e => e[0] === 'move'));
+
+  // 2. Quick double-tap STILL emits left double-click count: 2.
+  events.length = 0;
+  ctrl.pointerDown({ id: 3, x: 150, y: 150, time: 500, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 3, x: 150, y: 150, time: 540 });
+  ctrl.pointerDown({ id: 4, x: 151, y: 150, time: 620, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 4, x: 151, y: 150, time: 660 });
+  sched.flushAll();
+  assert.deepEqual(events, [['click', 'left', 2]]);
 });

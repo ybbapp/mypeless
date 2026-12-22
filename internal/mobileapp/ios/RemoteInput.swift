@@ -1,6 +1,7 @@
 import AVFoundation
 import CallKit
 import CoreMotion
+import MediaPlayer
 import UIKit
 import UniformTypeIdentifiers
 
@@ -58,6 +59,14 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private var captureTimer: Timer?
     private var keyboardCapturing = false // protected by routeLock on the audio thread
+    private var volumeControlWanted = false
+    private var volumeControlActive = false
+    private var volumeObservation: NSKeyValueObservation?
+    private var hiddenVolumeView: MPVolumeView?
+    private var savedSystemVolume: Float = 0.5
+    private var volumeBaseline: Float = 0.5
+    private var volumeIgnoreUntil: TimeInterval = 0
+    private var volumeSessionActivatedByUs = false
     private let lanBrowser = LANBrowser()
     private let lexiconQueue = DispatchQueue(label: "mypeless.remote.lexicon", qos: .utility)
     private var userLexicon: UserLexiconStore?
@@ -71,6 +80,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     deinit {
+        volumeObservation?.invalidate()
+        volumeObservation = nil
         hostVoiceBridge.shutdown()
         lanBrowser.stop()
         motion.stopDeviceMotionUpdates()
@@ -131,12 +142,16 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     @objc private func becameActive() {
         backgrounded = false
         syncProximityMonitoring()
+        if volumeControlWanted && !volumeControlActive {
+            startVolumeControl()
+        }
         checkBridge()
         hostVoiceBridge.handleDidBecomeActive()
     }
 
     @objc private func enteredBackground() {
         backgrounded = true
+        stopVolumeControl()
         lanBrowser.stop()
         cancelBridge()
         syncProximityMonitoring()
@@ -736,7 +751,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     fileprivate var canHostBridgeDeactivateAudioSession: Bool {
-        !recording && !keepAlive && activeCallUUID == nil && bridge == nil && !keyboardCapturing
+        !recording && !keepAlive && activeCallUUID == nil && bridge == nil && !keyboardCapturing && !volumeControlActive
     }
 
     fileprivate var hasLiveRemoteInputTap: Bool {
@@ -958,6 +973,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 default: UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 }
             case "observe": observe()
+            case "setVolumeControl":
+                let enabled = args["enabled"] as? Bool == true
+                DispatchQueue.main.async { [weak self] in
+                    self?.setVolumeControl(enabled)
+                }
             case "setSystemBarTheme": break
             case "confirmDictation": confirmDictation()
             case "voiceArm":
@@ -1035,6 +1055,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private func observe() {
         checkBridge()
         guard let view = PluginHost.window else { return }
+        if volumeControlWanted && !volumeControlActive && !backgrounded {
+            startVolumeControl()
+        }
         guard observed !== view else { return }
         observed = view
         let tap = UITapGestureRecognizer(target: self, action: #selector(rightClick))
@@ -1046,8 +1069,128 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         pan.maximumNumberOfTouches = 2
         pan.cancelsTouchesInView = true
         view.addGestureRecognizer(pan)
+        let threePan = UIPanGestureRecognizer(target: self, action: #selector(threeFingerDrag(_:)))
+        threePan.minimumNumberOfTouches = 3
+        threePan.maximumNumberOfTouches = 3
+        threePan.cancelsTouchesInView = true
+        view.addGestureRecognizer(threePan)
         let drop = UIDropInteraction(delegate: self)
         view.addInteraction(drop)
+    }
+
+    private func setVolumeControl(_ enabled: Bool) {
+        volumeControlWanted = enabled
+        if enabled && !backgrounded {
+            startVolumeControl()
+        } else {
+            stopVolumeControl()
+        }
+    }
+
+    private func volumeSlider(in view: MPVolumeView?) -> UISlider? {
+        guard let view else { return nil }
+        for subview in view.subviews {
+            if let slider = subview as? UISlider {
+                return slider
+            }
+        }
+        return nil
+    }
+
+    private func setSystemVolume(_ value: Float, in view: MPVolumeView?) {
+        guard let slider = volumeSlider(in: view) else { return }
+        slider.setValue(value, animated: false)
+        slider.sendActions(for: .touchUpInside)
+    }
+
+    private func startVolumeControl() {
+        guard !volumeControlActive, !backgrounded else { return }
+        guard let window = PluginHost.window else { return }
+        let session = AVAudioSession.sharedInstance()
+        let hasExistingSession = recording || keepAlive || activeCallUUID != nil || bridge != nil || hostVoiceBridge.isArmed
+        if !hasExistingSession {
+            do {
+                try session.setCategory(.ambient, options: [.mixWithOthers])
+                try session.setActive(true)
+                volumeSessionActivatedByUs = true
+            } catch {
+                volumeSessionActivatedByUs = false
+            }
+        } else {
+            volumeSessionActivatedByUs = false
+        }
+
+        let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        volumeView.alpha = 0.01
+        volumeView.isUserInteractionEnabled = false
+        window.addSubview(volumeView)
+        hiddenVolumeView = volumeView
+
+        savedSystemVolume = session.outputVolume
+        volumeBaseline = min(max(savedSystemVolume, 0.2), 0.8)
+        volumeControlActive = true
+
+        if abs(savedSystemVolume - volumeBaseline) > 0.005 {
+            volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.35
+            let target = volumeBaseline
+            DispatchQueue.main.async { [weak self, weak volumeView] in
+                guard let self, self.volumeControlActive, self.hiddenVolumeView === volumeView else { return }
+                self.setSystemVolume(target, in: volumeView)
+            }
+        } else {
+            volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.12
+        }
+
+        volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let newValue = change.newValue else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.handleOutputVolumeChange(newValue)
+            }
+        }
+    }
+
+    private func handleOutputVolumeChange(_ newValue: Float) {
+        guard volumeControlActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now < volumeIgnoreUntil {
+            return
+        }
+        let delta = newValue - volumeBaseline
+        guard abs(delta) > 0.001 else { return }
+        let action = delta > 0 ? "volume-up" : "volume-down"
+        PluginHost.emit("remoteinput", "volumeKey", ["action": action])
+        volumeIgnoreUntil = now + 0.22
+        setSystemVolume(volumeBaseline, in: hiddenVolumeView)
+    }
+
+    private func stopVolumeControl() {
+        volumeObservation?.invalidate()
+        volumeObservation = nil
+        guard volumeControlActive else {
+            hiddenVolumeView?.removeFromSuperview()
+            hiddenVolumeView = nil
+            return
+        }
+        volumeControlActive = false
+        let viewToRemove = hiddenVolumeView
+        hiddenVolumeView = nil
+        let current = AVAudioSession.sharedInstance().outputVolume
+        let restore = savedSystemVolume
+        if abs(current - restore) > 0.005, let viewToRemove {
+            setSystemVolume(restore, in: viewToRemove)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                viewToRemove.removeFromSuperview()
+            }
+        } else {
+            viewToRemove?.removeFromSuperview()
+        }
+        if volumeSessionActivatedByUs {
+            volumeSessionActivatedByUs = false
+            let hasOtherAudio = recording || keepAlive || activeCallUUID != nil || bridge != nil || hostVoiceBridge.isArmed
+            if !hasOtherAudio {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 
     // MARK: - UIDropInteractionDelegate (iOS screenshot thumbnail, Photos, Files drag-and-drop)
@@ -1164,6 +1307,22 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         PluginHost.emit("remoteinput", "two", ["dx": delta.x, "dy": delta.y])
     }
 
+    @objc private func threeFingerDrag(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            pan.setTranslation(.zero, in: pan.view)
+            PluginHost.emit("remoteinput", "three", ["phase": "begin"])
+        case .changed:
+            let delta = pan.translation(in: pan.view)
+            pan.setTranslation(.zero, in: pan.view)
+            PluginHost.emit("remoteinput", "three", ["phase": "move", "dx": Double(delta.x), "dy": Double(delta.y)])
+        case .ended, .cancelled, .failed:
+            PluginHost.emit("remoteinput", "three", ["phase": "end"])
+        default:
+            break
+        }
+    }
+
     private func removeTap() {
         if tapped {
             engine?.inputNode.removeTap(onBus: 0)
@@ -1239,8 +1398,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         if !recording && !keepAlive {
             guard engine != nil else { return }
             releaseEngine()
-            if !hostVoiceBridge.isArmed {
+            if !hostVoiceBridge.isArmed && !volumeControlActive {
                 try session.setActive(false, options: .notifyOthersOnDeactivation)
+            } else if volumeControlActive && !hostVoiceBridge.isArmed {
+                try? session.setCategory(.ambient, options: [.mixWithOthers])
+                try? session.setActive(true)
+                volumeSessionActivatedByUs = true
             }
             return
         }

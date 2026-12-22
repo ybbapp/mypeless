@@ -1104,3 +1104,49 @@ test('voice 5th key Command syncs modifiers, expands 6-key subrow, auto-releases
   assert.equal(trackpadModPill.hidden, true);
   env.stopModifierTimers();
 });
+
+test('remote-state syncs threeFingerDrag and doubleTapDrag to trackpad with true defaults for legacy hosts', async context => {
+  const { env, close } = await dial(context);
+  const dragCalls = [];
+  Object.assign(env, {
+    performance, handleControlMessage, controlState: initialControlState(),
+    applyControlState(_, { state }) { env.controlState = state; },
+    parseClusterStateMessage: () => null, parseClusterSwitchMessage: () => null,
+    handleCaptionMessage() {},
+    screenController: { handleScreenState() {}, handleRemoteError() {}, setRemoteEnabled() {} },
+    parseRemoteStateMessage: msg => (msg?.type === 'remote-state'
+      ? { type: 'remote-state', enabled: Boolean(msg.enabled), accessibility: Boolean(msg.accessibility), appSwitcher: msg.appSwitcher === true }
+      : null),
+    parseRemoteErrorMessage: () => null,
+    parseAppsMessage: () => null,
+    parseModifiersStateMessage,
+    modifierController: createModifierController(),
+    renderModifiers() {},
+    renderRemoteBanner() {},
+    stopScreenStatsTimer() {},
+    syncScreenCapabilities() {},
+    screenVideo: {},
+    document: {},
+    exitPipSafe: () => Promise.resolve(),
+    exitVideoFullscreenSafe: () => Promise.resolve(),
+    trackpad: {
+      forceReleaseDrag() {},
+      setDragOptions(opts) { dragCalls.push(opts); },
+    },
+  });
+  const { control, pcm } = env.session.peer;
+  pcm.readyState = 'open';
+  const deliver = message => control.onmessage({ data: JSON.stringify(message) });
+
+  // 1) Legacy remote-state omitting drag flags defaults both to true.
+  deliver({ type: 'remote-state', enabled: true, accessibility: true });
+  assert.deepEqual({ ...dragCalls.at(-1) }, { threeFingerDrag: true, doubleTapDrag: true });
+
+  // 2) Explicit flags propagate cleanly.
+  deliver({ type: 'remote-state', enabled: true, accessibility: true, threeFingerDrag: false, doubleTapDrag: true });
+  assert.deepEqual({ ...dragCalls.at(-1) }, { threeFingerDrag: false, doubleTapDrag: true });
+
+  deliver({ type: 'remote-state', enabled: true, accessibility: true, threeFingerDrag: true, doubleTapDrag: false });
+  assert.deepEqual({ ...dragCalls.at(-1) }, { threeFingerDrag: true, doubleTapDrag: false });
+  close();
+});

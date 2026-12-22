@@ -35,6 +35,15 @@ const (
 	appSwitchKeepalive    = 250 * time.Millisecond
 	appSwitchStepCoalesce = 32 * time.Millisecond
 	appSwitchMaxStepDelta = 16
+	speedEMATau           = 0.035
+	velEMATau             = 0.040
+	firstFrameMinDT       = 0.012
+	coastMinTravelPt      = 28.0
+	coastMinSpeedPtS      = 620.0
+	coastMinPixelVelPxS   = 650.0
+	coastMaxVelPxS        = 2800.0
+	coastLastFrameMaxAge  = 50 * time.Millisecond
+	threeFingerCoolDelay  = 200 * time.Millisecond
 )
 
 type appSwitchClient struct {
@@ -371,11 +380,13 @@ func (c *appSwitchClient) currentID() uint32 {
 
 type pad struct {
 	size, screen, start, last, residual, velocity           point
-	scrollVelocity                                          point
-	effectiveSpeed                                          float64
+	scrollVelocity, smoothVel                               point
+	effectiveSpeed, travelDist                              float64
 	edgeWidth                                               float64
 	directions, invertScroll                                bool
-	coolUntil, burstUntil                                   time.Time
+	threeFingerDragDisabled, doubleTapDragDisabled          bool
+	threeFingerDragging, threeFingerMoved                   bool
+	coolUntil, burstUntil, threeFingerCoolUntil             time.Time
 	down, moved, edge, second, dragging, switching, braking bool
 	activeDir, flashDir                                     string
 	pressed, movedAt, released, ticked, edgeTick            time.Time
@@ -436,13 +447,55 @@ func (pad *pad) visualEdgeWidth() float64 {
 	return pad.edgeWidth
 }
 
+func (pad *pad) threeFingerDragEnabled() bool { return !pad.threeFingerDragDisabled }
+
+func (pad *pad) doubleTapDragEnabled() bool { return !pad.doubleTapDragDisabled }
+
+func (pad *pad) setDragOptions(threeFinger, doubleTap bool, now time.Time) {
+	pad.threeFingerDragDisabled = !threeFinger
+	pad.doubleTapDragDisabled = !doubleTap
+	if !threeFinger && pad.threeFingerDragging {
+		pad.threeFingerDrag("end", point{}, now)
+	}
+	if !doubleTap && pad.dragging && !pad.threeFingerDragging {
+		pad.release(now, true)
+	}
+}
+
+func (pad *pad) cancelThreeFingerDrag(now time.Time) {
+	if pad.threeFingerDragging {
+		pad.threeFingerDrag("end", point{}, now)
+	}
+}
+
 func smooth(speed, low, high float64) float64 {
 	part := min(1, max(0, (speed-low)/(high-low)))
 	return part * part * (3 - 2*part)
 }
 
 func gain(speed float64) float64 {
-	return .065 + .135*smooth(speed, 0, 160) + .48*smooth(speed, 160, 540) + .92*smooth(speed, 540, 1200)
+	return .06 + .10*smooth(speed, 20, 180) + .48*smooth(speed, 160, 560) + 1.01*smooth(speed, 540, 1200)
+}
+
+func (pad *pad) applyPointerDelta(delta point, seconds float64, firstFrame bool) point {
+	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
+	narrowness := min(1.65, max(1, height/width))
+	dtSpeed := seconds
+	if firstFrame {
+		dtSpeed = max(seconds, firstFrameMinDT)
+	}
+	instSpeed := math.Hypot(delta.x*narrowness, delta.y) / dtSpeed
+	alpha := 1 - math.Exp(-seconds/speedEMATau)
+	pad.effectiveSpeed += (instSpeed - pad.effectiveSpeed) * alpha
+	densityX, densityY := pad.screen.x/width, max(1, pad.screen.y)/height
+	mismatch := min(2.8, max(1, densityX/densityY))
+	maxBoost := min(2.35, math.Pow(mismatch, .78))
+	boost := 1 + (maxBoost-1)*(.15+.85*smooth(pad.effectiveSpeed, 80, 420))
+	const referenceDensity = 1200.0 / 500
+	factor := gain(pad.effectiveSpeed) * (.85*densityY + .15*referenceDensity)
+	pixels := point{delta.x * factor * boost, delta.y * factor}
+	pad.movePixels(pixels)
+	return pixels
 }
 
 func (pad *pad) movePixels(delta point) {
@@ -464,7 +517,9 @@ func (pad *pad) press(pos point, now time.Time) {
 	pad.braking = pad.velocity.length() >= brakeMinSpeed || pad.scrollVelocity.length() >= brakeMinSpeed
 	pad.velocity = point{}
 	pad.scrollVelocity = point{}
+	pad.smoothVel = point{}
 	pad.effectiveSpeed = 0
+	pad.travelDist = 0
 	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < doubleTapWindow && pos.sub(pad.tap).length() < doubleTapRadius
 	if !pad.second {
 		pad.flushTap()
@@ -509,7 +564,7 @@ func (pad *pad) hold(now time.Time) {
 	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
 		return
 	}
-	if pad.second && now.Sub(pad.pressed) >= 140*time.Millisecond {
+	if pad.second && pad.doubleTapDragEnabled() && now.Sub(pad.pressed) >= 140*time.Millisecond {
 		pad.startDrag()
 	} else if !pad.second && now.Sub(pad.pressed) >= appSwitchHoldDelay {
 		if pad.SystemSwitcherSupported {
@@ -662,11 +717,12 @@ func (pad *pad) move(pos point, now time.Time) {
 		// Swiping horizontally out of the right edge transitions smoothly into cursor move.
 		pad.edge = false
 	}
-	if pad.second && !pad.dragging && !pad.edge {
+	if pad.second && pad.doubleTapDragEnabled() && !pad.dragging && !pad.edge {
 		pad.startDrag()
 	}
 	delta := pos.sub(pad.last)
 	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
+	wasMoved := pad.moved
 	pad.last, pad.movedAt, pad.moved = pos, now, true
 	if pad.edge {
 		sign := pad.scrollSign()
@@ -679,18 +735,100 @@ func (pad *pad) move(pos point, now time.Time) {
 		pad.scrollVelocity = point{0, dy / seconds}
 		return
 	}
-	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
-	narrowness := min(1.65, max(1, height/width))
-	pad.effectiveSpeed = math.Hypot(delta.x*narrowness, delta.y) / seconds
-	densityX, densityY := pad.screen.x/width, max(1, pad.screen.y)/height
-	mismatch := min(2.8, max(1, densityX/densityY))
-	maxBoost := min(2.35, math.Pow(mismatch, .78))
-	boost := 1 + (maxBoost-1)*(.18+.82*smooth(pad.effectiveSpeed, 45, 360))
-	const referenceDensity = 1200.0 / 500
-	factor := gain(pad.effectiveSpeed) * (.85*densityY + .15*referenceDensity)
-	pixels := point{delta.x * factor * boost, delta.y * factor}
-	pad.movePixels(pixels)
-	pad.velocity = point{pixels.x / seconds, pixels.y / seconds}
+	pixels := pad.applyPointerDelta(delta, seconds, !wasMoved)
+	if pad.dragging {
+		pad.smoothVel = point{}
+		pad.velocity = point{}
+		return
+	}
+	pad.travelDist += delta.length()
+	dtVel := seconds
+	if !wasMoved {
+		dtVel = max(seconds, firstFrameMinDT)
+	}
+	instVel := point{pixels.x / dtVel, pixels.y / dtVel}
+	velAlpha := 1 - math.Exp(-seconds/velEMATau)
+	pad.smoothVel = point{
+		pad.smoothVel.x + (instVel.x-pad.smoothVel.x)*velAlpha,
+		pad.smoothVel.y + (instVel.y-pad.smoothVel.y)*velAlpha,
+	}
+}
+
+func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
+	switch phase {
+	case "begin":
+		if !pad.threeFingerDragEnabled() {
+			return
+		}
+		if pad.threeFingerDragging {
+			pad.movedAt = now
+			return
+		}
+		alreadyDown := pad.dragging
+		if pad.down {
+			if alreadyDown {
+				pad.down = false
+				pad.activeDir = ""
+				pad.switching = false
+				pad.SystemSwitcherActive = false
+			} else {
+				pad.release(now, true)
+			}
+		} else if pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive()) {
+			pad.cancelSystemSwitch(true)
+		}
+		pad.velocity = point{}
+		pad.scrollVelocity = point{}
+		pad.smoothVel = point{}
+		pad.effectiveSpeed = 0
+		pad.travelDist = 0
+		pad.released = time.Time{}
+		pad.threeFingerDragging = true
+		pad.dragging = true
+		pad.threeFingerMoved = false
+		pad.movedAt = now
+		if !alreadyDown {
+			if pad.send(command{Type: "mouse-down", Button: "left"}) {
+				pad.notifyInputActivity()
+			}
+			pad.haptic.Medium()
+		}
+	case "move":
+		if !pad.threeFingerDragEnabled() {
+			if pad.threeFingerDragging {
+				pad.threeFingerDrag("end", point{}, now)
+			}
+			return
+		}
+		if !pad.threeFingerDragging {
+			return
+		}
+		seconds := max(.004, now.Sub(pad.movedAt).Seconds())
+		firstMove := !pad.threeFingerMoved
+		pad.movedAt = now
+		pad.threeFingerMoved = true
+		pad.applyPointerDelta(delta, seconds, firstMove)
+		pad.velocity = point{}
+		pad.smoothVel = point{}
+	case "end":
+		if !pad.threeFingerDragging {
+			return
+		}
+		pad.threeFingerDragging = false
+		pad.dragging = false
+		pad.threeFingerMoved = false
+		pad.velocity = point{}
+		pad.scrollVelocity = point{}
+		pad.smoothVel = point{}
+		pad.effectiveSpeed = 0
+		pad.travelDist = 0
+		pad.released = time.Time{}
+		pad.threeFingerCoolUntil = now.Add(threeFingerCoolDelay)
+		pad.coolArrows(now, moveCooldown)
+		if pad.send(command{Type: "mouse-up", Button: "left"}) {
+			pad.notifyMouseAction()
+		}
+	}
 }
 
 func (pad *pad) coolArrows(now time.Time, duration time.Duration) {
@@ -726,6 +864,9 @@ func (pad *pad) direction(pos point) string {
 
 func (pad *pad) release(now time.Time, cancel bool) {
 	if !pad.down {
+		if cancel && pad.threeFingerDragging {
+			pad.threeFingerDrag("end", point{}, now)
+		}
 		if cancel && (pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive())) {
 			pad.cancelSystemSwitch(true)
 		}
@@ -780,7 +921,18 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		}
 		pad.scrollVelocity = point{}
 	case pad.moved:
-		if !now.Before(pad.burstUntil) && now.Sub(pad.movedAt) < 70*time.Millisecond && pad.effectiveSpeed > 450 {
+		if !now.Before(pad.burstUntil) &&
+			now.Sub(pad.movedAt) < coastLastFrameMaxAge &&
+			pad.travelDist >= coastMinTravelPt &&
+			pad.effectiveSpeed >= coastMinSpeedPtS &&
+			pad.smoothVel.length() >= coastMinPixelVelPxS {
+			vel := pad.smoothVel
+			if mag := vel.length(); mag > coastMaxVelPxS {
+				vel = point{vel.x * coastMaxVelPxS / mag, vel.y * coastMaxVelPxS / mag}
+			}
+			pad.velocity = vel
+			pad.smoothVel = point{}
+			pad.travelDist = 0
 			pad.ticked = now
 			return
 		}
@@ -802,6 +954,8 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		}
 	}
 	pad.velocity = point{}
+	pad.smoothVel = point{}
+	pad.travelDist = 0
 	pad.scrollVelocity = point{}
 	pad.dragging = false
 }

@@ -97,25 +97,39 @@ func TestScreenScale(t *testing.T) {
 }
 
 func TestPadAspect(t *testing.T) {
-	swipe := func(width float64, delta point, duration time.Duration) (point, bool) {
+	swipe := func(width float64, delta point, duration time.Duration, steps int) (point, bool) {
 		pad, record := setupPad()
 		pad.size, pad.screen = point{width + padEdgeWidth, 460}, point{1920, 1080}
 		now := time.Now()
 		pad.press(point{}, now)
-		now = now.Add(duration)
-		pad.move(delta, now)
-		pixels := point{record.last().DX + pad.residual.x, record.last().DY + pad.residual.y}
+		stepDelta := point{delta.x / float64(steps), delta.y / float64(steps)}
+		stepDur := duration / time.Duration(steps)
+		pos := point{}
+		for range steps {
+			now = now.Add(stepDur)
+			pos = point{pos.x + stepDelta.x, pos.y + stepDelta.y}
+			pad.move(pos, now)
+		}
+		var total point
+		for _, msg := range record.snapshot() {
+			total.x += msg.DX
+			total.y += msg.DY
+		}
+		total.x += pad.residual.x
+		total.y += pad.residual.y
 		pad.release(now, false)
-		return pixels, pad.frame(now.Add(16 * time.Millisecond))
+		return total, pad.frame(now.Add(16 * time.Millisecond))
 	}
-	slow, coast := swipe(315, point{5, 5}, 250*time.Millisecond)
+	slow, coast := swipe(315, point{5, 5}, 250*time.Millisecond, 1)
 	if coast || slow.x/slow.y < 1.1 || slow.x/slow.y > 1.25 {
 		t.Fatal(slow, coast)
 	}
-	narrow, narrowCoast := swipe(315, point{8, 0}, 20*time.Millisecond)
-	wide, wideCoast := swipe(800, point{8, 0}, 20*time.Millisecond)
-	vertical, _ := swipe(315, point{0, 8}, 20*time.Millisecond)
-	wideVertical, _ := swipe(800, point{0, 8}, 20*time.Millisecond)
+	// Multi-frame horizontal sweep >= 28pt: narrow portrait pad boosts horizontal speed and coasts,
+	// whereas wide landscape pad matches vertical speed and stays below coast threshold.
+	narrow, narrowCoast := swipe(315, point{36, 0}, 64*time.Millisecond, 4)
+	wide, wideCoast := swipe(800, point{36, 0}, 64*time.Millisecond, 4)
+	vertical, _ := swipe(315, point{0, 36}, 64*time.Millisecond, 4)
+	wideVertical, _ := swipe(800, point{0, 36}, 64*time.Millisecond, 4)
 	if !narrowCoast || wideCoast || narrow.x < 2*wide.x || vertical != wideVertical || math.Abs(wide.x/vertical.y-1) > .03 {
 		t.Fatal(narrow, wide, vertical, wideVertical, narrowCoast, wideCoast)
 	}
@@ -128,14 +142,19 @@ func TestMoveAndCoastLimit(t *testing.T) {
 	now = now.Add(5 * time.Millisecond)
 	pad.move(point{300, -300}, now)
 	pad.release(now, false)
+	if pad.velocity.length() > coastMaxVelPxS+1e-6 {
+		t.Fatalf("coast initial velocity %v exceeded safety cap %v", pad.velocity.length(), coastMaxVelPxS)
+	}
 	pad.frame(now.Add(16 * time.Millisecond))
 	if len(record.messages) != 2 {
 		t.Fatal(record.messages)
 	}
-	for _, msg := range record.messages {
-		if length := math.Hypot(msg.DX, msg.DY); length > 400 || length < 398 {
-			t.Fatal(msg)
-		}
+	if length := math.Hypot(record.messages[0].DX, record.messages[0].DY); length > 400 || length < 398 {
+		t.Fatalf("first move not clamped to 400: %+v", record.messages[0])
+	}
+	// Capped initial coast velocity keeps each 16ms coast frame smooth and bounded (never 400px fly-off).
+	if length := math.Hypot(record.messages[1].DX, record.messages[1].DY); length <= 0 || length > 60 {
+		t.Fatalf("coast frame out of safe range: %+v (len=%v)", record.messages[1], length)
 	}
 }
 
@@ -748,5 +767,167 @@ func TestDoubleTapDragAfterLowSpeedGlideAndTolerance(t *testing.T) {
 			t.Fatal("subsequent long-press must not be blocked after error reset")
 		}
 		pad.release(next.Add(appSwitchHoldDelay+50*time.Millisecond), false)
+	})
+}
+
+func TestAntiFlyOff120HzMicroBrushAndSmoothing(t *testing.T) {
+	t.Run("120Hz 6pt/5ms single-frame micro-brush stays calm and never coasts", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.size, pad.screen = point{315 + padEdgeWidth, 460}, point{1920, 1080}
+		now := time.Unix(70_000, 0)
+		pad.press(point{160, 220}, now)
+		now = now.Add(5 * time.Millisecond)
+		pad.move(point{166, 220}, now)
+		pad.release(now.Add(5*time.Millisecond), false)
+
+		if pad.velocity.length() != 0 || pad.frame(now.Add(20*time.Millisecond)) {
+			t.Fatalf("micro-brush must not enter inertial coasting: vel=%+v", pad.velocity)
+		}
+		var totalDX float64
+		for _, m := range record.snapshot() {
+			totalDX += m.DX
+		}
+		if totalDX > 12 {
+			t.Fatalf("120Hz 6pt micro-brush jumped too far: totalDX=%v msgs=%+v", totalDX, record.snapshot())
+		}
+	})
+
+	t.Run("short 18pt rapid 120Hz flick (<28pt travel) must not coast", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.size, pad.screen = point{315 + padEdgeWidth, 460}, point{1920, 1080}
+		now := time.Unix(71_000, 0)
+		pad.press(point{100, 220}, now)
+		for step := 1; step <= 3; step++ {
+			now = now.Add(8 * time.Millisecond)
+			pad.move(point{100 + float64(step*6), 220}, now)
+		}
+		countAtLift := len(record.snapshot())
+		pad.release(now.Add(6*time.Millisecond), false)
+		if pad.velocity.length() != 0 || pad.frame(now.Add(22*time.Millisecond)) {
+			t.Fatalf("18pt short flick must not coast: vel=%+v travel=%v", pad.velocity, pad.travelDist)
+		}
+		if len(record.snapshot()) != countAtLift {
+			t.Fatalf("unexpected coast moves emitted: before=%d after=%d", countAtLift, len(record.snapshot()))
+		}
+	})
+
+	t.Run("fast >=28pt swipe paused >=50ms before lift does not coast", func(t *testing.T) {
+		pad, _ := setupPad()
+		pad.size, pad.screen = point{315 + padEdgeWidth, 460}, point{1920, 1080}
+		now := time.Unix(72_000, 0)
+		pad.press(point{60, 220}, now)
+		for step := 1; step <= 4; step++ {
+			now = now.Add(16 * time.Millisecond)
+			pad.move(point{60 + float64(step*16), 220}, now)
+		}
+		pad.release(now.Add(55*time.Millisecond), false)
+		if pad.velocity.length() != 0 {
+			t.Fatalf("paused release must not coast: vel=%+v", pad.velocity)
+		}
+	})
+}
+
+func TestThreeFingerDragAndDragOptions(t *testing.T) {
+	t.Run("three-finger drag emits mouse-down, smoothed move, mouse-up with zero inertia and mouse-action hook", func(t *testing.T) {
+		pad, record := setupPad()
+		mouseActions := 0
+		pad.onMouseAction = func() { mouseActions++ }
+		now := time.Unix(80_000, 0)
+
+		pad.threeFingerDrag("begin", point{}, now)
+		if !pad.threeFingerDragging || !pad.dragging {
+			t.Fatal("expected threeFingerDragging and dragging active on begin")
+		}
+		if last := record.last(); last.Type != "mouse-down" || last.Button != "left" {
+			t.Fatalf("expected mouse-down left on begin, got %+v", last)
+		}
+		if !slices.Contains(record.feedback, "medium") {
+			t.Fatalf("expected medium haptic on begin, got %v", record.feedback)
+		}
+
+		for step := 1; step <= 4; step++ {
+			now = now.Add(16 * time.Millisecond)
+			pad.threeFingerDrag("move", point{18, 6}, now)
+		}
+		if pad.velocity.length() != 0 || pad.smoothVel.length() != 0 {
+			t.Fatalf("three-finger drag must never accumulate coast velocity: vel=%+v smooth=%+v", pad.velocity, pad.smoothVel)
+		}
+
+		pad.threeFingerDrag("end", point{}, now.Add(8*time.Millisecond))
+		if pad.threeFingerDragging || pad.dragging {
+			t.Fatal("expected dragging flags cleared on end")
+		}
+		if last := record.last(); last.Type != "mouse-up" || last.Button != "left" {
+			t.Fatalf("expected mouse-up left on end, got %+v", last)
+		}
+		if mouseActions != 1 {
+			t.Fatalf("expected onMouseAction called once on end, got %d", mouseActions)
+		}
+		// No inertia after release.
+		countAfterEnd := len(record.snapshot())
+		pad.frame(now.Add(24 * time.Millisecond))
+		if len(record.snapshot()) != countAfterEnd {
+			t.Fatalf("three-finger drag end must not coast: %+v", record.snapshot())
+		}
+	})
+
+	t.Run("disabling threeFingerDrag blocks begin and safely releases active drag", func(t *testing.T) {
+		pad, record := setupPad()
+		now := time.Unix(81_000, 0)
+
+		pad.threeFingerDrag("begin", point{}, now)
+		pad.threeFingerDrag("move", point{12, 0}, now.Add(16*time.Millisecond))
+		// Runtime disable while dragging must immediately send mouse-up.
+		pad.setDragOptions(false, true, now.Add(32*time.Millisecond))
+		if pad.threeFingerDragging || pad.dragging {
+			t.Fatal("disabling threeFingerDrag mid-drag must clear dragging state")
+		}
+		if last := record.last(); last.Type != "mouse-up" || last.Button != "left" {
+			t.Fatalf("expected safety mouse-up when disabled mid-drag, got %+v", last)
+		}
+
+		// Subsequent begin/move is ignored while disabled.
+		before := len(record.snapshot())
+		pad.threeFingerDrag("begin", point{}, now.Add(500*time.Millisecond))
+		pad.threeFingerDrag("move", point{20, 0}, now.Add(516*time.Millisecond))
+		if pad.threeFingerDragging || len(record.snapshot()) != before {
+			t.Fatalf("disabled threeFingerDrag must not trigger drag: active=%v msgs=%+v", pad.threeFingerDragging, record.snapshot())
+		}
+	})
+
+	t.Run("disabling doubleTapDrag prevents drag on hold/move while preserving left double-click", func(t *testing.T) {
+		pad, record := setupPad()
+		now := time.Unix(82_000, 0)
+		pad.setDragOptions(true, false, now)
+
+		// Double-tap hold must NOT start drag.
+		pad.press(point{160, 200}, now)
+		pad.release(now.Add(40*time.Millisecond), false)
+		pad.press(point{160, 200}, now.Add(120*time.Millisecond))
+		pad.hold(now.Add(320 * time.Millisecond))
+		if pad.dragging {
+			t.Fatal("doubleTapDrag=false must not start drag on hold")
+		}
+		// Moving on second tap moves cursor normally without mouse-down.
+		pad.move(point{190, 200}, now.Add(340*time.Millisecond))
+		pad.release(now.Add(380*time.Millisecond), false)
+		for _, m := range record.snapshot() {
+			if m.Type == "mouse-down" || m.Type == "mouse-up" {
+				t.Fatalf("doubleTapDrag=false must never send mouse-down/up, got %+v", record.snapshot())
+			}
+		}
+
+		// Quick double-tap STILL emits mouse-click left count=2.
+		record.mu.Lock()
+		record.messages = nil
+		record.mu.Unlock()
+		t2 := now.Add(time.Second)
+		pad.press(point{160, 200}, t2)
+		pad.release(t2.Add(30*time.Millisecond), false)
+		pad.press(point{161, 200}, t2.Add(110*time.Millisecond))
+		pad.release(t2.Add(150*time.Millisecond), false)
+		if got := record.snapshot(); len(got) != 1 || got[0].Type != "mouse-click" || got[0].Button != "left" || got[0].Count != 2 {
+			t.Fatalf("doubleTapDrag=false must still allow left double-click, got %+v", got)
+		}
 	})
 }
