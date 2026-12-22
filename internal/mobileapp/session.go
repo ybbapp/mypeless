@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -155,6 +156,7 @@ func (remote *app) hide() {
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
 	remote.syncVolumeControl()
+	remote.resetVolumeHUD()
 	remote.lock()
 	remote.closeCamera()
 	remote.refresh()
@@ -207,6 +209,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.caption = event{}
 		remote.captionAnim.reset()
 		remote.bumpCaption()
+		remote.resetVolumeHUD()
 		remote.pad.release(now, true)
 		remote.pad.released = time.Time{}
 		remote.pad.velocity = point{}
@@ -320,6 +323,185 @@ func (remote *app) syncVolumeControl() {
 	}
 }
 
+const (
+	volumeHUDDuration      = 1200 * time.Millisecond
+	volumeHUDFadeDuration  = 180 * time.Millisecond
+	volumeHUDPulseDuration = 160 * time.Millisecond
+)
+
+type volumeHUDState struct {
+	visible  bool
+	action   string
+	streak   int
+	hasLevel bool
+	level    float64
+	muted    bool
+	shownAt  time.Time
+	hideAt   time.Time
+	pulse    float32
+	opacity  float32
+}
+
+func (s *volumeHUDState) reset() {
+	*s = volumeHUDState{}
+}
+
+func (s *volumeHUDState) trigger(action string, now time.Time) {
+	if s.visible && s.action == action && (action == "vol-up" || action == "vol-down") {
+		s.streak++
+	} else {
+		s.action = action
+		s.streak = 1
+	}
+	s.visible = true
+	s.shownAt = now
+	s.hideAt = now.Add(volumeHUDDuration)
+	s.pulse = 1
+	s.opacity = 1
+}
+
+func (s *volumeHUDState) applyState(level float64, muted bool, now time.Time) bool {
+	if math.IsNaN(level) || math.IsInf(level, 0) {
+		return false
+	}
+	level = max(0, min(1, level))
+	s.hasLevel = true
+	s.level = level
+	s.muted = muted
+	s.visible = true
+	s.shownAt = now
+	if hideAt := now.Add(volumeHUDDuration); hideAt.After(s.hideAt) {
+		s.hideAt = hideAt
+	}
+	s.opacity = 1
+	return true
+}
+
+func (s *volumeHUDState) step(now time.Time) (changed, more bool) {
+	if !s.visible {
+		return false, false
+	}
+	if !now.Before(s.hideAt) {
+		s.visible = false
+		s.action = ""
+		s.streak = 0
+		s.pulse = 0
+		s.opacity = 0
+		return true, false
+	}
+	var nextPulse float32
+	if elapsed := now.Sub(s.shownAt); elapsed >= 0 && elapsed < volumeHUDPulseDuration {
+		nextPulse = float32(1 - elapsed.Seconds()/volumeHUDPulseDuration.Seconds())
+	}
+	nextOpacity := float32(1)
+	if rem := s.hideAt.Sub(now); rem < volumeHUDFadeDuration {
+		nextOpacity = max(0, min(1, float32(rem.Seconds()/volumeHUDFadeDuration.Seconds())))
+	}
+	changed = math.Abs(float64(nextPulse-s.pulse)) > 0.005 || math.Abs(float64(nextOpacity-s.opacity)) > 0.005
+	s.pulse = nextPulse
+	s.opacity = nextOpacity
+	return changed, true
+}
+
+func (s *volumeHUDState) iconKind() string {
+	if s.hasLevel {
+		if s.muted || s.level <= 0.001 {
+			return "vol-mute"
+		}
+		if s.level < 0.5 {
+			return "vol-down"
+		}
+		return "vol-up"
+	}
+	switch s.action {
+	case "vol-down":
+		return "vol-down"
+	case "mute":
+		return "vol-mute"
+	default:
+		return "vol-up"
+	}
+}
+
+func (s *volumeHUDState) fallbackText() string {
+	switch s.action {
+	case "vol-down":
+		return "电脑音量 -"
+	case "mute":
+		return "电脑已静音"
+	default:
+		return "电脑音量 +"
+	}
+}
+
+func (s *volumeHUDState) streakBadge() string {
+	if s.hasLevel || s.streak < 2 {
+		return ""
+	}
+	switch s.action {
+	case "vol-up":
+		return "+" + strconv.Itoa(s.streak)
+	case "vol-down":
+		return "-" + strconv.Itoa(s.streak)
+	default:
+		return ""
+	}
+}
+
+func (s *volumeHUDState) percent() int {
+	return int(math.Round(max(0, min(1, s.level)) * 100))
+}
+
+func (s *volumeHUDState) percentText() string {
+	if s.muted {
+		return "静音"
+	}
+	return strconv.Itoa(s.percent()) + "%"
+}
+
+func (remote *app) bumpVolumeHUD() {
+	if remote.volumeHUDTick != nil {
+		remote.volumeHUDTick.Set(remote.volumeHUDTick.Peek() + 1)
+	}
+}
+
+func (remote *app) resetVolumeHUD() {
+	had := remote.volumeHUD.visible || remote.volumeHUD.hasLevel
+	remote.volumeHUD.reset()
+	if had {
+		remote.bumpVolumeHUD()
+	}
+}
+
+func (remote *app) showVolumeHUD(action string) {
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	remote.volumeHUD.trigger(action, now)
+	remote.bumpVolumeHUD()
+	if remote.volumeHUDLoop != nil {
+		remote.volumeHUDLoop.Start()
+	}
+}
+
+func (remote *app) receiveVolumeState(level float64, muted bool) {
+	if !remote.connected || remote.reconnecting || !remote.hasControl() {
+		return
+	}
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	if !remote.volumeHUD.applyState(level, muted, now) {
+		return
+	}
+	remote.bumpVolumeHUD()
+	if remote.volumeHUDLoop != nil {
+		remote.volumeHUDLoop.Start()
+	}
+}
+
 func normalizeVolumeMediaAction(action string) string {
 	switch action {
 	case "vol-up", "volume-up":
@@ -329,6 +511,25 @@ func normalizeVolumeMediaAction(action string) string {
 	default:
 		return ""
 	}
+}
+
+func (remote *app) triggerVolumeMedia(action string) bool {
+	switch action {
+	case "vol-up", "vol-down", "mute":
+	default:
+		return false
+	}
+	if !remote.connected || remote.reconnecting || !remote.hasControl() || remote.pad.send == nil {
+		return false
+	}
+	if !remote.pad.send(command{Type: "media", Action: action}) {
+		return false
+	}
+	if remote.now != nil {
+		remote.lastActivity = remote.now()
+	}
+	remote.showVolumeHUD(action)
+	return true
 }
 
 func (remote *app) handleVolumeKey(action string) bool {
@@ -342,6 +543,7 @@ func (remote *app) handleVolumeKey(action string) bool {
 	if remote.now != nil {
 		remote.lastActivity = remote.now()
 	}
+	remote.showVolumeHUD(wireAction)
 	if remote.pad.haptic != nil {
 		remote.pad.haptic.Light()
 	}

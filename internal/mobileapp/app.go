@@ -108,6 +108,9 @@ type app struct {
 	volumeControlSynced                   bool
 	volumeControlActive                   bool
 	setVolumeControlFn                    func(bool)
+	volumeHUD                             volumeHUDState
+	volumeHUDTick                         *ui.Signal[int]
+	volumeHUDLoop                         *ui.FrameLoop
 }
 
 func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
@@ -148,9 +151,10 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		toolsSig:     ui.NewSignal(""),
 		composerMode: ui.NewSignal("voice"),
 		voiceLevel:   ui.NewSignal[float32](0),
-		keyboardOpen: ui.NewSignal(false),
-		captionTick:  ui.NewSignal(0),
-		modLease:     new(modifierLease),
+		keyboardOpen:  ui.NewSignal(false),
+		captionTick:   ui.NewSignal(0),
+		volumeHUDTick: ui.NewSignal(0),
+		modLease:      new(modifierLease),
 		pad:          pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 	if send != nil {
@@ -630,6 +634,7 @@ func (remote *app) resetPeer() {
 	remote.remoteEnabled, remote.remoteAccessibility, remote.appSwitcher = false, false, false
 	remote.pad.SystemSwitcherSupported = false
 	remote.syncVolumeControl()
+	remote.resetVolumeHUD()
 	remote.control = event{}
 	remote.caption = event{}
 	remote.captionAnim.reset()
@@ -865,10 +870,10 @@ func (remote *app) dial() {
 						remote.packJob(job)
 					}
 				})
-			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "remote-error", "control-state", "caption", "mute", "file-result":
+			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
 					remote.receive(message)
-					if message.Type != "caption" {
+					if message.Type != "caption" && message.Type != "volume-state" {
 						remote.refresh()
 					}
 				})
@@ -967,6 +972,7 @@ func (remote *app) receive(message event) {
 			remote.dismissKeyboard()
 			remote.clearModifiers()
 			remote.closeScreen()
+			remote.resetVolumeHUD()
 		}
 		arrange(message.Hosts)
 		remote.cluster = message
@@ -984,6 +990,7 @@ func (remote *app) receive(message event) {
 		remote.dismissKeyboard()
 		remote.clearModifiers()
 		remote.closeScreen()
+		remote.resetVolumeHUD()
 		remote.pad.cancelThreeFingerDrag(remote.now())
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(false)
@@ -1043,7 +1050,14 @@ func (remote *app) receive(message event) {
 				remote.padLoop.Start()
 			}
 		}
+		if !message.Enabled {
+			remote.resetVolumeHUD()
+		}
 		remote.syncVolumeControl()
+	case "volume-state":
+		if message.VolumeLevel != nil {
+			remote.receiveVolumeState(*message.VolumeLevel, message.Muted)
+		}
 	case "app-switch-state":
 		wasActive := remote.pad.SystemSwitcherActive || remote.pad.switching
 		ended := remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)

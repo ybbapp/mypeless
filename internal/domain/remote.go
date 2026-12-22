@@ -61,3 +61,16 @@ type RemoteModifierController interface {
 	SetRemoteModifiers(ctx context.Context, mods []RemoteModifier) ([]RemoteModifier, error)
 	ReleaseRemoteModifiers(ctx context.Context) error
 }
+
+// RemoteVolumeStatus represents the current desktop output volume state.
+type RemoteVolumeStatus struct {
+	Level float64 // 0.0 .. 1.0
+	Muted bool
+}
+
+// RemoteVolumeReader is an optional narrow interface implemented by desktop
+// backends that can read the current system output volume directly without
+// spawning external processes.
+type RemoteVolumeReader interface {
+	SystemVolume(ctx context.Context) (RemoteVolumeStatus, error)
+}

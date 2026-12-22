@@ -88,6 +88,7 @@ func (remote *app) view() {
 					remote.content()
 				}
 			})
+			remote.volumeHUDOverlay()
 			return
 		}
 		safe := context.SafeArea()
@@ -1824,6 +1825,165 @@ func (remote *app) trackpadModifierCapsule() {
 	})
 }
 
+func (remote *app) volumeHUDOverlay() {
+	ctx := ui.Current()
+	size := ctx.Size()
+	safeArea := ctx.SafeArea()
+	loop := ui.OnFrame(func(frame ui.Frame) bool {
+		changed, more := remote.volumeHUD.step(frame.Now)
+		if changed {
+			remote.bumpVolumeHUD()
+		}
+		return more
+	})
+	remote.volumeHUDLoop = loop
+	ui.OnCleanup(func() {
+		if remote.volumeHUDLoop == loop {
+			remote.volumeHUDLoop = nil
+		}
+	})
+	if remote.volumeHUD.visible {
+		loop.Start()
+	}
+
+	type volumeHUDKey struct {
+		visible  bool
+		hasLevel bool
+		muted    bool
+		action   string
+		streak   int
+		percent  int
+		full     bool
+		dark     bool
+	}
+
+	ui.DynamicOn(func() volumeHUDKey {
+		remote.volumeHUDTick.Get()
+		remote.revision.Get()
+		if !remote.connected || remote.reconnecting || !remote.hasControl() || !remote.volumeHUD.visible {
+			return volumeHUDKey{}
+		}
+		v := &remote.desktop
+		bounds := size.Get()
+		full := v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
+		return volumeHUDKey{
+			visible:  true,
+			hasLevel: remote.volumeHUD.hasLevel,
+			muted:    remote.volumeHUD.muted,
+			action:   remote.volumeHUD.action,
+			streak:   remote.volumeHUD.streak,
+			percent:  remote.volumeHUD.percent(),
+			full:     full,
+			dark:     ctx.Theme().Dark,
+		}
+	}, func(key volumeHUDKey) {
+		if !key.visible {
+			return
+		}
+		useDark := key.dark || key.full
+		th := remotePalette(useDark)
+		topOffset := float32(56)
+		if key.full {
+			topOffset = 14
+		}
+		pillBg := s.Hex("#FFFFFF").Alpha(0.95)
+		trackBg := s.Hex("#0F172A").Alpha(0.11)
+		if useDark {
+			pillBg = s.Hex("#151C28").Alpha(0.92)
+			trackBg = s.Hex("#F8FAFC").Alpha(0.16)
+		}
+		isMuted := (key.hasLevel && key.muted) || (!key.hasLevel && key.action == "mute")
+		pulseAccent := th.Accent
+		if isMuted {
+			pulseAccent = th.Danger
+		}
+		iconKind := remote.volumeHUD.iconKind()
+
+		ui.Box().PassThrough(true).Style(
+			s.Position(s.Absolute), s.Left(16), s.Right(16),
+			s.Align(s.Center), s.Justify(s.Center), s.ZIndex(60),
+			s.Dynamic(func() s.Attr {
+				in := safeArea.Get()
+				return s.Top(in.Top + topOffset)
+			}),
+		).Children(func() {
+			ui.Row().PassThrough(true).Label("电脑音量").Style(
+				s.Height(40), s.Padding(0, 14), s.Gap(10),
+				s.Radius(radiusPill), s.BorderWidth(1),
+				s.Align(s.Center), s.Justify(s.Center), s.MaxWidth(s.Fill),
+				s.Background(pillBg), s.Shadow(th.ShadowFloat),
+				s.Dynamic(func() s.Attr {
+					remote.volumeHUDTick.Get()
+					opacity := remote.volumeHUD.opacity
+					pulse := remote.volumeHUD.pulse
+					border := th.BorderStrong.MixOklab(pulseAccent.Alpha(0.62), pulse)
+					return s.Of(
+						s.BorderColor(border),
+						s.Opacity(opacity),
+						s.Scale(1+0.024*pulse),
+						s.Translate(0, -4*(1-opacity)),
+					)
+				}),
+			).Children(func() {
+				iconBox := ui.Box().PassThrough(true).Style(s.Width(20), s.Height(20), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+					fg := th.Text.MixOklab(th.Accent, 0.25+0.55*remote.volumeHUD.pulse)
+					if isMuted {
+						fg = th.DangerText
+					} else if !key.hasLevel {
+						fg = th.AccentText
+					} else if key.percent == 0 {
+						fg = th.TextMuted
+					}
+					drawIcon(p, r, iconKind, fg)
+				})
+				ui.Watch(remote.volumeHUDTick.Get, func(_, _ int) { iconBox.Repaint() })
+
+				if key.hasLevel {
+					barBox := ui.Box().PassThrough(true).Label("电脑音量进度条").Style(s.Width(124), s.Height(6), s.Radius(3), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+						p.Fill(r, trackBg, r.H/2)
+						if key.muted {
+							return
+						}
+						frac := float32(max(0, min(1, remote.volumeHUD.level)))
+						if frac <= 0 {
+							return
+						}
+						fillW := min(r.W, max(r.H, r.W*frac))
+						fillColor := th.Accent.MixOklab(th.White, 0.22*remote.volumeHUD.pulse)
+						p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, fillColor, r.H/2)
+					})
+					ui.Watch(remote.volumeHUDTick.Get, func(_, _ int) { barBox.Repaint() })
+
+					textColor := th.Text
+					if key.muted {
+						textColor = th.DangerText
+					}
+					ui.Text(remote.volumeHUD.percentText()).PassThrough(true).Style(
+						s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(textColor),
+						s.MinWidth(34), s.TextAlign(s.End), s.MaxLines(1), s.NoShrink(true),
+					)
+					return
+				}
+
+				ui.Text(remote.volumeHUD.fallbackText()).PassThrough(true).Style(
+					s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.Text),
+					s.MaxLines(1), s.NoShrink(true),
+				)
+				if badge := remote.volumeHUD.streakBadge(); badge != "" {
+					ui.Box().PassThrough(true).Style(
+						s.Height(20), s.Padding(0, 7), s.Radius(radiusPill),
+						s.Background(th.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					).Children(func() {
+						ui.Text(badge).PassThrough(true).Style(
+							s.FontSize(11.5), s.FontWeight(s.Bold), s.TextColor(th.AccentText), s.MaxLines(1),
+						)
+					})
+				}
+			})
+		})
+	})
+}
+
 func (remote *app) trackpad() {
 	context := ui.Current()
 	pad := &remote.pad
@@ -2918,7 +3078,11 @@ func (remote *app) remoteActions() {
 						for _, item := range mediaItems {
 							act := item.action
 							subIconOnly(item.label, item.icon, func() {
-								remote.pad.send(command{Type: "media", Action: act})
+								if act == "vol-up" || act == "vol-down" || act == "mute" {
+									remote.triggerVolumeMedia(act)
+								} else {
+									remote.pad.send(command{Type: "media", Action: act})
+								}
 								remote.pad.haptic.Selection()
 							})
 						}
