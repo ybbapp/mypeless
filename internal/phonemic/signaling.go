@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"runtime"
@@ -35,6 +36,7 @@ type signalMessage struct {
 type peer struct {
 	ime              imeSession
 	clientID         string
+	route            string
 	deviceName       string
 	connected, muted bool
 	controlOpen      bool
@@ -58,9 +60,64 @@ type peer struct {
 	pcmOpen          bool
 	ctx              context.Context
 	cancel           context.CancelFunc
+	kickOnce         sync.Once
+	kicked           chan struct{}
+	signalCloseOnce  sync.Once
+	signalClosed     chan struct{}
 	resolveOnce      sync.Once
 	resolver         *mdns.Conn
 	resolving        chan struct{}
+}
+
+const (
+	routeLAN   = "lan"
+	routeCloud = "cloud"
+)
+
+func (p *peer) routeLabel() string {
+	if p == nil {
+		return ""
+	}
+	if p.route != "" {
+		return p.route
+	}
+	if strings.HasPrefix(p.clientID, "lan-") {
+		return routeLAN
+	}
+	return routeCloud
+}
+
+func (p *peer) logFields() string {
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("client=%s, device=%s, name=%q, route=%s", p.clientID, p.deviceID, p.deviceName, p.routeLabel())
+}
+
+func (p *peer) markKicked() {
+	if p == nil || p.kicked == nil {
+		return
+	}
+	p.kickOnce.Do(func() { close(p.kicked) })
+}
+
+func (p *peer) notifySignalClose() {
+	if p == nil || p.signalClosed == nil {
+		return
+	}
+	p.signalCloseOnce.Do(func() { close(p.signalClosed) })
+}
+
+func isClosedChan(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 type localCandidate struct {
@@ -315,20 +372,20 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, candidates cha
 					if validDeviceID.MatchString(msg.DeviceID) {
 						logDevice = msg.DeviceID
 					}
-					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=%s)", logDevice, invalidReason)
+					log.Printf("phonemic: offer rejected (route=cloud, client=%s, action=denied, device=%s, reason=%s)", id, logDevice, invalidReason)
 					if err := reject("denied"); err != nil {
 						return err
 					}
 					continue
 				}
 				if err != nil {
-					log.Printf("phonemic: offer filter failed (device=%s)", device.DeviceID)
+					log.Printf("phonemic: offer filter failed (route=cloud, client=%s, device=%s)", id, device.DeviceID)
 					s.peerError(room)
 					continue
 				}
 				needsReplace := p == nil || p.needsReplacement(sdp)
 				if status, reason := s.checkDeviceAccess(room, p, device); status != Approved {
-					log.Printf("phonemic: offer rejected (action=%s, device=%s, reason=%s)", status, device.DeviceID, reason)
+					log.Printf("phonemic: offer rejected (route=cloud, client=%s, action=%s, device=%s, reason=%s)", id, status, device.DeviceID, reason)
 					if err := reject(status); err != nil {
 						return err
 					}
@@ -345,7 +402,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, candidates cha
 					continue
 				}
 				if !s.bindPeerDevice(room, p, device.DeviceID) {
-					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=bind peer device failed)", device.DeviceID)
+					log.Printf("phonemic: offer rejected (route=cloud, client=%s, action=denied, device=%s, reason=bind peer device failed)", id, device.DeviceID)
 					if err := reject("denied"); err != nil {
 						return err
 					}
@@ -399,8 +456,12 @@ func readSignals(ctx context.Context, ws *websocket.Conn, incoming chan<- signal
 }
 
 func (s *Service) replacePeer(room *pairing, id string, old *peer, candidates chan<- localCandidate) *peer {
+	return s.replacePeerWithRoute(room, id, routeCloud, old, candidates)
+}
+
+func (s *Service) replacePeerWithRoute(room *pairing, id, route string, old *peer, candidates chan<- localCandidate) *peer {
 	s.resetPeer(room, old)
-	p, err := s.newPeer(room, id, candidates)
+	p, err := s.newPeerWithRoute(room, id, route, candidates)
 	if err != nil {
 		s.peerError(room)
 	}
@@ -444,6 +505,18 @@ func (s *Service) resetPeer(room *pairing, old *peer) {
 	s.closePeer(old)
 }
 
+func (s *Service) resetUnconnectedPeer(room *pairing, clientID string) {
+	s.mu.Lock()
+	old := room.peers[clientID]
+	if old == nil || old.connected {
+		s.mu.Unlock()
+		return
+	}
+	s.detachPeerLocked(room, old)
+	s.mu.Unlock()
+	s.closePeer(old)
+}
+
 func (s *Service) detachPeerLocked(room *pairing, old *peer) {
 	delete(room.peers, old.clientID)
 	if s.room == room {
@@ -453,25 +526,48 @@ func (s *Service) detachPeerLocked(room *pairing, old *peer) {
 }
 
 func (s *Service) closePeer(old *peer) {
-	if old != nil {
-		old.cancel()
-		old.fileRx.close()
-		s.syncRemote()
-		if old.pcmOpen {
-			log.Printf("phonemic: pcm16 closed with peer")
-		}
-		log.Printf("phonemic: closing peer")
-		_ = old.pc.Close()
+	if old == nil {
+		return
 	}
+	s.mu.Lock()
+	fields := old.logFields()
+	pcmOpen := old.pcmOpen
+	s.mu.Unlock()
+	old.cancel()
+	old.fileRx.close()
+	s.syncRemote()
+	extra := ""
+	if summary := candidatePairSummary(old.pc); summary != "" {
+		extra = ", " + summary
+	}
+	if pcmOpen {
+		log.Printf("phonemic: pcm16 closed with peer (%s%s)", fields, extra)
+	}
+	log.Printf("phonemic: closing peer (%s%s)", fields, extra)
+	_ = old.pc.Close()
 }
 
 func (s *Service) newPeer(room *pairing, id string, candidates chan<- localCandidate) (*peer, error) {
+	return s.newPeerWithRoute(room, id, routeCloud, candidates)
+}
+
+func (s *Service) newPeerWithRoute(room *pairing, id, route string, candidates chan<- localCandidate) (*peer, error) {
 	pc, err := lanPeerConnection()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(room.ctx)
-	p := &peer{clientID: id, pc: pc, ctx: ctx, cancel: cancel, fileRx: &fileReceiver{}, resolving: make(chan struct{}, 16)}
+	p := &peer{
+		clientID:     id,
+		route:        route,
+		pc:           pc,
+		ctx:          ctx,
+		cancel:       cancel,
+		fileRx:       &fileReceiver{},
+		kicked:       make(chan struct{}),
+		signalClosed: make(chan struct{}),
+		resolving:    make(chan struct{}, 16),
+	}
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		if candidate == nil || !selectedLAN(candidate) {
 			return
@@ -486,7 +582,13 @@ func (s *Service) newPeer(room *pairing, id string, candidates chan<- localCandi
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.room == room && room.peers[id] == p {
-			log.Printf("phonemic: peer %s", state)
+			extra := ""
+			if state == webrtc.PeerConnectionStateConnected || state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+				if summary := candidatePairSummary(p.pc); summary != "" {
+					extra = ", " + summary
+				}
+			}
+			log.Printf("phonemic: peer %s (%s%s)", state, p.logFields(), extra)
 			s.updateMediaStateLocked(room, p)
 		}
 	})
@@ -584,6 +686,7 @@ func (s *Service) refreshMedia(room *pairing, now time.Time) {
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed ||
 			current.pcm != nil && current.pcm.ReadyState() == webrtc.DataChannelStateClosed {
 			s.detachPeerLocked(room, current)
+			current.notifySignalClose()
 			go s.closePeer(current)
 			continue
 		}
@@ -661,11 +764,29 @@ func (s *Service) refreshInterfaces(room *pairing) {
 		s.mu.Unlock()
 		return
 	}
+	oldName := s.state.HostName
+	oldIPs := slices.Clone(s.state.LocalIPs)
 	s.state.HostName, s.state.LocalIPs = name, ips
 	s.refreshQRLocked()
 	s.notifyLocked()
 	s.mu.Unlock()
+	removed, added := diffStrings(oldIPs, ips)
+	log.Printf("phonemic: host interfaces changed (host=%q, oldHost=%q, old=%v, new=%v, added=%v, removed=%v)", name, oldName, oldIPs, ips, added, removed)
 	s.refreshHostInfo()
+}
+
+func diffStrings(oldList, newList []string) (removed, added []string) {
+	for _, v := range oldList {
+		if !slices.Contains(newList, v) {
+			removed = append(removed, v)
+		}
+	}
+	for _, v := range newList {
+		if !slices.Contains(oldList, v) {
+			added = append(added, v)
+		}
+	}
+	return removed, added
 }
 
 func (s *Service) refreshHostInfo() {
@@ -819,9 +940,13 @@ func (s *Service) updateMediaStateLocked(room *pairing, p *peer) {
 	pcmOpen := channelOpen(p.pcm)
 	if p.pcmOpen != pcmOpen {
 		if pcmOpen {
-			log.Printf("phonemic: pcm16 open")
+			extra := ""
+			if summary := candidatePairSummary(p.pc); summary != "" {
+				extra = ", " + summary
+			}
+			log.Printf("phonemic: pcm16 open (%s%s)", p.logFields(), extra)
 		} else {
-			log.Printf("phonemic: pcm16 closed")
+			log.Printf("phonemic: pcm16 closed (%s)", p.logFields())
 		}
 		p.pcmOpen = pcmOpen
 	}
@@ -842,16 +967,21 @@ func (s *Service) updateMediaStateLocked(room *pairing, p *peer) {
 	}
 	p.controlOpen = controlOpen
 	if connected && (!p.connected || p.peerIP != ip) {
-		for id, old := range room.peers {
-			if old != p && old.connected && old.deviceID == p.deviceID {
-				delete(room.peers, id)
-				if room.controller == old {
-					s.setControllerLocked(room, p)
+		if p.deviceID != "" {
+			for id, old := range room.peers {
+				if old != p && old.deviceID == p.deviceID {
+					delete(room.peers, id)
+					room.controlDirty = true
+					if room.controller == old {
+						s.setControllerLocked(room, p)
+					}
+					if room.pendingControl != nil && room.pendingControl.requester == old {
+						room.pendingControl.requester = p
+					}
+					old.notifySignalClose()
+					log.Printf("phonemic: closing stale peer for same device (stale=%s, active=%s)", old.logFields(), p.logFields())
+					go s.closePeer(old)
 				}
-				if room.pendingControl != nil && room.pendingControl.requester == old {
-					room.pendingControl.requester = p
-				}
-				go s.closePeer(old)
 			}
 		}
 		s.state.ErrorKey = ""

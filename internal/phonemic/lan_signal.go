@@ -26,7 +26,7 @@ func (s *Service) handleDirectLANSignal(room *pairing, w http.ResponseWriter, r 
 	if len(clientID) > 20 {
 		clientID = clientID[:20]
 	}
-	log.Printf("phonemic: direct LAN signaling connected (client=%s)", clientID)
+	log.Printf("phonemic: direct LAN signaling connected (client=%s, remote=%s)", clientID, r.RemoteAddr)
 	_ = s.serveDirectSignal(room, ws, clientID)
 }
 
@@ -51,6 +51,7 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 		cancel()
 		_ = ws.CloseNow()
 		<-readDone
+		s.resetUnconnectedPeer(room, clientID)
 	}()
 
 	if err := writeSignal(ctx, ws, signalMessage{Type: "ready"}); err != nil {
@@ -65,22 +66,33 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 	defer idle.Stop()
 
 	challenge := ""
+	var kickCh <-chan struct{}
+	var closedCh <-chan struct{}
+	watchPeer := func(p *peer) {
+		if p == nil {
+			kickCh = nil
+			closedCh = nil
+			return
+		}
+		kickCh = p.kicked
+		closedCh = p.signalClosed
+	}
 	for {
 		select {
-		case kicked := <-room.kicks:
-			if kicked.clientID != clientID {
-				// Re-queue kicks intended for another peer so other loops observe them.
-				select {
-				case room.kicks <- kicked:
-				default:
-				}
-				continue
-			}
-			if current, _ := s.lookupPeer(room, clientID); current == nil {
+		case <-kickCh:
+			challenge = ""
+			_ = writeSignal(ctx, ws, signalMessage{Type: "access", Action: "kicked"})
+			return nil
+		case <-closedCh:
+			if isClosedChan(kickCh) {
 				challenge = ""
 				_ = writeSignal(ctx, ws, signalMessage{Type: "access", Action: "kicked"})
 				return nil
 			}
+			log.Printf("phonemic: direct LAN peer closed, notifying client (client=%s)", clientID)
+			challenge = ""
+			_ = writeSignal(ctx, ws, signalMessage{Type: "left"})
+			return nil
 		case <-room.ctx.Done():
 			return room.ctx.Err()
 		case <-readDone:
@@ -90,9 +102,11 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 		case msg := <-incoming:
 			idle.Reset(idleLimit)
 			p, healthy := s.lookupPeer(room, clientID)
+			watchPeer(p)
 			reject := func(reason string) error {
 				if !healthy {
 					s.resetPeer(room, p)
+					watchPeer(nil)
 				}
 				return writeSignal(ctx, ws, signalMessage{Type: "access", Action: reason})
 			}
@@ -102,7 +116,8 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 			case msg.Type == "ready":
 				challenge = ""
 				if !healthy {
-					s.replacePeer(room, clientID, p, candidates)
+					next := s.replacePeerWithRoute(room, clientID, routeLAN, p, candidates)
+					watchPeer(next)
 				}
 			case msg.Type == "hello":
 				challenge = rand.Text()
@@ -117,39 +132,49 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 				challenge = ""
 				if !healthy || msg.Type == "control" {
 					s.resetPeer(room, p)
+					watchPeer(nil)
 				}
 			case msg.Type == "offer":
 				device, invalidReason := msg.verifyIdentity(challenge)
 				challenge = ""
 				sdp, embedded, err := filterOffer(msg.SDP)
 				if invalidReason != "" {
+					logDevice := "<invalid>"
+					if validDeviceID.MatchString(msg.DeviceID) {
+						logDevice = msg.DeviceID
+					}
+					log.Printf("phonemic: offer rejected (route=lan, client=%s, action=denied, device=%s, reason=%s)", clientID, logDevice, invalidReason)
 					if err := reject("denied"); err != nil {
 						return err
 					}
 					continue
 				}
 				if err != nil {
+					log.Printf("phonemic: offer filter failed (route=lan, client=%s, device=%s)", clientID, device.DeviceID)
 					s.peerError(room)
 					continue
 				}
 				needsReplace := p == nil || p.needsReplacement(sdp)
-				if status, _ := s.checkDeviceAccess(room, p, device); status != Approved {
+				if status, reason := s.checkDeviceAccess(room, p, device); status != Approved {
+					log.Printf("phonemic: offer rejected (route=lan, client=%s, action=%s, device=%s, reason=%s)", clientID, status, device.DeviceID, reason)
 					if err := reject(status); err != nil {
 						return err
 					}
 					continue
 				}
 				if needsReplace {
-					next := s.replacePeer(room, clientID, p, candidates)
+					next := s.replacePeerWithRoute(room, clientID, routeLAN, p, candidates)
 					if p != nil && next != nil {
 						next.pending = p.pending
 					}
 					p = next
+					watchPeer(p)
 				}
 				if p == nil {
 					continue
 				}
 				if !s.bindPeerDevice(room, p, device.DeviceID) {
+					log.Printf("phonemic: offer rejected (route=lan, client=%s, action=denied, device=%s, reason=bind peer device failed)", clientID, device.DeviceID)
 					if err := reject("denied"); err != nil {
 						return err
 					}
@@ -157,6 +182,7 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 				}
 				answer, err := s.answer(p, sdp)
 				if err != nil {
+					log.Printf("phonemic: offer answer failed (route=lan, client=%s, device=%s)", clientID, device.DeviceID)
 					s.peerError(room)
 					continue
 				}
