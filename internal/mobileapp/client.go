@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -424,11 +425,26 @@ func (peer *client) pcm(data []byte) {
 	}
 }
 
+func logConn(format string, args ...any) {
+	log.Printf("mobileapp: "+format, args...)
+}
+
 func isFakeOrBenchmarkIP(address net.IP) bool {
 	if ip4 := address.To4(); ip4 != nil {
 		return ip4[0] == 198 && (ip4[1]&0xfe) == 18
 	}
 	return false
+}
+
+func isCGNATIP(address net.IP) bool {
+	if ip4 := address.To4(); ip4 != nil {
+		return ip4[0] == 100 && (ip4[1]&0xc0) == 64
+	}
+	return false
+}
+
+func isNonLANIP(address net.IP) bool {
+	return isFakeOrBenchmarkIP(address) || isCGNATIP(address)
 }
 
 func isUsableLANIP(address net.IP) bool {
@@ -439,7 +455,7 @@ func isUsableLANIP(address net.IP) bool {
 	if ip4 == nil {
 		return false
 	}
-	if isFakeOrBenchmarkIP(ip4) || ip4.IsLinkLocalUnicast() || ip4.IsLoopback() {
+	if isNonLANIP(ip4) || ip4.IsLinkLocalUnicast() || ip4.IsLoopback() {
 		return false
 	}
 	return ip4.IsPrivate()
@@ -449,10 +465,36 @@ func localIP(address net.IP) bool {
 	if address == nil {
 		return false
 	}
-	if isFakeOrBenchmarkIP(address) || address.IsLinkLocalUnicast() {
+	if isNonLANIP(address) || address.IsLinkLocalUnicast() {
 		return false
 	}
 	return address.IsPrivate() || address.IsLoopback()
+}
+
+var excludedMobileInterfacePrefixes = []string{
+	// Cellular interfaces (Android / iOS)
+	"rmnet", "ccmni", "pdp_ip", "wwan", "clat", "v4-rmnet", "r_rmnet",
+	// Container / virtual / VPN / peer-to-peer / VLAN interfaces
+	"docker", "br-", "veth", "virbr", "cni", "flannel", "kube", "podman",
+	"tun", "tap", "wg", "utun", "tailscale", "zt",
+	"bridge", "awdl", "llw", "anpi", "vlan", "feth", "vmenet", "vmnet",
+	"gif", "stf", "pktap", "iptap", "xhc",
+}
+
+// isAllowedMobileLANInterface filters out cellular, container, VPN, and
+// virtual interfaces while keeping standard LAN interfaces such as wlan*,
+// eth*, en*, and ap*.
+func isAllowedMobileLANInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range excludedMobileInterfacePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 type directTarget struct {
@@ -461,9 +503,133 @@ type directTarget struct {
 }
 
 const (
-	directLANStagger = 450 * time.Millisecond
-	directLANTimeout = 1800 * time.Millisecond
+	directLANIPStagger     = 175 * time.Millisecond
+	directLANStagger       = 450 * time.Millisecond
+	directLANTimeout       = 1800 * time.Millisecond
+	maxDirectLANCandidates = 4
+	peerFailedDebounce     = 400 * time.Millisecond
+	peerDisconnectedGrace  = 4500 * time.Millisecond
 )
+
+type connectionWatchdog struct {
+	mu                sync.Mutex
+	failedOnce        bool
+	stopped           bool
+	disconnectedTimer *time.Timer
+	failedTimer       *time.Timer
+	grace             time.Duration
+	failedDelay       time.Duration
+	onCancel          func()
+	logFn             func(format string, args ...any)
+}
+
+func newConnectionWatchdog(grace, failedDelay time.Duration, onCancel func()) *connectionWatchdog {
+	if grace <= 0 {
+		grace = peerDisconnectedGrace
+	}
+	if failedDelay <= 0 {
+		failedDelay = peerFailedDebounce
+	}
+	return &connectionWatchdog{
+		grace:       grace,
+		failedDelay: failedDelay,
+		onCancel:    onCancel,
+		logFn:       logConn,
+	}
+}
+
+func (w *connectionWatchdog) log(format string, args ...any) {
+	if w.logFn != nil {
+		w.logFn(format, args...)
+	}
+}
+
+func (w *connectionWatchdog) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	if w.disconnectedTimer != nil {
+		w.disconnectedTimer.Stop()
+		w.disconnectedTimer = nil
+	}
+	if w.failedTimer != nil {
+		w.failedTimer.Stop()
+		w.failedTimer = nil
+	}
+	w.mu.Unlock()
+}
+
+func (w *connectionWatchdog) triggerFailed(reason string) {
+	w.mu.Lock()
+	if w.stopped || w.failedOnce {
+		w.mu.Unlock()
+		return
+	}
+	w.failedOnce = true
+	if w.disconnectedTimer != nil {
+		w.disconnectedTimer.Stop()
+		w.disconnectedTimer = nil
+	}
+	delay := w.failedDelay
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		w.mu.Lock()
+		canceled := w.stopped
+		if w.failedTimer == timer {
+			w.failedTimer = nil
+		}
+		w.mu.Unlock()
+		if !canceled && w.onCancel != nil {
+			w.onCancel()
+		}
+	})
+	w.failedTimer = timer
+	w.mu.Unlock()
+	w.log("triggering reconnect (%s) in %s", reason, delay)
+}
+
+func (w *connectionWatchdog) onState(state webrtc.PeerConnectionState) {
+	w.log("peer state=%s", state)
+	switch state {
+	case webrtc.PeerConnectionStateFailed:
+		w.triggerFailed("peer-failed")
+	case webrtc.PeerConnectionStateDisconnected:
+		w.mu.Lock()
+		if w.stopped || w.failedOnce || w.disconnectedTimer != nil {
+			w.mu.Unlock()
+			return
+		}
+		grace := w.grace
+		var timer *time.Timer
+		timer = time.AfterFunc(grace, func() {
+			w.mu.Lock()
+			if w.stopped || w.failedOnce || w.disconnectedTimer != timer {
+				w.mu.Unlock()
+				return
+			}
+			w.disconnectedTimer = nil
+			w.failedOnce = true
+			w.mu.Unlock()
+			w.log("peer disconnected grace expired (%s); canceling for reconnect", grace)
+			if w.onCancel != nil {
+				w.onCancel()
+			}
+		})
+		w.disconnectedTimer = timer
+		w.mu.Unlock()
+		w.log("peer disconnected; starting %s grace timer", grace)
+	case webrtc.PeerConnectionStateConnected:
+		w.mu.Lock()
+		recovered := w.disconnectedTimer != nil
+		if recovered {
+			w.disconnectedTimer.Stop()
+			w.disconnectedTimer = nil
+		}
+		w.mu.Unlock()
+		if recovered {
+			w.log("peer recovered to connected; canceled disconnected grace timer")
+		}
+	}
+}
 
 type wsDialFunc func(ctx context.Context, url string, opts *websocket.DialOptions) (*websocket.Conn, error)
 
@@ -476,11 +642,19 @@ func directLANEndpoint(ip string, port int) string {
 	return "ws://" + net.JoinHostPort(ip, strconv.Itoa(computePort(port))) + "/api/lan/ws"
 }
 
-// dialSignalingSocket tries cached LAN IPs directly in parallel first (fast local
-// handshake without round-tripping through the cloud signaling worker) and falls
-// back seamlessly to the original cloud room endpoint if all LAN IPs fail or
-// stall past the Happy-Eyeballs stagger window.
+// dialSignalingSocket tries cached LAN IPs directly using Happy-Eyeballs
+// staggering (first IP immediately, subsequent IPs staggered by lanStagger)
+// and falls back seamlessly to the cloud room endpoint if all LAN IPs fail
+// or stall past the cloud stagger window.
 func dialSignalingSocket(parent context.Context, room pairing, direct directTarget, stagger time.Duration, dial wsDialFunc) (*websocket.Conn, bool, error) {
+	if stagger <= 0 {
+		stagger = directLANStagger
+	}
+	lanStagger := min(directLANIPStagger, stagger)
+	return dialSignalingSocketWithStaggers(parent, room, direct, lanStagger, stagger, dial)
+}
+
+func dialSignalingSocketWithStaggers(parent context.Context, room pairing, direct directTarget, lanStagger, cloudStagger time.Duration, dial wsDialFunc) (*websocket.Conn, bool, error) {
 	if dial == nil {
 		dial = defaultWSDial
 	}
@@ -501,12 +675,29 @@ func dialSignalingSocket(parent context.Context, room pairing, direct directTarg
 		}
 		if !duplicate {
 			lanIPs = append(lanIPs, canon)
+			if len(lanIPs) >= maxDirectLANCandidates {
+				break
+			}
 		}
 	}
 	if len(lanIPs) == 0 {
+		logConn("dial start: cloud-only")
 		ws, err := dial(parent, room.endpoint(), cloudOpts)
+		if err != nil {
+			logConn("dial cloud failed: %v", err)
+		} else if ws != nil {
+			logConn("dial won: direct=false target=cloud")
+		}
 		return ws, false, err
 	}
+
+	if lanStagger <= 0 {
+		lanStagger = directLANIPStagger
+	}
+	if cloudStagger <= 0 {
+		cloudStagger = directLANStagger
+	}
+	logConn("dial start: lan=%v port=%d lanStagger=%s cloudStagger=%s", lanIPs, computePort(direct.Port), lanStagger, cloudStagger)
 
 	raceCtx, cancelRace := context.WithCancel(parent)
 	defer cancelRace()
@@ -514,6 +705,7 @@ func dialSignalingSocket(parent context.Context, room pairing, direct directTarg
 	type dialOutcome struct {
 		ws     *websocket.Conn
 		direct bool
+		label  string
 		err    error
 	}
 	results := make(chan dialOutcome, len(lanIPs)+1)
@@ -524,15 +716,43 @@ func dialSignalingSocket(parent context.Context, room pairing, direct directTarg
 		},
 	}
 
-	for _, ip := range lanIPs {
+	launchedLAN := 0
+	var lanTimer *time.Timer
+	var lanTimerCh <-chan time.Time
+	launchNextLAN := func() {
+		if launchedLAN >= len(lanIPs) {
+			return
+		}
+		idx := launchedLAN
+		ip := lanIPs[idx]
+		launchedLAN++
 		target := directLANEndpoint(ip, direct.Port)
-		go func(endpoint string) {
+		logConn("dial lan[%d]=%s", idx, ip)
+		go func(endpoint, addr string) {
 			dctx, dcancel := context.WithTimeout(raceCtx, directLANTimeout)
 			defer dcancel()
 			ws, err := dial(dctx, endpoint, directOpts)
-			results <- dialOutcome{ws: ws, direct: true, err: err}
-		}(target)
+			results <- dialOutcome{ws: ws, direct: true, label: addr, err: err}
+		}(target, ip)
+		if launchedLAN < len(lanIPs) {
+			if lanTimer == nil {
+				lanTimer = time.NewTimer(lanStagger)
+			} else {
+				lanTimer.Reset(lanStagger)
+			}
+			lanTimerCh = lanTimer.C
+		} else {
+			if lanTimer != nil {
+				lanTimer.Stop()
+			}
+			lanTimerCh = nil
+		}
 	}
+	defer func() {
+		if lanTimer != nil {
+			lanTimer.Stop()
+		}
+	}()
 
 	cloudStarted := false
 	startCloud := func() {
@@ -540,66 +760,75 @@ func dialSignalingSocket(parent context.Context, room pairing, direct directTarg
 			return
 		}
 		cloudStarted = true
+		logConn("dial cloud fallback (launched=%d/%d)", launchedLAN, len(lanIPs))
 		go func() {
 			ws, err := dial(raceCtx, room.endpoint(), cloudOpts)
-			results <- dialOutcome{ws: ws, direct: false, err: err}
+			results <- dialOutcome{ws: ws, direct: false, label: "cloud", err: err}
 		}()
 	}
 
-	if stagger <= 0 {
-		stagger = directLANStagger
-	}
-	timer := time.NewTimer(stagger)
-	defer timer.Stop()
+	cloudTimer := time.NewTimer(cloudStagger)
+	defer cloudTimer.Stop()
 
 	lanFailed := 0
+	received := 0
 	var lastErr error
-	drainOthers := func(expected int) {
-		go func() {
-			for range expected {
-				res := <-results
-				if res.ws != nil {
-					_ = res.ws.CloseNow()
+	drainOthers := func() int {
+		remaining := launchedLAN - received
+		if cloudStarted {
+			remaining++
+		}
+		if remaining > 0 {
+			go func(expected int) {
+				for range expected {
+					res := <-results
+					if res.ws != nil {
+						_ = res.ws.CloseNow()
+					}
 				}
-			}
-		}()
+			}(remaining)
+		}
+		return remaining
 	}
 
+	launchNextLAN()
+
 	for {
-		var timerCh <-chan time.Time
+		var cloudTimerCh <-chan time.Time
 		if !cloudStarted {
-			timerCh = timer.C
+			cloudTimerCh = cloudTimer.C
 		}
 		select {
 		case <-parent.Done():
 			cancelRace()
+			drained := drainOthers()
+			logConn("dial canceled: draining=%d", drained)
 			return nil, false, parent.Err()
-		case <-timerCh:
+		case <-lanTimerCh:
+			launchNextLAN()
+		case <-cloudTimerCh:
 			startCloud()
 		case res := <-results:
+			received++
 			if res.err == nil && res.ws != nil {
+				logConn("dial won: direct=%v target=%s", res.direct, res.label)
 				cancelRace()
-				remaining := len(lanIPs) - lanFailed - 1
-				if res.direct {
-					if cloudStarted {
-						remaining++
-					}
-				} else {
-					remaining = len(lanIPs) - lanFailed
-				}
-				if remaining > 0 {
-					drainOthers(remaining)
-				}
+				drainOthers()
 				return res.ws, res.direct, nil
 			}
 			lastErr = res.err
 			if res.direct {
 				lanFailed++
+				logConn("dial lan failed: %s err=%v (%d/%d)", res.label, res.err, lanFailed, len(lanIPs))
 				if lanFailed == len(lanIPs) {
-					timer.Stop()
+					cloudTimer.Stop()
 					startCloud()
+				} else if launchedLAN < len(lanIPs) {
+					// Launch the next candidate immediately when a dial fails fast.
+					launchNextLAN()
 				}
 			} else {
+				logConn("dial cloud failed: %v", res.err)
 				if lanFailed == len(lanIPs) {
 					return nil, false, lastErr
 				}
@@ -621,6 +850,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	// Pre-create PeerConnection and start local LAN ICE gathering immediately
 	// IN PARALLEL with WebSocket dialing so host candidates are already warm when "challenge" arrives.
 	var settings webrtc.SettingEngine
+	settings.SetInterfaceFilter(isAllowedMobileLANInterface)
 	settings.SetIPFilter(localIP)
 	settings.SetRemoteIPFilter(localIP)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
@@ -668,7 +898,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		if c == nil {
 			return
 		}
-		if ip := net.ParseIP(c.Address); ip != nil && ip.To4() != nil && localIP(ip) {
+		if ip := net.ParseIP(c.Address); ip != nil && ip.To4() != nil && isUsableLANIP(ip) {
 			firstHostOnce.Do(func() { close(firstHostCh) })
 		}
 		offerMu.Lock()
@@ -696,7 +926,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		}
 		return defaultWSDial(ctx, endpoint, opts)
 	}
-	dialed, _, err := dialSignalingSocket(ctx, room, direct, directLANStagger, dial)
+	dialed, isDirect, err := dialSignalingSocket(ctx, room, direct, directLANStagger, dial)
 	if err != nil {
 		return errors.New("无法连接信令服务")
 	}
@@ -709,16 +939,16 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		}
 	})
 	var once sync.Once
-	var closing sync.Once
-	awaitAccess := func() {
-		closing.Do(func() { time.AfterFunc(400*time.Millisecond, cancel) })
-	}
+	watchdog := newConnectionWatchdog(peerDisconnectedGrace, peerFailedDebounce, cancel)
+	defer watchdog.stop()
 	for _, channel := range []*webrtc.DataChannel{peer.control, peer.input, peer.audio} {
-		channel.OnClose(awaitAccess)
-		channel.OnOpen(func() {
+		ch := channel
+		ch.OnClose(func() { watchdog.triggerFailed("datachannel-closed:" + ch.Label()) })
+		ch.OnOpen(func() {
 			if peer.control.ReadyState() == webrtc.DataChannelStateOpen && peer.input.ReadyState() == webrtc.DataChannelStateOpen && peer.audio.ReadyState() == webrtc.DataChannelStateOpen {
 				once.Do(func() {
 					timeout.Stop()
+					logConn("data channels open (direct=%v)", isDirect)
 					local, other := connection.LocalDescription(), connection.RemoteDescription()
 					if local != nil && other != nil {
 						peer.pack = &packLink{link: room.origin + "/m#" + room.code, code: imepack.Code(other.SDP, local.SDP), send: peer.control.SendText}
@@ -738,11 +968,10 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 			notify(message)
 		}
 	})
-	connection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateDisconnected {
-			awaitAccess()
-		}
+	connection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		logConn("ice state=%s", state)
 	})
+	connection.OnConnectionStateChange(watchdog.onState)
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -765,6 +994,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		err = wsjson.Read(readCtx, socket, &message)
 		stopRead()
 		if err != nil {
+			logConn("signaling read error: %v", err)
 			return errors.New("连接已断开，请确认同一局域网后重试")
 		}
 		switch message.Type {
@@ -819,6 +1049,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 				pending = append(pending, *message.Candidate)
 			}
 		case "access":
+			logConn("signaling access action=%s", message.Action)
 			if message.Action == "busy" {
 				return errors.New("电脑端正忙")
 			}
@@ -827,6 +1058,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 			}
 			return errDenied
 		case "left":
+			logConn("signaling left (controlState=%s)", peer.control.ReadyState())
 			if peer.control.ReadyState() != webrtc.DataChannelStateOpen {
 				return errors.New("电脑端已离线")
 			}

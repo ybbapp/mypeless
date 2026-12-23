@@ -12,12 +12,14 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
 )
 
 const code = "0123456789abcdef0123456789abcdef"
@@ -422,6 +424,7 @@ func TestLocalIPVirtualSubnetFilter(t *testing.T) {
 		"169.254.60.8":  false,
 		"fe80::1":       false,
 		"100.64.0.251":  false,
+		"100.127.255.1": false,
 		"8.8.8.8":       false,
 	} {
 		ip := net.ParseIP(ipStr)
@@ -440,11 +443,49 @@ func TestLocalIPVirtualSubnetFilter(t *testing.T) {
 		"169.254.60.8":  false,
 		"fe80::1":       false,
 		"100.64.0.251":  false,
+		"100.127.255.1": false,
 		"8.8.8.8":       false,
 	} {
 		ip := net.ParseIP(ipStr)
 		if got := isUsableLANIP(ip); got != wantLAN {
 			t.Fatalf("isUsableLANIP(%s) = %v, want %v", ipStr, got, wantLAN)
+		}
+	}
+}
+
+func TestMobileLANInterfaceFilter(t *testing.T) {
+	cases := []struct {
+		iface string
+		want  bool
+	}{
+		{"wlan0", true},
+		{"wlan1", true},
+		{"eth0", true},
+		{"en0", true},
+		{"en1", true},
+		{"ap0", true},
+		{"WLAN0", true},
+		{"", false},
+		{"rmnet_data2", false},
+		{"ccmni0", false},
+		{"pdp_ip0", false},
+		{"docker0", false},
+		{"tun0", false},
+		{"tap0", false},
+		{"wg0", false},
+		{"utun4", false},
+		{"bridge100", false},
+		{"veth1234", false},
+		{"virbr0", false},
+		{"awdl0", false},
+		{"llw0", false},
+		{"anpi0", false},
+		{"vlan0", false},
+		{"vlan1", false},
+	}
+	for _, tc := range cases {
+		if got := isAllowedMobileLANInterface(tc.iface); got != tc.want {
+			t.Errorf("isAllowedMobileLANInterface(%q) = %v, want %v", tc.iface, got, tc.want)
 		}
 	}
 }
@@ -574,5 +615,229 @@ func TestDialDirectLANFirstAndFallbackToCloud(t *testing.T) {
 			t.Fatalf("expected staggered cloud fallback, got ws=%v direct=%v err=%v", ws, isDirect, err)
 		}
 		_ = ws.CloseNow()
+	})
+
+	t.Run("LAN IPs are staggered and loser WS is closed when winner returns", func(t *testing.T) {
+		loserClosed := make(chan struct{}, 2)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{protocol}})
+			if err != nil {
+				return
+			}
+			if r.URL.Query().Get("tag") == "loser" {
+				_, _, _ = ws.Read(r.Context())
+				_ = ws.CloseNow()
+				select {
+				case loserClosed <- struct{}{}:
+				default:
+				}
+				return
+			}
+			<-r.Context().Done()
+			_ = ws.CloseNow()
+		}))
+		defer srv.Close()
+
+		var mu sync.Mutex
+		var starts []time.Time
+		startRef := time.Now()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ws, isDirect, err := dialSignalingSocketWithStaggers(t.Context(), room, directTarget{
+			IPs:  []string{"192.168.50.10", "192.168.50.11", "192.168.50.12", "192.168.50.13", "192.168.50.14"},
+			Port: 19421,
+		}, 60*time.Millisecond, 500*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+			mu.Lock()
+			starts = append(starts, time.Now())
+			idx := len(starts) - 1
+			mu.Unlock()
+			switch idx {
+			case 0:
+				// Stall slightly longer than lanStagger so ip1 wins first, while still
+				// completing the handshake to verify drainOthers() closes the loser WS.
+				time.Sleep(110 * time.Millisecond)
+				return defaultWSDial(context.Background(), wsURL+"?tag=loser", &websocket.DialOptions{Subprotocols: []string{protocol}})
+			case 1:
+				// Win immediately after staggered launch.
+				return defaultWSDial(ctx, wsURL+"?tag=winner", &websocket.DialOptions{Subprotocols: []string{protocol}})
+			default:
+				t.Errorf("unexpected extra dial idx=%d target=%s", idx, target)
+				return nil, errors.New("should not launch")
+			}
+		})
+		if err != nil || !isDirect || ws == nil {
+			t.Fatalf("expected direct LAN win, got ws=%v direct=%v err=%v", ws, isDirect, err)
+		}
+		defer ws.CloseNow()
+
+		mu.Lock()
+		gotStarts := append([]time.Time(nil), starts...)
+		mu.Unlock()
+		if len(gotStarts) != 2 {
+			t.Fatalf("expected exactly 2 staggered LAN dials (not all 5), got %d", len(gotStarts))
+		}
+		gap := gotStarts[1].Sub(gotStarts[0])
+		if gap < 40*time.Millisecond {
+			t.Fatalf("LAN dials were not staggered (startRef=%v gap=%v)", startRef, gap)
+		}
+		select {
+		case <-loserClosed:
+		case <-time.After(time.Second):
+			t.Fatal("loser WS was not closed after winner returned")
+		}
+	})
+
+	t.Run("parent cancel drains and closes already-dialed WS", func(t *testing.T) {
+		wsClosed := make(chan struct{}, 2)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{protocol}})
+			if err != nil {
+				return
+			}
+			_, _, _ = ws.Read(r.Context())
+			_ = ws.CloseNow()
+			select {
+			case wsClosed <- struct{}{}:
+			default:
+			}
+		}))
+		defer srv.Close()
+
+		parent, cancel := context.WithCancel(t.Context())
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		dialed := make(chan struct{})
+		release := make(chan struct{})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := dialSignalingSocketWithStaggers(parent, room, directTarget{
+				IPs:  []string{"192.168.50.10", "192.168.50.11"},
+				Port: 19421,
+			}, 200*time.Millisecond, 500*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+				conn, err := defaultWSDial(context.Background(), wsURL, &websocket.DialOptions{Subprotocols: []string{protocol}})
+				if err != nil {
+					return nil, err
+				}
+				close(dialed)
+				// Hold return until parent is canceled so conn arrives in results right as parent.Done wins.
+				<-release
+				return conn, nil
+			})
+			errCh <- err
+		}()
+
+		<-dialed
+		cancel()
+		close(release)
+
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		select {
+		case <-wsClosed:
+		case <-time.After(time.Second):
+			t.Fatal("leaked dialed WS after parent context cancellation")
+		}
+	})
+}
+
+func TestBuildDirectTargetPromotesConnectedIPInAuthoritativeList(t *testing.T) {
+	room := pairing{origin: "https://example.org", code: code, lanIPs: []string{"192.168.50.81", "192.168.50.50"}, lanPort: 19421}
+	meta := recentHost{ConnectedIP: "192.168.50.50", LocalIPs: []string{"192.168.50.50", "192.168.50.81"}}
+	got := buildDirectTarget(room, directTarget{}, meta, true, directTarget{})
+	want := []string{"192.168.50.50", "192.168.50.81"}
+	if !slices.Equal(got.IPs, want) {
+		t.Fatalf("got %v, want %v", got.IPs, want)
+	}
+}
+
+func TestVerifyRouteClosesConnectionWithoutKeepAlive(t *testing.T) {
+	states := make(chan http.ConnState, 16)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		select {
+		case states <- st:
+		default:
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if !verifyRoute(t.Context(), addr, computeToken(code), true, nil) {
+		t.Fatal("expected primary 401 route probe to succeed")
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case st := <-states:
+			if st == http.StateClosed {
+				return
+			}
+		case <-deadline:
+			t.Fatal("expected verifyRoute TCP connection to close immediately without keep-alive")
+		}
+	}
+}
+
+func TestConnectionWatchdogDisconnectedGraceAndFailed(t *testing.T) {
+	t.Run("transient disconnected recovered within grace does not cancel", func(t *testing.T) {
+		var canceled atomic.Int32
+		wd := newConnectionWatchdog(120*time.Millisecond, 25*time.Millisecond, func() {
+			canceled.Add(1)
+		})
+		defer wd.stop()
+
+		wd.onState(webrtc.PeerConnectionStateDisconnected)
+		time.Sleep(40 * time.Millisecond)
+		wd.onState(webrtc.PeerConnectionStateConnected)
+		time.Sleep(140 * time.Millisecond)
+		if canceled.Load() != 0 {
+			t.Fatalf("expected recovery within grace period not to cancel, got %d", canceled.Load())
+		}
+	})
+
+	t.Run("disconnected exceeding grace cancels once", func(t *testing.T) {
+		done := make(chan struct{}, 2)
+		var canceled atomic.Int32
+		wd := newConnectionWatchdog(60*time.Millisecond, 25*time.Millisecond, func() {
+			canceled.Add(1)
+			done <- struct{}{}
+		})
+		defer wd.stop()
+
+		wd.onState(webrtc.PeerConnectionStateDisconnected)
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("expected disconnected grace expiry to cancel")
+		}
+		wd.onState(webrtc.PeerConnectionStateFailed)
+		time.Sleep(50 * time.Millisecond)
+		if canceled.Load() != 1 {
+			t.Fatalf("expected exactly 1 cancel, got %d", canceled.Load())
+		}
+	})
+
+	t.Run("failed cancels promptly without waiting for disconnected grace", func(t *testing.T) {
+		done := make(chan struct{}, 1)
+		start := time.Now()
+		wd := newConnectionWatchdog(5*time.Second, 25*time.Millisecond, func() {
+			done <- struct{}{}
+		})
+		defer wd.stop()
+
+		wd.onState(webrtc.PeerConnectionStateDisconnected)
+		wd.onState(webrtc.PeerConnectionStateFailed)
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("expected failed state to cancel promptly")
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("failed cancel waited too long: %v", elapsed)
+		}
 	})
 }

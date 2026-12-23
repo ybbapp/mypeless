@@ -224,11 +224,17 @@ func (remote *app) writeIME(updates <-chan imeUpdate) {
 
 // Only the previous primary may fall back to a pre-discovery Mac.
 func verifyRoute(ctx context.Context, addr, token string, primary bool, transport http.RoundTripper) bool {
+	if transport == nil {
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		transport = tr
+	}
 	client := http.Client{Timeout: 1500 * time.Millisecond, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/compute/route", nil)
 	if err != nil {
 		return false
 	}
+	req.Close = true
 	var raw [18]byte
 	rand.Read(raw[:])
 	nonce := hex.EncodeToString(raw[:])
