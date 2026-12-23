@@ -13,10 +13,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/imagepicker"
+)
+
+const (
+	maxDropFileBytes   = 25 << 20  // 25 MiB per file
+	maxBatchFiles      = 9         // max 9 items per single pick/drop batch
+	maxBatchTotalBytes = 100 << 20 // 100 MiB cumulative per batch
 )
 
 type fileChannel interface {
@@ -27,8 +35,25 @@ type fileChannel interface {
 
 var errFileSize = errors.New("请选择 25 MiB 以内的非空文件")
 
+var pickFilesFn = defaultPickFiles
+
+func defaultPickFiles(ctx context.Context, photo bool) ([]string, error) {
+	if photo {
+		return imagepicker.Pick(ctx, imagepicker.Options{Kind: imagepicker.Images, Limit: maxBatchFiles})
+	}
+	return mygo.Dialog.Open(mygo.OpenDialogOptions{Multiple: true})
+}
+
+func pickFiles(ctx context.Context, photo bool) ([]string, error) {
+	return pickFilesFn(ctx, photo)
+}
+
+func defaultCleanupPickedFiles() bool {
+	return runtime.GOOS == "android" || runtime.GOOS == "ios"
+}
+
 func sendFile(ctx context.Context, channel fileChannel, id, name string, data []byte) (err error) {
-	if len(data) == 0 || len(data) > 25<<20 {
+	if len(data) == 0 || len(data) > maxDropFileBytes {
 		return errFileSize
 	}
 	if err := ctx.Err(); err != nil {
@@ -71,66 +96,308 @@ func sendFile(ctx context.Context, channel fileChannel, id, name string, data []
 	return channel.SendText(string(end))
 }
 
-func pickFile(ctx context.Context, photo bool) (string, []byte, error) {
-	var paths []string
-	var err error
-	if photo {
-		paths, err = imagepicker.Pick(ctx, imagepicker.Options{})
-	} else {
-		paths, err = mygo.Dialog.Open(mygo.OpenDialogOptions{})
-	}
-	if err != nil || len(paths) == 0 {
-		return "", nil, err
-	}
-	path := paths[0]
-	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
-		defer os.Remove(path)
-	}
-	if err := ctx.Err(); err != nil {
-		return "", nil, err
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, (25<<20)+1))
-	return filepath.Base(path), data, err
+type droppedEntry struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	TempOwned bool   `json:"-"`
+	Size      int64  `json:"-"`
 }
 
-type droppedEntry struct {
-	Path string `json:"path"`
-	Name string `json:"name"`
+func removeIfTemp(entry droppedEntry) {
+	if entry.TempOwned && entry.Path != "" {
+		_ = os.Remove(entry.Path)
+	}
+}
+
+type transferBatchState struct {
+	mu            sync.Mutex
+	total         int
+	index         int
+	sent          int
+	failed        int
+	skipped       int
+	batchBytes    int64
+	notice        string
+	pickFn        func(ctx context.Context, photo bool) ([]string, error)
+	cleanupPicked func() bool
+	channelFn     func() fileChannel
+	dispatchUI    func(func())
+}
+
+var (
+	transferStatesMu sync.Mutex
+	transferStates   = make(map[*app]*transferBatchState)
+)
+
+func (remote *app) transferState() *transferBatchState {
+	transferStatesMu.Lock()
+	defer transferStatesMu.Unlock()
+	st := transferStates[remote]
+	if st == nil {
+		st = &transferBatchState{}
+		transferStates[remote] = st
+	}
+	return st
+}
+
+func (remote *app) transferProgress() (active bool, index, total int) {
+	if remote.stopTransfer == nil {
+		return false, 0, 0
+	}
+	st := remote.transferState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return true, st.index, st.total
+}
+
+func (remote *app) activeFileChannel() fileChannel {
+	st := remote.transferState()
+	st.mu.Lock()
+	fn := st.channelFn
+	st.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	if remote.peer != nil && remote.peer.file != nil {
+		return remote.peer.file
+	}
+	return nil
+}
+
+func (remote *app) dispatchTransferUI(fn func()) {
+	st := remote.transferState()
+	st.mu.Lock()
+	custom := st.dispatchUI
+	st.mu.Unlock()
+	if custom != nil {
+		custom(fn)
+		return
+	}
+	if remote.window != nil {
+		remote.window.Update(fn)
+		return
+	}
+	fn()
+}
+
+func (remote *app) resetBatchCounters() {
+	st := remote.transferState()
+	st.mu.Lock()
+	st.total = 0
+	st.index = 0
+	st.sent = 0
+	st.failed = 0
+	st.skipped = 0
+	st.batchBytes = 0
+	st.notice = ""
+	st.mu.Unlock()
 }
 
 func (remote *app) finishTransfer(status string) {
+	st := remote.transferState()
+	hadActive := false
 	if remote.stopTransfer != nil {
+		hadActive = true
 		remote.stopTransfer()
 		remote.stopTransfer = nil
 		remote.transferID = ""
-		remote.status = status
+		st.mu.Lock()
+		if status == "已发送到电脑" {
+			st.sent++
+		} else if status != "" {
+			st.failed++
+		}
+		st.mu.Unlock()
 	}
-	if len(remote.dropQueue) > 0 && remote.connected && !remote.reconnecting && remote.hasControl() {
+
+	if len(remote.dropQueue) > 0 && remote.connected && !remote.reconnecting && remote.hasControl() && remote.activeFileChannel() != nil {
 		next := remote.dropQueue[0]
 		remote.dropQueue = remote.dropQueue[1:]
-		remote.sendDroppedEntry(next)
+		remote.sendBatchEntry(next)
+		return
 	}
+
+	if len(remote.dropQueue) > 0 {
+		remote.clearDropQueue()
+	}
+
+	if hadActive {
+		st.mu.Lock()
+		total := st.total
+		sent := st.sent
+		failed := st.failed
+		notice := st.notice
+		st.mu.Unlock()
+
+		switch {
+		case status == "":
+			remote.status = ""
+		case total > 1:
+			var summary string
+			switch {
+			case failed == 0 && sent > 0:
+				summary = fmt.Sprintf("已发送 %d 个文件到电脑", sent)
+			case sent > 0 && failed > 0:
+				summary = fmt.Sprintf("已发送 %d/%d 个文件，%d 个失败", sent, total, failed)
+			default:
+				summary = status
+			}
+			if notice != "" {
+				summary += "（" + notice + "）"
+			}
+			remote.status = summary
+		default:
+			if notice != "" {
+				remote.status = status + "（" + notice + "）"
+			} else {
+				remote.status = status
+			}
+		}
+	}
+	remote.resetBatchCounters()
+}
+
+func (remote *app) cancelAllTransfers() {
+	remote.clearDropQueue()
+	remote.finishTransfer("")
 }
 
 func (remote *app) clearDropQueue() {
 	for _, item := range remote.dropQueue {
-		if item.Path != "" {
-			_ = os.Remove(item.Path)
-		}
+		removeIfTemp(item)
 	}
 	remote.dropQueue = nil
 	remote.dropHover = false
+	if remote.stopTransfer == nil {
+		remote.resetBatchCounters()
+	}
+}
+
+func validateBatchEntries(entries []droppedEntry) (accepted []droppedEntry, totalBytes int64, notice string, emptyErr string) {
+	if len(entries) == 0 {
+		return nil, 0, "", ""
+	}
+	var notes []string
+	truncated := 0
+	if len(entries) > maxBatchFiles {
+		truncated = len(entries) - maxBatchFiles
+		for _, extra := range entries[maxBatchFiles:] {
+			removeIfTemp(extra)
+		}
+		entries = entries[:maxBatchFiles]
+		notes = append(notes, fmt.Sprintf("单次最多 %d 个，仅发送前 %d 个", maxBatchFiles, maxBatchFiles))
+	}
+
+	skippedFileSize := 0
+	skippedBatchCap := 0
+	accepted = make([]droppedEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Path == "" {
+			continue
+		}
+		info, err := os.Stat(entry.Path)
+		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDropFileBytes {
+			removeIfTemp(entry)
+			skippedFileSize++
+			continue
+		}
+		sz := info.Size()
+		if totalBytes+sz > maxBatchTotalBytes {
+			removeIfTemp(entry)
+			skippedBatchCap++
+			continue
+		}
+		entry.Size = sz
+		if entry.Name == "" {
+			entry.Name = filepath.Base(entry.Path)
+		}
+		totalBytes += sz
+		accepted = append(accepted, entry)
+	}
+
+	if skippedFileSize > 0 {
+		notes = append(notes, fmt.Sprintf("已跳过 %d 个超过 25 MiB 或空文件", skippedFileSize))
+	}
+	if skippedBatchCap > 0 {
+		notes = append(notes, fmt.Sprintf("已跳过 %d 个超出 100 MiB 总量上限的文件", skippedBatchCap))
+	}
+	notice = strings.Join(notes, "；")
+
+	if len(accepted) == 0 {
+		switch {
+		case skippedFileSize > 0 && skippedBatchCap == 0:
+			emptyErr = errFileSize.Error()
+		case skippedBatchCap > 0:
+			emptyErr = "单次累计不能超过 100 MiB"
+		case truncated > 0:
+			emptyErr = fmt.Sprintf("单次最多 %d 个文件", maxBatchFiles)
+		default:
+			emptyErr = errFileSize.Error()
+		}
+	}
+	return accepted, totalBytes, notice, emptyErr
+}
+
+func (remote *app) enqueueBatchFiles(entries []droppedEntry) {
+	if !remote.connected || remote.reconnecting {
+		for _, e := range entries {
+			removeIfTemp(e)
+		}
+		remote.status = "请先连接电脑再发送文件"
+		remote.refresh()
+		return
+	}
+	if !remote.hasControl() {
+		for _, e := range entries {
+			removeIfTemp(e)
+		}
+		remote.status = "当前未持有控制权，请先点击请求控制"
+		remote.refresh()
+		return
+	}
+	if remote.activeFileChannel() == nil {
+		for _, e := range entries {
+			removeIfTemp(e)
+		}
+		remote.status = "当前连接不支持文件直传"
+		remote.refresh()
+		return
+	}
+
+	accepted, totalBytes, notice, emptyErr := validateBatchEntries(entries)
+	if len(accepted) == 0 {
+		remote.resetBatchCounters()
+		if emptyErr != "" {
+			remote.status = emptyErr
+		}
+		remote.refresh()
+		return
+	}
+
+	st := remote.transferState()
+	st.mu.Lock()
+	st.total = len(accepted)
+	st.index = 0
+	st.sent = 0
+	st.failed = 0
+	st.skipped = len(entries) - len(accepted)
+	st.batchBytes = totalBytes
+	st.notice = notice
+	st.mu.Unlock()
+
+	if len(accepted) > 1 {
+		remote.dropQueue = append([]droppedEntry(nil), accepted[1:]...)
+	} else {
+		remote.dropQueue = nil
+	}
+	remote.sendBatchEntry(accepted[0])
 }
 
 func (remote *app) handleDroppedFile(entry droppedEntry) {
 	if entry.Path == "" {
 		return
 	}
+	entry.TempOwned = true
 	if !remote.connected || remote.reconnecting {
 		_ = os.Remove(entry.Path)
 		remote.status = "请先连接电脑再拖入图片或文件"
@@ -143,43 +410,94 @@ func (remote *app) handleDroppedFile(entry droppedEntry) {
 		remote.refresh()
 		return
 	}
-	if remote.peer == nil {
+	if remote.activeFileChannel() == nil {
 		_ = os.Remove(entry.Path)
 		remote.status = "当前连接不支持文件直传"
 		remote.refresh()
 		return
 	}
 	if remote.stopTransfer != nil {
+		info, err := os.Stat(entry.Path)
+		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDropFileBytes {
+			_ = os.Remove(entry.Path)
+			remote.status = errFileSize.Error()
+			remote.refresh()
+			return
+		}
+		st := remote.transferState()
+		st.mu.Lock()
+		if st.total >= maxBatchFiles || 1+len(remote.dropQueue) >= maxBatchFiles {
+			st.notice = fmt.Sprintf("单次最多 %d 个，仅发送前 %d 个", maxBatchFiles, maxBatchFiles)
+			st.mu.Unlock()
+			_ = os.Remove(entry.Path)
+			remote.refresh()
+			return
+		}
+		if st.batchBytes+info.Size() > maxBatchTotalBytes {
+			st.notice = "超出 100 MiB 总量上限，已忽略部分文件"
+			st.mu.Unlock()
+			_ = os.Remove(entry.Path)
+			remote.refresh()
+			return
+		}
+		entry.Size = info.Size()
+		if entry.Name == "" {
+			entry.Name = filepath.Base(entry.Path)
+		}
+		st.total++
+		st.batchBytes += info.Size()
+		st.mu.Unlock()
 		remote.dropQueue = append(remote.dropQueue, entry)
+		remote.refresh()
 		return
 	}
-	remote.sendDroppedEntry(entry)
+	remote.enqueueBatchFiles([]droppedEntry{entry})
 }
 
-func (remote *app) sendDroppedEntry(entry droppedEntry) {
-	channel := remote.peer.file
+func (remote *app) sendBatchEntry(entry droppedEntry) {
+	channel := remote.activeFileChannel()
 	if channel == nil {
-		_ = os.Remove(entry.Path)
+		removeIfTemp(entry)
 		remote.status = "当前连接不支持文件直传"
+		remote.resetBatchCounters()
 		remote.refresh()
 		return
 	}
 	id := rand.Text()
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.transferID, remote.stopTransfer = id, cancel
+
+	st := remote.transferState()
+	st.mu.Lock()
+	st.index++
+	idx := st.index
+	total := st.total
+	notice := st.notice
+	st.mu.Unlock()
+
 	displayName := entry.Name
 	if displayName == "" {
 		displayName = filepath.Base(entry.Path)
 	}
-	remote.status = "正在发送 " + displayName + "…"
-	remote.pad.haptic.Light()
+	if total > 1 {
+		remote.status = fmt.Sprintf("正在发送 (%d/%d) %s…", idx, total, displayName)
+	} else {
+		remote.status = "正在发送 " + displayName + "…"
+	}
+	if notice != "" && idx == 1 {
+		remote.status += "（" + notice + "）"
+	}
+	if remote.pad.haptic != nil {
+		remote.pad.haptic.Light()
+	}
 	remote.refresh()
+
 	go func() {
-		defer os.Remove(entry.Path)
+		defer removeIfTemp(entry)
 		file, err := os.Open(entry.Path)
 		var data []byte
 		if err == nil {
-			data, err = io.ReadAll(io.LimitReader(file, (25<<20)+1))
+			data, err = io.ReadAll(io.LimitReader(file, maxDropFileBytes+1))
 			_ = file.Close()
 		}
 		status := ""
@@ -193,59 +511,96 @@ func (remote *app) sendDroppedEntry(entry droppedEntry) {
 			}
 		}
 		if err != nil {
-			status = "发送失败，请检查连接或电脑远控权限"
+			if errors.Is(err, context.Canceled) {
+				status = ""
+			} else if errors.Is(err, errFileSize) {
+				status = err.Error()
+			} else {
+				status = "发送失败，请检查连接或电脑远控权限"
+			}
 		}
-		if errors.Is(err, errFileSize) {
-			status = err.Error()
-		}
-		update := func() {
+		remote.dispatchTransferUI(func() {
 			if remote.transferID == id {
 				remote.finishTransfer(status)
 				remote.refresh()
 			}
-		}
-		if remote.window != nil {
-			remote.window.Update(update)
-		} else {
-			update()
-		}
+		})
 	}()
 }
 
 func (remote *app) transfer(photo bool) {
-	remote.dismissKeyboard()
-	if remote.peer == nil || remote.stopTransfer != nil || !remote.hasControl() {
+	remote.closeHostMenu()
+	remote.setTools("")
+	if remote.activeFileChannel() == nil || remote.stopTransfer != nil || !remote.hasControl() || !remote.connected || remote.reconnecting {
 		return
 	}
-	channel := remote.peer.file
 	id := rand.Text()
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.transferID, remote.stopTransfer = id, cancel
-	remote.status = "正在发送…"
+	remote.status = "正在选择文件…"
 	remote.refresh()
+
+	st := remote.transferState()
+	st.mu.Lock()
+	pick := st.pickFn
+	cleanupFn := st.cleanupPicked
+	st.mu.Unlock()
+	if pick == nil {
+		pick = pickFiles
+	}
+	if cleanupFn == nil {
+		cleanupFn = defaultCleanupPickedFiles
+	}
+	cleanupTemp := cleanupFn()
+
 	go func() {
-		name, data, err := pickFile(ctx, photo)
-		status := ""
-		if err == nil && name != "" {
-			timeout, stop := context.WithTimeout(ctx, 90*time.Second)
-			defer stop()
-			err = sendFile(timeout, channel, id, name, data)
-			if err == nil {
-				<-timeout.Done()
-				err = timeout.Err()
+		paths, err := pick(ctx, photo)
+		entries := make([]droppedEntry, 0, len(paths))
+		for _, p := range paths {
+			if p == "" {
+				continue
 			}
+			entries = append(entries, droppedEntry{
+				Path:      p,
+				Name:      filepath.Base(p),
+				TempOwned: cleanupTemp,
+			})
 		}
-		if err != nil {
-			status = "发送失败，请检查连接或文件权限"
-		}
-		if errors.Is(err, errFileSize) {
-			status = err.Error()
-		}
-		remote.window.Update(func() {
-			if remote.transferID == id {
-				remote.finishTransfer(status)
+
+		remote.dispatchTransferUI(func() {
+			if remote.transferID != id {
+				for _, e := range entries {
+					removeIfTemp(e)
+				}
+				return
+			}
+			// End picking placeholder cleanly before transitioning into batch transfer (or idle).
+			if remote.stopTransfer != nil {
+				remote.stopTransfer()
+				remote.stopTransfer = nil
+			}
+			remote.transferID = ""
+
+			if err != nil {
+				for _, e := range entries {
+					removeIfTemp(e)
+				}
+				if errors.Is(err, context.Canceled) {
+					remote.status = ""
+				} else {
+					remote.status = "发送失败，请检查连接或文件权限"
+				}
+				remote.resetBatchCounters()
 				remote.refresh()
+				return
 			}
+			if len(entries) == 0 {
+				remote.status = ""
+				remote.resetBatchCounters()
+				remote.refresh()
+				return
+			}
+			remote.enqueueBatchFiles(entries)
 		})
 	}()
 }

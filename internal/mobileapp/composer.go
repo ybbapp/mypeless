@@ -1075,12 +1075,30 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 
 func (a *app) attachmentButton(ink s.Color) {
 	t := composerStrings(ui.Current())
-	watch(a, func() bool { return a.stopTransfer != nil }, func() {
-		if a.stopTransfer != nil {
-			composerButton(t("cancelFile"), "close", accent, accent.Alpha(.14), func() { a.finishTransfer(""); a.refresh() })
+	type kbdAttachState struct {
+		transferring bool
+		toolOpen     bool
+	}
+	ui.DynamicOn(func() kbdAttachState {
+		a.revision.Get()
+		toolOpen := a.toolsSig != nil && a.toolsSig.Get() == "传图/文件"
+		return kbdAttachState{
+			transferring: a.stopTransfer != nil,
+			toolOpen:     toolOpen,
+		}
+	}, func(st kbdAttachState) {
+		if st.transferring {
+			composerButton(t("cancelFile"), "close", accent, accent.Alpha(.14), func() {
+				a.cancelAllTransfers()
+				a.refresh()
+			})
 			return
 		}
-		composerButton(t("attach"), "paperclip", ink, s.Transparent, func() {
+		fg, bg := ink, s.Transparent
+		if st.toolOpen {
+			fg, bg = accent, accent.Alpha(.14)
+		}
+		composerButton(t("attach"), "paperclip", fg, bg, func() {
 			if a.tools == "传图/文件" {
 				a.setTools("")
 			} else {

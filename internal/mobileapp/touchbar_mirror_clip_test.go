@@ -19,33 +19,65 @@ func receiveJSON(t *testing.T, a *app, raw string) {
 	a.receive(msg)
 }
 
-func TestTouchBarFallbackAndRemoteActions(t *testing.T) {
-	v := render(t, nil)
+func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
+	v := render(t, func(remote *app) {
+		remote.prefs.Theme = "light"
+		remote.pad.apps = []application{
+			{PID: 10, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
+			{PID: 20, BundleID: "com.apple.Terminal", Name: "Terminal"},
+		}
+	})
 	a := v.remote
 
-	// Fallback Touch Bar renders built-in items before desktop sends touchbar-state.
-	for _, label := range []string{"Touch Bar · 通用", "AI 润色", "AI 翻译", "同步剪贴板", "看屏", "传图"} {
+	// 1. Default/fallback renders App Switcher tabs + clean standard Mac shortcuts + collapsed Control Strip.
+	for _, label := range []string{"Safari", "Terminal", "复制", "粘贴", "撤销", "查找", "聚焦", "调度", "展开控制条", "播放/暂停", "系统静音"} {
 		v.bounds(label)
 	}
-
-	// Clicking fallback AI item sends touchbar-action.
-	v.click("AI 润色")
-	if got := v.last(); got.Type != "touchbar-action" || got.Kind != "ai" || got.Action != domain.TouchBarAIPolishSelection {
-		t.Fatalf("unexpected fallback AI command: %+v", got)
+	// Must NOT contain removed capsule / AI / dual-row / clipboard / file-drop clutter.
+	for _, forbidden := range []string{"Touch Bar · 通用", "AI 润色", "AI 翻译", "同步剪贴板", "看屏", "传图"} {
+		if _, found := v.Find(forbidden); found {
+			t.Fatalf("unexpected clutter item %q in OLED Touch Bar", forbidden)
+		}
 	}
 
-	// Clicking fallback 同步剪贴板 opens clipboard sheet locally without sending wire traffic.
-	before := len(v.messages)
-	v.click("同步剪贴板")
-	if !a.clip.sheetOpen || len(v.messages) != before {
-		t.Fatalf("expected clipboard sheet open locally: open=%v msgs=%+v", a.clip.sheetOpen, v.messages[before:])
+	// Verify pure-black OLED enclosure (#0B0D10) even in Light theme, with apps directly above Touch Bar keys.
+	safariRect := v.bounds("Safari")
+	copyRect := v.bounds("复制")
+	if safariRect.Y >= copyRect.Y {
+		t.Fatalf("expected app switcher tier above Touch Bar keys: safari=%+v copy=%+v", safariRect, copyRect)
 	}
-	v.click("关闭剪贴板面板")
-	if a.clip.sheetOpen {
-		t.Fatal("expected clipboard sheet closed")
+	// Sample OLED background gap between upper and lower tier (should be very dark pure-black OLED).
+	oledPx := v.Image().RGBAAt(int(copyRect.X), int(safariRect.Y+safariRect.H+1))
+	if oledPx.R > 45 || oledPx.G > 45 || oledPx.B > 50 {
+		t.Fatalf("expected pure-black OLED enclosure in light theme, got %+v", oledPx)
 	}
 
-	// Apply remote touchbar-state for Safari with key, media, ai, and action items.
+	// Clicking app tab sends activate-app.
+	v.click("Terminal")
+	if got := v.last(); got.Type != "activate-app" || got.PID != 20 || got.BundleID != "com.apple.Terminal" {
+		t.Fatalf("expected activate-app Terminal, got %+v", got)
+	}
+
+	// Clicking fallback 复制 sends cmd+c.
+	v.click("复制")
+	if got := v.last(); got.Type != "key" || got.Key != "c" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+c for 复制, got %+v", got)
+	}
+
+	// Collapsed Control Strip: 播放/暂停 -> media play-pause; 系统静音 -> triggerVolumeMedia("mute") + Volume HUD.
+	v.click("播放/暂停")
+	if got := v.last(); got.Type != "media" || got.Action != "play-pause" {
+		t.Fatalf("expected media play-pause, got %+v", got)
+	}
+	v.click("系统静音")
+	if got := v.last(); got.Type != "media" || got.Action != "mute" {
+		t.Fatalf("expected media mute, got %+v", got)
+	}
+	if !a.volumeHUD.visible || a.volumeHUD.action != "mute" {
+		t.Fatalf("expected Volume HUD visible after mute button, got %+v", a.volumeHUD)
+	}
+
+	// 2. Apply remote touchbar-state for Safari (renders appItems; ignores mypelessItems clutter).
 	receiveJSON(t, a, `{
 		"type":"touchbar-state",
 		"enabled":true,
@@ -54,80 +86,96 @@ func TestTouchBarFallbackAndRemoteActions(t *testing.T) {
 		"profileId":"browser",
 		"profileName":"浏览器",
 		"appItems":[
-			{"id":"new-tab","label":"新标签","kind":"key","key":"t","modifiers":["cmd"]},
+			{"id":"new-tab","label":"新标签","icon":"plus","kind":"key","key":"t","modifiers":["cmd"]},
+			{"id":"long-title","label":"超长标签名称测试","short":"短名","kind":"key","key":"r","modifiers":["cmd"]},
 			{"id":"play","label":"播放暂停","kind":"media","action":"play-pause"}
 		],
 		"mypelessItems":[
 			{"id":"ai-tr","label":"翻译选中","kind":"ai","action":"translate_selection","accent":true},
-			{"id":"clip","label":"剪贴板","kind":"action","action":"clipboard_sync"},
-			{"id":"custom","label":"自定义动作","kind":"action","action":"custom_ping"}
+			{"id":"clip","label":"剪贴板","kind":"action","action":"clipboard_sync"}
 		]
 	}`)
 	v.Frame()
 
-	v.bounds("Touch Bar · Safari")
 	v.bounds("新标签")
-	v.bounds("播放暂停")
+	v.bounds("超长标签名称测试")
+	if !v.HasText("短名") {
+		t.Fatalf("expected short label rendered for >6 rune title, texts=%v", v.Texts())
+	}
+	if _, found := v.Find("翻译选中"); found {
+		t.Fatal("mypeless AI items must not render in authentic MacBook OLED Touch Bar")
+	}
+	if _, found := v.Find("Touch Bar · Safari"); found {
+		t.Fatal("mode-cycling capsule must be removed")
+	}
 
-	// 1. Key item -> {"type":"key","key":"t","modifiers":["cmd"]}
 	v.click("新标签")
 	if got := v.last(); got.Type != "key" || got.Key != "t" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
 		t.Fatalf("expected key cmd+t, got %+v", got)
 	}
 
-	// 2. Media item -> {"type":"media","action":"play-pause"}
-	v.click("播放暂停")
-	if got := v.last(); got.Type != "media" || got.Action != "play-pause" {
-		t.Fatalf("expected media play-pause, got %+v", got)
+	// 3. Expand Control Strip: replaces lower Touch Bar row cleanly and sends Mission Control / Spaces / Media / Volume commands.
+	v.click("展开控制条")
+	if !a.touchBar.stripExpanded {
+		t.Fatal("expected stripExpanded=true after clicking 展开控制条")
+	}
+	if _, found := v.Find("新标签"); found {
+		t.Fatal("expanded Control Strip must replace app Touch Bar row")
+	}
+	for _, label := range []string{"收起控制条", "调度", "⌃←", "⌃→", "播放/暂停", "音量减", "音量加", "系统静音"} {
+		v.bounds(label)
+	}
+	v.click("调度")
+	if got := v.last(); got.Type != "key" || got.Key != "up" || !slices.Equal(got.Modifiers, []string{"ctrl"}) {
+		t.Fatalf("expected ctrl+up for 调度, got %+v", got)
+	}
+	v.click("⌃←")
+	if got := v.last(); got.Type != "key" || got.Key != "left" || !slices.Equal(got.Modifiers, []string{"ctrl"}) {
+		t.Fatalf("expected ctrl+left, got %+v", got)
+	}
+	v.click("⌃→")
+	if got := v.last(); got.Type != "key" || got.Key != "right" || !slices.Equal(got.Modifiers, []string{"ctrl"}) {
+		t.Fatalf("expected ctrl+right, got %+v", got)
+	}
+	v.click("音量减")
+	if got := v.last(); got.Type != "media" || got.Action != "vol-down" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-down" {
+		t.Fatalf("expected vol-down with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
+	}
+	v.click("音量加")
+	if got := v.last(); got.Type != "media" || got.Action != "vol-up" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-up" {
+		t.Fatalf("expected vol-up with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
 	}
 
-	// Switch to Mypeless AI row via left capsule.
-	v.click("Touch Bar · Safari")
-	v.bounds("翻译选中")
-	v.bounds("剪贴板")
-	v.bounds("自定义动作")
-
-	// 3. AI item -> {"type":"touchbar-action","kind":"ai","action":"translate_selection"}
-	v.click("翻译选中")
-	if got := v.last(); got.Type != "touchbar-action" || got.Kind != "ai" || got.Action != "translate_selection" {
-		t.Fatalf("expected touchbar-action ai, got %+v", got)
+	// Collapse Control Strip back to app Touch Bar keys.
+	v.click("收起控制条")
+	if a.touchBar.stripExpanded {
+		t.Fatal("expected stripExpanded=false after clicking 收起控制条")
 	}
-
-	// 4. Local action clipboard_sync toggles clipboard panel.
-	before = len(v.messages)
-	v.click("剪贴板")
-	if !a.clip.sheetOpen || len(v.messages) != before {
-		t.Fatalf("expected clipboard sheet open on clipboard_sync: open=%v msgs=%+v", a.clip.sheetOpen, v.messages[before:])
-	}
-	v.click("关闭剪贴板面板")
-
-	// 5. Unknown/remote action -> {"type":"touchbar-action","kind":"action","action":"custom_ping"}
-	v.click("自定义动作")
-	if got := v.last(); got.Type != "touchbar-action" || got.Kind != "action" || got.Action != "custom_ping" {
-		t.Fatalf("expected touchbar-action action, got %+v", got)
-	}
-
-	// Switch to dual-row mode and verify both rows render together.
-	v.click("Touch Bar · Safari")
 	v.bounds("新标签")
-	v.bounds("翻译选中")
 
-	// Disabled touchbar-state hides Touch Bar completely.
+	// 4. Disabled touchbar-state hides Touch Bar completely while keeping slim App Switcher row when apps exist.
 	receiveJSON(t, a, `{"type":"touchbar-state","enabled":false,"appName":"Safari"}`)
 	v.Frame()
-	if _, found := v.Find("Touch Bar · Safari"); found {
-		t.Fatal("disabled touchbar-state must hide Touch Bar")
+	if _, found := v.Find("新标签"); found {
+		t.Fatal("disabled touchbar-state must hide Touch Bar keys")
 	}
+	if _, found := v.Find("展开控制条"); found {
+		t.Fatal("disabled touchbar-state must hide Control Strip")
+	}
+	v.bounds("Safari")
+	v.bounds("Terminal")
 
-	// Re-enable then resetPeer clears remote Touch Bar state back to fallback.
+	// 5. Re-enable + expand, then resetPeer clears remote Touch Bar state & collapses Control Strip back to standard Mac shortcuts.
 	receiveJSON(t, a, `{"type":"touchbar-state","enabled":true,"appName":"Safari","appItems":[{"id":"new-tab","label":"新标签","kind":"key","key":"t","modifiers":["cmd"]}]}`)
 	v.Frame()
+	v.click("展开控制条")
 	a.resetPeer()
 	v.Frame()
-	if a.touchBar.hasRemote {
-		t.Fatal("resetPeer must clear remote Touch Bar state")
+	if a.touchBar.hasRemote || a.touchBar.stripExpanded {
+		t.Fatalf("resetPeer must clear remote Touch Bar state and collapse Control Strip: %+v", a.touchBar)
 	}
-	v.bounds("Touch Bar · 通用")
+	v.bounds("复制")
+	v.bounds("展开控制条")
 }
 
 func TestInputMirrorSyncDebounceEchoGuardSecureAndFallback(t *testing.T) {
@@ -387,8 +435,8 @@ func TestClipboardSyncRingNativeHookBannerAndManualPush(t *testing.T) {
 		"byteLen":7
 	}`)
 	v.Frame()
-	v.bounds("复制")
-	v.click("复制")
+	v.bounds("复制剪贴板")
+	v.click("复制剪贴板")
 	if !slices.Equal(writtenLocal, []string{"copy me"}) || a.clip.banner != nil {
 		t.Fatalf("expected writeClipboard('copy me') and banner closed, got written=%v banner=%+v", writtenLocal, a.clip.banner)
 	}
@@ -416,11 +464,44 @@ func TestClipboardSyncRingNativeHookBannerAndManualPush(t *testing.T) {
 		t.Fatal("expected banner auto-dismissed after 8s")
 	}
 
-	// 4. Open clipboard sheet, verify mode badge, manual push & pull commands.
-	v.click("同步剪贴板")
+	// 4. Open clipboard sheet via top-bar 跨端剪贴板 icon button, verify 4-mode switcher, manual push & pull commands.
+	topBtn := v.bounds("跨端剪贴板")
+	if topBtn.W != 36 || topBtn.H != 36 {
+		t.Fatalf("expected 36x36 top-bar clipboard button, got %+v", topBtn)
+	}
+	v.click("跨端剪贴板")
 	if !a.clip.sheetOpen || !v.HasText("智能防冲突") {
 		t.Fatalf("expected clipboard sheet open with smart badge, open=%v texts=%v", a.clip.sheetOpen, v.Texts())
 	}
+
+	// Test all 4 interactive clipboard sync mode buttons: 自动 / 手动 / 关闭 / 智能.
+	for _, tc := range []struct {
+		label string
+		mode  domain.ClipboardSyncMode
+		badge string
+	}{
+		{"自动", domain.ClipboardSyncAuto, "全自动"},
+		{"手动", domain.ClipboardSyncManual, "仅手动"},
+		{"关闭", domain.ClipboardSyncOff, "已关闭"},
+		{"智能", domain.ClipboardSyncSmart, "智能防冲突"},
+	} {
+		v.messages = nil
+		v.click(tc.label)
+		if a.clip.mode != tc.mode {
+			t.Fatalf("after clicking %s: expected mode=%s got=%s", tc.label, tc.mode, a.clip.mode)
+		}
+		if !v.HasText(tc.badge) {
+			t.Fatalf("after clicking %s: expected badge %q, texts=%v", tc.label, tc.badge, v.Texts())
+		}
+		if len(v.messages) != 1 || v.messages[0].Type != "clipboard-set-mode" || v.messages[0].Mode != string(tc.mode) {
+			t.Fatalf("after clicking %s: expected clipboard-set-mode(%s), got %+v", tc.label, tc.mode, v.messages)
+		}
+		ch, encoded := v.messages[0].encode()
+		if ch != "control" || string(encoded) != fmt.Sprintf(`{"type":"clipboard-set-mode","mode":%q}`, string(tc.mode)) {
+			t.Fatalf("unexpected wire encoding for clipboard-set-mode: ch=%s payload=%s", ch, encoded)
+		}
+	}
+
 	v.messages = nil
 	v.click("发送手机剪贴板到电脑")
 	if len(v.messages) != 1 || v.messages[0].Type != "clipboard-push" || v.messages[0].Text != phoneClip || !v.messages[0].Manual || (v.messages[0].OriginPlatform != "ios" && v.messages[0].OriginPlatform != "android") {
@@ -441,4 +522,42 @@ func TestClipboardSyncRingNativeHookBannerAndManualPush(t *testing.T) {
 	if len(a.clip.history) != 10 {
 		t.Fatalf("expected resetPeer to preserve 10-item clipboard history ring, got %d", len(a.clip.history))
 	}
+}
+
+func TestSingleUnifiedAttachEntryVoiceAndKeyboard(t *testing.T) {
+	v := render(t, nil)
+	a := v.remote
+
+	// Voice mode: strictly ONE 传图或文件 button (left of Voice CTA).
+	voiceAttach := v.bounds("传图或文件")
+	voiceCTA := v.bounds("轻点说话")
+	if voiceAttach.W != 50 || voiceAttach.X+voiceAttach.W >= voiceCTA.X {
+		t.Fatalf("expected 50pt attach button left of voice CTA: attach=%+v voice=%+v", voiceAttach, voiceCTA)
+	}
+	v.click("传图或文件")
+	if a.tools != "传图/文件" {
+		t.Fatalf("expected attach chooser open, tools=%q", a.tools)
+	}
+	v.bounds("相册")
+	v.bounds("文件")
+	v.click("关闭")
+	if a.tools != "" {
+		t.Fatalf("expected attach chooser closed, tools=%q", a.tools)
+	}
+
+	// Switch to keyboard mode: still strictly ONE 传图或文件 button in the keyboard toolbar.
+	v.click("展开键盘")
+	if a.composerModeValue() != "keyboard" {
+		t.Fatalf("expected keyboard mode, got %s", a.composerModeValue())
+	}
+	kbdAttach := v.bounds("传图或文件")
+	if kbdAttach.W < 44 || kbdAttach.H < 44 {
+		t.Fatalf("unexpected keyboard attach target: %+v", kbdAttach)
+	}
+	v.click("传图或文件")
+	if a.tools != "传图/文件" {
+		t.Fatalf("expected keyboard attach chooser open, tools=%q", a.tools)
+	}
+	v.bounds("相册")
+	v.bounds("文件")
 }
