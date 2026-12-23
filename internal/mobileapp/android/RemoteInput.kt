@@ -1,6 +1,8 @@
 package dev.mygo
 
 import android.Manifest
+import android.app.Activity
+import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -15,14 +17,17 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
 import android.util.Base64
+import android.util.Log
 import android.view.DragEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -44,19 +49,62 @@ import java.util.concurrent.Executors
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
+    companion object {
+        private const val SERVICE_APPLY_WAIT_MS = 300L
+        private const val MIC_REBUILD_COOLDOWN_MS = 1500L
+    }
+
     @Volatile private var recorder: AudioRecord? = null
+    @Volatile private var wantRecording = false
+    @Volatile private var clientSilenced = false
+    @Volatile private var lastSilenced: Boolean? = null
+    @Volatile private var lastRebuildAtMs = 0L
+    @Volatile private var keepAlive = false
+    @Volatile private var pendingServiceMic = false
     @Volatile private var volumeControlEnabled = false
+    private val micStateLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var captureCallback: AudioManager.AudioRecordingCallback? = null
-    private var keepAlive = false
-    private var appliedServiceMic = false
+    private var micLifecycleRegistered = false
     private var askedNotifications = false
     private var systemBarDark: Boolean? = null
     private var systemBarColor: Int? = null
 
+    private val micQueue = Executors.newSingleThreadExecutor()
     private val packQueue = Executors.newSingleThreadExecutor()
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
     private val lexiconQueue = Executors.newSingleThreadExecutor()
     private val clipboardQueue = Executors.newSingleThreadExecutor()
+
+    private val micLifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityResumed(activity: Activity) {
+            maybeRecoverMicOnForeground("activityResumed")
+        }
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityStopped(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) = Unit
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun registerMicLifecycleOnce() {
+        if (micLifecycleRegistered) return
+        synchronized(this) {
+            if (micLifecycleRegistered) return
+            val app = PluginHost.context.applicationContext as? Application ?: return
+            app.registerActivityLifecycleCallbacks(micLifecycleCallbacks)
+            micLifecycleRegistered = true
+        }
+    }
     private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
     private val userLexicon by lazy { UserLexiconStore(PluginHost.context.noBackupFilesDir) }
     private val syncedClipboard by lazy { SyncedClipboardStore(PluginHost.context.noBackupFilesDir) }
@@ -234,36 +282,64 @@ class RemoteInput : MyGoPlugin {
         context.startActivity(intent)
     }
 
-    private fun updateService() {
+    private fun resetServiceStateOnFailure() {
+        KeepAliveService.state = KeepAliveService.State.STOPPED
+        KeepAliveService.actualMic = false
+        pendingServiceMic = false
+        KeepAliveService.markApplied()
+        runOnMain { HandsetSensors.serviceReady(false) }
+    }
+
+    private fun updateService(wantMic: Boolean = wantRecording || recorder != null, waitForApply: Boolean = false) {
         val context = PluginHost.context
-        val mic = recorder != null
-        val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", mic)
+        val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", wantMic)
+        val seqBefore = KeepAliveService.currentApplySeq()
         val currentState = KeepAliveService.state
         if (!keepAlive) {
-            HandsetSensors.serviceReady(false)
+            runOnMain { HandsetSensors.serviceReady(false) }
             if (currentState != KeepAliveService.State.STOPPED) {
                 KeepAliveService.state = KeepAliveService.State.STOPPED
-                appliedServiceMic = false
+                KeepAliveService.actualMic = false
+                pendingServiceMic = false
+                KeepAliveService.markApplied()
                 context.stopService(intent)
             }
             return
         }
-        if (!mic) HandsetSensors.serviceReady(false)
-        if (currentState != KeepAliveService.State.STOPPED && appliedServiceMic == mic) {
+        if (!wantMic) {
+            runOnMain { HandsetSensors.serviceReady(false) }
+        }
+        if (currentState == KeepAliveService.State.RUNNING && KeepAliveService.actualMic == wantMic) {
+            pendingServiceMic = wantMic
             return
         }
-        if (currentState == KeepAliveService.State.STOPPED) {
-            KeepAliveService.state = KeepAliveService.State.STARTING
-            appliedServiceMic = mic
-            context.startForegroundService(intent.putExtra("fgs", true))
-        } else {
-            appliedServiceMic = mic
-            try {
-                context.startService(intent.putExtra("fgs", false))
-            } catch (_: IllegalStateException) {
-                KeepAliveService.state = KeepAliveService.State.STARTING
-                context.startForegroundService(intent.putExtra("fgs", true))
+        if (currentState == KeepAliveService.State.STARTING && pendingServiceMic == wantMic) {
+            if (waitForApply && wantMic && !KeepAliveService.actualMic && Looper.myLooper() != Looper.getMainLooper()) {
+                KeepAliveService.awaitApplied(seqBefore, SERVICE_APPLY_WAIT_MS)
             }
+            return
+        }
+        try {
+            if (currentState == KeepAliveService.State.STOPPED) {
+                KeepAliveService.state = KeepAliveService.State.STARTING
+                pendingServiceMic = wantMic
+                context.startForegroundService(intent.putExtra("fgs", true))
+            } else {
+                pendingServiceMic = wantMic
+                try {
+                    context.startService(intent.putExtra("fgs", false))
+                } catch (_: IllegalStateException) {
+                    KeepAliveService.state = KeepAliveService.State.STARTING
+                    context.startForegroundService(intent.putExtra("fgs", true))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("Mypeless", "KeepAliveService start failed (mic=$wantMic): ${e.javaClass.simpleName}")
+            resetServiceStateOnFailure()
+            throw e
+        }
+        if (waitForApply && wantMic && Looper.myLooper() != Looper.getMainLooper()) {
+            KeepAliveService.awaitApplied(seqBefore, SERVICE_APPLY_WAIT_MS)
         }
     }
 
@@ -432,12 +508,19 @@ class RemoteInput : MyGoPlugin {
                 "keyboardStatus" -> return reply.success(keyboardStatus())
                 "openAppSettings" -> openAppSettings(args.optBoolean("picker"))
                 "micModeStatus", "showMicModes" -> return reply.success(JSONObject().put("supported", false))
-                "observe" -> PluginHost.activity?.let { activity ->
-                    val window = activity.window
-                    val original = window.callback
-                    if (original != null && original !is Observer) window.callback = Observer(original)
-                    installDropListener(activity, window.decorView)
-                    applySystemBarTheme()
+                "observe" -> {
+                    registerMicLifecycleOnce()
+                    PluginHost.activity?.let { activity ->
+                        val window = activity.window
+                        val original = window.callback
+                        if (original != null && original !is Observer) window.callback = Observer(original)
+                        installDropListener(activity, window.decorView)
+                        applySystemBarTheme()
+                    }
+                }
+                "resumeMic" -> {
+                    registerMicLifecycleOnce()
+                    maybeRecoverMicOnForeground("resumeMic")
                 }
                 "setVolumeControl" -> {
                     volumeControlEnabled = args.optBoolean("enabled")
@@ -458,11 +541,21 @@ class RemoteInput : MyGoPlugin {
                     applySystemBarTheme()
                 }
                 "keepAlive" -> {
-                    keepAlive = args.optBoolean("enabled")
-                    updateService()
-                    if (keepAlive && !askedNotifications && Build.VERSION.SDK_INT >= 33 && PluginHost.activity != null) {
+                    registerMicLifecycleOnce()
+                    val enabled = args.optBoolean("enabled")
+                    if (enabled && !askedNotifications && Build.VERSION.SDK_INT >= 33 && PluginHost.activity != null) {
                         askedNotifications = true
                         PluginHost.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { }
+                    }
+                    return micQueue.execute {
+                        try {
+                            keepAlive = enabled
+                            updateService(wantMic = wantRecording || recorder != null, waitForApply = false)
+                            reply.success(null)
+                        } catch (_: Exception) {
+                            resetServiceStateOnFailure()
+                            reply.failure(PluginFailure(method))
+                        }
                     }
                 }
                 "keepScreenOn" -> PluginHost.activity?.window?.let { window ->
@@ -470,12 +563,37 @@ class RemoteInput : MyGoPlugin {
                     if (args.optBoolean("enabled")) window.addFlags(flag) else window.clearFlags(flag)
                 }
                 "start" -> {
-                    start()
-                    if (keepAlive) updateService()
+                    registerMicLifecycleOnce()
+                    return micQueue.execute {
+                        try {
+                            wantRecording = true
+                            if (keepAlive) {
+                                updateService(wantMic = true, waitForApply = true)
+                            }
+                            startLocked()
+                            reply.success(null)
+                        } catch (_: Exception) {
+                            stopLocked(emitClosed = true, resetWant = true)
+                            if (keepAlive && KeepAliveService.state != KeepAliveService.State.STOPPED) {
+                                runCatching { updateService(wantMic = false, waitForApply = false) }
+                            }
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
                 }
                 "stop" -> {
-                    stop()
-                    if (keepAlive) updateService()
+                    return micQueue.execute {
+                        try {
+                            stopLocked(emitClosed = true, resetWant = true)
+                            if (keepAlive) {
+                                updateService(wantMic = false, waitForApply = false)
+                            }
+                            reply.success(null)
+                        } catch (_: Exception) {
+                            resetServiceStateOnFailure()
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
                 }
                 "handset" -> HandsetSensors.configure(args.optInt("epoch"), args.optBoolean("practice"))
                 "handsetHaptic" -> handsetHaptic(args.optString("action"))
@@ -484,12 +602,6 @@ class RemoteInput : MyGoPlugin {
             }
             reply.success(null)
         } catch (failure: Exception) {
-            if (method == "start") stop()
-            if (method in listOf("start", "stop", "keepAlive")) {
-                KeepAliveService.state = KeepAliveService.State.STOPPED
-                appliedServiceMic = false
-                HandsetSensors.serviceReady(false)
-            }
             reply.failure(PluginFailure(method))
         }
     }
@@ -759,33 +871,135 @@ class RemoteInput : MyGoPlugin {
         }
     }
 
-    private fun stop() {
-        val audio = recorder ?: return
-        recorder = null
-        HandsetSensors.captureReady(false)
-        if (Build.VERSION.SDK_INT >= 29) {
-            captureCallback?.let { runCatching { audio.unregisterAudioRecordingCallback(it) } }
+    private fun isAudioSilenced(audio: AudioRecord, configs: List<AudioRecordingConfiguration>?): Boolean? {
+        if (Build.VERSION.SDK_INT < 29) return false
+        val matched = configs?.firstOrNull { it.clientAudioSessionId == audio.audioSessionId }
+        if (matched != null) return matched.isClientSilenced
+        return audio.activeRecordingConfiguration?.isClientSilenced
+    }
+
+    private fun applySilencedState(audio: AudioRecord, silenced: Boolean, force: Boolean = false) {
+        val prev: Boolean?
+        synchronized(micStateLock) {
+            if (recorder !== audio) return
+            prev = lastSilenced
+            if (!force && prev == silenced) return
+            lastSilenced = silenced
+            clientSilenced = silenced
+        }
+        val ready = !silenced
+        runOnMain { HandsetSensors.captureReady(ready) }
+        if (recorder !== audio) return
+        if (silenced) {
+            Log.w("Mypeless", "AudioRecord silenced by system (session=${audio.audioSessionId})")
+            PluginHost.emit(
+                "remoteinput",
+                "micState",
+                JSONObject().put("ready", false).put("reason", "silenced").put("silenced", true)
+            )
+        } else {
+            if (prev == true) {
+                Log.i("Mypeless", "AudioRecord unsilenced (session=${audio.audioSessionId})")
+            }
+            PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", true).put("reason", "live"))
+        }
+    }
+
+    private fun maybeRecoverMicOnForeground(source: String) {
+        if (!wantRecording) return
+        val needsServiceUpgrade = keepAlive && !KeepAliveService.actualMic
+        val needsRecorder = recorder == null || clientSilenced
+        if (!needsServiceUpgrade && !needsRecorder) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastRebuildAtMs
+        if (prev != 0L && now - prev < MIC_REBUILD_COOLDOWN_MS) return
+        micQueue.execute {
+            recoverMicLocked(source)
+        }
+    }
+
+    private fun recoverMicLocked(source: String) {
+        if (!wantRecording) return
+        val needsServiceUpgrade = keepAlive && !KeepAliveService.actualMic
+        val needsRecorder = recorder == null || clientSilenced
+        if (!needsServiceUpgrade && !needsRecorder) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastRebuildAtMs
+        if (prev != 0L && now - prev < MIC_REBUILD_COOLDOWN_MS) return
+        lastRebuildAtMs = now
+        val hadSilenced = clientSilenced
+        val hadRecorder = recorder != null
+        val hadActualMic = KeepAliveService.actualMic
+        try {
+            if (keepAlive) {
+                updateService(wantMic = true, waitForApply = true)
+            }
+            val shouldRebuildRecorder = recorder == null || clientSilenced ||
+                (hadRecorder && keepAlive && !hadActualMic && KeepAliveService.actualMic)
+            if (shouldRebuildRecorder) {
+                Log.i(
+                    "Mypeless",
+                    "Recovering AudioRecord on foreground (source=$source, hadRecorder=$hadRecorder, silenced=$hadSilenced, prevMicFgs=$hadActualMic, nowMicFgs=${KeepAliveService.actualMic})"
+                )
+                stopLocked(emitClosed = false, resetWant = false)
+                startLocked()
+            } else if (hadActualMic != KeepAliveService.actualMic) {
+                Log.i(
+                    "Mypeless",
+                    "KeepAliveService microphone FGS updated on foreground (source=$source, nowMicFgs=${KeepAliveService.actualMic})"
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("Mypeless", "AudioRecord foreground recovery failed (source=$source): ${e.javaClass.simpleName}")
+            stopLocked(emitClosed = true, resetWant = false)
+        }
+    }
+
+    private fun stopLocked(emitClosed: Boolean = true, resetWant: Boolean = true) {
+        val audio: AudioRecord?
+        val callback: AudioManager.AudioRecordingCallback?
+        synchronized(micStateLock) {
+            if (resetWant) {
+                wantRecording = false
+                lastRebuildAtMs = 0L
+            }
+            audio = recorder
+            recorder = null
+            callback = captureCallback
             captureCallback = null
+            clientSilenced = false
+            lastSilenced = null
+        }
+        if (audio == null) return
+        runOnMain { HandsetSensors.captureReady(false) }
+        if (Build.VERSION.SDK_INT >= 29) {
+            callback?.let { runCatching { audio.unregisterAudioRecordingCallback(it) } }
         }
         runCatching { audio.stop() }
         audio.release()
-        PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", false).put("reason", "closed"))
+        if (emitClosed) {
+            PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", false).put("reason", "closed"))
+        }
     }
 
-    private fun start() {
+    private fun startLocked() {
         if (recorder != null) return
         val channels = AudioFormat.CHANNEL_IN_MONO
         val format = AudioFormat.ENCODING_PCM_16BIT
         val size = AudioRecord.getMinBufferSize(16000, channels, format)
         val audio = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, channels, format, maxOf(size, 2560))
-        recorder = audio
+        synchronized(micStateLock) {
+            recorder = audio
+            clientSilenced = false
+            lastSilenced = null
+        }
         if (Build.VERSION.SDK_INT >= 29) {
-            // Android can leave the recorder running but silence its input during calls.
+            // Android can leave the recorder running but silence its input during calls or background starts.
             val callback = object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
-                    if (recorder === audio) {
-                        HandsetSensors.captureReady(audio.activeRecordingConfiguration?.isClientSilenced == false)
-                    }
+                    if (recorder !== audio) return
+                    val silenced = isAudioSilenced(audio, configs) ?: return
+                    applySilencedState(audio, silenced)
                 }
             }
             runCatching {
@@ -795,20 +1009,25 @@ class RemoteInput : MyGoPlugin {
         }
         audio.startRecording()
         check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-        HandsetSensors.captureReady(Build.VERSION.SDK_INT < 29 || audio.activeRecordingConfiguration?.isClientSilenced != true)
-        PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", true).put("reason", "live"))
+        val initialSilenced = Build.VERSION.SDK_INT >= 29 && audio.activeRecordingConfiguration?.isClientSilenced == true
+        applySilencedState(audio, initialSilenced, force = true)
         Thread {
             val data = ByteArray(640)
             while (recorder === audio) {
-                val count = audio.read(data, 0, data.size)
+                val count = try {
+                    audio.read(data, 0, data.size)
+                } catch (_: RuntimeException) {
+                    -1
+                }
                 if (count <= 0 || recorder !== audio) break
+                if (clientSilenced) continue
                 val encoded = Base64.encodeToString(data, 0, count, Base64.NO_WRAP)
                 PluginHost.emit("remoteinput", "pcm", JSONObject().put("data", encoded))
             }
-            Handler(Looper.getMainLooper()).post {
+            micQueue.execute {
                 if (recorder === audio) {
-                    stop()
-                    HandsetSensors.serviceReady(false)
+                    stopLocked(emitClosed = true, resetWant = false)
+                    runOnMain { HandsetSensors.serviceReady(false) }
                 }
             }
         }.start()

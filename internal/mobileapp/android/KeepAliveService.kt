@@ -14,8 +14,11 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
+import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -28,6 +31,43 @@ class KeepAliveService : Service() {
 
     companion object {
         @Volatile var state = State.STOPPED
+        @Volatile var actualMic = false
+        private val applyLock = ReentrantLock()
+        private val applyChanged = applyLock.newCondition()
+        @Volatile private var applySeq: Long = 0L
+
+        fun currentApplySeq(): Long = applySeq
+
+        fun markApplied() {
+            applyLock.lock()
+            try {
+                applySeq++
+                applyChanged.signalAll()
+            } finally {
+                applyLock.unlock()
+            }
+        }
+
+        fun awaitApplied(afterSeq: Long, timeoutMs: Long): Boolean {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return actualMic
+            }
+            var remainingNs = timeoutMs * 1_000_000L
+            applyLock.lock()
+            try {
+                while (applySeq == afterSeq && state != State.STOPPED && remainingNs > 0L) {
+                    remainingNs = try {
+                        applyChanged.awaitNanos(remainingNs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                return applySeq != afterSeq
+            } finally {
+                applyLock.unlock()
+            }
+        }
     }
 
     private var wake: PowerManager.WakeLock? = null
@@ -70,7 +110,8 @@ class KeepAliveService : Service() {
                     if (mic && Build.VERSION.SDK_INT >= 30) {
                         try {
                             startForeground(201, notification, connected or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                        } catch (_: SecurityException) {
+                        } catch (e: SecurityException) {
+                            Log.w("Mypeless", "KeepAliveService microphone FGS denied, degrading to connectedDevice: ${e.javaClass.simpleName}")
                             mic = false
                             effectiveType = connected
                             startForeground(201, notification, connected)
@@ -81,33 +122,40 @@ class KeepAliveService : Service() {
                 foregroundMic = mic
                 foregroundFgsType = effectiveType
             }
+            actualMic = foregroundMic == true
             state = State.RUNNING
             if (wake == null) {
                 wake = requireNotNull(getSystemService(PowerManager::class.java))
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mypeless:Remote")
                 wake?.acquire()
             }
-            HandsetSensors.serviceReady(foregroundMic == true)
-        } catch (_: RuntimeException) {
+            HandsetSensors.serviceReady(actualMic)
+        } catch (e: RuntimeException) {
+            Log.w("Mypeless", "KeepAliveService start failed: ${e.javaClass.simpleName}")
             state = State.STOPPED
+            actualMic = false
             foregroundStarted = false
             foregroundMic = null
             foregroundFgsType = null
             HandsetSensors.serviceReady(false)
             PluginHost.emit("remoteinput", "powerError")
             stopSelf()
+        } finally {
+            markApplied()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         state = State.STOPPED
+        actualMic = false
         foregroundStarted = false
         foregroundMic = null
         foregroundFgsType = null
         HandsetSensors.serviceReady(false)
         wake?.let { if (it.isHeld) it.release() }
         wake = null
+        markApplied()
         super.onDestroy()
     }
 }
