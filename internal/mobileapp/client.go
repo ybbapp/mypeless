@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -423,10 +422,6 @@ func (peer *client) pcm(data []byte) {
 		_ = peer.audio.Send(data[:chunk])
 		data = data[chunk:]
 	}
-}
-
-func logConn(format string, args ...any) {
-	log.Printf("mobileapp: "+format, args...)
 }
 
 func isFakeOrBenchmarkIP(address net.IP) bool {

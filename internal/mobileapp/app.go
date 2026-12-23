@@ -205,6 +205,7 @@ func Open() {
 	}
 	data, _ := mygo.Secrets.Get("mobile-prefs")
 	remote.loadPreferences(data)
+	initConnLog()
 	remote.power = make(chan powerState, 1)
 	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
@@ -1011,7 +1012,7 @@ func (remote *app) receive(message event) {
 			ip = message.LocalIPs[0]
 		}
 		remote.rememberHostMeta(message.HostName, message.HostOS, ip, message.LocalIPs)
-		if remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive {
+		if shouldSyncPowerOnHostInfo(runtime.GOOS, remote.prefs) {
 			remote.syncPower()
 		}
 	case "cluster-state":
