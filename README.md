@@ -17,6 +17,8 @@ Mypeless 是一款适用于 macOS 13 及以上版本的本地优先语音输入�
 | Pure-LAN WebRTC phone microphone, Mac remote & desktop preview: scan QR (click to enlarge) on the same Wi-Fi (audio, input, and HEVC/H.264 video never leave your LAN) for wireless trackpad, dictation control, live app switcher, media/volume keys, fallback virtual keyboard, on-demand Mac screen streaming with auto quality & iPhone PiP, OLED pure-black mode, and live captions. | 纯局域网 WebRTC 手机麦、Mac 遥控器与远程桌面：同一 Wi-Fi 扫码即连（支持点击放大二维码，音频、操控与 HEVC/H.264 画面绝不出内网），集成无线触控板、语音听写控制、快捷切 App、媒体/音量键、兜底原生虚拟键盘、按需远程看桌面（全自动画质与 iPhone 画中画 PiP）、OLED 纯黑省电与实时字幕。 |
 | Local, searchable dictation history, minimalist 3-tab settings, dynamic menu bar icon toggle, and macOS permission onboarding. | 本地可搜索听写历史、3 标签极简设置、菜单栏图标显隐开关与 macOS 权限引导。 |
 
+[iPhone 临时安装指南](docs/iphone-install.md) · 免费个人签名最多有效 7 天，可让 Agent 帮忙安装和续签。
+
 ## Setup and privacy / 设置与隐私
 
 Follow the onboarding prompts for Microphone, Accessibility, and Input
