@@ -83,6 +83,9 @@ type app struct {
 	directHint, discoveredHint, lastDirect directTarget
 	retry                                  *time.Timer
 	backoff                                time.Duration
+	failStreak                             int
+	lastRetryDelay                         time.Duration
+	retryRand                              func() float64
 	reconnecting, muted, blackout          bool
 	transferID                             string
 	stopTransfer                           context.CancelFunc
@@ -360,7 +363,8 @@ func Open() {
 		remote.syncMic()
 		remote.refreshNativeStatus()
 		if remote.reconnecting {
-			remote.backoff = 0
+			logConn("foreground reconnect: resetting backoff")
+			remote.resetBackoff()
 			remote.resetPeer()
 			remote.dial()
 		}
@@ -612,7 +616,7 @@ func (remote *app) disconnect() {
 		remote.retry.Stop()
 		remote.retry = nil
 	}
-	remote.backoff = 0
+	remote.resetBackoff()
 	remote.directHint = directTarget{}
 	remote.discoveredHint = directTarget{}
 	remote.reconnecting, remote.blackout, remote.muted = false, false, false
@@ -769,6 +773,26 @@ func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMet
 	for _, ip := range discovered.IPs {
 		addIP(ip)
 	}
+	// If the previously successful IP is already present among the authoritative
+	// QR/extra targets, promote it to index 0 so the first staggered dial hits it.
+	if hasMeta && meta.ConnectedIP != "" {
+		if pref := net.ParseIP(strings.TrimSpace(meta.ConnectedIP)); pref != nil && localIP(pref) {
+			canon := pref.String()
+			inAuthoritative := slices.ContainsFunc(room.lanIPs, func(s string) bool {
+				p := net.ParseIP(strings.TrimSpace(s))
+				return p != nil && p.String() == canon
+			}) || slices.ContainsFunc(extra.IPs, func(s string) bool {
+				p := net.ParseIP(strings.TrimSpace(s))
+				return p != nil && p.String() == canon
+			})
+			if inAuthoritative {
+				if idx := slices.Index(merged, canon); idx > 0 {
+					copy(merged[1:idx+1], merged[:idx])
+					merged[0] = canon
+				}
+			}
+		}
+	}
 	if len(merged) > 6 {
 		merged = merged[:6]
 	}
@@ -906,7 +930,8 @@ func (remote *app) dial() {
 				}
 				remote.peer, remote.connected, remote.connecting = peer, true, false
 				remote.packRefresh(false)
-				remote.backoff, remote.reconnecting, remote.status = 0, false, ""
+				remote.resetBackoff()
+				remote.reconnecting, remote.status = false, ""
 				remote.lastActivity = remote.now()
 				remote.setMuted(remote.muted)
 				remote.syncMic()

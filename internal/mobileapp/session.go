@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,8 +164,46 @@ func (remote *app) hide() {
 	remote.refresh()
 }
 
+const (
+	retryBaseDelay      = time.Second
+	retryShortMaxDelay  = 15 * time.Second
+	retryLongMaxDelay   = 60 * time.Second
+	retryLongThreshold  = 5
+	retryJitterFraction = 0.20
+)
+
+func nextRetryBase(prev time.Duration, streak int) time.Duration {
+	limit := retryShortMaxDelay
+	if streak >= retryLongThreshold {
+		limit = retryLongMaxDelay
+	}
+	next := max(retryBaseDelay, prev*2)
+	return min(limit, next)
+}
+
+func applyRetryJitter(base time.Duration, unit float64) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if unit < 0 {
+		unit = 0
+	} else if unit > 1 {
+		unit = 1
+	}
+	// Maps [0, 1] -> [1 - retryJitterFraction, 1 + retryJitterFraction].
+	factor := (1 - retryJitterFraction) + unit*(2*retryJitterFraction)
+	return time.Duration(math.Round(float64(base) * factor))
+}
+
+func (remote *app) resetBackoff() {
+	remote.backoff = 0
+	remote.failStreak = 0
+	remote.lastRetryDelay = 0
+}
+
 func (remote *app) failed(err error) {
 	if errors.Is(err, errPending) || errors.Is(err, errDenied) {
+		logConn("session stopped: %v", err)
 		remote.disconnect()
 		remote.status = err.Error()
 		return
@@ -174,10 +213,18 @@ func (remote *app) failed(err error) {
 	remote.clearModifiers()
 	remote.reconnecting = true
 	remote.status = ""
-	remote.backoff = min(15*time.Second, max(time.Second, remote.backoff*2))
+	remote.failStreak++
+	remote.backoff = nextRetryBase(remote.backoff, remote.failStreak)
+	unit := rand.Float64()
+	if remote.retryRand != nil {
+		unit = remote.retryRand()
+	}
+	delay := applyRetryJitter(remote.backoff, unit)
+	remote.lastRetryDelay = delay
+	logConn("session failed (streak=%d): %v; next retry in %s (base=%s)", remote.failStreak, err, delay, remote.backoff)
 	generation := remote.generation
 	if remote.window != nil {
-		remote.retry = time.AfterFunc(remote.backoff, func() {
+		remote.retry = time.AfterFunc(delay, func() {
 			remote.window.Update(func() {
 				if generation == remote.generation {
 					remote.dial()

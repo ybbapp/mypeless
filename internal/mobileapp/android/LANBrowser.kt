@@ -324,6 +324,18 @@ internal class LANBrowser(private val context: Context) {
         emitDevicesLocked(force = false)
     }
 
+    private fun isExcludedV4(addr: Inet4Address): Boolean {
+        val bytes = addr.address
+        if (bytes.size != 4) return true
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // CGNAT 100.64.0.0/10 (RFC 6598)
+        if (b0 == 100 && (b1 and 0xC0) == 64) return true
+        // Benchmark 198.18.0.0/15 (RFC 2544)
+        if (b0 == 198 && (b1 and 0xFE) == 18) return true
+        return false
+    }
+
     private fun extractIPs(info: NsdServiceInfo): List<String> {
         val rawAddresses: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             info.hostAddresses
@@ -341,6 +353,7 @@ internal class LANBrowser(private val context: Context) {
             if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress) continue
             when (addr) {
                 is Inet4Address -> {
+                    if (isExcludedV4(addr)) continue
                     val text = addr.hostAddress?.trim().orEmpty()
                     if (text.isEmpty() || !seen.add(text)) continue
                     when {

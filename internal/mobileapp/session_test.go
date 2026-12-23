@@ -44,16 +44,19 @@ func TestReconnectRetainsSession(t *testing.T) {
 	if !remote.pendingStart || !remote.connected {
 		t.Fatal("background stopped voice")
 	}
-	for _, seconds := range []int{1, 2, 4, 8, 15, 15} {
+	for _, seconds := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
 		remote.failed(errors.New("offline"))
 		remote.refresh()
 		view.Frame()
-		if remote.backoff != time.Duration(seconds)*time.Second || !remote.connected || remote.pendingStart || !view.HasText("正在自动重连") {
-			t.Fatal(remote.backoff, view.Texts())
+		wantBase := time.Duration(seconds) * time.Second
+		minDelay := time.Duration(math.Round(float64(wantBase) * (1 - retryJitterFraction)))
+		maxDelay := time.Duration(math.Round(float64(wantBase) * (1 + retryJitterFraction)))
+		if remote.backoff != wantBase || remote.lastRetryDelay < minDelay || remote.lastRetryDelay > maxDelay || !remote.connected || remote.pendingStart || !view.HasText("正在自动重连") {
+			t.Fatalf("base=%v delay=%v want=[%v,%v] texts=%v", remote.backoff, remote.lastRetryDelay, minDelay, maxDelay, view.Texts())
 		}
 	}
 	view.click("断开连接")
-	if remote.reconnecting || remote.connected || remote.backoff != 0 {
+	if remote.reconnecting || remote.connected || remote.backoff != 0 || remote.failStreak != 0 || remote.lastRetryDelay != 0 {
 		t.Fatal("retry not cleared")
 	}
 	for _, err := range []error{errPending, errDenied} {
@@ -62,6 +65,44 @@ func TestReconnectRetainsSession(t *testing.T) {
 		if remote.reconnecting || remote.connecting || remote.status != err.Error() {
 			t.Fatal(remote.status)
 		}
+	}
+}
+
+func TestRetryBackoffJitterAndReset(t *testing.T) {
+	base := 10 * time.Second
+	if got := applyRetryJitter(base, 0.0); got != 8*time.Second {
+		t.Fatalf("low jitter got %v, want 8s", got)
+	}
+	if got := applyRetryJitter(base, 0.5); got != 10*time.Second {
+		t.Fatalf("mid jitter got %v, want 10s", got)
+	}
+	if got := applyRetryJitter(base, 1.0); got != 12*time.Second {
+		t.Fatalf("high jitter got %v, want 12s", got)
+	}
+
+	remote := newApp(silentHaptics{}, func(command) bool { return true })
+	remote.retryRand = func() float64 { return 0.0 }
+	for i := 1; i <= 5; i++ {
+		remote.failed(errors.New("timeout"))
+		if remote.failStreak != i {
+			t.Fatalf("failStreak=%d want %d", remote.failStreak, i)
+		}
+	}
+	if remote.backoff != 16*time.Second || remote.lastRetryDelay != 12800*time.Millisecond {
+		t.Fatalf("expected streak=5 base=16s delay=12.8s, got base=%v delay=%v", remote.backoff, remote.lastRetryDelay)
+	}
+	remote.retryRand = func() float64 { return 1.0 }
+	remote.failed(errors.New("timeout"))
+	if remote.backoff != 32*time.Second || remote.lastRetryDelay != 38400*time.Millisecond {
+		t.Fatalf("expected streak=6 base=32s delay=38.4s, got base=%v delay=%v", remote.backoff, remote.lastRetryDelay)
+	}
+	remote.failed(errors.New("timeout"))
+	if remote.backoff != 60*time.Second || remote.lastRetryDelay != 72*time.Second {
+		t.Fatalf("expected streak=7 base=60s delay=72s, got base=%v delay=%v", remote.backoff, remote.lastRetryDelay)
+	}
+	remote.resetBackoff()
+	if remote.backoff != 0 || remote.failStreak != 0 || remote.lastRetryDelay != 0 {
+		t.Fatalf("resetBackoff did not clear state: %v %d %v", remote.backoff, remote.failStreak, remote.lastRetryDelay)
 	}
 }
 
