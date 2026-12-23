@@ -218,6 +218,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.pad.scrollVelocity = point{}
 		remote.lock()
 		remote.cleanupVoice()
+		remote.clearDropQueue()
 		remote.finishTransfer("")
 	} else if !hadControl {
 		remote.packRefresh(false)

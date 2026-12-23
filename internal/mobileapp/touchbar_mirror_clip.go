@@ -17,11 +17,6 @@ import (
 )
 
 const (
-	touchBarModeApp       = "app"
-	touchBarModeAI        = "ai"
-	touchBarModeDual      = "dual"
-	touchBarModeCollapsed = "collapsed"
-
 	inputMirrorDebounce  = 90 * time.Millisecond
 	inputMirrorEchoGuard = 250 * time.Millisecond
 
@@ -30,9 +25,9 @@ const (
 )
 
 type touchBarState struct {
-	hasRemote bool
-	mode      string
-	state     domain.TouchBarState
+	hasRemote     bool
+	stripExpanded bool
+	state         domain.TouchBarState
 }
 
 type inputMirrorState struct {
@@ -62,43 +57,62 @@ type clipboardSyncState struct {
 	sheetOpen       bool
 }
 
-var fallbackTouchBarItems = []domain.TouchBarItem{
+// Standard MacBook Pro Touch Bar shortcuts shown when the desktop host does not
+// provide app-specific items (or for older desktop builds without touchbar-state).
+var defaultTouchBarShortcuts = []domain.TouchBarItem{
 	{
-		ID:     "fallback-ai-polish",
-		Label:  "AI 润色",
-		Kind:   domain.TouchBarKindAI,
-		Action: domain.TouchBarAIPolishSelection,
-		Accent: true,
-		Group:  domain.TouchBarGroupMypeless,
+		ID:        "mac-copy",
+		Label:     "复制",
+		Icon:      "copy",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "c",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+		Group:     domain.TouchBarGroupApp,
 	},
 	{
-		ID:     "fallback-ai-translate",
-		Label:  "AI 翻译",
-		Kind:   domain.TouchBarKindAI,
-		Action: domain.TouchBarAITranslateSelection,
-		Accent: true,
-		Group:  domain.TouchBarGroupMypeless,
+		ID:        "mac-paste",
+		Label:     "粘贴",
+		Icon:      "clipboard-paste",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "v",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+		Group:     domain.TouchBarGroupApp,
 	},
 	{
-		ID:     "fallback-clipboard-sync",
-		Label:  "同步剪贴板",
-		Kind:   domain.TouchBarKindAction,
-		Action: domain.TouchBarActionClipboardSync,
-		Group:  domain.TouchBarGroupMypeless,
+		ID:        "mac-undo",
+		Label:     "撤销",
+		Icon:      "undo",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "z",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+		Group:     domain.TouchBarGroupApp,
 	},
 	{
-		ID:     "fallback-screen",
-		Label:  "看屏",
-		Kind:   domain.TouchBarKindAction,
-		Action: domain.TouchBarActionScreen,
-		Group:  domain.TouchBarGroupMypeless,
+		ID:        "mac-find",
+		Label:     "查找",
+		Icon:      "search",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "f",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+		Group:     domain.TouchBarGroupApp,
 	},
 	{
-		ID:     "fallback-file-drop",
-		Label:  "传图",
-		Kind:   domain.TouchBarKindAction,
-		Action: domain.TouchBarActionFileDrop,
-		Group:  domain.TouchBarGroupMypeless,
+		ID:        "mac-spotlight",
+		Label:     "聚焦",
+		Icon:      "search",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "space",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+		Group:     domain.TouchBarGroupApp,
+	},
+	{
+		ID:        "mac-mission-control",
+		Label:     "调度",
+		Icon:      "spaces",
+		Kind:      domain.TouchBarKindKey,
+		Key:       "up",
+		Modifiers: []domain.RemoteModifier{domain.RemoteCtrl},
+		Group:     domain.TouchBarGroupApp,
 	},
 }
 
@@ -147,10 +161,8 @@ func (a *app) bumpClipboard() {
 
 func (a *app) resetTouchBarAndMirror() {
 	a.touchBar.hasRemote = false
+	a.touchBar.stripExpanded = false
 	a.touchBar.state = domain.TouchBarState{}
-	if a.touchBar.mode == touchBarModeDual || a.touchBar.mode == touchBarModeApp {
-		a.touchBar.mode = ""
-	}
 	a.bumpTouchBar()
 
 	a.resetInputMirrorState()
@@ -221,7 +233,6 @@ func (a *app) receiveTouchBarState(incoming *domain.TouchBarState) {
 	if incoming == nil {
 		return
 	}
-	wasRemote := a.touchBar.hasRemote
 	a.touchBar.hasRemote = true
 	a.touchBar.state = domain.TouchBarState{
 		Enabled:       incoming.Enabled,
@@ -231,13 +242,6 @@ func (a *app) receiveTouchBarState(incoming *domain.TouchBarState) {
 		ProfileName:   strings.TrimSpace(incoming.ProfileName),
 		AppItems:      sanitizeTouchBarList(incoming.AppItems, domain.TouchBarGroupApp),
 		MypelessItems: sanitizeTouchBarList(incoming.MypelessItems, domain.TouchBarGroupMypeless),
-	}
-	if !wasRemote || a.touchBar.mode == "" {
-		if len(a.touchBar.state.AppItems) > 0 {
-			a.touchBar.mode = touchBarModeApp
-		} else {
-			a.touchBar.mode = touchBarModeAI
-		}
 	}
 	a.bumpTouchBar()
 }
@@ -249,92 +253,60 @@ func (a *app) touchBarVisible() bool {
 	return true
 }
 
-func (a *app) touchBarActiveMode() string {
-	if a.touchBar.mode == touchBarModeCollapsed {
-		return touchBarModeCollapsed
+func (a *app) touchBarItemsForDisplay() []domain.TouchBarItem {
+	if a.touchBar.hasRemote && len(a.touchBar.state.AppItems) > 0 {
+		return a.touchBar.state.AppItems
 	}
-	if !a.touchBar.hasRemote {
-		return touchBarModeAI
-	}
-	hasApp := len(a.touchBar.state.AppItems) > 0
-	hasAI := len(a.touchBar.state.MypelessItems) > 0
-	switch a.touchBar.mode {
-	case touchBarModeDual:
-		if hasApp && hasAI {
-			return touchBarModeDual
-		}
-	case touchBarModeAI:
-		if hasAI {
-			return touchBarModeAI
-		}
-	case touchBarModeApp:
-		if hasApp {
-			return touchBarModeApp
-		}
-	}
-	if hasApp {
-		return touchBarModeApp
-	}
-	if hasAI {
-		return touchBarModeAI
-	}
-	return touchBarModeCollapsed
+	return defaultTouchBarShortcuts
 }
 
-func (a *app) cycleTouchBarMode() {
-	if !a.touchBar.hasRemote {
-		if a.touchBar.mode == touchBarModeCollapsed {
-			a.touchBar.mode = touchBarModeAI
-		} else {
-			a.touchBar.mode = touchBarModeCollapsed
-		}
-		a.bumpTouchBar()
-		return
-	}
-	hasApp := len(a.touchBar.state.AppItems) > 0
-	hasAI := len(a.touchBar.state.MypelessItems) > 0
-	cur := a.touchBarActiveMode()
-	switch {
-	case hasApp && hasAI:
-		switch cur {
-		case touchBarModeApp:
-			a.touchBar.mode = touchBarModeAI
-		case touchBarModeAI:
-			a.touchBar.mode = touchBarModeDual
-		case touchBarModeDual:
-			a.touchBar.mode = touchBarModeCollapsed
-		default:
-			a.touchBar.mode = touchBarModeApp
-		}
-	case hasApp:
-		if cur == touchBarModeCollapsed {
-			a.touchBar.mode = touchBarModeApp
-		} else {
-			a.touchBar.mode = touchBarModeCollapsed
-		}
-	case hasAI:
-		if cur == touchBarModeCollapsed {
-			a.touchBar.mode = touchBarModeAI
-		} else {
-			a.touchBar.mode = touchBarModeCollapsed
-		}
+func mapTouchBarIcon(icon string) string {
+	switch strings.ToLower(strings.TrimSpace(icon)) {
+	case "copy":
+		return "copy"
+	case "clipboard-paste", "paste":
+		return "clipboard-paste"
+	case "undo":
+		return "undo"
+	case "search":
+		return "search"
+	case "spaces":
+		return "spaces"
+	case "plus":
+		return "plus"
+	case "x", "close":
+		return "close"
+	case "refresh", "refresh-cw":
+		return "refresh"
+	case "play":
+		return "play"
+	case "play-pause":
+		return "play-pause"
+	case "vol-up", "volume":
+		return "vol-up"
+	case "vol-down":
+		return "vol-down"
+	case "vol-mute", "mute":
+		return "vol-mute"
+	case "arrow-left":
+		return "arrow-left"
+	case "arrow-right":
+		return "arrow-right"
+	case "trash":
+		return "trash"
+	case "sparkles":
+		return "sparkles"
+	case "eye":
+		return "eye"
+	case "save":
+		return "save"
+	case "panel-left":
+		return "panel-left"
+	case "share":
+		return "share"
 	default:
-		a.touchBar.mode = touchBarModeCollapsed
+		return ""
 	}
-	a.bumpTouchBar()
-}
-
-func (a *app) touchBarAppLabel() string {
-	if !a.touchBar.hasRemote {
-		return "通用"
-	}
-	if name := strings.TrimSpace(a.touchBar.state.AppName); name != "" {
-		return name
-	}
-	if prof := strings.TrimSpace(a.touchBar.state.ProfileName); prof != "" {
-		return prof
-	}
-	return "通用"
 }
 
 func (a *app) executeTouchBarItem(item domain.TouchBarItem) bool {
@@ -409,101 +381,36 @@ func (a *app) executeTouchBarItem(item domain.TouchBarItem) bool {
 	}
 }
 
-func (a *app) touchBarStrip() {
+func (a *app) unifiedTouchBarDeck() {
 	ctx := ui.Current()
-	ui.DynamicOn(func() [2]int {
+	type deckStateKey struct {
+		apps     [8]application
+		tbTick   int
+		volMuted bool
+		dark     bool
+	}
+	ui.DynamicOn(func() deckStateKey {
 		a.revision.Get()
+		var apps [8]application
+		copy(apps[:], a.pad.apps)
 		tb := 0
 		if a.touchBarTick != nil {
 			tb = a.touchBarTick.Get()
 		}
-		cl := 0
-		if a.clipTick != nil {
-			cl = a.clipTick.Get()
+		if a.volumeHUDTick != nil {
+			a.volumeHUDTick.Get()
 		}
-		return [2]int{tb, cl}
-	}, func([2]int) {
-		if !a.touchBarVisible() {
+		return deckStateKey{
+			apps:     apps,
+			tbTick:   tb,
+			volMuted: a.volumeHUD.hasLevel && a.volumeHUD.muted,
+			dark:     ctx.Theme().Dark,
+		}
+	}, func(st deckStateKey) {
+		showApps := len(a.pad.apps) > 0
+		showTouchBar := a.touchBarVisible()
+		if !showApps && !showTouchBar {
 			return
-		}
-		th := remotePalette(ctx.Theme().Dark)
-		mode := a.touchBarActiveMode()
-		appLabel := a.touchBarAppLabel()
-
-		renderItems := func(items []domain.TouchBarItem) {
-			for _, raw := range items {
-				item := raw
-				display := item.Label
-				if item.Short != "" && utf8.RuneCountInString(item.Label) > 6 {
-					display = item.Short
-				}
-				bg := th.ControlBg
-				border := th.BorderSubtle
-				fg := th.Text
-				if item.Accent || item.Kind == domain.TouchBarKindAI {
-					bg = th.AccentSoft
-					border = th.Accent.Alpha(0.28)
-					fg = th.AccentText
-				}
-				hasClipBadge := item.Kind == domain.TouchBarKindAction &&
-					item.Action == domain.TouchBarActionClipboardSync &&
-					len(a.clip.history) > 0
-
-				ui.Box().KeepFocus().Role(ui.RoleButton).Label(item.Label).OnClick(func() {
-					a.executeTouchBarItem(item)
-				}).Style(
-					s.Height(32), s.Padding(0, 10),
-					s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
-					s.Radius(radiusControl), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-					s.Pressed(s.Scale(.95)),
-					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
-				).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-						ui.Text(display).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
-						if hasClipBadge {
-							ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(th.Accent), s.NoShrink(true))
-						}
-					})
-				})
-			}
-		}
-
-		capsuleText := appLabel
-		switch mode {
-		case touchBarModeAI:
-			if a.touchBar.hasRemote {
-				capsuleText = "AI"
-			}
-		case touchBarModeDual:
-			capsuleText = appLabel + " · 双排"
-		case touchBarModeCollapsed:
-			capsuleText = appLabel + " ▸"
-		}
-		capsuleBg := th.ControlActive
-		capsuleBorder := th.BorderStrong
-		capsuleFg := th.Text
-		if mode == touchBarModeAI && a.touchBar.hasRemote {
-			capsuleBg = th.AccentSoft
-			capsuleBorder = th.Accent.Alpha(0.32)
-			capsuleFg = th.AccentText
-		}
-
-		capsule := func() {
-			ui.Box().KeepFocus().Role(ui.RoleButton).Label("Touch Bar · "+appLabel).OnClick(func() {
-				a.lastActivity = ctx.Now()
-				if a.pad.haptic != nil {
-					a.pad.haptic.Selection()
-				}
-				a.cycleTouchBarMode()
-			}).Style(
-				s.Height(32), s.Padding(0, 10),
-				s.Background(capsuleBg), s.BorderWidth(1), s.BorderColor(capsuleBorder),
-				s.Radius(radiusPill), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Pressed(s.Scale(.95)),
-				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
-			).Children(func() {
-				ui.Text(capsuleText).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(capsuleFg), s.MaxLines(1))
-			})
 		}
 
 		fadeAttr := s.Dynamic(func() s.Attr {
@@ -513,36 +420,282 @@ func (a *app) touchBarStrip() {
 			return s.Opacity(1)
 		})
 
-		if mode == touchBarModeDual && a.touchBar.hasRemote {
-			ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(4), s.NoShrink(true), fadeAttr).Children(func() {
-				ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(34), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true)).Children(func() {
-					capsule()
-					renderItems(a.touchBar.state.AppItems)
-				})
-				ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(34), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true)).Children(func() {
-					ui.Box().Style(s.Height(28), s.Padding(0, 8), s.Radius(radiusPill), s.Background(th.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-						ui.Text("AI").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
+		limit := min(len(a.pad.apps), 8)
+
+		// When Touch Bar is explicitly disabled on Mac, render ONLY the slim App Switcher row cleanly.
+		if !showTouchBar {
+			th := remotePalette(st.dark)
+			ui.Row().KeepFocus().Style(
+				s.Width(s.Fill), s.Height(30), s.Gap(4), s.Align(s.Center),
+				s.Overflow(s.ScrollX), s.NoShrink(true), fadeAttr,
+			).Children(func() {
+				for _, item := range a.pad.apps[:limit] {
+					appItem := item
+					bg := th.ControlBg
+					border := th.BorderSubtle
+					fg := th.TextMuted
+					if appItem.Active {
+						bg = th.AccentSoft
+						border = th.Accent.Alpha(0.32)
+						fg = th.AccentText
+					}
+					ui.Box().KeepFocus().Role(ui.RoleButton).Label(appItem.Name).OnClick(func() {
+						a.lastActivity = ctx.Now()
+						a.pad.send(command{Type: "activate-app", PID: appItem.PID, BundleID: appItem.BundleID})
+						if a.pad.haptic != nil {
+							a.pad.haptic.Selection()
+						}
+					}).Style(
+						s.Height(26), s.Padding(0, 10),
+						s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+						s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.95)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+							if appItem.Active {
+								ui.Box().Style(s.Width(4), s.Height(4), s.Radius(2), s.Background(s.Hex("#3B82F6")), s.NoShrink(true))
+							}
+							ui.Text(appItem.Name).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+						})
 					})
-					renderItems(a.touchBar.state.MypelessItems)
-				})
+				}
 			})
 			return
 		}
 
-		ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(36), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true), fadeAttr).Children(func() {
-			capsule()
-			if mode == touchBarModeCollapsed {
-				return
+		// Authentic MacBook Pro pure-black OLED hardware enclosure (same pure-black glass in Light & Dark).
+		oledBg := s.Hex("#0B0D10")
+		oledBorder := s.Hex("#0F172A").Alpha(0.16)
+		if st.dark {
+			oledBorder = s.Hex("#FFFFFF").Alpha(0.10)
+		}
+		keycapBg := s.Hex("#2C2E33")
+		keycapPressedBg := s.Hex("#3A3D45")
+		keycapBorder := s.Hex("#FFFFFF").Alpha(0.07)
+		keycapFg := s.Hex("#F5F6F8")
+		recessedBg := s.Hex("#1D1F24")
+		hairlineCol := s.Hex("#FFFFFF").Alpha(0.08)
+
+		sendStripKey := func(key string, mods ...string) {
+			a.lastActivity = ctx.Now()
+			if a.canControl() {
+				a.pad.send(command{Type: "key", Key: key, Modifiers: mods})
 			}
-			if !a.touchBar.hasRemote {
-				renderItems(fallbackTouchBarItems)
-				return
+			if a.pad.haptic != nil {
+				a.pad.haptic.Light()
 			}
-			if mode == touchBarModeAI {
-				renderItems(a.touchBar.state.MypelessItems)
-				return
+		}
+
+		stripIconKey := func(label, icon string, width float32, bg, fg s.Color, action func()) {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				action()
+			}).Style(
+				s.Width(width), s.Basis(width), s.Height(32), s.Grow(0), s.NoShrink(true),
+				s.Radius(7), s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(keycapBorder),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.94), s.Background(keycapPressedBg)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawIcon(p, r, icon, fg)
+			})
+		}
+
+		stripTextKey := func(label, text, icon string, action func()) {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				action()
+			}).Style(
+				s.Height(32), s.Padding(0, 9), s.NoShrink(true),
+				s.Radius(7), s.Background(keycapBg),
+				s.BorderWidth(1), s.BorderColor(keycapBorder),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.95), s.Background(keycapPressedBg)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+					if icon != "" {
+						ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, icon, keycapFg)
+						})
+					}
+					ui.Text(text).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(keycapFg), s.MaxLines(1))
+				})
+			})
+		}
+
+		ui.Column().KeepFocus().Style(
+			s.Width(s.Fill), s.Padding(3, 4), s.NoShrink(true),
+			s.Background(oledBg), s.Radius(14),
+			s.BorderWidth(1), s.BorderColor(oledBorder),
+			fadeAttr,
+		).Children(func() {
+			// Upper Tier: Integrated App Switcher Tab Strip (height 26pt, shown when apps > 0).
+			if showApps {
+				ui.Row().KeepFocus().Style(
+					s.Width(s.Fill), s.Height(26), s.Gap(4), s.Align(s.Center),
+					s.Overflow(s.ScrollX), s.NoShrink(true),
+				).Children(func() {
+					for _, item := range a.pad.apps[:limit] {
+						appItem := item
+						tabBg := s.Transparent
+						tabBorder := s.Transparent
+						tabFg := s.Hex("#8E95A2")
+						borderW := float32(0)
+						if appItem.Active {
+							tabBg = s.Hex("#242830")
+							tabBorder = s.Hex("#FFFFFF").Alpha(0.12)
+							tabFg = s.Hex("#F8FAFC")
+							borderW = 1
+						}
+						ui.Box().KeepFocus().Role(ui.RoleButton).Label(appItem.Name).OnClick(func() {
+							a.lastActivity = ctx.Now()
+							a.pad.send(command{Type: "activate-app", PID: appItem.PID, BundleID: appItem.BundleID})
+							if a.pad.haptic != nil {
+								a.pad.haptic.Selection()
+							}
+						}).Style(
+							s.Height(24), s.Padding(0, 9),
+							s.Background(tabBg), s.BorderWidth(borderW), s.BorderColor(tabBorder),
+							s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Pressed(s.Scale(.96)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+								if appItem.Active {
+									ui.Box().Style(s.Width(4), s.Height(4), s.Radius(2), s.Background(s.Hex("#3B82F6")), s.NoShrink(true))
+								}
+								ui.Text(appItem.Name).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(tabFg), s.MaxLines(1))
+							})
+						})
+					}
+				})
+				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(hairlineCol), s.NoShrink(true))
 			}
-			renderItems(a.touchBar.state.AppItems)
+
+			// Lower Tier: Authentic MacBook Pro Touch Bar (height 38pt).
+			ui.Row().KeepFocus().Style(
+				s.Width(s.Fill), s.Height(38), s.Gap(5), s.Align(s.Center), s.NoShrink(true),
+			).Children(func() {
+				if a.touchBar.stripExpanded {
+					// Expanded Control Strip replaces lower row cleanly (real macOS Control Strip behavior).
+					stripIconKey("收起控制条", "close", 30, recessedBg, s.Hex("#CBD5E1"), func() {
+						a.touchBar.stripExpanded = false
+						if a.pad.haptic != nil {
+							a.pad.haptic.Selection()
+						}
+						a.bumpTouchBar()
+					})
+					ui.Row().KeepFocus().Style(
+						s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(38), s.Gap(5),
+						s.Align(s.Center), s.Overflow(s.ScrollX),
+					).Children(func() {
+						stripTextKey("调度", "调度", "spaces", func() { sendStripKey("up", "ctrl") })
+						stripTextKey("⌃←", "⌃←", "", func() { sendStripKey("left", "ctrl") })
+						stripTextKey("⌃→", "⌃→", "", func() { sendStripKey("right", "ctrl") })
+						stripIconKey("播放/暂停", "play-pause", 36, keycapBg, keycapFg, func() {
+							if a.canControl() {
+								a.pad.send(command{Type: "media", Action: "play-pause"})
+							}
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						stripIconKey("音量减", "vol-down", 36, keycapBg, keycapFg, func() {
+							a.triggerVolumeMedia("vol-down")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						stripIconKey("音量加", "vol-up", 36, keycapBg, keycapFg, func() {
+							a.triggerVolumeMedia("vol-up")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						muteFg := keycapFg
+						if st.volMuted {
+							muteFg = s.Hex("#FB7185")
+						}
+						stripIconKey("系统静音", "vol-mute", 36, keycapBg, muteFg, func() {
+							a.triggerVolumeMedia("mute")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+					})
+					return
+				}
+
+				// Left/Main Region: Foreground App Touch Bar Keycaps (horizontally scrollable).
+				items := a.touchBarItemsForDisplay()
+				ui.Row().KeepFocus().Style(
+					s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(38), s.Gap(5),
+					s.Align(s.Center), s.Overflow(s.ScrollX),
+				).Children(func() {
+					for _, raw := range items {
+						item := raw
+						display := item.Label
+						if item.Short != "" && utf8.RuneCountInString(item.Label) > 6 {
+							display = item.Short
+						}
+						tbIcon := mapTouchBarIcon(item.Icon)
+						ui.Box().KeepFocus().Role(ui.RoleButton).Label(item.Label).OnClick(func() {
+							a.executeTouchBarItem(item)
+						}).Style(
+							s.Height(32), s.Padding(0, 10),
+							s.Background(keycapBg), s.BorderWidth(1), s.BorderColor(keycapBorder),
+							s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Pressed(s.Scale(.95), s.Background(keycapPressedBg)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+								if tbIcon != "" {
+									ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+										drawIcon(p, r, tbIcon, s.Hex("#E2E8F0"))
+									})
+								}
+								ui.Text(display).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(keycapFg), s.MaxLines(1))
+							})
+						})
+					}
+				})
+
+				// Vertical hairline separating app Touch Bar from right-pinned Control Strip.
+				ui.Box().Style(s.Width(1), s.Height(22), s.Background(s.Hex("#FFFFFF").Alpha(0.10)), s.NoShrink(true))
+
+				// Right-Pinned Collapsed Control Strip: [ < ] [ ⏯ ] [ 🔇 ]
+				ui.Row().KeepFocus().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					stripIconKey("展开控制条", "chevron-left", 24, recessedBg, s.Hex("#CBD5E1"), func() {
+						a.touchBar.stripExpanded = true
+						if a.pad.haptic != nil {
+							a.pad.haptic.Selection()
+						}
+						a.bumpTouchBar()
+					})
+					stripIconKey("播放/暂停", "play-pause", 32, keycapBg, keycapFg, func() {
+						if a.canControl() {
+							a.pad.send(command{Type: "media", Action: "play-pause"})
+						}
+						if a.pad.haptic != nil {
+							a.pad.haptic.Light()
+						}
+					})
+					muteIcon := "vol-mute"
+					muteFg := keycapFg
+					if st.volMuted {
+						muteFg = s.Hex("#FB7185")
+					}
+					stripIconKey("系统静音", muteIcon, 32, keycapBg, muteFg, func() {
+						a.triggerVolumeMedia("mute")
+						if a.pad.haptic != nil {
+							a.pad.haptic.Light()
+						}
+					})
+				})
+			})
 		})
 	})
 }
@@ -1233,6 +1386,23 @@ func (a *app) pullDesktopClipboard() bool {
 	return a.pad.send(command{Type: "clipboard-pull"})
 }
 
+func (a *app) setClipboardSyncMode(mode domain.ClipboardSyncMode) bool {
+	normalized := mode.Normalized()
+	a.clip.mode = normalized
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
+	a.bumpClipboard()
+	a.refresh()
+	if !a.canControl() {
+		return false
+	}
+	return a.pad.send(command{
+		Type: "clipboard-set-mode",
+		Mode: string(normalized),
+	})
+}
+
 func (a *app) clipboardBannerOverlay() {
 	ctx := ui.Current()
 	ui.DynamicOn(func() int {
@@ -1271,7 +1441,7 @@ func (a *app) clipboardBannerOverlay() {
 				s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(th.Text),
 				s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
 			)
-			ui.Box().KeepFocus().Role(ui.RoleButton).Label("复制").OnClick(func() {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label("复制剪贴板").OnClick(func() {
 				a.lastActivity = ctx.Now()
 				a.copyClipboardItemToLocal(item)
 			}).Style(
@@ -1346,6 +1516,44 @@ func (a *app) clipboardSheetOverlay() {
 					).Children(func() {
 						ui.Text("×").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(th.TextMuted))
 					})
+				})
+
+				// Interactive 4-mode clipboard sync segmented control (智能 / 自动 / 手动 / 关闭).
+				currentMode := a.clip.mode.Normalized()
+				ui.Row().Style(
+					s.Width(s.Fill), s.Height(36), s.Padding(3), s.Gap(4), s.NoShrink(true),
+					s.Background(th.ControlBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+					s.Radius(radiusControl), s.Align(s.Center),
+				).Children(func() {
+					for _, opt := range []struct {
+						mode  domain.ClipboardSyncMode
+						label string
+					}{
+						{domain.ClipboardSyncSmart, "智能"},
+						{domain.ClipboardSyncAuto, "自动"},
+						{domain.ClipboardSyncManual, "手动"},
+						{domain.ClipboardSyncOff, "关闭"},
+					} {
+						m := opt.mode
+						selected := currentMode == m
+						bg := s.Transparent
+						fg := th.TextMuted
+						if selected {
+							bg = th.AccentSoft
+							fg = th.AccentText
+						}
+						ui.Box().Role(ui.RoleButton).Label(opt.label).OnClick(func() {
+							a.lastActivity = ctx.Now()
+							a.setClipboardSyncMode(m)
+						}).Style(
+							s.Grow(1), s.Basis(0), s.Height(28), s.Radius(9),
+							s.Background(bg), s.Align(s.Center), s.Justify(s.Center),
+							s.Pressed(s.Scale(.96)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Children(func() {
+							ui.Text(opt.label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+						})
+					}
 				})
 
 				// Action row: push phone clipboard + pull desktop clipboard.

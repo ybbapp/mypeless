@@ -177,6 +177,69 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 	case "bolt":
 		p := new(ui.Path).MoveTo(cx+1.5, cy-8).LineTo(cx-6, cy+1).LineTo(cx-0.5, cy+1).LineTo(cx-1.5, cy+8).LineTo(cx+6, cy-1).LineTo(cx+0.5, cy-1).Close()
 		painter.FillPath(p, color)
+	case "clipboard":
+		// Clean clipboard outline with top clip bar and two subtle text lines.
+		painter.Border(ui.Rect{X: cx - 6.5, Y: cy - 6.5, W: 13, H: 15.5}, color, 1.75, 2.2)
+		painter.Border(ui.Rect{X: cx - 3.2, Y: cy - 9, W: 6.4, H: 3.8}, color, 1.7, 1.2)
+		strokeLine(painter, cx-3.4, cy-0.8, cx+3.4, cy-0.8, 1.6, color)
+		strokeLine(painter, cx-3.4, cy+3.0, cx+1.8, cy+3.0, 1.6, color)
+	case "chevron-left":
+		p := new(ui.Path).MoveTo(cx+2.2, cy-4.8).LineTo(cx-2.4, cy).LineTo(cx+2.2, cy+4.8)
+		painter.StrokePath(p, 1.9, color)
+	case "search":
+		painter.StrokePath(new(ui.Path).Circle(cx-1.2, cy-1.2, 4.2), 1.7, color)
+		strokeLine(painter, cx+1.9, cy+1.9, cx+5.6, cy+5.6, 1.8, color)
+	case "copy":
+		painter.Border(ui.Rect{X: cx - 4.8, Y: cy - 2.6, W: 7.4, H: 8.6}, color, 1.6, 1.6)
+		p := new(ui.Path).MoveTo(cx-2.2, cy-4.8).LineTo(cx+3.6, cy-4.8).QuadTo(cx+5.2, cy-4.8, cx+5.2, cy-3.2).LineTo(cx+5.2, cy+3.2)
+		painter.StrokePath(p, 1.6, color)
+	case "refresh", "refresh-cw":
+		arc := new(ui.Path).MoveTo(cx+4.5, cy-2.2).
+			CubeTo(cx+3.4, cy-5.2, cx-1.8, cy-6, cx-4.4, cy-2.8).
+			CubeTo(cx-6.2, cy+0.2, cx-4.8, cy+4.6, cx-0.8, cy+5.2).
+			CubeTo(cx+2.2, cy+5.6, cx+4.6, cy+3.6, cx+5.0, cy+1.2)
+		painter.StrokePath(arc, 1.65, color)
+		head := new(ui.Path).MoveTo(cx+1.6, cy-2.2).LineTo(cx+4.9, cy-2.0).LineTo(cx+4.6, cy-5.2)
+		painter.StrokePath(head, 1.65, color)
+	case "arrow-left":
+		strokeLine(painter, cx+4.8, cy, cx-4.6, cy, 1.75, color)
+		head := new(ui.Path).MoveTo(cx-1.2, cy-3.6).LineTo(cx-4.8, cy).LineTo(cx-1.2, cy+3.6)
+		painter.StrokePath(head, 1.75, color)
+	case "arrow-right":
+		strokeLine(painter, cx-4.8, cy, cx+4.6, cy, 1.75, color)
+		head := new(ui.Path).MoveTo(cx+1.2, cy-3.6).LineTo(cx+4.8, cy).LineTo(cx+1.2, cy+3.6)
+		painter.StrokePath(head, 1.75, color)
+	case "play":
+		tri := new(ui.Path).MoveTo(cx-3.4, cy-4.8).LineTo(cx+4.6, cy).LineTo(cx-3.4, cy+4.8).Close()
+		painter.FillPath(tri, color)
+	case "trash":
+		strokeLine(painter, cx-5.2, cy-3.6, cx+5.2, cy-3.6, 1.65, color)
+		strokeLine(painter, cx-2.0, cy-5.6, cx+2.0, cy-5.6, 1.65, color)
+		painter.Border(ui.Rect{X: cx - 3.8, Y: cy - 3.6, W: 7.6, H: 9.2}, color, 1.6, 1.4)
+	case "sparkles":
+		p := new(ui.Path).MoveTo(cx, cy-5.8).
+			QuadTo(cx+0.8, cy-0.8, cx+5.8, cy).
+			QuadTo(cx+0.8, cy+0.8, cx, cy+5.8).
+			QuadTo(cx-0.8, cy+0.8, cx-5.8, cy).
+			QuadTo(cx-0.8, cy-0.8, cx, cy-5.8).Close()
+		painter.FillPath(p, color)
+	case "eye":
+		p := new(ui.Path).MoveTo(cx-6, cy).QuadTo(cx, cy-5.2, cx+6, cy).QuadTo(cx, cy+5.2, cx-6, cy).Close()
+		painter.StrokePath(p, 1.65, color)
+		painter.FillPath(new(ui.Path).Circle(cx, cy, 1.9), color)
+	case "save":
+		painter.Border(ui.Rect{X: cx - 5.2, Y: cy - 5.2, W: 10.4, H: 10.4}, color, 1.6, 1.8)
+		painter.Border(ui.Rect{X: cx - 2.6, Y: cy - 5.2, W: 5.2, H: 3.4}, color, 1.5, 0.8)
+		painter.Border(ui.Rect{X: cx - 2.8, Y: cy + 0.6, W: 5.6, H: 4.6}, color, 1.5, 0.8)
+	case "panel-left":
+		painter.Border(ui.Rect{X: cx - 5.6, Y: cy - 4.8, W: 11.2, H: 9.6}, color, 1.6, 1.8)
+		strokeLine(painter, cx-1.8, cy-4.6, cx-1.8, cy+4.6, 1.55, color)
+	case "share":
+		strokeLine(painter, cx, cy+1.5, cx, cy-5.2, 1.65, color)
+		head := new(ui.Path).MoveTo(cx-2.8, cy-2.4).LineTo(cx, cy-5.4).LineTo(cx+2.8, cy-2.4)
+		painter.StrokePath(head, 1.65, color)
+		tray := new(ui.Path).MoveTo(cx-4.8, cy-0.5).LineTo(cx-4.8, cy+4.2).QuadTo(cx-4.8, cy+5.2, cx-3.8, cy+5.2).LineTo(cx+3.8, cy+5.2).QuadTo(cx+4.8, cy+5.2, cx+4.8, cy+4.2).LineTo(cx+4.8, cy-0.5)
+		painter.StrokePath(tray, 1.65, color)
 	case "photo":
 		painter.Border(ui.Rect{X: cx - 8.5, Y: cy - 6.5, W: 17, H: 13}, color, 1.8, 2.5)
 		painter.FillPath(new(ui.Path).Circle(cx-3.5, cy-2, 1.7), color)

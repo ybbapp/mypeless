@@ -348,6 +348,50 @@ func (remote *app) content() {
 					})
 				}
 
+				if remote.connected && remote.hasControl() {
+					ui.DynamicOn(func() [3]int {
+						remote.revision.Get()
+						cl := 0
+						if remote.clipTick != nil {
+							cl = remote.clipTick.Get()
+						}
+						open := 0
+						if remote.clip.sheetOpen {
+							open = 1
+						}
+						dot := 0
+						if remote.clip.banner != nil || len(remote.clip.history) > 0 {
+							dot = 1
+						}
+						return [3]int{cl, open, dot}
+					}, func([3]int) {
+						fg, bg, border := th.Text, th.ControlBg, th.BorderSubtle
+						if remote.clip.sheetOpen {
+							fg, bg, border = th.AccentText, th.AccentSoft, th.Accent.Alpha(0.38)
+						}
+						hasDot := remote.clip.banner != nil || len(remote.clip.history) > 0
+						ui.Box().KeepFocus().Role(ui.RoleButton).Label("跨端剪贴板").OnClick(func() {
+							remote.lastActivity = context.Now()
+							if remote.pad.haptic != nil {
+								remote.pad.haptic.Selection()
+							}
+							remote.toggleClipboardSheet()
+						}).Style(
+							s.Width(36), s.Basis(36), s.Height(36), s.Grow(0), s.NoShrink(true),
+							s.Radius(radiusControl), s.Background(bg),
+							s.BorderWidth(1), s.BorderColor(border),
+							s.Align(s.Center), s.Justify(s.Center),
+							s.Pressed(s.Scale(.93)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "clipboard", fg)
+							if hasDot {
+								p.FillPath(new(ui.Path).Circle(r.X+r.W-7.5, r.Y+7.5, 2.8), th.Accent)
+							}
+						})
+					})
+				}
+
 				watch(remote, func() [2]bool {
 					return [2]bool{remote.connected && remote.hasControl() && !remote.reconnecting, remote.muted}
 				}, func() {
@@ -386,7 +430,7 @@ func (remote *app) content() {
 			})
 			if remote.dropHover {
 				title := "松手发送到电脑输入框"
-				sub := "支持 iOS 截图悬浮窗、相册图片与文件（单文件最大 25 MB）"
+				sub := "支持 iOS 截图悬浮窗、相册图片与文件（单文件最大 25 MB，单次最多 9 个）"
 				bg := th.Accent
 				if !remote.connected || remote.reconnecting {
 					title = "请先连接电脑再拖入文件"
@@ -449,8 +493,7 @@ func (remote *app) content() {
 				})
 				ui.Show(func() bool { remote.revision.Get(); return !remote.reconnecting && remote.hasControl() }, func() {
 					ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
-						watch(remote, func() [8]application { var apps [8]application; copy(apps[:], remote.pad.apps); return apps }, remote.appsBar)
-						remote.touchBarStrip()
+						remote.unifiedTouchBarDeck()
 						remote.inputMirrorVoiceCapsule()
 					})
 					remote.remoteActions()
@@ -1660,46 +1703,6 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 				})
 			})
 		})
-	})
-}
-
-func (remote *app) appsBar() {
-	if len(remote.pad.apps) == 0 {
-		return
-	}
-	limit := min(len(remote.pad.apps), 8)
-	ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true), s.Dynamic(func() s.Attr {
-		if remote.toolsSig.Get() != "" {
-			return s.Opacity(0)
-		}
-		return s.Opacity(1)
-	})).Children(func() {
-		for _, item := range remote.pad.apps[:limit] {
-			appItem := item
-			bg := slateControlBg
-			border := slateBorderSubtle
-			fg := slateText
-			if appItem.Active {
-				// Restrained soft-accent active chip so the primary Voice CTA remains the sole solid blue focus.
-				bg = slateAccentSoft
-				border = s.LightDark(s.Hex("#2563EB").Alpha(0.28), s.Hex("#3B82F6").Alpha(0.32))
-				fg = slateAccentText
-			}
-			chip := ui.Box().Role(ui.RoleButton).Label(appItem.Name).OnClick(func() {
-				remote.lastActivity = remote.now()
-				remote.pad.send(command{Type: "activate-app", PID: appItem.PID, BundleID: appItem.BundleID})
-				remote.pad.haptic.Selection()
-			}).Style(
-				s.Height(34), s.Padding(0, 12),
-				s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
-				s.Radius(radiusControl), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Pressed(s.Scale(.95)),
-				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
-			)
-			chip.Children(func() {
-				ui.Text(appItem.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
-			})
-		}
 	})
 }
 
@@ -3277,8 +3280,14 @@ func (remote *app) remoteActions() {
 					})
 				case "传图/文件":
 					subRow(func() {
-						subKey(t("photos"), func() { remote.transfer(true) })
-						subKey(t("files"), func() { remote.transfer(false) })
+						subIconText(t("photos"), "photo", 1, func() {
+							remote.setTools("")
+							remote.transfer(true)
+						})
+						subIconText(t("files"), "folder", 1, func() {
+							remote.setTools("")
+							remote.transfer(false)
+						})
 						subClose()
 					})
 				}
@@ -3421,6 +3430,18 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 		}
 		return s.Of(s.Height(rowH), s.Gap(m.gap))
 	})).Children(func() {
+		// Left slot (idle only): dedicated 50pt attachment entry (hidden during recording/starting/cancellable).
+		watch(a, func() bool {
+			state := a.voiceControls()
+			return state.recording || state.starting || state.cancellable
+		}, func() {
+			state := a.voiceControls()
+			if state.recording || state.starting || state.cancellable {
+				return
+			}
+			a.voiceAttachButton()
+		})
+
 		// Left soft-red Cancel button slides in ONLY during tap-locked or post-release cancellable states,
 		// NEVER during hold-to-talk (so the button doesn't jump under the user's holding thumb).
 		ui.DynamicOn(func() bool {
@@ -3598,7 +3619,7 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 				a.startVoice()
 			}
 		}).Style(
-			s.Grow(73), s.Basis(0), s.Height(s.Fill), s.Radius(radiusPrimary),
+			s.Grow(1), s.Basis(0), s.Height(s.Fill), s.Radius(radiusPrimary),
 			s.Pressed(s.Scale(.975)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
 			s.Dynamic(func() s.Attr {
@@ -3888,7 +3909,7 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 				a.lastActivity = ctx.Now()
 				sendEnter()
 			}).Style(
-				s.Grow(27), s.Basis(0), s.Height(s.Fill),
+				s.Width(76), s.Basis(76), s.Grow(0), s.NoShrink(true), s.Height(s.Fill),
 				s.Pressed(s.Scale(.95)),
 				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
 			).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -3911,6 +3932,91 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 				}
 			})
 			ui.Watch(a.toolsSig.Get, func(_, _ string) { enterBtn.Repaint() })
+		})
+	})
+}
+
+func (a *app) voiceAttachButton() {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	type attachState struct {
+		transferring bool
+		index        int
+		total        int
+		activeTool   bool
+		dark         bool
+	}
+	ui.DynamicOn(func() attachState {
+		a.revision.Get()
+		active, idx, total := a.transferProgress()
+		toolOpen := a.toolsSig != nil && a.toolsSig.Get() == "传图/文件"
+		return attachState{
+			transferring: active,
+			index:        idx,
+			total:        total,
+			activeTool:   toolOpen,
+			dark:         ctx.Theme().Dark,
+		}
+	}, func(st attachState) {
+		th := remotePalette(st.dark)
+		if st.transferring {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label("取消发送文件").OnClick(func() {
+				a.lastActivity = ctx.Now()
+				if a.pad.haptic != nil {
+					a.pad.haptic.Selection()
+				}
+				a.cancelAllTransfers()
+				a.refresh()
+			}).Style(
+				s.Width(50), s.Basis(50), s.Grow(0), s.NoShrink(true), s.Height(s.Fill),
+				s.Radius(radiusPrimary), s.Background(th.AccentSoft),
+				s.BorderWidth(1), s.BorderColor(th.Accent.Alpha(0.42)),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.94)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Children(func() {
+				ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(2)).Children(func() {
+					ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+						drawIcon(p, r, "close", th.AccentText)
+					})
+					if st.total > 1 {
+						ui.Text(fmt.Sprintf("%d/%d", max(1, st.index), st.total)).Style(
+							s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(th.AccentText), s.MaxLines(1),
+						)
+					}
+				})
+			})
+			return
+		}
+
+		bg := th.ControlBg
+		border := th.BorderSubtle
+		fg := th.Text
+		if st.activeTool {
+			bg = th.AccentSoft
+			border = th.Accent.Alpha(0.42)
+			fg = th.AccentText
+		}
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("attach")).OnClick(func() {
+			a.lastActivity = ctx.Now()
+			a.closeHostMenu()
+			if a.tools == "传图/文件" {
+				a.setTools("")
+			} else {
+				a.setTools("传图/文件")
+			}
+			if a.pad.haptic != nil {
+				a.pad.haptic.Selection()
+			}
+		}).Style(
+			s.Width(50), s.Basis(50), s.Grow(0), s.NoShrink(true), s.Height(s.Fill),
+			s.Radius(radiusPrimary), s.Background(bg),
+			s.BorderWidth(1), s.BorderColor(border),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.94)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawIcon(p, r, "paperclip", fg)
 		})
 	})
 }

@@ -625,21 +625,16 @@ func TestToolbars(t *testing.T) {
 
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
-	enter, voice, kbd, bk := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
-	// Borderless voice deck: ~73% wide big voice key + ~27% wide big Enter key, edge-to-edge aligned (78dp tall).
-	innerW := voice.W + 8 + enter.W
-	voiceRatio := voice.W / (voice.W + enter.W)
-	enterRatio := enter.W / (voice.W + enter.W)
-	if voice.H != 78 || enter.H != 78 || voice.Y != enter.Y || innerW < 360 {
-		t.Fatalf("unexpected voice/enter geometry: voice=%+v enter=%+v innerW=%.1f", voice, enter, innerW)
+	attach, enter, voice, kbd, bk := view.bounds("传图或文件"), view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
+	// Symmetrical 3-slot voice deck: [ 50pt attach ] [ Grow(1) Voice CTA ] [ 76pt Enter ], 78dp tall.
+	innerW := attach.W + 8 + voice.W + 8 + enter.W
+	if attach.W != 50 || enter.W != 76 || voice.H != 78 || enter.H != 78 || attach.H != 78 || voice.Y != enter.Y || attach.Y != voice.Y || innerW < 360 {
+		t.Fatalf("unexpected voice deck geometry: attach=%+v voice=%+v enter=%+v innerW=%.1f", attach, voice, enter, innerW)
 	}
-	if voiceRatio < 0.72 || voiceRatio > 0.74 || enterRatio < 0.26 || enterRatio > 0.28 {
-		t.Fatalf("voice/enter width ratios out of spec: voice=%.3f enter=%.3f", voiceRatio, enterRatio)
+	if attach.X+attach.W >= voice.X || enter.X <= voice.X+voice.W || kbd.Center().Y != bk.Center().Y || kbd.Y+kbd.H > voice.Y {
+		t.Fatalf("voice deck slot order invalid: attach=%+v voice=%+v enter=%+v kbd=%+v bk=%+v", attach, voice, enter, kbd, bk)
 	}
-	if enter.X <= voice.X+voice.W || kbd.Center().Y != bk.Center().Y || kbd.Y+kbd.H > voice.Y {
-		t.Fatalf("enter should sit right of voice below 5-key toolbar: enter=%+v voice=%+v kbd=%+v bk=%+v", enter, voice, kbd, bk)
-	}
-	// Verify primary voice CTA is brand blue while Enter key stays neutral.
+	// Verify primary voice CTA is brand blue while left attach and right Enter stay neutral.
 	voicePx := view.Image().RGBAAt(int(voice.X+16), int(voice.Y+16))
 	enterPx := view.Image().RGBAAt(int(enter.X+16), int(enter.Y+16))
 	if voicePx.B < 200 || int(voicePx.B) <= int(voicePx.R)+80 {
@@ -660,6 +655,9 @@ func TestVoiceAndEnter(t *testing.T) {
 	}
 	if _, found := view.Find("回车"); found {
 		t.Fatal("big Enter button must be hidden during recording to prevent accidental press")
+	}
+	if _, found := view.Find("传图或文件"); found {
+		t.Fatal("left attach button must be hidden during recording so voice CTA expands cleanly")
 	}
 	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
 		t.Fatal("recording should not offer quick commit")

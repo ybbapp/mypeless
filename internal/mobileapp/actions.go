@@ -571,8 +571,14 @@ func (remote *app) actions() {
 					})
 				case "传图/文件":
 					row(func() {
-						button(t("photos"), func() { remote.transfer(true) })
-						button(t("files"), func() { remote.transfer(false) })
+						button(t("photos"), func() {
+							remote.setTools("")
+							remote.transfer(true)
+						})
+						button(t("files"), func() {
+							remote.setTools("")
+							remote.transfer(false)
+						})
 						subClose()
 					})
 				}
