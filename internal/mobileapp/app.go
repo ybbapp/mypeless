@@ -280,24 +280,7 @@ func Open() {
 	go plugin.Call(context.Background(), "observe", nil, nil)
 	remote.refreshNativeStatus()
 	offMic := plugin.On("micState", func(raw []byte) {
-		var payload struct {
-			Ready  bool   `json:"ready"`
-			Reason string `json:"reason"`
-		}
-		if json.Unmarshal(raw, &payload) != nil {
-			return
-		}
-		if !remote.acceptPCM() {
-			return
-		}
-		remote.micLive = payload.Ready
-		if payload.Ready {
-			remote.micReason = ""
-			remote.resumeVoice()
-		} else if payload.Reason != "" {
-			remote.micReason = payload.Reason
-		}
-		remote.refresh()
+		remote.handleMicState(raw)
 	})
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
@@ -362,6 +345,9 @@ func Open() {
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
+		remote.maybeResumeMicOnForeground(runtime.GOOS, func(method string) {
+			go plugin.Call(context.Background(), method, nil, nil)
+		})
 		remote.refreshNativeStatus()
 		if remote.reconnecting {
 			logConn("foreground reconnect: resetting backoff")
@@ -1424,6 +1410,50 @@ func (remote *app) disarmMic() {
 	}
 }
 
+func (remote *app) handleMicState(raw []byte) bool {
+	var payload struct {
+		Ready    bool   `json:"ready"`
+		Reason   string `json:"reason"`
+		Silenced bool   `json:"silenced"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return false
+	}
+	if !remote.acceptPCM() {
+		return false
+	}
+	ready := payload.Ready && !payload.Silenced
+	reason := strings.TrimSpace(payload.Reason)
+	if ready {
+		reason = ""
+	} else if payload.Silenced && reason == "" {
+		reason = "silenced"
+	}
+	prevLive := remote.micLive
+	prevReason := remote.micReason
+	remote.micLive = ready
+	if ready {
+		remote.micReason = ""
+		remote.resumeVoice()
+	} else if reason != "" {
+		remote.micReason = reason
+	}
+	if prevLive != remote.micLive || prevReason != remote.micReason {
+		logConn("mic state changed: live=%t reason=%s", remote.micLive, remote.micReason)
+	}
+	remote.refresh()
+	return true
+}
+
+func (remote *app) maybeResumeMicOnForeground(goos string, call func(method string)) {
+	if goos != "android" || call == nil {
+		return
+	}
+	if remote.connected && !remote.reconnecting && remote.wantMic() && remote.micCancel != nil && !remote.micOpening {
+		call("resumeMic")
+	}
+}
+
 func (remote *app) micBlockedText() string {
 	if !remote.connected || remote.reconnecting {
 		return ""
@@ -1442,6 +1472,8 @@ func (remote *app) micBlockedText() string {
 		return "正在打开麦克风，还不能说话"
 	case "interrupted", "locked":
 		return "还不能说话 · 麦克风已关闭"
+	case "silenced":
+		return "还不能说话 · 麦克风被系统静音"
 	case "denied":
 		return "还不能说话 · 请允许麦克风"
 	default:
