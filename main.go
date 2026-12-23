@@ -240,6 +240,19 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), trials.dispatch)
 	phoneMic.SetTouchBarActionHandler(phoneTouchBarAction(ctrl, bridge, llmClient, trials.dispatch))
+	phoneMic.SetClipboardSyncModeChangeHandler(func(mode domain.ClipboardSyncMode) error {
+		mode = mode.Normalized()
+		settings := ctrl.Snapshot().Settings
+		if settings.ClipboardSync.Normalized().Mode == mode {
+			return nil
+		}
+		settings.ClipboardSync = domain.ClipboardSyncSettings{Mode: mode}
+		if err := ctrl.UpdateSettings(ctx, settings); err != nil {
+			log.Printf("persist clipboard sync mode %s: %v", mode, err)
+			return err
+		}
+		return nil
+	})
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go refreshHostScreen(ctx, bridge, phoneMic)
 	if vocabStore != nil {

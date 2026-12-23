@@ -538,7 +538,7 @@ func (s *Service) syncRemoteLocked(changed bool) {
 		s.broadcastRemoteStateLocked(remote)
 		if takeover {
 			sendModifiersState(remote.control, nil)
-			if remote.enabled && remote.clipSync.mode() != domain.ClipboardSyncOff {
+			if remote.enabled {
 				s.sendClipboardHistory(remote.control)
 			}
 		}
@@ -623,7 +623,7 @@ func (s *Service) replayObserver(channel *webrtc.DataChannel) {
 		_ = channel.SendText(string(data))
 	}
 	s.replayTouchBarLocked(channel)
-	if s.remote.enabled && s.remote.clipSync.mode() != domain.ClipboardSyncOff {
+	if s.remote.enabled {
 		s.sendClipboardHistory(channel)
 	}
 	s.mu.Lock()
@@ -716,6 +716,7 @@ type remoteCommand struct {
 	MirrorEdit                  domain.InputMirrorEdit
 	TouchBarKind                string
 	ClipPush                    clipboardPushCommand
+	ClipSyncMode                domain.ClipboardSyncMode
 }
 
 type fields map[string]jsontext.Value
@@ -926,6 +927,14 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		}
 	case "clipboard-pull":
 		valid = true
+	case "clipboard-set-mode":
+		var rawMode string
+		if values.take("mode", &rawMode) {
+			if mode, ok := parseClipboardSyncMode(rawMode); ok {
+				msg.ClipSyncMode = mode
+				valid = true
+			}
+		}
 	}
 	return msg, valid && len(values) == 0
 }
@@ -1055,6 +1064,12 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	if msg.Type == "clipboard-pull" {
 		remote.mu.Unlock()
 		s.handleClipboardPull(sender, control)
+		remote.mu.Lock()
+		return
+	}
+	if msg.Type == "clipboard-set-mode" {
+		remote.mu.Unlock()
+		s.handleClipboardSetMode(sender, msg.ClipSyncMode)
 		remote.mu.Lock()
 		return
 	}

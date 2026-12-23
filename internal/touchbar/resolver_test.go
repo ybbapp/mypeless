@@ -191,10 +191,43 @@ func TestResolveAllSevenScenesAndCrossPlatformMatching(t *testing.T) {
 			if len(state.AppItems) == 0 {
 				t.Fatalf("AppItems is empty for profile %q", tc.wantProfile)
 			}
-			if len(state.MypelessItems) != 6 {
-				t.Fatalf("len(MypelessItems) = %d, want 6", len(state.MypelessItems))
+			if state.MypelessItems == nil || len(state.MypelessItems) != 0 {
+				t.Fatalf("MypelessItems = %#v, want non-nil empty slice", state.MypelessItems)
 			}
 		})
+	}
+
+	// Verify MacBook-authentic ordering and non-null empty mypelessItems JSON wire format.
+	safari := r.Resolve(ctx, "Safari", "com.apple.Safari", 0, domain.TouchBarSettings{})
+	wantBrowserIDs := []string{
+		"browser.back", "browser.forward", "browser.address_bar", "browser.new_tab",
+		"browser.close_tab", "browser.reload", "browser.find", "browser.reopen_tab",
+	}
+	gotBrowserIDs := make([]string, len(safari.AppItems))
+	for i, item := range safari.AppItems {
+		gotBrowserIDs[i] = item.ID
+	}
+	if !slices.Equal(gotBrowserIDs, wantBrowserIDs) {
+		t.Fatalf("browser AppItems IDs = %v, want %v", gotBrowserIDs, wantBrowserIDs)
+	}
+	rawSafari, err := json.Marshal(safari)
+	if err != nil {
+		t.Fatalf("json.Marshal(safari): %v", err)
+	}
+	if !strings.Contains(string(rawSafari), `"mypelessItems":[]`) {
+		t.Fatalf("expected non-null empty mypelessItems JSON array, got: %s", string(rawSafari))
+	}
+
+	media := r.Resolve(ctx, "Music", "com.apple.Music", 0, domain.TouchBarSettings{})
+	wantMediaIDs := []string{
+		"media.play_pause", "media.mute", "media.vol_down", "media.vol_up", "media.fullscreen",
+	}
+	gotMediaIDs := make([]string, len(media.AppItems))
+	for i, item := range media.AppItems {
+		gotMediaIDs[i] = item.ID
+	}
+	if !slices.Equal(gotMediaIDs, wantMediaIDs) {
+		t.Fatalf("media AppItems IDs = %v, want %v", gotMediaIDs, wantMediaIDs)
 	}
 }
 

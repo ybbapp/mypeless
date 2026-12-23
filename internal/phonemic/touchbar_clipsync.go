@@ -275,14 +275,15 @@ func (o clipboardOps) writeFn() func(context.Context, string) (int, error) {
 // remoteSession.mu, and must never invoke pasteboard I/O, network sends, or
 // wait on goroutine shutdown while locked.
 type clipboardCoordinator struct {
-	mu            sync.Mutex
-	engine        *clipsync.Engine
-	settings      domain.ClipboardSyncSettings
-	configured    bool
-	ops           clipboardOps
-	pollInterval  time.Duration
-	now           func() time.Time
-	peerPlatforms map[string]string
+	mu                sync.Mutex
+	engine            *clipsync.Engine
+	settings          domain.ClipboardSyncSettings
+	configured        bool
+	ops               clipboardOps
+	pollInterval      time.Duration
+	now               func() time.Time
+	peerPlatforms     map[string]string
+	modeChangeHandler func(domain.ClipboardSyncMode) error
 
 	gen           uint64
 	cancel        context.CancelFunc
@@ -576,23 +577,55 @@ func (s *Service) clipboardIdentity() (deviceID, hostName, platform string) {
 	return deviceID, hostName, runtime.GOOS
 }
 
+func parseClipboardSyncMode(raw string) (domain.ClipboardSyncMode, bool) {
+	switch domain.ClipboardSyncMode(strings.ToLower(strings.TrimSpace(raw))) {
+	case domain.ClipboardSyncSmart:
+		return domain.ClipboardSyncSmart, true
+	case domain.ClipboardSyncAuto:
+		return domain.ClipboardSyncAuto, true
+	case domain.ClipboardSyncManual:
+		return domain.ClipboardSyncManual, true
+	case domain.ClipboardSyncOff:
+		return domain.ClipboardSyncOff, true
+	default:
+		return "", false
+	}
+}
+
+// SetClipboardSyncModeChangeHandler installs the callback invoked when a remote
+// controller updates the clipboard sync mode via clipboard-set-mode.
+func (s *Service) SetClipboardSyncModeChangeHandler(fn func(domain.ClipboardSyncMode) error) {
+	c := &s.remote.clipSync
+	c.mu.Lock()
+	c.modeChangeHandler = fn
+	c.mu.Unlock()
+}
+
 // SetClipboardSyncSettings updates cross-device clipboard sync preferences,
 // toggles the background pasteboard watcher accordingly, and notifies peers.
 func (s *Service) SetClipboardSyncSettings(cfg domain.ClipboardSyncSettings) {
+	s.setClipboardSyncSettings(cfg, false)
+}
+
+func (s *Service) setClipboardSyncSettings(cfg domain.ClipboardSyncSettings, forceBroadcast bool) bool {
 	cfg = cfg.Normalized()
 	deviceID, hostName, platform := s.clipboardIdentity()
 
 	remote := &s.remote
 	remote.mu.Lock()
 	defer remote.mu.Unlock()
-	if !remote.clipSync.setSettings(cfg, deviceID, hostName, platform) {
-		return
+	changed := remote.clipSync.setSettings(cfg, deviceID, hostName, platform)
+	if !changed && !forceBroadcast {
+		return false
 	}
-	s.mu.Lock()
-	current := s.remotePeerLocked()
-	s.mu.Unlock()
-	s.syncClipboardWatcherLocked(current)
+	if changed {
+		s.mu.Lock()
+		current := s.remotePeerLocked()
+		s.mu.Unlock()
+		s.syncClipboardWatcherLocked(current)
+	}
 	s.broadcastClipboardHistoryLocked()
+	return changed
 }
 
 func (s *Service) syncClipboardWatcherLocked(current *peer) {
@@ -778,6 +811,27 @@ func (s *Service) handleClipboardPull(sender *peer, dc *webrtc.DataChannel) {
 	}
 
 	s.sendClipboardHistory(dc)
+}
+
+func (s *Service) handleClipboardSetMode(sender *peer, rawMode domain.ClipboardSyncMode) {
+	if sender == nil || sender.ctx.Err() != nil {
+		return
+	}
+	mode, ok := parseClipboardSyncMode(string(rawMode))
+	if !ok {
+		return
+	}
+	s.setClipboardSyncSettings(domain.ClipboardSyncSettings{Mode: mode}, true)
+
+	c := &s.remote.clipSync
+	c.mu.Lock()
+	handler := c.modeChangeHandler
+	c.mu.Unlock()
+	if handler != nil {
+		go func() {
+			_ = handler(mode)
+		}()
+	}
 }
 
 func (s *Service) inferPeerPlatform(deviceID, deviceName string) string {

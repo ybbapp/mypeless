@@ -749,10 +749,11 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		})
 	case "control":
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if msg.IsString && len(msg.Data) <= 4096 {
-				if !s.receiveIME(room, p, dc, msg.Data) {
-					s.receiveControl(room, p, dc, msg.Data)
+			if msg.IsString && len(msg.Data) <= maxExtendedControlBytes {
+				if len(msg.Data) <= 4096 && s.receiveIME(room, p, dc, msg.Data) {
+					return
 				}
+				s.receiveControl(room, p, dc, msg.Data)
 			}
 		})
 	case "input":

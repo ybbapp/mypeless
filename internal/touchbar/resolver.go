@@ -51,8 +51,9 @@ type Resolver struct {
 	maxAppItems  int
 }
 
-// NewResolver constructs a Resolver initialized with the 7 built-in scene profiles,
-// Mypeless AI/remote capability bar, and platform menu bar prober.
+// NewResolver constructs a Resolver initialized with the 7 built-in scene profiles
+// and platform menu bar prober. MypelessItems defaults to an empty non-nil slice
+// so clients render an authentic app-focused MacBook Pro Touch Bar.
 func NewResolver(opts ...Option) *Resolver {
 	all := BuiltinProfiles()
 	specific := make([]domain.TouchBarProfile, 0, len(all))
@@ -67,7 +68,7 @@ func NewResolver(opts ...Option) *Resolver {
 	r := &Resolver{
 		builtins:     specific,
 		general:      general,
-		mypeless:     DefaultMypelessItems(),
+		mypeless:     []domain.TouchBarItem{},
 		probeMenuBar: ProbeMenuBar,
 		maxAppItems:  defaultMaxAppItems,
 	}

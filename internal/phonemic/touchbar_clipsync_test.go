@@ -143,10 +143,20 @@ func TestParseControlMirrorTouchBarClipboard(t *testing.T) {
 		`{"type":"clipboard-push","text":"copied text","originName":"iPhone","originPlatform":"ios","manual":true}`,
 		`{"type":"clipboard-push","text":"from web","sha256":"` + strings.Repeat("a", 64) + `","originName":"Chrome","manual":false}`,
 		`{"type":"clipboard-pull"}`,
+		`{"type":"clipboard-set-mode","mode":"smart"}`,
+		`{"type":"clipboard-set-mode","mode":"auto"}`,
+		`{"type":"clipboard-set-mode","mode":"manual"}`,
+		`{"type":"clipboard-set-mode","mode":"off"}`,
+		`{"type":"clipboard-set-mode","mode":" AUTO "}`,
 	} {
 		if _, ok := parseControl([]byte(raw)); !ok {
 			t.Errorf("rejected valid control packet: %s", raw)
 		}
+	}
+
+	// Verify canonicalization of clipboard-set-mode.
+	if cmd, ok := parseControl([]byte(`{"type":"clipboard-set-mode","mode":" Manual "}`)); !ok || cmd.ClipSyncMode != domain.ClipboardSyncManual {
+		t.Fatalf("clipboard-set-mode canonicalization failed: ok=%v mode=%q", ok, cmd.ClipSyncMode)
 	}
 
 	for _, raw := range []string{
@@ -166,10 +176,28 @@ func TestParseControlMirrorTouchBarClipboard(t *testing.T) {
 		`{"type":"clipboard-push","text":"` + strings.Repeat("x", domain.MaxClipboardSyncBytes+1) + `"}`,
 		`{"type":"clipboard-push","text":"ok","unknownField":1}`,
 		`{"type":"clipboard-pull","extra":1}`,
+		`{"type":"clipboard-set-mode"}`,
+		`{"type":"clipboard-set-mode","mode":""}`,
+		`{"type":"clipboard-set-mode","mode":null}`,
+		`{"type":"clipboard-set-mode","mode":"invalid"}`,
+		`{"type":"clipboard-set-mode","mode":"smart","extra":1}`,
+		`{"type":"clipboard-set-mode","mode":"smart","text":"injected"}`,
+		`{"type":"clipboard-set-mode","mode":"smart","key":"a"}`,
+		`{"type":"clipboard-set-mode","mode":"smart","action":"copy"}`,
+		`{"type":"clipboard-set-mode","mode":"smart","modifiers":["cmd"]}`,
+		// Normal command > 4096 bytes must still be rejected while extended clipboard-push up to 96KiB is accepted.
+		`{"type":"text","text":"` + strings.Repeat("a", 4100) + `"}`,
+		`{"type":"clipboard-set-mode","mode":"smart"` + strings.Repeat(" ", 4100) + `}`,
 	} {
 		if _, ok := parseControl([]byte(raw)); ok {
 			t.Errorf("accepted invalid control packet: %s", raw)
 		}
+	}
+
+	// Extended clipboard-push (> 4KB, within 64KB text / 96KB frame cap) must be accepted.
+	largePush := fmt.Sprintf(`{"type":"clipboard-push","text":%q,"originPlatform":"android","manual":true}`, strings.Repeat("L", 16*1024))
+	if cmd, ok := parseControl([]byte(largePush)); !ok || len(cmd.ClipPush.Text) != 16*1024 {
+		t.Fatalf("expected 16KB clipboard-push to pass parseControl, ok=%v len=%d", ok, len(cmd.ClipPush.Text))
 	}
 }
 
@@ -335,9 +363,9 @@ func TestRemoteTouchBarStateSwitchAndActionDispatch(t *testing.T) {
 		return st.Control && st.RemoteEnabled
 	})
 
-	// Initial Safari foreground app resolves to browser profile.
+	// Initial Safari foreground app resolves to browser profile with empty non-nil MypelessItems.
 	first := receive(t, loop.ctx, tbStates)
-	if !first.Enabled || first.ProfileID != touchbar.ProfileBrowser || first.BundleID != "com.apple.Safari" || len(first.AppItems) == 0 || len(first.MypelessItems) == 0 {
+	if !first.Enabled || first.ProfileID != touchbar.ProfileBrowser || first.BundleID != "com.apple.Safari" || len(first.AppItems) == 0 || first.MypelessItems == nil || len(first.MypelessItems) != 0 {
 		t.Fatalf("unexpected initial touchbar-state: %+v", first)
 	}
 
@@ -602,5 +630,182 @@ func TestRemoteClipboardSyncSmartVsAutoAndConcealed(t *testing.T) {
 	case written := <-pb.writes:
 		t.Fatalf("unexpected pasteboard write while off: %q", written)
 	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+func TestRemoteClipboardSetModeAndExtendedControlFrameCap(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	service.remote.touchBar.resolver = touchbar.NewResolver(touchbar.WithMenuBarProber(nil))
+
+	pb := &fakePasteboard{
+		changeCount: 1,
+		text:        "seed",
+		writes:      make(chan string, 16),
+	}
+	service.remote.clipSync.ops = pb.ops()
+	service.remote.clipSync.pollInterval = 15 * time.Millisecond
+
+	modeChanges := make(chan domain.ClipboardSyncMode, 16)
+	service.SetClipboardSyncModeChangeHandler(func(mode domain.ClipboardSyncMode) error {
+		modeChanges <- mode
+		return nil
+	})
+
+	desk := &fakeMirrorTouchBarRemote{
+		fakeRemote: fakeRemote{calls: make(chan string, 16), resume: make(chan struct{})},
+		apps:       []domain.RemoteAppInfo{{PID: 301, BundleID: "com.apple.Notes", Name: "Notes", Active: true}},
+	}
+	defer close(desk.resume)
+
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+	service.SetClipboardSyncSettings(domain.ClipboardSyncSettings{Mode: domain.ClipboardSyncSmart})
+
+	type peerChannels struct {
+		client *sender
+		syncCh chan clipboardSyncMessage
+		histCh chan clipboardHistoryMessage
+		errCh  chan string
+	}
+	connectPeer := func(clientID, deviceID, deviceName string) peerChannels {
+		t.Helper()
+		pc := peerChannels{
+			client: newSender(t),
+			syncCh: make(chan clipboardSyncMessage, 32),
+			histCh: make(chan clipboardHistoryMessage, 32),
+			errCh:  make(chan string, 16),
+		}
+		pc.client.control.OnMessage(func(data webrtc.DataChannelMessage) {
+			var probe struct {
+				Type string `json:"type"`
+				Code string `json:"code"`
+			}
+			if json.Unmarshal(data.Data, &probe) != nil {
+				return
+			}
+			switch probe.Type {
+			case "clipboard-sync":
+				var msg clipboardSyncMessage
+				if json.Unmarshal(data.Data, &msg) == nil {
+					pc.syncCh <- msg
+				}
+			case "clipboard-history":
+				var msg clipboardHistoryMessage
+				if json.Unmarshal(data.Data, &msg) == nil {
+					pc.histCh <- msg
+				}
+			case "remote-error":
+				pc.errCh <- probe.Code
+			}
+		})
+		loop.send(t, signalMessage{Type: "ready", ClientID: clientID})
+		loop.negotiateAs(t, pc.client, signalMessage{
+			ClientID:   clientID,
+			DeviceID:   deviceID,
+			DeviceName: deviceName,
+		})
+		return pc
+	}
+
+	ctrlPeer := connectPeer("c-ctrl", "dev-ctrl", "iPhone 16 Pro")
+	waitState(t, loop.ctx, service, func(st domain.PhoneMicState) bool {
+		return st.Control && st.RemoteEnabled
+	})
+	if h := receive(t, loop.ctx, ctrlPeer.histCh); h.Mode != domain.ClipboardSyncSmart {
+		t.Fatalf("initial controller history mode = %q, want smart", h.Mode)
+	}
+
+	obsPeer := connectPeer("c-obs", "dev-obs", "Pixel 9 Pro")
+	waitState(t, loop.ctx, service, func(st domain.PhoneMicState) bool {
+		return st.ConnectedCount == 2
+	})
+	if h := receive(t, loop.ctx, obsPeer.histCh); h.Mode != domain.ClipboardSyncSmart {
+		t.Fatalf("initial observer history mode = %q, want smart", h.Mode)
+	}
+
+	// 1. Non-controller observer cannot change mode (receives not_controller).
+	if err := obsPeer.client.control.SendText(`{"type":"clipboard-set-mode","mode":"off"}`); err != nil {
+		t.Fatal(err)
+	}
+	if code := receive(t, loop.ctx, obsPeer.errCh); code != "not_controller" {
+		t.Fatalf("expected observer clipboard-set-mode to get not_controller, got %q", code)
+	}
+	if gotMode := service.remote.clipSync.mode(); gotMode != domain.ClipboardSyncSmart {
+		t.Fatalf("observer unexpectedly mutated clipboard mode to %q", gotMode)
+	}
+
+	// 2. Active controller switches mode to auto -> updates engine, invokes callback, broadcasts clipboard-history to all peers.
+	if err := ctrlPeer.client.control.SendText(`{"type":"clipboard-set-mode","mode":"auto"}`); err != nil {
+		t.Fatal(err)
+	}
+	if cbMode := receive(t, loop.ctx, modeChanges); cbMode != domain.ClipboardSyncAuto {
+		t.Fatalf("persistence callback got %q, want auto", cbMode)
+	}
+	if h := receive(t, loop.ctx, ctrlPeer.histCh); h.Mode != domain.ClipboardSyncAuto {
+		t.Fatalf("controller history broadcast mode = %q, want auto", h.Mode)
+	}
+	if h := receive(t, loop.ctx, obsPeer.histCh); h.Mode != domain.ClipboardSyncAuto {
+		t.Fatalf("observer history broadcast mode = %q, want auto", h.Mode)
+	}
+	if gotMode := service.remote.clipSync.mode(); gotMode != domain.ClipboardSyncAuto {
+		t.Fatalf("desktop engine mode = %q, want auto", gotMode)
+	}
+
+	// 3. Large clipboard-push (>4KB, 16KB payload) passes through signaling OnMessage cleanly!
+	largeText := strings.Repeat("A", 16*1024)
+	largePayload := fmt.Sprintf(`{"type":"clipboard-push","text":%q,"originName":"iPhone","originPlatform":"ios","manual":true}`, largeText)
+	if len(largePayload) <= 4096 {
+		t.Fatalf("test payload must exceed 4096 bytes, got %d", len(largePayload))
+	}
+	if err := ctrlPeer.client.control.SendText(largePayload); err != nil {
+		t.Fatal(err)
+	}
+	if written := receive(t, loop.ctx, pb.writes); written != largeText {
+		t.Fatalf("16KB clipboard-push wrote %d bytes, want %d", len(written), len(largeText))
+	}
+	if fwd := receive(t, loop.ctx, obsPeer.syncCh); fwd.Text != largeText || fwd.Mode != domain.ClipboardSyncAuto {
+		t.Fatalf("16KB clipboard-push forwarded len=%d mode=%q, want len=%d mode=auto", len(fwd.Text), fwd.Mode, len(largeText))
+	}
+
+	// 4. Normal command > 4096 bytes (e.g. text injection padded > 4KB) is still rejected end-to-end.
+	oversizedText := fmt.Sprintf(`{"type":"text","text":%q}`, strings.Repeat("z", 4200))
+	if err := ctrlPeer.client.control.SendText(oversizedText); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case call := <-desk.calls:
+		t.Fatalf("oversized normal command unexpectedly reached desktop: %s", call)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// 5. Switch to off -> watcher stops, callback invoked, all peers notified; then switch to manual -> watcher resumes.
+	if err := ctrlPeer.client.control.SendText(`{"type":"clipboard-set-mode","mode":"off"}`); err != nil {
+		t.Fatal(err)
+	}
+	if cbMode := receive(t, loop.ctx, modeChanges); cbMode != domain.ClipboardSyncOff {
+		t.Fatalf("persistence callback got %q, want off", cbMode)
+	}
+	if h := receive(t, loop.ctx, ctrlPeer.histCh); h.Mode != domain.ClipboardSyncOff {
+		t.Fatalf("controller history broadcast mode = %q, want off", h.Mode)
+	}
+	if h := receive(t, loop.ctx, obsPeer.histCh); h.Mode != domain.ClipboardSyncOff {
+		t.Fatalf("observer history broadcast mode = %q, want off", h.Mode)
+	}
+
+	if err := ctrlPeer.client.control.SendText(`{"type":"clipboard-set-mode","mode":"manual"}`); err != nil {
+		t.Fatal(err)
+	}
+	if cbMode := receive(t, loop.ctx, modeChanges); cbMode != domain.ClipboardSyncManual {
+		t.Fatalf("persistence callback got %q, want manual", cbMode)
+	}
+	if h := receive(t, loop.ctx, ctrlPeer.histCh); h.Mode != domain.ClipboardSyncManual {
+		t.Fatalf("controller history broadcast mode = %q, want manual", h.Mode)
+	}
+	if h := receive(t, loop.ctx, obsPeer.histCh); h.Mode != domain.ClipboardSyncManual {
+		t.Fatalf("observer history broadcast mode = %q, want manual", h.Mode)
+	}
+	if gotMode := service.remote.clipSync.mode(); gotMode != domain.ClipboardSyncManual {
+		t.Fatalf("desktop engine mode = %q, want manual", gotMode)
 	}
 }
