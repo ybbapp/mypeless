@@ -1,4 +1,7 @@
 export const FILE_DROP_MAX_BYTES = 25 * 1024 * 1024;
+export const MAX_BATCH_FILES = 9;
+export const MAX_FILE_BYTES = FILE_DROP_MAX_BYTES;
+export const MAX_BATCH_TOTAL_BYTES = 100 * 1024 * 1024;
 export const FILE_DROP_CHUNK_BYTES = 16 * 1024;
 export const FILE_DROP_HIGH_WATER = 256 * 1024;
 export const FILE_DROP_ACK_TIMEOUT_MS = 15000;
@@ -85,6 +88,71 @@ export function extractDroppedFiles(dataTransfer, now = new Date()) {
   return out;
 }
 
+export function validateFileBatch(
+  files,
+  {
+    maxFiles = MAX_BATCH_FILES,
+    maxFileBytes = MAX_FILE_BYTES,
+    maxTotalBytes = MAX_BATCH_TOTAL_BYTES,
+  } = {},
+) {
+  const safeMaxFiles = Number.isInteger(maxFiles) && maxFiles >= 1 ? maxFiles : MAX_BATCH_FILES;
+  const safeMaxFileBytes = Number.isFinite(maxFileBytes) && maxFileBytes >= 1 ? maxFileBytes : MAX_FILE_BYTES;
+  const safeMaxTotalBytes = Number.isFinite(maxTotalBytes) && maxTotalBytes >= 1 ? maxTotalBytes : MAX_BATCH_TOTAL_BYTES;
+
+  const list = files ? Array.from(files) : [];
+  const accepted = [];
+  let skippedCount = 0;
+  let truncatedCount = 0;
+  let totalBytes = 0;
+  const reasons = [];
+  const reasonSet = new Set();
+  const addReason = code => {
+    if (!reasonSet.has(code)) {
+      reasonSet.add(code);
+      reasons.push(code);
+    }
+  };
+
+  for (const entry of list) {
+    if (accepted.length >= safeMaxFiles) {
+      truncatedCount += 1;
+      addReason('max_files');
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') {
+      skippedCount += 1;
+      addReason('empty_file');
+      continue;
+    }
+    const size = Number.isFinite(entry.size) ? entry.size : 0;
+    if (size <= 0) {
+      skippedCount += 1;
+      addReason('empty_file');
+      continue;
+    }
+    if (size > safeMaxFileBytes) {
+      skippedCount += 1;
+      addReason('file_too_large');
+      continue;
+    }
+    if (totalBytes + size > safeMaxTotalBytes) {
+      skippedCount += 1;
+      addReason('batch_too_large');
+      continue;
+    }
+    accepted.push(entry);
+    totalBytes += size;
+  }
+
+  return {
+    accepted,
+    skippedCount,
+    truncatedCount,
+    reasons,
+  };
+}
+
 export function formatFileDropError(code = '') {
   switch (String(code || '')) {
     case 'remote_disabled':
@@ -93,6 +161,10 @@ export function formatFileDropError(code = '') {
       return '请在电脑开启辅助功能权限后再发送';
     case 'file_too_large':
       return '单个文件不能超过 25 MB';
+    case 'batch_too_large':
+      return '单批文件总大小不能超过 100 MB';
+    case 'max_files':
+      return '单次最多发送 9 个文件';
     case 'empty_file':
       return '无法发送空文件';
     case 'checksum_mismatch':

@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
+  CONTROL_STRIP_COLLAPSED_ITEMS,
+  CONTROL_STRIP_EXPANDED_ITEMS,
   DEFAULT_OFFLINE_APP_ITEMS,
-  DEFAULT_OFFLINE_MYPELESS_ITEMS,
   TOUCHBAR_MAX_ITEMS,
   TOUCHBAR_MAX_LABEL_LEN,
   buildTouchBarCommand,
@@ -95,7 +96,32 @@ function createFakeDom() {
   return { doc, container: doc.createElement('div') };
 }
 
-test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths, and strips injection chars', () => {
+test('DEFAULT_OFFLINE_APP_ITEMS and Control Strip presets match authentic MacBook Touch Bar', () => {
+  assert.deepEqual(
+    DEFAULT_OFFLINE_APP_ITEMS.map(item => `${item.label} ${item.hint}`),
+    ['复制 ⌘C', '粘贴 ⌘V', '撤销 ⌘Z', '保存 ⌘S', '查找 ⌘F', '聚焦 ⌘Space'],
+  );
+  assert.equal(DEFAULT_OFFLINE_APP_ITEMS.every(item => item.kind === 'key'), true);
+
+  assert.deepEqual(
+    CONTROL_STRIP_COLLAPSED_ITEMS.map(item => item.action),
+    ['play-pause', 'mute'],
+  );
+  assert.deepEqual(
+    CONTROL_STRIP_EXPANDED_ITEMS.map(item => item.id),
+    [
+      'ctrl-mission',
+      'ctrl-space-left',
+      'ctrl-space-right',
+      'ctrl-play-pause',
+      'ctrl-vol-down',
+      'ctrl-vol-up',
+      'ctrl-mute',
+    ],
+  );
+});
+
+test('parseTouchBarState validates fields, filters illegal/AI kinds, clamps lengths, and strips injection chars', () => {
   assert.equal(parseTouchBarState(null), null);
   assert.equal(parseTouchBarState([]), null);
   assert.equal(parseTouchBarState({ type: 'other' }), null);
@@ -110,6 +136,7 @@ test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths
     appItems: [
       { id: 'fmt', label: '格式化<b>代码</b>', kind: 'key', key: 'F', modifiers: ['shift', 'opt', 'bad'] },
       { id: 'bad-kind', label: '危险', kind: 'eval', action: 'alert(1)' },
+      { id: 'ai-clutter', label: '润色', kind: 'ai', action: 'polish' },
       { id: 'bad-key', label: '无效键', kind: 'key', key: 'F13', modifiers: ['cmd'] },
       { id: 'bad-media', label: '未知媒体', kind: 'media', action: 'eject' },
       { id: 'ok-media', label: '静音', kind: 'media', action: 'MUTE', icon: 'vol-mute' },
@@ -121,8 +148,6 @@ test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths
     ],
     mypelessItems: [
       { id: 'ai-1', label: '润色', kind: 'ai', action: 'polish' },
-      { id: 'ai-1', label: '精简', kind: 'ai', action: 'concise' },
-      { id: 'ai-bad', label: '越权', kind: 'ai', action: '<script>' },
     ],
   });
 
@@ -134,6 +159,7 @@ test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths
   assert.equal(parsed.bundleId, 'com.microsoft.VSCode');
   assert.equal(parsed.profileId, 'vscode-main');
   assert.equal(parsed.profileName.includes('`'), false);
+  assert.equal('mypelessItems' in parsed, false);
 
   assert.equal(parsed.appItems.length, 4);
   assert.deepEqual(parsed.appItems[0], {
@@ -155,11 +181,6 @@ test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths
   assert.equal(parsed.appItems[2].tone, 'accent');
   assert.equal(Array.from(parsed.appItems[3].label).length, TOUCHBAR_MAX_LABEL_LEN);
 
-  assert.equal(parsed.mypelessItems.length, 2);
-  assert.equal(parsed.mypelessItems[0].id, 'ai-1');
-  assert.equal(parsed.mypelessItems[0].tone, 'ai');
-  assert.equal(parsed.mypelessItems[1].id, 'ai-1-2');
-
   // Rejects tainted bundleId & profileId and caps item count at TOUCHBAR_MAX_ITEMS.
   const overflow = parseTouchBarState({
     type: 'touchbar-state',
@@ -179,18 +200,18 @@ test('parseTouchBarState validates fields, filters illegal kinds, clamps lengths
   assert.equal(overflow.appItems.length, TOUCHBAR_MAX_ITEMS);
 });
 
-test('buildTouchBarCommand maps key, media, ai, and action items and rejects invalid payloads', () => {
+test('buildTouchBarCommand maps key, media, and action items and rejects invalid or AI payloads', () => {
   assert.deepEqual(
     buildTouchBarCommand({ kind: 'key', key: 'Z', modifiers: ['shift', 'cmd', 'invalid'] }),
     { type: 'key', key: 'z', modifiers: ['cmd', 'shift'] },
   );
   assert.deepEqual(
-    buildTouchBarCommand({ kind: 'media', action: 'play-pause' }),
-    { type: 'media', action: 'play-pause' },
+    buildTouchBarCommand({ kind: 'key', key: 'space', modifiers: ['cmd'] }),
+    { type: 'key', key: 'space', modifiers: ['cmd'] },
   );
   assert.deepEqual(
-    buildTouchBarCommand({ kind: 'ai', action: 'polish.formal' }),
-    { type: 'touchbar-action', kind: 'ai', action: 'polish.formal' },
+    buildTouchBarCommand({ kind: 'media', action: 'play-pause' }),
+    { type: 'media', action: 'play-pause' },
   );
   assert.deepEqual(
     buildTouchBarCommand({ kind: 'action', action: 'window:split-right' }),
@@ -198,14 +219,15 @@ test('buildTouchBarCommand maps key, media, ai, and action items and rejects inv
   );
 
   assert.equal(buildTouchBarCommand(null), null);
+  assert.equal(buildTouchBarCommand({ kind: 'ai', action: 'polish.formal' }), null);
   assert.equal(buildTouchBarCommand({ kind: 'unknown', action: 'foo' }), null);
   assert.equal(buildTouchBarCommand({ kind: 'key', key: 'F15' }), null);
   assert.equal(buildTouchBarCommand({ kind: 'media', action: 'next' }), null);
-  assert.equal(buildTouchBarCommand({ kind: 'ai', action: 'javascript:alert(1)' }), null);
+  assert.equal(buildTouchBarCommand({ kind: 'action', action: 'javascript:alert(1)' }), null);
   assert.equal(buildTouchBarCommand({ kind: 'action', action: '' }), null);
 });
 
-test('createTouchBarController manages dual/single modes, collapse state, execution, and offline fallback', () => {
+test('createTouchBarController manages Control Strip expand/collapse, execution, enabled flag, and offline fallback', () => {
   const executed = [];
   const snapshots = [];
   const ctrl = createTouchBarController({
@@ -218,21 +240,33 @@ test('createTouchBarController manages dual/single modes, collapse state, execut
     },
   });
 
-  // Initial state is offline fallback with universal quick strip and Mypeless AI row.
+  // Initial state is offline fallback with clean Mac shortcuts and collapsed Control Strip.
   const init = ctrl.getState();
   assert.equal(init.connected, false);
   assert.equal(init.isFallback, true);
-  assert.equal(init.layoutMode, 'dual');
-  assert.equal(init.collapsed, false);
+  assert.equal(init.controlStripExpanded, false);
   assert.equal(init.appItems.length, DEFAULT_OFFLINE_APP_ITEMS.length);
-  assert.equal(init.mypelessItems.length, DEFAULT_OFFLINE_MYPELESS_ITEMS.length);
-  assert.equal(init.visibleRows.length, 2);
+  assert.equal(init.controlStripItems.length, CONTROL_STRIP_COLLAPSED_ITEMS.length);
 
-  // Execute an offline fallback item by ID.
-  const fallbackExec = ctrl.executeItem('fallback-copy');
-  assert.equal(fallbackExec.ok, true);
-  assert.deepEqual(fallbackExec.command, { type: 'key', key: 'c', modifiers: ['cmd'] });
-  assert.equal(executed.length, 1);
+  // Execute fallback & Control Strip items by ID.
+  const spotlightExec = ctrl.executeItem('fallback-spotlight');
+  assert.equal(spotlightExec.ok, true);
+  assert.deepEqual(spotlightExec.command, { type: 'key', key: 'space', modifiers: ['cmd'] });
+
+  const muteExec = ctrl.executeItem('ctrl-mute');
+  assert.equal(muteExec.ok, true);
+  assert.deepEqual(muteExec.command, { type: 'media', action: 'mute' });
+
+  // Toggle Control Strip expanded/collapsed.
+  assert.equal(ctrl.toggleControlStrip(), true);
+  assert.equal(ctrl.getState().controlStripExpanded, true);
+  assert.equal(ctrl.getState().controlStripItems.length, CONTROL_STRIP_EXPANDED_ITEMS.length);
+  assert.equal(ctrl.setControlStripExpanded(true), false);
+  assert.equal(ctrl.executeItem('ctrl-mission').ok, true);
+  assert.deepEqual(executed.at(-1).cmd, { type: 'key', key: 'up', modifiers: ['ctrl'] });
+
+  assert.equal(ctrl.setControlStripExpanded(false), true);
+  assert.equal(ctrl.getState().controlStripExpanded, false);
 
   // Receive live desktop touchbar-state.
   assert.equal(ctrl.applyState({
@@ -246,61 +280,41 @@ test('createTouchBarController manages dual/single modes, collapse state, execut
       { id: 'build', label: '编译', kind: 'key', key: 'b', modifiers: ['cmd'], hint: '⌘B' },
       { id: 'disabled-btn', label: '禁用', kind: 'action', action: 'noop', disabled: true },
     ],
-    mypelessItems: [
-      { id: 'ai-explain', label: '解释代码', kind: 'ai', action: 'explain-code' },
-    ],
   }), true);
 
   let st = ctrl.getState();
   assert.equal(st.connected, true);
   assert.equal(st.isFallback, false);
   assert.equal(st.appName, 'Xcode');
-  assert.equal(st.visibleRows.length, 2);
-  assert.equal(st.visibleRows[0].label, 'Xcode');
-  assert.equal(st.visibleRows[1].label, 'Mypeless AI');
-
-  // Disabled item cannot be executed.
+  assert.equal(st.appItems.length, 2);
   assert.equal(ctrl.executeItem('disabled-btn').ok, false);
-  assert.equal(ctrl.executeItem('ai-explain').ok, true);
-  assert.deepEqual(executed[1].cmd, { type: 'touchbar-action', kind: 'ai', action: 'explain-code' });
+  assert.equal(ctrl.executeItem('build').ok, true);
+  assert.deepEqual(executed.at(-1).cmd, { type: 'key', key: 'b', modifiers: ['cmd'] });
 
-  // Single-row mode switches cleanly between app and mypeless tabs.
-  assert.equal(ctrl.setLayoutMode('single'), true);
-  assert.equal(ctrl.getState().visibleRows.length, 1);
-  assert.equal(ctrl.getState().visibleRows[0].id, 'app');
+  // Enabled: false collapses Control Strip and clears active items cleanly.
+  ctrl.setControlStripExpanded(true);
+  ctrl.applyState({ type: 'touchbar-state', enabled: false, appItems: [] });
+  st = ctrl.getState();
+  assert.equal(st.enabled, false);
+  assert.equal(st.controlStripExpanded, false);
+  assert.equal(st.appItems.length, 0);
+  assert.equal(st.controlStripItems.length, 0);
 
-  assert.equal(ctrl.setActiveTab('mypeless'), true);
-  assert.equal(ctrl.getState().visibleRows.length, 1);
-  assert.equal(ctrl.getState().visibleRows[0].id, 'mypeless');
-  assert.equal(ctrl.setActiveTab('invalid'), false);
-  assert.equal(ctrl.setLayoutMode('invalid'), false);
-
-  // Collapsed state hides rows and survives disconnect.
-  assert.equal(ctrl.toggleCollapsed(), true);
-  assert.equal(ctrl.getState().visibleRows.length, 0);
-
-  // Disconnect clears server context and restores offline fallback items while preserving UI prefs.
+  // Disconnect restores offline fallback shortcuts and collapsed Control Strip.
   ctrl.handleDisconnect();
   st = ctrl.getState();
   assert.equal(st.connected, false);
   assert.equal(st.isFallback, true);
   assert.equal(st.appName, '');
-  assert.equal(st.bundleId, '');
-  assert.equal(st.layoutMode, 'single');
-  assert.equal(st.activeTab, 'mypeless');
-  assert.equal(st.collapsed, true);
+  assert.equal(st.controlStripExpanded, false);
   assert.equal(st.appItems.length, DEFAULT_OFFLINE_APP_ITEMS.length);
-
-  // Uncollapse shows fallback row again.
-  assert.equal(ctrl.setCollapsed(false), true);
-  assert.equal(ctrl.getState().visibleRows.length, 1);
-  assert.equal(ctrl.getState().visibleRows[0].id, 'mypeless');
   assert.ok(snapshots.length >= 6);
 });
 
-test('renderTouchBarStrip renders safely via DOM APIs only, wires click callbacks, and escapes untrusted text', () => {
+test('renderTouchBarStrip renders app keycaps + right Control Strip, expands/collapses cleanly, and respects enabled:false', () => {
   const { container } = createFakeDom();
   const clicked = [];
+  const toggled = [];
   const ctrl = createTouchBarController();
   ctrl.applyState({
     type: 'touchbar-state',
@@ -308,54 +322,81 @@ test('renderTouchBarStrip renders safely via DOM APIs only, wires click callback
     appName: 'Safari',
     bundleId: 'com.apple.Safari',
     appItems: [
-      { id: 'tab-new', label: '新建标签', kind: 'key', key: 't', modifiers: ['cmd'], icon: '+', hint: '⌘T', active: true },
+      { id: 'tab-new', label: '新建标签', kind: 'key', key: 't', modifiers: ['cmd'], hint: '⌘T', active: true },
       { id: 'tab-locked', label: '已锁定', kind: 'action', action: 'lock', disabled: true },
     ],
-    mypelessItems: [
-      { id: 'ai-sum', label: '总结网页', kind: 'ai', action: 'summarize' },
-    ],
   });
 
-  const summary = renderTouchBarStrip(container, ctrl.getState(), (item, rowId) => {
-    clicked.push({ id: item.id, rowId });
-  });
+  // Collapsed Control Strip (default): app region + 1px divider + collapsed Control Strip ([ ‹ ] + [ ⏯ ] + [ 🔇 ]).
+  const summary = renderTouchBarStrip(
+    container,
+    ctrl.getState(),
+    (item, region) => clicked.push({ id: item.id, region }),
+    nextExpanded => toggled.push(nextExpanded),
+  );
 
-  assert.equal(summary.renderedRows, 2);
-  assert.equal(summary.renderedItems, 3);
-  assert.equal(container.dataset.layoutMode, 'dual');
-  assert.equal(container.dataset.collapsed, 'false');
+  assert.equal(summary.renderedItems, 2);
+  assert.equal(summary.renderedControlItems, 2);
+  assert.equal(container.dataset.controlStripExpanded, 'false');
   assert.equal(container.dataset.fallback, 'false');
-  assert.equal(container.children.length, 2);
+  assert.equal(container.children.length, 3);
 
-  const appRow = container.children[0];
-  assert.equal(appRow.dataset.touchbarRow, 'app');
-  assert.equal(appRow.children.length, 2);
+  const [appRegion, divider, controlStrip] = container.children;
+  assert.equal(appRegion.className, 'touchbar-app-region');
+  assert.equal(divider.className, 'touchbar-control-divider');
+  assert.equal(controlStrip.className, 'touchbar-control-strip touchbar-control-strip--collapsed');
+  assert.equal(appRegion.children.length, 2);
+  assert.equal(controlStrip.children.length, 3); // expand toggle + play/pause + mute
 
-  const firstBtn = appRow.children[0];
+  const firstBtn = appRegion.children[0];
   assert.equal(firstBtn.tagName, 'BUTTON');
-  assert.equal(firstBtn.type, 'button');
   assert.equal(firstBtn.dataset.touchbarId, 'tab-new');
-  assert.equal(firstBtn.dataset.touchbarKind, 'key');
   assert.equal(firstBtn.dataset.active, 'true');
   assert.equal(firstBtn.getAttribute('aria-pressed'), 'true');
-  assert.equal(firstBtn.children[0].textContent, '+');
-  assert.equal(firstBtn.children[1].textContent, '新建标签');
-  assert.equal(firstBtn.children[2].textContent, '⌘T');
+  assert.equal(firstBtn.children[0].textContent, '新建标签');
+  assert.equal(firstBtn.children[1].textContent, '⌘T');
 
   firstBtn.click();
-  appRow.children[1].click(); // disabled -> ignored
-  container.children[1].children[0].click();
+  appRegion.children[1].click(); // disabled -> ignored
+  controlStrip.children[1].click(); // play-pause
+  controlStrip.children[0].click(); // expand toggle
 
   assert.deepEqual(clicked, [
-    { id: 'tab-new', rowId: 'app' },
-    { id: 'ai-sum', rowId: 'mypeless' },
+    { id: 'tab-new', region: 'app' },
+    { id: 'ctrl-play-pause', region: 'control-strip' },
   ]);
+  assert.deepEqual(toggled, [true]);
 
-  // Collapsed state empties rendered rows cleanly.
-  ctrl.setCollapsed(true);
-  const collapsedSummary = renderTouchBarStrip(container, ctrl.getState(), () => {});
-  assert.deepEqual(collapsedSummary, { renderedRows: 0, renderedItems: 0 });
-  assert.equal(container.dataset.collapsed, 'true');
+  // Expanded Control Strip: replaces lower bar with [ × ] + 7 expanded items.
+  ctrl.setControlStripExpanded(true);
+  const expandedSummary = renderTouchBarStrip(
+    container,
+    ctrl.getState(),
+    (item, region) => clicked.push({ id: item.id, region }),
+    nextExpanded => toggled.push(nextExpanded),
+  );
+  assert.equal(expandedSummary.renderedItems, 0);
+  assert.equal(expandedSummary.renderedControlItems, 7);
+  assert.equal(container.dataset.controlStripExpanded, 'true');
+  assert.equal(container.children.length, 1);
+
+  const expandedStrip = container.children[0];
+  assert.equal(expandedStrip.className, 'touchbar-control-strip touchbar-control-strip--expanded');
+  assert.equal(expandedStrip.children.length, 8); // × collapse + 7 items
+  assert.equal(expandedStrip.children[0].textContent, '×');
+  assert.equal(expandedStrip.children[0].dataset.controlStripToggle, 'collapse');
+  assert.equal(expandedStrip.children[1].children[0].textContent, '调度');
+  assert.equal(expandedStrip.children[1].children[1].textContent, '⌃↑');
+
+  expandedStrip.children[1].click();
+  expandedStrip.children[0].click();
+  assert.deepEqual(clicked.at(-1), { id: 'ctrl-mission', region: 'control-strip' });
+  assert.deepEqual(toggled, [true, false]);
+
+  // Disabled state empties container cleanly.
+  ctrl.applyState({ type: 'touchbar-state', enabled: false, appItems: [] });
+  const disabledSummary = renderTouchBarStrip(container, ctrl.getState(), () => {}, () => {});
+  assert.deepEqual(disabledSummary, { renderedItems: 0, renderedControlItems: 0 });
   assert.equal(container.children.length, 0);
 });
 

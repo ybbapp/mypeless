@@ -3,11 +3,15 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import {
   FILE_DROP_MAX_BYTES,
+  MAX_BATCH_FILES,
+  MAX_BATCH_TOTAL_BYTES,
+  MAX_FILE_BYTES,
   extractDroppedFiles,
   fallbackFileName,
   formatFileDropError,
   hasFileDragPayload,
   sendFileOverChannel,
+  validateFileBatch,
 } from '../public/file-drop.js';
 
 function createMockChannel() {
@@ -131,6 +135,60 @@ test('sendFileOverChannel rejects oversized files and maps error codes cleanly',
   assert.equal(ch.sent.length, 0);
   assert.match(formatFileDropError('remote_disabled'), /允许局域网手机遥控/);
   assert.match(formatFileDropError('accessibility_required'), /辅助功能/);
+});
+
+test('validateFileBatch enforces max 9 files, >25 MiB per-file limit, >100 MiB batch cap, and empty file rejection', () => {
+  assert.equal(MAX_BATCH_FILES, 9);
+  assert.equal(MAX_FILE_BYTES, 25 * 1024 * 1024);
+  assert.equal(MAX_BATCH_TOTAL_BYTES, 100 * 1024 * 1024);
+
+  // 1) Truncates beyond 9 files cleanly.
+  const twelve = Array.from({ length: 12 }, (_, idx) => ({ name: `p${idx + 1}.jpg`, size: 1024 }));
+  const truncRes = validateFileBatch(twelve);
+  assert.equal(truncRes.accepted.length, 9);
+  assert.equal(truncRes.skippedCount, 0);
+  assert.equal(truncRes.truncatedCount, 3);
+  assert.deepEqual(truncRes.reasons, ['max_files']);
+
+  // 2) Rejects >25 MiB per file and empty files while accepting valid items.
+  const mixed = [
+    { name: 'empty.txt', size: 0 },
+    { name: 'too-big.bin', size: MAX_FILE_BYTES + 1 },
+    { name: 'ok.png', size: 2048 },
+  ];
+  const mixedRes = validateFileBatch(mixed);
+  assert.equal(mixedRes.accepted.length, 1);
+  assert.equal(mixedRes.accepted[0].name, 'ok.png');
+  assert.equal(mixedRes.skippedCount, 2);
+  assert.equal(mixedRes.truncatedCount, 0);
+  assert.deepEqual(mixedRes.reasons, ['empty_file', 'file_too_large']);
+
+  // 3) Enforces <= 100 MiB cumulative total across accepted files.
+  const bigBatch = Array.from({ length: 5 }, (_, idx) => ({
+    name: `vid-${idx + 1}.mp4`,
+    size: 22 * 1024 * 1024,
+  }));
+  const capRes = validateFileBatch(bigBatch);
+  assert.equal(capRes.accepted.length, 4); // 88 MiB accepted; 5th would be 110 MiB > 100 MiB
+  assert.equal(capRes.skippedCount, 1);
+  assert.equal(capRes.truncatedCount, 0);
+  assert.deepEqual(capRes.reasons, ['batch_too_large']);
+
+  // Exact 100 MiB (4 × 25 MiB) passes; 1 extra byte is rejected.
+  const exact = [
+    { name: 'a.bin', size: MAX_FILE_BYTES },
+    { name: 'b.bin', size: MAX_FILE_BYTES },
+    { name: 'c.bin', size: MAX_FILE_BYTES },
+    { name: 'd.bin', size: MAX_FILE_BYTES },
+    { name: 'e.bin', size: 1 },
+  ];
+  const exactRes = validateFileBatch(exact);
+  assert.equal(exactRes.accepted.length, 4);
+  assert.equal(exactRes.skippedCount, 1);
+  assert.deepEqual(exactRes.reasons, ['batch_too_large']);
+
+  assert.match(formatFileDropError('batch_too_large'), /100 MB/);
+  assert.match(formatFileDropError('max_files'), /9 个/);
 });
 
 test('file-drop.js complies with strict CSP (no innerHTML or inline style mutation)', async () => {

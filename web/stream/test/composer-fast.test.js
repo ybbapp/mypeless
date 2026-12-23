@@ -30,8 +30,16 @@ import {
 import {
   CLIPBOARD_SYNC_MODES,
   buildClipboardPushMessage,
+  buildClipboardSetModeMessage,
   createClipboardSyncController,
 } from '../public/clipboard-sync.js';
+import {
+  formatFileDropError,
+  hasFileDragPayload,
+  extractDroppedFiles,
+  normalizeDroppedFile,
+  validateFileBatch,
+} from '../public/file-drop.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
 const app = read('app.js');
@@ -1305,13 +1313,9 @@ test('Apple TV input mirror syncs text/selection, respects IME composition, prot
     createInputMirrorController,
     CLIPBOARD_SYNC_MODES,
     buildClipboardPushMessage,
+    buildClipboardSetModeMessage,
     createClipboardSyncController,
     touchBarDockEl: makeNode(),
-    touchBarAppPillEl: makeNode(),
-    touchBarTabAppBtn: makeNode(),
-    touchBarTabAiBtn: makeNode(),
-    touchBarLayoutBtn: makeNode(),
-    touchBarCollapseBtn: makeNode(),
     touchBarStripEl: makeNode(),
     inputMirrorBarEl,
     inputMirrorBadgeEl,
@@ -1582,13 +1586,9 @@ test('cross-device clipboard sync banner, 10s auto-hide, auto-write fallback, hi
     createInputMirrorController,
     CLIPBOARD_SYNC_MODES,
     buildClipboardPushMessage,
+    buildClipboardSetModeMessage,
     createClipboardSyncController,
     touchBarDockEl: makeNode('section'),
-    touchBarAppPillEl: makeNode('span'),
-    touchBarTabAppBtn: makeNode('button'),
-    touchBarTabAiBtn: makeNode('button'),
-    touchBarLayoutBtn: makeNode('button'),
-    touchBarCollapseBtn: makeNode('button'),
     touchBarStripEl: makeNode('div'),
     inputMirrorBarEl: makeNode('div'),
     inputMirrorBadgeEl: makeNode('span'),
@@ -1651,8 +1651,11 @@ test('cross-device clipboard sync banner, 10s auto-hide, auto-write fallback, hi
   assert.equal(clipboardBannerEl.hidden, true);
   assert.equal(toasts.at(-1)?.text, '已同步到本机剪贴板');
 
-  // 3) Auto mode silently writes clipboard and shows success toast; rejection degrades gracefully to offer banner
+  // 3) Auto mode sends clipboard-set-mode to Mac, silently writes clipboard and shows success toast; rejection degrades gracefully
   modeAuto.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent.at(-1), { type: 'clipboard-set-mode', mode: 'auto' });
+  assert.equal(modeAuto.getAttribute('aria-checked'), 'true');
+  assert.equal(modeSmart.getAttribute('aria-checked'), 'false');
   toasts.length = 0;
   await env.handleClipboardControlMessage({
     type: 'clipboard-sync',
@@ -1664,6 +1667,19 @@ test('cross-device clipboard sync banner, 10s auto-hide, auto-write fallback, hi
   assert.equal(writtenText, 'auto synced text');
   assert.equal(clipboardBannerEl.hidden, true);
   assert.equal(toasts.at(-1)?.text, '已同步到本机剪贴板');
+
+  // Mac sending clipboard-history with new mode updates radio UI accurately
+  await env.handleClipboardControlMessage({
+    type: 'clipboard-history',
+    mode: 'smart',
+    items: [{ id: 'h-mode', text: 'mode synced', originName: 'Mac Mini', originPlatform: 'macos' }],
+  });
+  assert.equal(modeSmart.getAttribute('aria-checked'), 'true');
+  assert.equal(modeAuto.getAttribute('aria-checked'), 'false');
+
+  // Switch back to auto for fallback test
+  modeAuto.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent.at(-1), { type: 'clipboard-set-mode', mode: 'auto' });
 
   writeBehavior = 'reject';
   await env.handleClipboardControlMessage({
@@ -1745,4 +1761,105 @@ test('control channel routes touchbar-state, input-mirror-state, and clipboard m
   assert.equal(received.mirror[0].text, 'hi');
   assert.deepEqual(received.clipboard.map(m => m.type), ['clipboard-sync', 'clipboard-offer', 'clipboard-history']);
   close();
+});
+
+test('openFileDropPicker keeps keyboard mode intact and enqueueDroppedFiles reports batch progress & summary', async () => {
+  const toasts = [];
+  const modeCalls = [];
+  let pickerClicks = 0;
+  const kbdAttachBtn = Object.assign(new EventTarget(), { dataset: { busy: 'false' } });
+  const voiceAttachBtn = Object.assign(new EventTarget(), { dataset: { busy: 'false' } });
+  const filePickerInput = Object.assign(new EventTarget(), {
+    value: '',
+    files: [],
+    click() { pickerClicks += 1; },
+  });
+  const win = new EventTarget();
+  const dropToast = { dataset: { visible: 'false', tone: 'info' } };
+  const dropToastText = { textContent: '' };
+
+  const env = {
+    window: win,
+    document: { activeElement: null },
+    kbdInput: {},
+    kbdAttachBtn,
+    voiceAttachBtn,
+    filePickerInput,
+    dropOverlay: null,
+    dropTitle: null,
+    dropSubtitle: null,
+    dropToast,
+    dropToastText,
+    session: { peer: { file: { readyState: 'open' } } },
+    phase: 'connected',
+    oledActive: false,
+    controlState: { isController: true },
+    remoteState: { enabled: true, accessibility: true },
+    composerMode: 'keyboard',
+    keyboardOpen: true,
+    pendingAttachPointer: false,
+    pendingAttachTimer: null,
+    CONTROL_NOTICE: '未获控制',
+    el: () => null,
+    exitBlackout() {},
+    armIdleTimer() {},
+    haptics: { selectionTick() {} },
+    noteRemoteActivity() {},
+    setComposerMode(mode) { modeCalls.push(mode); },
+    hasFileDragPayload,
+    extractDroppedFiles,
+    normalizeDroppedFile,
+    formatFileDropError,
+    validateFileBatch,
+    async sendFileOverChannel(_ch, entry, { onProgress }) {
+      onProgress?.(0.48);
+      return { ok: true, name: entry.name };
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  const fileDropSection = section(
+    '// Drag-and-drop / paste / picker LAN file & screenshot transfer to Mac target input',
+    '// === Dynamic Touch Bar, Apple TV Input Mirror & Cross-Device Clipboard Sync ===',
+  );
+  runInNewContext(fileDropSection, env);
+
+  // Hook showDropToast to capture every progress & summary toast
+  const origShow = env.showDropToast;
+  env.showDropToast = (text, tone, ms) => {
+    toasts.push({ text, tone, ms });
+    origShow(text, tone, ms);
+  };
+
+  // 1) Clicking #kbd-attach-btn in keyboard mode opens picker and NEVER forces voice mode
+  kbdAttachBtn.dispatchEvent(new Event('click'));
+  assert.equal(pickerClicks, 1);
+  assert.deepEqual(modeCalls, [], 'openFileDropPicker from keyboard mode must not call setComposerMode(voice)');
+  assert.equal(env.composerMode, 'keyboard');
+
+  // Clicking #voice-attach-btn in voice mode also opens picker
+  env.composerMode = 'voice';
+  voiceAttachBtn.dispatchEvent(new Event('click'));
+  assert.equal(pickerClicks, 2);
+
+  // 2) Multi-file batch shows (2/5) progress and final summary toast
+  const fiveFiles = [1, 2, 3, 4, 5].map(n => ({ name: `photo-${n}.jpg`, size: 4096 }));
+  env.enqueueDroppedFiles(fiveFiles);
+  await flush();
+  assert.ok(toasts.some(t => t.text === '正在发送 (2/5) photo-2.jpg · 48%'));
+  assert.equal(toasts.at(-1)?.text, '已发送 5 个文件到电脑输入框');
+  assert.equal(toasts.at(-1)?.tone, 'success');
+  assert.equal(kbdAttachBtn.dataset.busy, 'false');
+  assert.equal(voiceAttachBtn.dataset.busy, 'false');
+
+  // 3) Oversized batch (10 valid + 1 oversized) sends 9 and reports skipped/truncated count
+  toasts.length = 0;
+  const eleven = [
+    ...Array.from({ length: 10 }, (_, idx) => ({ name: `img-${idx + 1}.png`, size: 1024 })),
+    { name: 'giant.bin', size: 30 * 1024 * 1024 },
+  ];
+  env.enqueueDroppedFiles(eleven);
+  await flush();
+  assert.match(toasts.at(-1)?.text ?? '', /已发送 9 个文件到电脑输入框（已跳过 2 个超限或失败文件）/);
 });

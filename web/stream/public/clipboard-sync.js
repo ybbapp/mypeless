@@ -251,6 +251,15 @@ export function parseClipboardSyncMessage(raw) {
   };
 }
 
+export function buildClipboardSetModeMessage(mode) {
+  const normalized = normalizeMode(mode);
+  if (!normalized) return null;
+  return {
+    type: 'clipboard-set-mode',
+    mode: normalized,
+  };
+}
+
 export function buildClipboardPushMessage({
   text = '',
   originName = '',
@@ -428,7 +437,20 @@ export function createClipboardSyncController({
         return { handled: false, action: 'ignored', deduped: false };
       }
 
+      const applyRemoteMode = nextMode => {
+        if (!nextMode || !MODE_SET.has(nextMode) || mode === nextMode) return false;
+        mode = nextMode;
+        if (mode === 'off') {
+          latestOffer = null;
+          handoffConflict = false;
+        } else if (mode !== 'smart') {
+          handoffConflict = false;
+        }
+        return true;
+      };
+
       if (parsed.type === 'clipboard-history') {
+        applyRemoteMode(parsed.mode);
         const nextHistory = [];
         const seen = new Set();
         for (const item of parsed.items) {
@@ -439,10 +461,13 @@ export function createClipboardSyncController({
         }
         history = nextHistory;
         emit();
-        return { handled: true, action: 'history', deduped: false, count: history.length };
+        return { handled: true, action: 'history', deduped: false, count: history.length, mode };
       }
 
+      const modeChanged = applyRemoteMode(parsed.mode);
+
       if (mode === 'off') {
+        if (modeChanged) emit();
         return { handled: true, action: 'off', deduped: false };
       }
 
