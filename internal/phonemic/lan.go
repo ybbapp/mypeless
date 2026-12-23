@@ -3,6 +3,7 @@ package phonemic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -27,7 +28,7 @@ var (
 
 	virtualInterfacePrefixes = []string{
 		// macOS / BSD virtual interfaces
-		"bridge", "utun", "awdl", "llw", "anpi", "feth", "vmenet", "vmnet",
+		"bridge", "utun", "awdl", "llw", "anpi", "feth", "vmenet", "vmnet", "vlan",
 		"gif", "stf", "pktap", "iptap", "xhc",
 		// Linux / container / VPN interfaces
 		"docker", "br-", "veth", "virbr", "cni", "flannel", "kube",
@@ -199,19 +200,61 @@ func parseInterfaceAddr(address net.Addr) (netip.Addr, net.IPMask, bool) {
 	return ip, mask, true
 }
 
+func ipv4SubnetPrefix(ip netip.Addr, mask net.IPMask) (netip.Prefix, bool) {
+	ip = ip.Unmap()
+	if !ip.IsValid() || !ip.Is4() {
+		return netip.Prefix{}, false
+	}
+	if len(mask) == net.IPv6len {
+		mask = mask[12:]
+	}
+	if len(mask) != net.IPv4len {
+		return netip.Prefix{}, false
+	}
+	ones, bits := mask.Size()
+	if bits != 32 || ones <= 0 || ones >= 32 {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(ip, ones).Masked(), true
+}
+
+func defaultRouteIPv4() netip.Addr {
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9})
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr == nil {
+		return netip.Addr{}
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
+}
+
 func localHostInfo() (hostName string, ips []string) {
-	return readHostInfo(os.Hostname, net.Interfaces, (*net.Interface).Addrs)
+	return readHostInfoWithPrimary(os.Hostname, net.Interfaces, (*net.Interface).Addrs, defaultRouteIPv4())
 }
 
 func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Interface, error), addrs func(*net.Interface) ([]net.Addr, error)) (string, []string) {
+	return readHostInfoWithPrimary(hostname, interfaces, addrs, netip.Addr{})
+}
+
+func readHostInfoWithPrimary(hostname func() (string, error), interfaces func() ([]net.Interface, error), addrs func(*net.Interface) ([]net.Addr, error), primaryIP netip.Addr) (string, []string) {
 	name, err := hostname()
 	if err != nil {
 		name = ""
 	}
+	primaryIP = primaryIP.Unmap()
 	type hostCandidate struct {
+		primary   bool
 		nicRank   int
 		ifaceName string
 		ip        netip.Addr
+		prefix    netip.Prefix
 		ipText    string
 	}
 	var tiers [3][]hostCandidate
@@ -233,6 +276,15 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 				if !ok || !ip.Is4() || ip.IsLoopback() || isFakeOrBenchmarkIP(ip) || isCGNATIP(ip) {
 					continue
 				}
+				prefix, _ := ipv4SubnetPrefix(ip, mask)
+				cand := hostCandidate{
+					primary:   primaryIP.IsValid() && ip == primaryIP,
+					nicRank:   nicRank,
+					ifaceName: ifaceLower,
+					ip:        ip,
+					prefix:    prefix,
+					ipText:    ip.String(),
+				}
 				switch {
 				case ip.IsPrivate():
 					if isNetworkZeroIPv4(ip, mask) {
@@ -242,19 +294,9 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 					if virtual {
 						tier = 1
 					}
-					tiers[tier] = append(tiers[tier], hostCandidate{
-						nicRank:   nicRank,
-						ifaceName: ifaceLower,
-						ip:        ip,
-						ipText:    ip.String(),
-					})
+					tiers[tier] = append(tiers[tier], cand)
 				case ip.IsLinkLocalUnicast():
-					tiers[2] = append(tiers[2], hostCandidate{
-						nicRank:   nicRank,
-						ifaceName: ifaceLower,
-						ip:        ip,
-						ipText:    ip.String(),
-					})
+					tiers[2] = append(tiers[2], cand)
 				}
 			}
 		}
@@ -268,6 +310,12 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 		}
 	}
 	slices.SortFunc(chosen, func(a, b hostCandidate) int {
+		if a.primary != b.primary {
+			if a.primary {
+				return -1
+			}
+			return 1
+		}
 		if a.nicRank != b.nicRank {
 			return a.nicRank - b.nicRank
 		}
@@ -278,9 +326,23 @@ func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Inte
 	})
 	ips := make([]string, 0, len(chosen))
 	seen := make(map[netip.Addr]struct{}, len(chosen))
+	seenSubnets := make([]netip.Prefix, 0, len(chosen))
 	for _, cand := range chosen {
 		if _, dup := seen[cand.ip]; dup {
 			continue
+		}
+		if cand.prefix.IsValid() {
+			subnetDup := false
+			for _, existing := range seenSubnets {
+				if existing.Contains(cand.prefix.Addr()) || cand.prefix.Contains(existing.Addr()) {
+					subnetDup = true
+					break
+				}
+			}
+			if subnetDup {
+				continue
+			}
+			seenSubnets = append(seenSubnets, cand.prefix)
 		}
 		seen[cand.ip] = struct{}{}
 		ips = append(ips, cand.ipText)
@@ -484,11 +546,36 @@ func selectedLAN(candidate *webrtc.ICECandidate) bool {
 }
 
 func selectedIPs(pc *webrtc.PeerConnection) (string, string) {
-	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if pc == nil {
+		return "", ""
+	}
+	sctp := pc.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return "", ""
+	}
+	pair, err := sctp.Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || !selectedLAN(pair.Local) || !selectedLAN(pair.Remote) {
 		return "", ""
 	}
 	return pair.Local.Address, pair.Remote.Address
+}
+
+func candidatePairSummary(pc *webrtc.PeerConnection) string {
+	if pc == nil {
+		return ""
+	}
+	sctp := pc.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return ""
+	}
+	pair, err := sctp.Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		return ""
+	}
+	return fmt.Sprintf("local=%s:%d remote=%s:%d pair=%s/%s",
+		pair.Local.Address, pair.Local.Port,
+		pair.Remote.Address, pair.Remote.Port,
+		pair.Local.Typ, pair.Remote.Typ)
 }
 
 func openMDNS() *mdns.Conn {

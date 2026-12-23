@@ -171,7 +171,13 @@ func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bo
 				revoke = func() { sendIMERevoke(dc, source) }
 			}
 			s.detachPeerLocked(room, current)
-			sendLatest(room.kicks, current)
+			current.markKicked()
+			if room.kicks != nil && current.routeLabel() != routeLAN {
+				select {
+				case room.kicks <- current:
+				default:
+				}
+			}
 		}
 		detached = matches
 	}

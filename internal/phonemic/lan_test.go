@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -61,7 +62,7 @@ func TestLocalHostInfo(t *testing.T) {
 func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 	virtualNames := []string{
 		"bridge100", "bridge105", "utun4", "utun11", "awdl0", "llw0", "anpi0", "ap1",
-		"feth123", "vmenet0", "vmnet8", "gif0", "stf0", "lo0", "lo", "pktap0", "iptap0", "xhc20",
+		"feth123", "vmenet0", "vmnet8", "vlan0", "vlan1", "gif0", "stf0", "lo0", "lo", "pktap0", "iptap0", "xhc20",
 		"docker0", "br-a1b2c3d4", "veth1234", "virbr0", "cni0", "flannel.1", "kube-ipvs0",
 		"podman0", "tailscale0", "wg0", "tun0", "tap0", "zt0",
 		"vEthernet (WSL)", "vEthernet (Default Switch)", "VMware Network Adapter VMnet8",
@@ -77,7 +78,7 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 	}
 
 	realNames := []string{
-		"en0", "en1", "en11", "eth0", "wlan0", "vlan0",
+		"en0", "en1", "en11", "eth0", "wlan0",
 		"Wi-Fi", "Ethernet", "Local Area Connection", "Apple USB Ethernet",
 	}
 	for _, name := range realNames {
@@ -86,7 +87,8 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 		}
 	}
 
-	// Simulate real macOS host with en0/en1/vlan0 mixed with OrbStack bridges, Clash Fake-IP, Tailscale CGNAT, and APIPA.
+	// Simulate real macOS host with dual NICs on same /23 subnet (en0/en1), separate physical subnet (en2),
+	// virtual VLANs (vlan0/vlan1), OrbStack bridges, Clash Fake-IP, Tailscale CGNAT, and APIPA.
 	makeAddrs := func(cidrs ...string) []net.Addr {
 		out := make([]net.Addr, 0, len(cidrs))
 		for _, cidr := range cidrs {
@@ -103,8 +105,10 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 	ifaces := func() ([]net.Interface, error) {
 		return []net.Interface{
 			{Name: "vlan0", Flags: net.FlagUp},
+			{Name: "vlan1", Flags: net.FlagUp},
 			{Name: "en1", Flags: net.FlagUp},
 			{Name: "en0", Flags: net.FlagUp},
+			{Name: "en2", Flags: net.FlagUp},
 			{Name: "en11", Flags: net.FlagUp},
 			{Name: "bridge100", Flags: net.FlagUp},
 			{Name: "bridge101", Flags: net.FlagUp},
@@ -117,11 +121,15 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 	addrs := func(iface *net.Interface) ([]net.Addr, error) {
 		switch iface.Name {
 		case "en0":
-			return makeAddrs("192.168.50.50/24", "fe80::1/64"), nil
+			return makeAddrs("192.168.50.50/23", "fe80::1/64"), nil
 		case "en1":
-			return makeAddrs("192.168.50.81/24"), nil
+			return makeAddrs("192.168.50.81/23"), nil
+		case "en2":
+			return makeAddrs("10.20.30.4/24"), nil
 		case "vlan0":
-			return makeAddrs("10.10.0.5/24"), nil
+			return makeAddrs("192.168.52.253/24"), nil
+		case "vlan1":
+			return makeAddrs("192.168.53.105/24"), nil
 		case "en11":
 			return makeAddrs("169.254.60.8/16"), nil
 		case "bridge100":
@@ -140,13 +148,23 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 			return nil, nil
 		}
 	}
+	// Without default-route override: en0 wins over en1 within the same /23 subnet,
+	// vlan0/vlan1 are excluded, and distinct physical subnet en2 is preserved.
 	name, ips := readHostInfo(hostname, ifaces, addrs)
-	want := []string{"192.168.50.50", "192.168.50.81", "10.10.0.5"}
+	want := []string{"192.168.50.50", "10.20.30.4"}
 	if name != "elo" || !slices.Equal(ips, want) {
 		t.Fatalf("elo host info = %q %v, want elo %v", name, ips, want)
 	}
 
-	// Tier 1 fallback: only virtual/bridge private IPv4 + Fake-IP + APIPA + network-zero.
+	// With default-route pointing to en1 (192.168.50.81): en1 is prioritized and en0 is deduplicated.
+	primaryIP := netip.MustParseAddr("192.168.50.81")
+	name, ips = readHostInfoWithPrimary(hostname, ifaces, addrs, primaryIP)
+	wantPrimary := []string{"192.168.50.81", "10.20.30.4"}
+	if name != "elo" || !slices.Equal(ips, wantPrimary) {
+		t.Fatalf("elo host info (primary en1) = %q %v, want elo %v", name, ips, wantPrimary)
+	}
+
+	// Tier 1 fallback: only virtual/bridge/vlan private IPv4 + Fake-IP + APIPA + network-zero.
 	tier1Ifaces := func() ([]net.Interface, error) {
 		return []net.Interface{
 			{Name: "bridge100", Flags: net.FlagUp},
@@ -181,13 +199,14 @@ func TestLANInterfaceFilter(t *testing.T) {
 		{Name: "lo0", Flags: net.FlagUp | net.FlagLoopback},
 		{Name: "en0", Flags: net.FlagUp},
 		{Name: "bridge100", Flags: net.FlagUp},
+		{Name: "vlan0", Flags: net.FlagUp},
 		{Name: "utun11", Flags: net.FlagUp | net.FlagPointToPoint},
 	})
 	if !filter("lo0") || !filter("lo") || !filter("en0") || !filter("en1") {
 		t.Fatal("filter must allow loopback and physical interfaces")
 	}
-	if filter("bridge100") || filter("utun11") || filter("awdl0") || filter("docker0") {
-		t.Fatal("filter must exclude virtual interfaces when physical NIC exists")
+	if filter("bridge100") || filter("utun11") || filter("awdl0") || filter("docker0") || filter("vlan0") || filter("vlan1") {
+		t.Fatal("filter must exclude virtual interfaces (including vlan) when physical NIC exists")
 	}
 
 	// Container/VM with zero physical NICs: falls back to allowing interfaces instead of blocking ICE.
