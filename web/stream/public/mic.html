@@ -521,30 +521,17 @@
           </div>
         </section>
 
-        <!-- Layer 2: Quick App Switcher, Context Shortcut Strip, Unified Composer Card -->
+        <!-- Layer 2: Unified MacBook OLED Touch Bar + App Switcher Deck, Shortcut Strip, Unified Composer Card -->
         <section class="remote-deck" aria-label="快捷控制与输入区">
-          <div id="apps-bar" class="apps-bar" aria-label="快捷切换应用">
-            <div id="apps-list" class="apps-list" role="list"></div>
-            <span id="apps-empty" class="apps-empty">等待电脑同步常用应用…</span>
-          </div>
-
-          <section id="touchbar-dock" class="touchbar-dock" data-keep-kbd="true" data-collapsed="false" data-layout-mode="single" data-active-tab="app" data-fallback="true" aria-label="动态 Touch Bar 快捷栏">
-            <div class="touchbar-header">
-              <span id="touchbar-app-pill" class="touchbar-app-pill">通用快捷</span>
-              <div class="touchbar-controls" role="group" aria-label="Touch Bar 切换">
-                <div class="touchbar-tabs" role="tablist" aria-label="Touch Bar 排切换">
-                  <button id="touchbar-tab-app" type="button" class="touchbar-tab" role="tab" data-touchbar-tab="app" aria-selected="true">App</button>
-                  <button id="touchbar-tab-ai" type="button" class="touchbar-tab" role="tab" data-touchbar-tab="mypeless" aria-selected="false">AI</button>
-                </div>
-                <button id="touchbar-layout-btn" type="button" class="touchbar-ctrl-btn" data-layout-mode="single" aria-pressed="false" aria-label="切换双排显示" title="切换单排/双排">双排</button>
-                <button id="touchbar-collapse-btn" type="button" class="touchbar-ctrl-btn touchbar-collapse-btn" aria-expanded="true" aria-controls="touchbar-strip" aria-label="折叠 Touch Bar" title="折叠/展开">
-                  <svg class="touchbar-collapse-chevron" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="m6 8 4 4 4-4"/>
-                  </svg>
-                </button>
-              </div>
+          <section id="hardware-touchbar-deck" class="hardware-touchbar-deck" data-keep-kbd="true" aria-label="Touch Bar 与应用切换">
+            <div id="apps-bar" class="apps-bar" aria-label="快捷切换应用" hidden>
+              <div id="apps-list" class="apps-list" role="list"></div>
+              <span id="apps-empty" class="apps-empty" hidden>等待电脑同步常用应用…</span>
             </div>
-            <div id="touchbar-strip" class="touchbar-strip" data-layout-mode="single" data-active-tab="app" data-collapsed="false"></div>
+
+            <section id="touchbar-dock" class="touchbar-dock" data-keep-kbd="true" data-fallback="true" data-control-strip-expanded="false" aria-label="MacBook Touch Bar 快捷栏">
+              <div id="touchbar-strip" class="touchbar-strip" data-control-strip-expanded="false" data-fallback="true"></div>
+            </section>
           </section>
 
           <div class="micro-strip" id="micro-strip" data-keep-kbd="true" data-expanded="none" aria-label="快捷工具与折叠控制">
@@ -746,6 +733,12 @@
                 <svg class="voice-aux-icon-cancel" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="18" y1="6" x2="6" y2="18"/>
                   <line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+
+              <button id="voice-attach-btn" type="button" class="voice-attach-btn" data-keep-kbd="false" data-busy="false" aria-label="传图或文件" title="传图或文件">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
                 </svg>
               </button>
 

@@ -26,6 +26,7 @@ import {
   hasFileDragPayload,
   normalizeDroppedFile,
   sendFileOverChannel,
+  validateFileBatch,
 } from './file-drop.js';
 import {
   METER_BARS,
@@ -156,6 +157,7 @@ import {
 import {
   CLIPBOARD_SYNC_MODES,
   buildClipboardPushMessage,
+  buildClipboardSetModeMessage,
   createClipboardSyncController,
 } from './clipboard-sync.js';
 
@@ -249,14 +251,11 @@ const appSwitchHintEl = el('appswitch-hint');
 const trackpadHud = el('trackpad-hud');
 const trackpadBanner = el('trackpad-banner');
 const trackpadBannerText = el('trackpad-banner-text');
+const hardwareTouchBarDeckEl = el('hardware-touchbar-deck');
+const appsBarEl = el('apps-bar');
 const appsListEl = el('apps-list');
 const appsEmptyEl = el('apps-empty');
 const touchBarDockEl = el('touchbar-dock');
-const touchBarAppPillEl = el('touchbar-app-pill');
-const touchBarTabAppBtn = el('touchbar-tab-app');
-const touchBarTabAiBtn = el('touchbar-tab-ai');
-const touchBarLayoutBtn = el('touchbar-layout-btn');
-const touchBarCollapseBtn = el('touchbar-collapse-btn');
 const touchBarStripEl = el('touchbar-strip');
 const inputMirrorBarEl = el('input-mirror-bar');
 const inputMirrorBadgeEl = el('input-mirror-badge');
@@ -281,6 +280,7 @@ const voiceGuideText = el('voice-guide-text');
 const voiceDeck = el('voice-deck');
 const keyboardDeck = el('keyboard-deck');
 const voiceAuxBtn = el('voice-aux-btn');
+const voiceAttachBtn = el('voice-attach-btn');
 const voiceMainBtn = el('voice-main-btn');
 const voiceMainLabel = el('voice-main-label');
 const voiceMainSub = el('voice-main-sub');
@@ -1464,9 +1464,24 @@ function renderRemoteBanner() {
   trackpadBanner.hidden = !banner.visible;
 }
 
+function syncHardwareTouchBarDeckVisibility() {
+  if (typeof hardwareTouchBarDeckEl === 'undefined' || !hardwareTouchBarDeckEl) return;
+  const appsVisible = typeof appsBarEl !== 'undefined' && appsBarEl
+    ? !appsBarEl.hidden
+    : remoteApps.length > 0;
+  const barVisible = typeof touchBarDockEl !== 'undefined' && touchBarDockEl
+    ? !touchBarDockEl.hidden
+    : false;
+  hardwareTouchBarDeckEl.hidden = !appsVisible && !barVisible;
+}
+
 function renderAppsBar() {
   appsListEl.replaceChildren();
-  appsEmptyEl.hidden = remoteApps.length > 0;
+  const hasApps = remoteApps.length > 0;
+  if (appsEmptyEl) appsEmptyEl.hidden = true;
+  if (typeof appsBarEl !== 'undefined' && appsBarEl) {
+    appsBarEl.hidden = !hasApps;
+  }
   for (const item of remoteApps) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1483,6 +1498,7 @@ function renderAppsBar() {
   if (appSwitchActive) {
     syncAppBarSwitchHighlight();
   }
+  syncHardwareTouchBarDeckVisibility();
 }
 
 function stopScreenStatsTimer() {
@@ -1746,6 +1762,10 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     voiceAuxBtn.dataset.modeAction = 'cancel';
     voiceAuxBtn.setAttribute('aria-label', '取消听写');
     voiceAuxBtn.title = '取消听写';
+  }
+  if (typeof voiceAttachBtn !== 'undefined' && voiceAttachBtn) {
+    voiceAttachBtn.hidden = isDictating;
+    voiceAttachBtn.disabled = isDictating;
   }
   if (typeof enterBtn !== 'undefined' && enterBtn) {
     enterBtn.hidden = isDictating;
@@ -4255,7 +4275,7 @@ function handleVisualViewportResize() {
     const inset = baseline - vvh;
     if (inset >= 120) {
       imeSeenShrunk = true;
-    } else if (imeSeenShrunk && inset < 80) {
+    } else if (imeSeenShrunk && inset < 80 && !pendingAttachPointer) {
       imeSeenShrunk = false;
       setComposerMode('voice');
     }
@@ -5274,6 +5294,27 @@ let dropDragDepth = 0;
 let dropToastTimer = null;
 let dropQueue = [];
 let dropSending = false;
+let dropBatchTotal = 0;
+let dropBatchIndex = 0;
+let dropBatchSent = 0;
+let dropBatchFailed = 0;
+let dropBatchSkipped = 0;
+let dropBatchTruncated = 0;
+let dropBatchLastError = '';
+let dropBatchLastSuccessName = '';
+
+function setAttachButtonsBusy(busy) {
+  const val = String(Boolean(busy));
+  if (typeof kbdAttachBtn !== 'undefined' && kbdAttachBtn) kbdAttachBtn.dataset.busy = val;
+  if (typeof voiceAttachBtn !== 'undefined' && voiceAttachBtn) voiceAttachBtn.dataset.busy = val;
+}
+
+function formatBatchRejectNotice(reasons = []) {
+  if (reasons.includes('file_too_large')) return formatFileDropError('file_too_large');
+  if (reasons.includes('batch_too_large')) return formatFileDropError('batch_too_large');
+  if (reasons.includes('max_files')) return formatFileDropError('max_files');
+  return formatFileDropError('empty_file');
+}
 
 function showDropToast(text, tone = 'info', autoHideMs = 0) {
   if (!dropToast || !dropToastText) return;
@@ -5336,7 +5377,8 @@ function setDropOverlayVisible(active) {
 async function flushFileDropQueue() {
   if (dropSending) return;
   dropSending = true;
-  if (kbdAttachBtn) kbdAttachBtn.dataset.busy = 'true';
+  setAttachButtonsBusy(true);
+  let aborted = false;
   try {
     while (dropQueue.length > 0) {
       const entry = dropQueue.shift();
@@ -5344,25 +5386,56 @@ async function flushFileDropQueue() {
       if (!readiness.ready) {
         showDropToast(fileDropNotice(readiness.error), 'error', 3600);
         dropQueue = [];
+        aborted = true;
         break;
       }
+      dropBatchIndex += 1;
+      const prefix = dropBatchTotal > 1 ? `(${dropBatchIndex}/${dropBatchTotal}) ` : '';
       const ch = session.peer.file;
-      showDropToast(`正在发送 ${entry.name}…`, 'info', 0);
+      showDropToast(`正在发送 ${prefix}${entry.name}…`, 'info', 0);
       const res = await sendFileOverChannel(ch, entry, {
         onProgress: ratio => {
           const pct = Math.min(99, Math.max(1, Math.round(ratio * 100)));
-          showDropToast(`正在发送 ${entry.name} · ${pct}%`, 'info', 0);
+          showDropToast(`正在发送 ${prefix}${entry.name} · ${pct}%`, 'info', 0);
         },
       });
       if (res.ok) {
-        showDropToast(`已发送到电脑输入框：${res.name || entry.name}`, 'success', 2800);
+        dropBatchSent += 1;
+        dropBatchLastSuccessName = res.name || entry.name;
       } else {
-        showDropToast(fileDropNotice(res.error), 'error', 3800);
+        dropBatchFailed += 1;
+        dropBatchLastError = res.error;
+      }
+    }
+
+    if (!aborted) {
+      const omitted = dropBatchSkipped + dropBatchTruncated;
+      if (dropBatchTotal > 1 || omitted > 0) {
+        if (dropBatchSent > 0 && dropBatchFailed === 0 && omitted === 0) {
+          showDropToast(`已发送 ${dropBatchSent} 个文件到电脑输入框`, 'success', 3000);
+        } else if (dropBatchSent > 0) {
+          const skippedTotal = omitted + dropBatchFailed;
+          showDropToast(`已发送 ${dropBatchSent} 个文件到电脑输入框（已跳过 ${skippedTotal} 个超限或失败文件）`, 'info', 3800);
+        } else if (dropBatchFailed > 0) {
+          showDropToast(fileDropNotice(dropBatchLastError), 'error', 3800);
+        }
+      } else if (dropBatchSent === 1) {
+        showDropToast(`已发送到电脑输入框：${dropBatchLastSuccessName}`, 'success', 2800);
+      } else if (dropBatchFailed > 0) {
+        showDropToast(fileDropNotice(dropBatchLastError), 'error', 3800);
       }
     }
   } finally {
     dropSending = false;
-    if (kbdAttachBtn) kbdAttachBtn.dataset.busy = 'false';
+    dropBatchTotal = 0;
+    dropBatchIndex = 0;
+    dropBatchSent = 0;
+    dropBatchFailed = 0;
+    dropBatchSkipped = 0;
+    dropBatchTruncated = 0;
+    dropBatchLastError = '';
+    dropBatchLastSuccessName = '';
+    setAttachButtonsBusy(false);
   }
 }
 
@@ -5370,7 +5443,15 @@ function enqueueDroppedFiles(entries) {
   if (!entries || entries.length === 0) return;
   if (oledActive) exitBlackout({ resetIdle: true });
   armIdleTimer({ reset: true });
-  dropQueue.push(...entries);
+  const batch = validateFileBatch(entries);
+  if (batch.accepted.length === 0) {
+    showDropToast(formatBatchRejectNotice(batch.reasons), 'error', 3400);
+    return;
+  }
+  dropBatchTotal += batch.accepted.length;
+  dropBatchSkipped += batch.skippedCount;
+  dropBatchTruncated += batch.truncatedCount;
+  dropQueue.push(...batch.accepted);
   void flushFileDropQueue();
 }
 
@@ -5431,23 +5512,20 @@ function clearPendingAttachPointer() {
 }
 
 function openFileDropPicker() {
+  const fromKeyboard = composerMode === 'keyboard';
   clearPendingAttachPointer();
   const readiness = getFileDropReadiness();
   if (!readiness.ready) {
     showDropToast(fileDropNotice(readiness.error), 'error', 3200);
-    if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
-      setComposerMode('voice');
-    }
     return false;
   }
   if (dropSending) {
     showDropToast('正在发送文件…', 'info', 1600);
-    if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
-      setComposerMode('voice');
-    }
     return false;
   }
-  setComposerMode('voice');
+  if (fromKeyboard) {
+    pendingAttachPointer = true;
+  }
   if (filePickerInput) {
     filePickerInput.value = '';
     filePickerInput.click();
@@ -5463,9 +5541,6 @@ if (kbdAttachBtn && filePickerInput) {
       pendingAttachTimer = setTimeout(() => {
         pendingAttachPointer = false;
         pendingAttachTimer = null;
-        if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
-          setComposerMode('voice');
-        }
       }, 400);
     });
   }
@@ -5473,7 +5548,20 @@ if (kbdAttachBtn && filePickerInput) {
   kbdAttachBtn.addEventListener('click', () => {
     openFileDropPicker();
   });
+}
+
+if (voiceAttachBtn && filePickerInput) {
+  voiceAttachBtn.addEventListener('click', () => {
+    if (openFileDropPicker()) {
+      haptics.selectionTick();
+      noteRemoteActivity();
+    }
+  });
+}
+
+if (filePickerInput) {
   filePickerInput.addEventListener('change', () => {
+    clearPendingAttachPointer();
     const picked = [];
     for (const file of Array.from(filePickerInput.files ?? [])) {
       const normalized = normalizeDroppedFile(file);
@@ -5481,6 +5569,15 @@ if (kbdAttachBtn && filePickerInput) {
     }
     filePickerInput.value = '';
     enqueueDroppedFiles(picked);
+  });
+  filePickerInput.addEventListener('cancel', () => {
+    clearPendingAttachPointer();
+  });
+  window.addEventListener('focus', () => {
+    if (pendingAttachPointer) {
+      clearTimeout(pendingAttachTimer);
+      pendingAttachTimer = setTimeout(clearPendingAttachPointer, 250);
+    }
   });
 }
 
@@ -5562,47 +5659,29 @@ function renderTouchBar(state = touchBarController?.getState?.()) {
     && Boolean(controlState?.isController)
     && (state.isFallback || state.enabled);
   touchBarDockEl.hidden = !canShow;
-  if (!canShow) return;
-
-  touchBarDockEl.dataset.collapsed = String(Boolean(state.collapsed));
-  touchBarDockEl.dataset.layoutMode = state.layoutMode;
-  touchBarDockEl.dataset.activeTab = state.activeTab;
-  touchBarDockEl.dataset.fallback = String(Boolean(state.isFallback));
-
-  if (touchBarAppPillEl) {
-    touchBarAppPillEl.textContent = state.isFallback
-      ? '通用快捷'
-      : (state.appName || state.profileName || '当前应用');
+  if (canShow) {
+    touchBarDockEl.dataset.controlStripExpanded = String(Boolean(state.controlStripExpanded));
+    touchBarDockEl.dataset.fallback = String(Boolean(state.isFallback));
+    renderTouchBarStrip(
+      touchBarStripEl,
+      state,
+      item => {
+        if (!buildTouchBarCommand(item)) return;
+        touchBarController?.executeItem(item);
+      },
+      nextExpanded => {
+        touchBarController?.setControlStripExpanded(nextExpanded);
+        haptics.selectionTick();
+        noteRemoteActivity();
+      },
+    );
   }
-  if (touchBarTabAppBtn) {
-    touchBarTabAppBtn.setAttribute('aria-selected', String(state.layoutMode === 'dual' || state.activeTab === 'app'));
+  if (typeof syncHardwareTouchBarDeckVisibility === 'function') {
+    syncHardwareTouchBarDeckVisibility();
   }
-  if (touchBarTabAiBtn) {
-    touchBarTabAiBtn.setAttribute('aria-selected', String(state.layoutMode === 'dual' || state.activeTab === 'mypeless'));
-  }
-  if (touchBarLayoutBtn) {
-    const isDual = state.layoutMode === 'dual';
-    touchBarLayoutBtn.dataset.layoutMode = state.layoutMode;
-    touchBarLayoutBtn.setAttribute('aria-pressed', String(isDual));
-    touchBarLayoutBtn.textContent = isDual ? '单排' : '双排';
-    touchBarLayoutBtn.setAttribute('aria-label', isDual ? '切换为单排紧凑模式' : '切换为双排模式');
-  }
-  if (touchBarCollapseBtn) {
-    const expanded = !state.collapsed;
-    touchBarCollapseBtn.setAttribute('aria-expanded', String(expanded));
-    touchBarCollapseBtn.setAttribute('aria-label', expanded ? '折叠 Touch Bar' : '展开 Touch Bar');
-  }
-
-  renderTouchBarStrip(touchBarStripEl, state, item => {
-    if (!buildTouchBarCommand(item)) return;
-    touchBarController?.executeItem(item);
-  });
 }
 
 touchBarController = createTouchBarController({
-  layoutMode: (typeof window !== 'undefined' && window.innerWidth >= 640) ? 'dual' : 'single',
-  activeTab: 'app',
-  collapsed: false,
   onExecute(command, item) {
     if (!requireControl()) return false;
     if (item?.kind === 'action' && command?.type === 'touchbar-action') {
@@ -5619,40 +5698,6 @@ touchBarController = createTouchBarController({
     return ok;
   },
   onChange: renderTouchBar,
-});
-
-touchBarTabAppBtn?.addEventListener('click', () => {
-  if (touchBarController.getState().collapsed) touchBarController.setCollapsed(false);
-  if (touchBarController.getState().layoutMode === 'dual') {
-    touchBarController.setLayoutMode('single');
-  }
-  touchBarController.setActiveTab('app');
-  haptics.selectionTick();
-  noteRemoteActivity();
-});
-
-touchBarTabAiBtn?.addEventListener('click', () => {
-  if (touchBarController.getState().collapsed) touchBarController.setCollapsed(false);
-  if (touchBarController.getState().layoutMode === 'dual') {
-    touchBarController.setLayoutMode('single');
-  }
-  touchBarController.setActiveTab('mypeless');
-  haptics.selectionTick();
-  noteRemoteActivity();
-});
-
-touchBarLayoutBtn?.addEventListener('click', () => {
-  if (touchBarController.getState().collapsed) touchBarController.setCollapsed(false);
-  const nextMode = touchBarController.getState().layoutMode === 'dual' ? 'single' : 'dual';
-  touchBarController.setLayoutMode(nextMode);
-  haptics.selectionTick();
-  noteRemoteActivity();
-});
-
-touchBarCollapseBtn?.addEventListener('click', () => {
-  touchBarController.toggleCollapsed();
-  haptics.selectionTick();
-  noteRemoteActivity();
 });
 
 function flushPendingMirrorSelection() {
@@ -5805,6 +5850,7 @@ function renderClipboardSync(state = clipboardSyncController?.getState?.()) {
   for (const btn of clipboardModeButtons) {
     btn.setAttribute('aria-checked', String(btn.dataset.clipMode === state.mode));
   }
+  writeClipboardModePref(safeLocalStorage(), state.mode);
   if (clipboardHandoffHintEl) {
     clipboardHandoffHintEl.hidden = !state.handoffConflict;
     clipboardHandoffHintEl.textContent = state.handoffHint || '';
@@ -5903,9 +5949,15 @@ clipboardPanelCloseBtn?.addEventListener('click', () => {
 for (const modeBtn of clipboardModeButtons) {
   modeBtn.addEventListener('click', () => {
     const nextMode = modeBtn.dataset.clipMode ?? '';
+    const msg = buildClipboardSetModeMessage(nextMode);
+    if (!msg) return;
     if (clipboardSyncController.setMode(nextMode)) {
       writeClipboardModePref(safeLocalStorage(), nextMode);
       haptics.selectionTick();
+    }
+    if (phase === 'connected' && controlState?.isController) {
+      sendControl(msg);
+      noteRemoteActivity();
     }
   });
 }

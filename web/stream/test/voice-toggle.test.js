@@ -28,6 +28,7 @@ import {
 import {
   CLIPBOARD_SYNC_MODES,
   buildClipboardPushMessage,
+  buildClipboardSetModeMessage,
   createClipboardSyncController,
 } from '../public/clipboard-sync.js';
 
@@ -93,6 +94,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true, sto
   const voiceAuxBtn = makeEl({ modeAction: 'cancel' });
   voiceAuxBtn.hidden = true;
   voiceAuxBtn.disabled = true;
+  const voiceAttachBtn = makeEl({ busy: 'false' });
   const voiceMainBtn = makeEl({
     tone: 'idle',
     voiceMode: 'idle',
@@ -158,6 +160,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true, sto
     voiceDeck,
     keyboardDeck,
     voiceAuxBtn,
+    voiceAttachBtn,
     voiceMainBtn,
     voiceMainLabel,
     voiceMainSub,
@@ -241,7 +244,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true, sto
   return {
     env, sent, hapticsCalls, notices, session, modifiers,
     workspace, composerCard, voiceGuidePill, voiceGuideText, voiceGuide,
-    voiceDeck, keyboardDeck, voiceAuxBtn, voiceMainBtn,
+    voiceDeck, keyboardDeck, voiceAuxBtn, voiceAttachBtn, voiceMainBtn,
     voiceMainLabel, voiceMainSub, voiceKbdBtn, dictationBtn, kbdToggleBtn, kbdInput: input, kbdToolbar,
     microStripEl, pointer,
     getWaveCss: () => waveCss,
@@ -253,6 +256,7 @@ test('voice mode is default; switch to keyboard focuses input, toggle or blur re
   const h = harness();
   assert.equal(h.env.getComposerMode(), 'voice');
   assert.equal(h.voiceDeck.hidden, false);
+  assert.equal(h.voiceAttachBtn.hidden, false, 'Voice mode exposes #voice-attach-btn while #keyboard-deck is hidden');
   assert.equal(h.keyboardDeck.hidden, true);
   assert.equal(h.microStripEl.hidden, false);
   assert.equal(h.kbdToolbar.hidden, true);
@@ -262,7 +266,7 @@ test('voice mode is default; switch to keyboard focuses input, toggle or blur re
   h.voiceKbdBtn.dispatchEvent(new Event('click'));
   assert.equal(h.env.getComposerMode(), 'keyboard');
   assert.equal(h.env.isKeyboardOpen(), true);
-  assert.equal(h.voiceDeck.hidden, true);
+  assert.equal(h.voiceDeck.hidden, true, 'Keyboard mode hides #voice-deck so only #kbd-attach-btn is visible');
   assert.equal(h.keyboardDeck.hidden, false);
   assert.equal(h.microStripEl.hidden, true);
   assert.equal(h.kbdToolbar.hidden, false);
@@ -468,6 +472,8 @@ test('voice aux button is hidden when idle and cancels dictation when active; mu
   h.env.syncDictationAndCaptionSkip();
   assert.equal(h.voiceMainBtn.dataset.tone, 'ai');
   assert.equal(h.voiceMainLabel.textContent, '跳过润色');
+  assert.equal(h.voiceAttachBtn.hidden, true, 'Attach button must hide during active dictation');
+  assert.equal(h.voiceAttachBtn.disabled, true, 'Attach button must be disabled during active dictation');
   assert.equal(h.voiceAuxBtn.hidden, false);
   assert.equal(h.voiceAuxBtn.disabled, false);
   assert.equal(h.env.enterBtn.hidden, true, 'Enter button must hide during active dictation');
@@ -783,12 +789,13 @@ test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, flo
   assert.match(css, /\.dpad-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
   assert.match(css, /\.micro-row-cmd\s*\{[^}]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/);
   const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
-  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"[\s\S]*id="voice-main-label"[\s\S]*id="voice-main-sub"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
+  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-attach-btn"[^>]*class="voice-attach-btn"[\s\S]*id="voice-main-btn"[\s\S]*id="voice-main-label"[\s\S]*id="voice-main-sub"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
   assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"|voice-enter-label/);
   assert.match(html, /id="voice-guide-pill"[^>]*data-visible="false"/);
   assert.match(css, /\.micro-row-main\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
   assert.match(css, /\.micro-row-sub\s*\{[^}]*position:\s*absolute;/);
   assert.match(css, /\.device-switcher\s*\{[^}]*position:\s*absolute;/);
+  assert.match(css, /\.voice-attach-btn\s*\{[^}]*flex:\s*0\s+0\s+50px;[^}]*width:\s*50px;[^}]*height:\s*76px;/);
   assert.match(css, /\.voice-enter-btn\s*\{[^}]*flex:\s*0\s+0\s+27%;[^}]*min-width:\s*74px;[^}]*max-width:\s*102px;[^}]*height:\s*76px;/);
   assert.match(css, /\.micro-has-sub::after\s*\{[^}]*width:\s*3px;[^}]*height:\s*3px;/);
   assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*\.micro-row-sub \.micro-btn-labeled/);
@@ -796,12 +803,13 @@ test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, flo
   assert.match(html, /class="voice-draft-dot"/);
   assert.match(html, /id="remote-workspace"[^>]*data-ime-open="false"/);
 
-  // Wave A aesthetic invariants: brand blue solid CTA on main voice button, restrained soft-blue active app chip,
-  // borderless apps-bar & topbar-device-btn, frameless voice composer card, unified 4-tier radii.
+  // Unified OLED Touch Bar deck & voice aesthetic invariants
   assert.match(css, /--voice-btn-bg:\s*#3b82f6;/);
   assert.match(css, /--voice-btn-bg:\s*#2563eb;/);
-  assert.match(css, /\.app-chip\[data-active="true"\]\s*\{[^}]*background:\s*var\(--accent-soft\);[^}]*border-color:\s*transparent;/);
-  assert.match(css, /\.apps-bar\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*padding:\s*0;/);
+  assert.match(css, /\.hardware-touchbar-deck\s*\{[^}]*background:\s*#0b0d10;[^}]*border-radius:\s*14px;/);
+  assert.match(css, /\.app-chip\[data-active="true"\]\s*\{[^}]*background:\s*#242830;[^}]*color:\s*#f8fafc;/);
+  assert.match(css, /\.apps-bar\s*\{[^}]*height:\s*28px;[^}]*background:\s*transparent;[^}]*border:\s*0;/);
+  assert.match(css, /\.touchbar-btn\s*\{[^}]*background:\s*#2c2e33;[^}]*color:\s*#f5f6f8;[^}]*border-radius:\s*7px;[^}]*height:\s*32px;/);
   assert.match(css, /\.topbar-device-btn\s*\{[^}]*border:\s*1px solid transparent;[^}]*background:\s*transparent;/);
   assert.match(css, /\.composer-card\[data-mode="voice"\]\s*\{[^}]*height:\s*86px;[^}]*background:\s*transparent;[^}]*border-color:\s*transparent;[^}]*box-shadow:\s*none;/);
   assert.match(css, /\.voice-main-btn\[data-voice-mode="hold"\]/);
@@ -1141,7 +1149,7 @@ test('W14-v5 unified topbar & pre-connect device switcher dropdown sorts online 
   assert.match(preDeviceSwitcherListEl.children[0].textContent, /暂无已保存/);
 });
 
-test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/collapse, and routes local + remote actions', () => {
+test('unified OLED Touch Bar deck renders fallback & live app keys, expands/collapses Control Strip, and routes actions', () => {
   const sent = [];
   const localCalls = [];
   const hapticsTicks = [];
@@ -1194,12 +1202,10 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
       return n;
     },
   };
+  const hardwareTouchBarDeckEl = doc.createElement('section');
+  const appsBarEl = doc.createElement('div');
+  appsBarEl.hidden = false;
   const touchBarDockEl = doc.createElement('section');
-  const touchBarAppPillEl = doc.createElement('span');
-  const touchBarTabAppBtn = Object.assign(doc.createElement('button'), { dataset: { touchbarTab: 'app' } });
-  const touchBarTabAiBtn = Object.assign(doc.createElement('button'), { dataset: { touchbarTab: 'mypeless' } });
-  const touchBarLayoutBtn = Object.assign(doc.createElement('button'), { dataset: { layoutMode: 'single' } });
-  const touchBarCollapseBtn = doc.createElement('button');
   const touchBarStripEl = doc.createElement('div');
   const clipboardPanelEl = doc.createElement('div');
   clipboardPanelEl.hidden = true;
@@ -1212,6 +1218,7 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
     oledActive: false,
     session: { id: 's1', muted: false },
     controlState: { isController: true },
+    remoteApps: [{ pid: 1, bundleId: 'com.microsoft.VSCode', name: 'VS Code', active: true }],
     requireControl: () => env.controlState.isController,
     sendControl: msg => { sent.push(msg); return true; },
     showDropToast() {},
@@ -1242,14 +1249,15 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
     createInputMirrorController,
     CLIPBOARD_SYNC_MODES,
     buildClipboardPushMessage,
+    buildClipboardSetModeMessage,
     createClipboardSyncController,
+    hardwareTouchBarDeckEl,
+    appsBarEl,
     touchBarDockEl,
-    touchBarAppPillEl,
-    touchBarTabAppBtn,
-    touchBarTabAiBtn,
-    touchBarLayoutBtn,
-    touchBarCollapseBtn,
     touchBarStripEl,
+    syncHardwareTouchBarDeckVisibility() {
+      hardwareTouchBarDeckEl.hidden = appsBarEl.hidden && touchBarDockEl.hidden;
+    },
     inputMirrorBarEl: makeNode('div'),
     inputMirrorBadgeEl: makeNode('span'),
     inputMirrorHintEl: makeNode('span'),
@@ -1281,25 +1289,27 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
     env,
   );
 
-  // 1) Older Mac without touchbar-state still shows built-in fallback items (zero blank space)
+  // 1) Offline/legacy fallback shows clean Mac shortcuts + right Control Strip (zero AI/dual clutter)
   assert.equal(touchBarDockEl.hidden, false);
-  assert.equal(touchBarAppPillEl.textContent, '通用快捷');
-  assert.equal(touchBarStripEl.children.length, 1, 'compact single-row default on narrow phone');
-  assert.ok(touchBarStripEl.children[0].children.length >= 4);
+  assert.equal(touchBarStripEl.children.length, 3); // app region + 1px divider + collapsed control strip
+  assert.equal(touchBarStripEl.children[0].children.length, 6);
+  assert.equal(touchBarStripEl.children[2].children.length, 3); // ‹ expand + ⏯ + 🔇
 
-  // Switch to AI tab, then dual mode, then collapse & expand
-  touchBarTabAiBtn.dispatchEvent(new Event('click'));
-  assert.equal(touchBarStripEl.children[0].dataset.touchbarRow, 'mypeless');
-  touchBarLayoutBtn.dispatchEvent(new Event('click'));
-  assert.equal(touchBarStripEl.children.length, 2, 'dual mode shows both App and AI rows');
-  touchBarCollapseBtn.dispatchEvent(new Event('click'));
-  assert.equal(touchBarDockEl.dataset.collapsed, 'true');
-  assert.equal(touchBarStripEl.children.length, 0);
-  touchBarCollapseBtn.dispatchEvent(new Event('click'));
-  assert.equal(touchBarDockEl.dataset.collapsed, 'false');
-  assert.equal(touchBarStripEl.children.length, 2);
+  // Expand Control Strip via ‹ toggle -> replaces lower bar with × + 7 expanded items
+  touchBarStripEl.children[2].children[0].dispatchEvent(new Event('click'));
+  assert.equal(touchBarDockEl.dataset.controlStripExpanded, 'true');
+  assert.equal(touchBarStripEl.children.length, 1);
+  assert.equal(touchBarStripEl.children[0].children.length, 8);
+  touchBarStripEl.children[0].children[1].dispatchEvent(new Event('click')); // 调度 (⌃↑)
+  assert.deepEqual(sent.at(-1), { type: 'key', key: 'up', modifiers: ['ctrl'] });
 
-  // 2) Receiving live touchbar-state from VS Code updates pill & items and executes remote + local actions
+  // Collapse Control Strip via × toggle -> restores app keycaps + collapsed Control Strip
+  touchBarStripEl.children[0].children[0].dispatchEvent(new Event('click'));
+  assert.equal(touchBarDockEl.dataset.controlStripExpanded, 'false');
+  assert.equal(touchBarStripEl.children.length, 3);
+
+  // 2) Receiving live touchbar-state from VS Code updates app shortcuts and executes remote + local actions
+  sent.length = 0;
   env.touchBarController.applyState({
     type: 'touchbar-state',
     enabled: true,
@@ -1316,17 +1326,12 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
       { id: 'ai-polish', label: '润色', kind: 'ai', action: 'polish', tone: 'ai' },
     ],
   });
-  assert.equal(touchBarAppPillEl.textContent, 'VS Code');
   const appButtons = touchBarStripEl.children[0].children;
-  const aiButtons = touchBarStripEl.children[1].children;
+  assert.equal(appButtons.length, 5);
 
-  // Remote key & AI action
+  // Remote key action
   appButtons[0].dispatchEvent(new Event('click'));
-  aiButtons[0].dispatchEvent(new Event('click'));
-  assert.deepEqual(sent, [
-    { type: 'key', key: 'p', modifiers: ['cmd'] },
-    { type: 'touchbar-action', kind: 'ai', action: 'polish' },
-  ]);
+  assert.deepEqual(sent, [{ type: 'key', key: 'p', modifiers: ['cmd'] }]);
 
   // Local frontend actions: voice, screen, file_drop, clipboard_sync
   sent.length = 0;
@@ -1339,19 +1344,25 @@ test('dynamic Touch Bar renders fallback & live app rows, toggles tabs/dual/coll
   assert.equal(clipboardPanelEl.hidden, false, 'clipboard_sync Touch Bar action opens clipboard panel');
   assert.ok(hapticsTicks.length >= 6);
 
-  // 3) Losing control or desktop disabled hides Touch Bar cleanly
-  env.controlState.isController = false;
-  env.renderTouchBar();
+  // 3) touchbar-state enabled:false hides lower Touch Bar tier cleanly while keeping App Switcher intact
+  env.touchBarController.applyState({ type: 'touchbar-state', enabled: false, appItems: [] });
   assert.equal(touchBarDockEl.hidden, true);
-  env.controlState.isController = true;
-  env.touchBarController.applyState({ type: 'touchbar-state', enabled: false, appItems: [], mypelessItems: [] });
-  assert.equal(touchBarDockEl.hidden, true);
+  assert.equal(appsBarEl.hidden, false);
+  assert.equal(hardwareTouchBarDeckEl.hidden, false, 'hardware deck stays visible when App Switcher has apps');
+
+  // When both App Switcher and Touch Bar are hidden, unified hardware deck hides cleanly
+  appsBarEl.hidden = true;
+  env.syncHardwareTouchBarDeckVisibility();
+  assert.equal(hardwareTouchBarDeckEl.hidden, true);
 });
 
 test('mounted Touch Bar, Input Mirror, and Clipboard Sync markup/CSS/JS preserve strict CSP and OLED blackout safety', () => {
+  assert.match(html, /id="hardware-touchbar-deck"[^>]*class="hardware-touchbar-deck"[^>]*data-keep-kbd="true"/);
   assert.match(html, /id="touchbar-dock"[^>]*data-keep-kbd="true"/);
-  assert.match(html, /id="touchbar-app-pill"/);
   assert.match(html, /id="touchbar-strip"/);
+  assert.doesNotMatch(html, /id="touchbar-tab-app"|id="touchbar-tab-ai"|id="touchbar-layout-btn"|id="touchbar-collapse-btn"|id="touchbar-app-pill"/);
+  assert.match(html, /id="voice-attach-btn"/);
+  assert.match(html, /id="kbd-attach-btn"/);
   assert.match(html, /id="input-mirror-bar"[^>]*hidden/);
   assert.match(html, /id="clipboard-banner"[^>]*hidden/);
   assert.match(html, /id="clipboard-panel"[^>]*hidden/);
@@ -1361,6 +1372,7 @@ test('mounted Touch Bar, Input Mirror, and Clipboard Sync markup/CSS/JS preserve
   assert.match(app, /from '\.\/input-mirror\.js'/);
   assert.match(app, /from '\.\/clipboard-sync\.js'/);
   assert.doesNotMatch(app, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
-  assert.match(css, /\.remote-workspace\[data-ime-open="true"\]\s+\.touchbar-dock/);
+  assert.match(css, /\.remote-workspace\[data-ime-open="true"\]\s+\.hardware-touchbar-deck/);
+  assert.match(css, /html\.oled-blackout\s+\.hardware-touchbar-deck/);
   assert.match(css, /html\.oled-blackout\s+\.clipboard-banner/);
 });

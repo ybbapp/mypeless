@@ -7,6 +7,7 @@ import {
   CLIPBOARD_HANDOFF_HINT,
   CLIPBOARD_MAX_PREVIEW_LEN,
   buildClipboardPushMessage,
+  buildClipboardSetModeMessage,
   createClipboardSyncController,
   parseClipboardSyncMessage,
   sha256Hex,
@@ -265,6 +266,60 @@ test('createClipboardSyncController supports smart/auto/manual/off modes and sil
   assert.equal(offRecv.action, 'off');
   assert.equal(ctrl.getState().hasOffer, false);
   assert.equal(ctrl.pushText('不应推送').ok, false);
+});
+
+test('buildClipboardSetModeMessage validates smart/auto/manual/off modes and rejects invalid values', () => {
+  assert.deepEqual(buildClipboardSetModeMessage('smart'), { type: 'clipboard-set-mode', mode: 'smart' });
+  assert.deepEqual(buildClipboardSetModeMessage('AUTO'), { type: 'clipboard-set-mode', mode: 'auto' });
+  assert.deepEqual(buildClipboardSetModeMessage(' manual '), { type: 'clipboard-set-mode', mode: 'manual' });
+  assert.deepEqual(buildClipboardSetModeMessage('off'), { type: 'clipboard-set-mode', mode: 'off' });
+
+  assert.equal(buildClipboardSetModeMessage(''), null);
+  assert.equal(buildClipboardSetModeMessage('invalid'), null);
+  assert.equal(buildClipboardSetModeMessage(null), null);
+  assert.equal(buildClipboardSetModeMessage(undefined), null);
+  assert.equal(buildClipboardSetModeMessage(123), null);
+});
+
+test('clipboard-history and clipboard-sync from Mac update controller mode accurately', async () => {
+  const ctrl = createClipboardSyncController({ mode: 'smart', clientPlatform: 'android' });
+  assert.equal(ctrl.getState().mode, 'smart');
+
+  const histRes = await ctrl.handleMessage({
+    type: 'clipboard-history',
+    mode: 'manual',
+    items: [{ id: 'h1', text: 'from mac', originPlatform: 'macos' }],
+  });
+  assert.equal(histRes.action, 'history');
+  assert.equal(ctrl.getState().mode, 'manual');
+
+  const syncRes = await ctrl.handleMessage({
+    type: 'clipboard-sync',
+    id: 's1',
+    text: 'switched to auto',
+    originPlatform: 'macos',
+    mode: 'auto',
+  });
+  assert.equal(syncRes.action, 'auto-applied');
+  assert.equal(ctrl.getState().mode, 'auto');
+
+  const offRes = await ctrl.handleMessage({
+    type: 'clipboard-sync',
+    id: 's2',
+    text: 'disabled remotely',
+    originPlatform: 'macos',
+    mode: 'off',
+  });
+  assert.equal(offRes.action, 'off');
+  assert.equal(ctrl.getState().mode, 'off');
+
+  // Mac re-enabling mode via clipboard-history restores active mode.
+  await ctrl.handleMessage({
+    type: 'clipboard-history',
+    mode: 'smart',
+    items: [],
+  });
+  assert.equal(ctrl.getState().mode, 'smart');
 });
 
 test('clipboard-sync.js strictly complies with CSP (no innerHTML or inline style mutation)', async () => {
