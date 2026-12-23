@@ -121,7 +121,7 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 	addrs := func(iface *net.Interface) ([]net.Addr, error) {
 		switch iface.Name {
 		case "en0":
-			return makeAddrs("192.168.50.50/23", "fe80::1/64"), nil
+			return makeAddrs("192.168.50.50/23", "192.168.50.50/23", "fe80::1/64"), nil
 		case "en1":
 			return makeAddrs("192.168.50.81/23"), nil
 		case "en2":
@@ -148,20 +148,41 @@ func TestVirtualInterfaceAndIPFiltering(t *testing.T) {
 			return nil, nil
 		}
 	}
-	// Without default-route override: en0 wins over en1 within the same /23 subnet,
-	// vlan0/vlan1 are excluded, and distinct physical subnet en2 is preserved.
+	// Without default-route override: each unique subnet's primary IP comes first (en0, en2),
+	// followed by same-subnet backup IPs (en1). Exact duplicates and vlan0/vlan1 are excluded.
 	name, ips := readHostInfo(hostname, ifaces, addrs)
-	want := []string{"192.168.50.50", "10.20.30.4"}
+	want := []string{"192.168.50.50", "10.20.30.4", "192.168.50.81"}
 	if name != "elo" || !slices.Equal(ips, want) {
 		t.Fatalf("elo host info = %q %v, want elo %v", name, ips, want)
 	}
 
-	// With default-route pointing to en1 (192.168.50.81): en1 is prioritized and en0 is deduplicated.
+	// With default-route pointing to en1 (192.168.50.81): en1 leads, distinct subnet en2 follows,
+	// and same-subnet secondary en0 is retained as a backup at the end.
 	primaryIP := netip.MustParseAddr("192.168.50.81")
 	name, ips = readHostInfoWithPrimary(hostname, ifaces, addrs, primaryIP)
-	wantPrimary := []string{"192.168.50.81", "10.20.30.4"}
+	wantPrimary := []string{"192.168.50.81", "10.20.30.4", "192.168.50.50"}
 	if name != "elo" || !slices.Equal(ips, wantPrimary) {
 		t.Fatalf("elo host info (primary en1) = %q %v, want elo %v", name, ips, wantPrimary)
+	}
+
+	// Dual NICs on the same /23 subnet only (plus vlan0/vlan1): primary IP first, backup IP second.
+	dualIfaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "vlan0", Flags: net.FlagUp},
+			{Name: "vlan1", Flags: net.FlagUp},
+			{Name: "en1", Flags: net.FlagUp},
+			{Name: "en0", Flags: net.FlagUp},
+		}, nil
+	}
+	_, dualIPs := readHostInfo(hostname, dualIfaces, addrs)
+	wantDual := []string{"192.168.50.50", "192.168.50.81"}
+	if !slices.Equal(dualIPs, wantDual) {
+		t.Fatalf("dual NIC host info = %v, want %v", dualIPs, wantDual)
+	}
+	_, dualPrimaryIPs := readHostInfoWithPrimary(hostname, dualIfaces, addrs, primaryIP)
+	wantDualPrimary := []string{"192.168.50.81", "192.168.50.50"}
+	if !slices.Equal(dualPrimaryIPs, wantDualPrimary) {
+		t.Fatalf("dual NIC host info (primary en1) = %v, want %v", dualPrimaryIPs, wantDualPrimary)
 	}
 
 	// Tier 1 fallback: only virtual/bridge/vlan private IPv4 + Fake-IP + APIPA + network-zero.

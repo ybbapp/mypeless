@@ -325,12 +325,14 @@ func readHostInfoWithPrimary(hostname func() (string, error), interfaces func() 
 		return strings.Compare(a.ipText, b.ipText)
 	})
 	ips := make([]string, 0, len(chosen))
+	backups := make([]string, 0)
 	seen := make(map[netip.Addr]struct{}, len(chosen))
 	seenSubnets := make([]netip.Prefix, 0, len(chosen))
 	for _, cand := range chosen {
 		if _, dup := seen[cand.ip]; dup {
 			continue
 		}
+		seen[cand.ip] = struct{}{}
 		if cand.prefix.IsValid() {
 			subnetDup := false
 			for _, existing := range seenSubnets {
@@ -340,13 +342,14 @@ func readHostInfoWithPrimary(hostname func() (string, error), interfaces func() 
 				}
 			}
 			if subnetDup {
+				backups = append(backups, cand.ipText)
 				continue
 			}
 			seenSubnets = append(seenSubnets, cand.prefix)
 		}
-		seen[cand.ip] = struct{}{}
 		ips = append(ips, cand.ipText)
 	}
+	ips = append(ips, backups...)
 	return strings.TrimSpace(name), ips
 }
 
