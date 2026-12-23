@@ -24,45 +24,75 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class KeepAliveService : Service() {
+    enum class State { STOPPED, STARTING, RUNNING }
+
+    companion object {
+        @Volatile var state = State.STOPPED
+    }
+
     private var wake: PowerManager.WakeLock? = null
+    private var foregroundStarted = false
+    private var foregroundMic: Boolean? = null
+    private var foregroundFgsType: Int? = null
 
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
-            val channel = "remote-connection"
-            requireNotNull(getSystemService(NotificationManager::class.java)).createNotificationChannel(
-                NotificationChannel(channel, "远程连接", NotificationManager.IMPORTANCE_LOW)
-            )
-            val builder = Notification.Builder(this, channel)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentTitle("Mypeless 已保持连接")
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-            packageManager.getLaunchIntentForPackage(packageName)?.let {
-                builder.setContentIntent(PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE))
-            }
-            val notification = builder.build()
             var mic = intent?.getBooleanExtra("mic", false) == true &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-            if (Build.VERSION.SDK_INT >= 29) {
+            val requireForeground = intent?.getBooleanExtra("fgs", false) == true
+            val fgsType = if (Build.VERSION.SDK_INT >= 29) {
                 val connected = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 if (mic && Build.VERSION.SDK_INT >= 30) {
-                    try {
-                        startForeground(201, notification, connected or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                    } catch (_: SecurityException) {
-                        mic = false
-                        startForeground(201, notification, connected)
-                    }
-                } else startForeground(201, notification, connected)
-            } else startForeground(201, notification)
+                    connected or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else connected
+            } else {
+                0
+            }
+            if (!foregroundStarted || foregroundMic != mic || foregroundFgsType != fgsType || requireForeground) {
+                val channel = "remote-connection"
+                requireNotNull(getSystemService(NotificationManager::class.java)).createNotificationChannel(
+                    NotificationChannel(channel, "远程连接", NotificationManager.IMPORTANCE_LOW)
+                )
+                val builder = Notification.Builder(this, channel)
+                    .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                    .setContentTitle("Mypeless 已保持连接")
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                packageManager.getLaunchIntentForPackage(packageName)?.let {
+                    builder.setContentIntent(PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE))
+                }
+                val notification = builder.build()
+                var effectiveType = fgsType
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val connected = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    if (mic && Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            startForeground(201, notification, connected or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        } catch (_: SecurityException) {
+                            mic = false
+                            effectiveType = connected
+                            startForeground(201, notification, connected)
+                        }
+                    } else startForeground(201, notification, connected)
+                } else startForeground(201, notification)
+                foregroundStarted = true
+                foregroundMic = mic
+                foregroundFgsType = effectiveType
+            }
+            state = State.RUNNING
             if (wake == null) {
                 wake = requireNotNull(getSystemService(PowerManager::class.java))
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mypeless:Remote")
                 wake?.acquire()
             }
-            HandsetSensors.serviceReady(mic)
+            HandsetSensors.serviceReady(foregroundMic == true)
         } catch (_: RuntimeException) {
+            state = State.STOPPED
+            foregroundStarted = false
+            foregroundMic = null
+            foregroundFgsType = null
             HandsetSensors.serviceReady(false)
             PluginHost.emit("remoteinput", "powerError")
             stopSelf()
@@ -71,6 +101,10 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        state = State.STOPPED
+        foregroundStarted = false
+        foregroundMic = null
+        foregroundFgsType = null
         HandsetSensors.serviceReady(false)
         wake?.let { if (it.isHeld) it.release() }
         wake = null

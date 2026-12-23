@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,16 +123,37 @@ func (remote *app) syncPower() {
 	}
 }
 
+func shouldSyncPowerOnHostInfo(goos string, prefs preferences) bool {
+	return goos == "ios" && prefs.KeepAlive && prefs.CallKitKeepAlive
+}
+
 func (remote *app) managePower(states <-chan powerState) {
 	plugin := mygo.Native("remoteinput")
+	var (
+		hasLastKeepAlive bool
+		lastAlive        bool
+		lastProximity    bool
+		lastKeepAliveErr bool
+	)
 	for state := range states {
-		err := plugin.Call(context.Background(), "keepAlive", map[string]any{
-			"enabled":   state.alive,
-			"callKit":   state.callKit,
-			"proximity": state.proximity,
-			"host":      state.host,
-		}, nil)
-		remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
+		skipKeepAlive := runtime.GOOS != "ios" &&
+			hasLastKeepAlive &&
+			!lastKeepAliveErr &&
+			state.alive == lastAlive &&
+			state.proximity == lastProximity
+		if !skipKeepAlive {
+			err := plugin.Call(context.Background(), "keepAlive", map[string]any{
+				"enabled":   state.alive,
+				"callKit":   state.callKit,
+				"proximity": state.proximity,
+				"host":      state.host,
+			}, nil)
+			hasLastKeepAlive = true
+			lastAlive = state.alive
+			lastProximity = state.proximity
+			lastKeepAliveErr = err != nil
+			remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
+		}
 		_ = plugin.Call(context.Background(), "keepScreenOn", map[string]bool{"enabled": state.screen}, nil)
 	}
 }

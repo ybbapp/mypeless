@@ -48,6 +48,7 @@ class RemoteInput : MyGoPlugin {
     @Volatile private var volumeControlEnabled = false
     private var captureCallback: AudioManager.AudioRecordingCallback? = null
     private var keepAlive = false
+    private var appliedServiceMic = false
     private var askedNotifications = false
     private var systemBarDark: Boolean? = null
     private var systemBarColor: Int? = null
@@ -235,9 +236,35 @@ class RemoteInput : MyGoPlugin {
 
     private fun updateService() {
         val context = PluginHost.context
-        val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", recorder != null)
-        if (!keepAlive || recorder == null) HandsetSensors.serviceReady(false)
-        if (keepAlive) context.startForegroundService(intent) else context.stopService(intent)
+        val mic = recorder != null
+        val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", mic)
+        val currentState = KeepAliveService.state
+        if (!keepAlive) {
+            HandsetSensors.serviceReady(false)
+            if (currentState != KeepAliveService.State.STOPPED) {
+                KeepAliveService.state = KeepAliveService.State.STOPPED
+                appliedServiceMic = false
+                context.stopService(intent)
+            }
+            return
+        }
+        if (!mic) HandsetSensors.serviceReady(false)
+        if (currentState != KeepAliveService.State.STOPPED && appliedServiceMic == mic) {
+            return
+        }
+        if (currentState == KeepAliveService.State.STOPPED) {
+            KeepAliveService.state = KeepAliveService.State.STARTING
+            appliedServiceMic = mic
+            context.startForegroundService(intent.putExtra("fgs", true))
+        } else {
+            appliedServiceMic = mic
+            try {
+                context.startService(intent.putExtra("fgs", false))
+            } catch (_: IllegalStateException) {
+                KeepAliveService.state = KeepAliveService.State.STARTING
+                context.startForegroundService(intent.putExtra("fgs", true))
+            }
+        }
     }
 
     private fun handsetHaptic(action: String) {
@@ -458,7 +485,11 @@ class RemoteInput : MyGoPlugin {
             reply.success(null)
         } catch (failure: Exception) {
             if (method == "start") stop()
-            if (method in listOf("start", "stop", "keepAlive")) HandsetSensors.serviceReady(false)
+            if (method in listOf("start", "stop", "keepAlive")) {
+                KeepAliveService.state = KeepAliveService.State.STOPPED
+                appliedServiceMic = false
+                HandsetSensors.serviceReady(false)
+            }
             reply.failure(PluginFailure(method))
         }
     }

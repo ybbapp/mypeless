@@ -275,6 +275,45 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 	}
 }
 
+func TestHostInfoDoesNotSyncPowerOutsideIOS(t *testing.T) {
+	prefs := preferences{KeepAlive: true, CallKitKeepAlive: true}
+	if !shouldSyncPowerOnHostInfo("ios", prefs) {
+		t.Fatal("expected ios with KeepAlive && CallKitKeepAlive to sync power on host-info")
+	}
+	if shouldSyncPowerOnHostInfo("ios", preferences{KeepAlive: true, CallKitKeepAlive: false}) {
+		t.Fatal("expected ios with CallKitKeepAlive=false not to sync power on host-info")
+	}
+	if shouldSyncPowerOnHostInfo("ios", preferences{KeepAlive: false, CallKitKeepAlive: true}) {
+		t.Fatal("expected ios with KeepAlive=false not to sync power on host-info")
+	}
+	for _, goos := range []string{"android", "darwin", "linux", "windows"} {
+		if shouldSyncPowerOnHostInfo(goos, prefs) {
+			t.Fatalf("expected %s not to sync power on host-info", goos)
+		}
+	}
+
+	view := render(t, nil)
+	remote := view.remote
+	remote.prefs.KeepAlive = true
+	remote.prefs.CallKitKeepAlive = true
+	remote.power = make(chan powerState, 1)
+	for i := 0; i < 5; i++ {
+		remote.receive(event{
+			Type:         "host-info",
+			HostName:     "Studio Mac.local",
+			HostOS:       "darwin",
+			ConnectedIP:  "192.168.50.50",
+			ScreenWidth:  float64(1920 + i*10),
+			ScreenHeight: 1080,
+		})
+	}
+	select {
+	case state := <-remote.power:
+		t.Fatalf("unexpected power sync on host-info outside ios: %+v", state)
+	default:
+	}
+}
+
 func TestFileResultMatchesTransfer(t *testing.T) {
 	view := render(t, nil)
 	view.click("展开键盘")
