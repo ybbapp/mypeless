@@ -23,7 +23,6 @@ type adaptive struct {
 	sent                               *frameWindow
 	changed, stable, lastReport, burst time.Time
 	losses                             int
-<<<<<<< HEAD
 	bweBitrate                         int
 	bweReference                       int
 	bweAt                              time.Time
@@ -67,11 +66,9 @@ func abs(value float64) float64 {
 		return -value
 	}
 	return value
-=======
 	clientZeroCopy                     bool
 	clientRefreshHz                    int
 	fpsCap                             int
->>>>>>> feat/zerocopy-120hz-hevc10
 }
 
 type frameWindow struct {

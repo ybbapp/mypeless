@@ -34,7 +34,6 @@ type displayController interface {
 	RestoreAllDisplays() error
 }
 
-<<<<<<< HEAD
 type appDisplayFollower interface {
 	FocusAppDisplay(pid int) (switched bool, targetDisplayID uint32, err error)
 }
@@ -75,9 +74,8 @@ func (s *Service) focusScreenForApp(pid int) bool {
 	switched, _, err := follower.FocusAppDisplay(pid)
 	return err == nil && switched
 }
-=======
+
 type videoCapabilityReceiver interface{ SetClientVideoCaps(bool, int) }
->>>>>>> feat/zerocopy-120hz-hevc10
 
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
