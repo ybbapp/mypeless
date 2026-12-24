@@ -86,6 +86,7 @@ type HotkeyManager interface {
 type ActiveAppContext struct {
 	BundleID     string
 	AppName      string
+	Host         string // normalized lowercase hostname (e.g. "github.com", "docs.feishu.cn"); empty for non-browser or unknown
 	WindowTitle  string
 	SelectedText string
 	ProcessID    int    // PID of the captured app instance

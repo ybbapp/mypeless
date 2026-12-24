@@ -252,6 +252,12 @@ var migrations = []migration{
 		},
 	},
 	{version: 9, stmts: harnessSchema},
+	{
+		version: 10,
+		stmts: []string{
+			`ALTER TABLE app_style_rules ADD COLUMN host TEXT NOT NULL DEFAULT '';`,
+		},
+	},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

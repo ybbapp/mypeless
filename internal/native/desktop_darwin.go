@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -14,12 +16,18 @@ import (
 )
 
 type macAPI struct {
-	release      func(uintptr)
-	equal        func(uintptr, uintptr) bool
-	typeID       func(uintptr) uintptr
-	stringTypeID func() uintptr
-	numberTypeID func() uintptr
-	numberValue  func(uintptr, uintptr, unsafe.Pointer) bool
+	retain         func(uintptr) uintptr
+	release        func(uintptr)
+	equal          func(uintptr, uintptr) bool
+	typeID         func(uintptr) uintptr
+	stringTypeID   func() uintptr
+	urlTypeID      func() uintptr
+	urlGetString   func(uintptr) uintptr
+	numberTypeID   func() uintptr
+	numberValue    func(uintptr, uintptr, unsafe.Pointer) bool
+	cfArrayTypeID  func() uintptr
+	cfArrayCount   func(uintptr) int
+	cfArrayValueAt func(uintptr, int) uintptr
 
 	axTrusted          func() bool
 	axRequest          func(uintptr) bool
@@ -96,12 +104,18 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	a.foundationLoaded = avErr == nil
 	a.speechLoaded = speechErr == nil
 
+	purego.RegisterLibFunc(&a.retain, cf, "CFRetain")
 	purego.RegisterLibFunc(&a.release, cf, "CFRelease")
 	purego.RegisterLibFunc(&a.equal, cf, "CFEqual")
 	purego.RegisterLibFunc(&a.typeID, cf, "CFGetTypeID")
 	purego.RegisterLibFunc(&a.stringTypeID, cf, "CFStringGetTypeID")
+	purego.RegisterLibFunc(&a.urlTypeID, cf, "CFURLGetTypeID")
+	purego.RegisterLibFunc(&a.urlGetString, cf, "CFURLGetString")
 	purego.RegisterLibFunc(&a.numberTypeID, cf, "CFNumberGetTypeID")
 	purego.RegisterLibFunc(&a.numberValue, cf, "CFNumberGetValue")
+	purego.RegisterLibFunc(&a.cfArrayTypeID, cf, "CFArrayGetTypeID")
+	purego.RegisterLibFunc(&a.cfArrayCount, cf, "CFArrayGetCount")
+	purego.RegisterLibFunc(&a.cfArrayValueAt, cf, "CFArrayGetValueAtIndex")
 	purego.RegisterLibFunc(&a.axTrusted, ax, "AXIsProcessTrusted")
 	purego.RegisterLibFunc(&a.axRequest, ax, "AXIsProcessTrustedWithOptions")
 	purego.RegisterLibFunc(&a.axCreateApp, ax, "AXUIElementCreateApplication")
@@ -214,6 +228,19 @@ const (
 	axEditableAncestor        = "AXEditableAncestor"
 	axValue                   = "AXValue"
 	axNumberOfCharacters      = "AXNumberOfCharacters"
+	axParent                  = "AXParent"
+	axChildren                = "AXChildren"
+	axURL                     = "AXURL"
+	axDocument                = "AXDocument"
+	axWebArea                 = "AXWebArea"
+	axTextField               = "AXTextField"
+	axDescription             = "AXDescription"
+	axRoleDescription         = "AXRoleDescription"
+	axIdentifier              = "AXIdentifier"
+	axMaxWebAreaDepth         = 12
+	axMaxAddressBarNodes      = 24
+	axMaxAddressBarDepth      = 5
+	axHostQueryBudget         = 15 * time.Millisecond
 	axNoValue                 = -25212
 	axUnsupportedAttr         = -25205
 	axNotImplemented          = -25208
@@ -311,6 +338,7 @@ func (d *macDesktop) frontFocus(describe bool) (domain.ActiveAppContext, appFocu
 			if describe {
 				actual.WindowTitle, _ = a.axString(f.window, "AXTitle")
 				f.selection, f.knownRange = a.selectionRange(f.element)
+				actual.Host = a.focusedHost(actual.BundleID, f.element, f.window)
 			}
 		}
 	}
@@ -494,6 +522,163 @@ func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) 
 		a.postEvent(sessionEventTap, up)
 	}
 	return nil
+}
+
+func (a *macAPI) axURLString(element uintptr, attribute string) string {
+	ref, status := a.copyAX(element, attribute)
+	if status != 0 || ref == 0 {
+		return ""
+	}
+	defer a.release(ref)
+	tid := a.typeID(ref)
+	if tid == a.stringTypeID() {
+		return goString(objc.ID(ref))
+	}
+	if a.urlTypeID != nil && a.urlGetString != nil && tid == a.urlTypeID() {
+		// CFURLGetString returns a borrowed CFStringRef owned by ref.
+		if strRef := a.urlGetString(ref); strRef != 0 {
+			return goString(objc.ID(strRef))
+		}
+	}
+	return ""
+}
+
+func (a *macAPI) focusedHost(bundleID string, element, window uintptr) string {
+	deadline := time.Now().Add(axHostQueryBudget)
+	if element != 0 {
+		if host := a.webAreaHost(element, deadline); host != "" {
+			return host
+		}
+	}
+	if window == 0 || !isBrowserBundle(bundleID) || time.Now().After(deadline) {
+		return ""
+	}
+	if host := parseBrowserURLHost(a.axURLString(window, axDocument)); host != "" {
+		return host
+	}
+	if time.Now().After(deadline) {
+		return ""
+	}
+	return a.addressBarHost(window, deadline)
+}
+
+func (a *macAPI) webAreaHost(element uintptr, deadline time.Time) string {
+	cur := element
+	owned := false
+	defer func() {
+		if owned && cur != 0 {
+			a.release(cur)
+		}
+	}()
+	for range axMaxWebAreaDepth {
+		if cur == 0 || time.Now().After(deadline) {
+			return ""
+		}
+		if owned {
+			a.axTimeout(cur, 0.05)
+		}
+		if role, ok := a.axStringPresent(cur, axRole); ok && role == axWebArea {
+			if host := parseBrowserURLHost(a.axURLString(cur, axURL)); host != "" {
+				return host
+			}
+		}
+		parent, status := a.copyAX(cur, axParent)
+		if owned {
+			a.release(cur)
+		}
+		if status != 0 || parent == 0 {
+			cur = 0
+			owned = false
+			return ""
+		}
+		cur = parent
+		owned = true
+	}
+	return ""
+}
+
+func (a *macAPI) addressBarHost(window uintptr, deadline time.Time) string {
+	if a.cfArrayTypeID == nil || a.cfArrayCount == nil || a.cfArrayValueAt == nil {
+		return ""
+	}
+	type node struct {
+		ref   uintptr
+		depth int
+		owned bool
+	}
+	queue := []node{{ref: window, depth: 0, owned: false}}
+	defer func() {
+		for _, n := range queue {
+			if n.owned && n.ref != 0 {
+				a.release(n.ref)
+			}
+		}
+	}()
+	visited := 0
+	for len(queue) > 0 && visited < axMaxAddressBarNodes && !time.Now().After(deadline) {
+		n := queue[0]
+		queue = queue[1:]
+		visited++
+		if n.owned {
+			a.axTimeout(n.ref, 0.05)
+		}
+		role, _ := a.axStringPresent(n.ref, axRole)
+		if role == axTextField && a.looksLikeAddressBar(n.ref) {
+			if host := parseBrowserURLHost(a.axURLString(n.ref, axURL)); host != "" {
+				if n.owned {
+					a.release(n.ref)
+				}
+				return host
+			}
+			if val, ok := a.axStringPresent(n.ref, axValue); ok {
+				if host := parseAddressBarHost(val); host != "" {
+					if n.owned {
+						a.release(n.ref)
+					}
+					return host
+				}
+			}
+		}
+		if n.depth < axMaxAddressBarDepth && role != axWebArea {
+			childrenRef, status := a.copyAX(n.ref, axChildren)
+			if status == 0 && childrenRef != 0 {
+				if a.typeID(childrenRef) == a.cfArrayTypeID() {
+					count := a.cfArrayCount(childrenRef)
+					for i := 0; i < count && visited+len(queue) < axMaxAddressBarNodes; i++ {
+						child := a.cfArrayValueAt(childrenRef, i)
+						if child == 0 {
+							continue
+						}
+						a.retain(child)
+						queue = append(queue, node{ref: child, depth: n.depth + 1, owned: true})
+					}
+				}
+				a.release(childrenRef)
+			}
+		}
+		if n.owned {
+			a.release(n.ref)
+		}
+	}
+	return ""
+}
+
+func (a *macAPI) looksLikeAddressBar(element uintptr) bool {
+	if raw := a.axURLString(element, axURL); raw != "" {
+		return true
+	}
+	for _, attr := range [...]string{axIdentifier, axDescription, axRoleDescription} {
+		val, ok := a.axStringPresent(element, attr)
+		if !ok || val == "" {
+			continue
+		}
+		lower := strings.ToLower(val)
+		if strings.Contains(lower, "address") || strings.Contains(lower, "location") ||
+			strings.Contains(lower, "url") || strings.Contains(val, "地址") || strings.Contains(val, "网址") {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *macAPI) axStringPresent(element uintptr, attribute string) (string, bool) {

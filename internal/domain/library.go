@@ -121,6 +121,7 @@ type AppStyleRule struct {
 	ID           int64  `json:"id"`
 	BundleID     string `json:"bundleId,omitempty"`
 	AppName      string `json:"appName,omitempty"`
+	Host         string `json:"host,omitempty"`
 	SceneID      string `json:"sceneId,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
 	Enabled      bool   `json:"enabled"`
