@@ -93,6 +93,8 @@ class MypelessIME : InputMethodService() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private var voiceTapElapsedMs = 0L
+    private var voiceLiveLogged = false
     private val probes = Executors.newFixedThreadPool(8)
     private val contextAssocWorker = Executors.newSingleThreadExecutor()
     private val lexiconWorker = Executors.newSingleThreadExecutor()
@@ -1370,6 +1372,12 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun triggerVoice() {
+        // Optimistic haptic feedback immediately on tap before route/mic setup.
+        if (::keyboard.isInitialized) {
+            keyboard.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+        }
+        voiceTapElapsedMs = android.os.SystemClock.elapsedRealtime()
+        voiceLiveLogged = false
         dismissVoiceRevertOffer(refresh = false)
         submit(polish = false)
     }
@@ -2493,6 +2501,11 @@ class MypelessIME : InputMethodService() {
             cancelHandle = cancelHandle,
             started = { shared ->
                 update {
+                    if (!voiceLiveLogged && voiceTapElapsedMs > 0L) {
+                        voiceLiveLogged = true
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - voiceTapElapsedMs
+                        android.util.Log.i("MypelessMicTiming", "scenario=fromIME event=micLive shared=$shared elapsed=${elapsedMs}ms")
+                    }
                     listening = true
                     voiceSharedMic = shared
                     voiceQueue.startListening()
@@ -2532,6 +2545,12 @@ class MypelessIME : InputMethodService() {
                 if (finalRes != null && finalRes.text.isNotBlank()) {
                     handleVoiceCompletion(finalRes)
                 } else {
+                    if (voiceTapElapsedMs > 0L) {
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - voiceTapElapsedMs
+                        android.util.Log.i("MypelessMicTiming", "scenario=fromIME event=rollback elapsed=${elapsedMs}ms")
+                        voiceTapElapsedMs = 0L
+                        voiceLiveLogged = false
+                    }
                     clearVoiceComposingSpan(erase = true)
                     permissionNeeded = response.exceptionOrNull() is SecurityException
                     if (result.isEmpty()) activeRoute = null

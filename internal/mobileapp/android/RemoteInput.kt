@@ -52,14 +52,18 @@ import kotlin.math.hypot
 class RemoteInput : MyGoPlugin {
     companion object {
         private const val SERVICE_APPLY_WAIT_MS = 300L
-        private const val MIC_REBUILD_COOLDOWN_MS = 1500L
+        private val MIC_RECOVERY_BACKOFF_MS = longArrayOf(250L, 750L, 1500L)
     }
 
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var wantRecording = false
     @Volatile private var clientSilenced = false
     @Volatile private var lastSilenced: Boolean? = null
-    @Volatile private var lastRebuildAtMs = 0L
+    @Volatile private var lastRecoveryFailureAtMs = 0L
+    @Volatile private var recoveryAttemptCount = 0
+    @Volatile private var micClickElapsedMs = 0L
+    @Volatile private var micTimingScenario = "cold"
+    @Volatile private var micFirstPCMLogged = false
     @Volatile private var keepAlive = false
     @Volatile private var pendingServiceMic = false
     @Volatile private var volumeControlEnabled = false
@@ -587,13 +591,18 @@ class RemoteInput : MyGoPlugin {
                 }
                 "start" -> {
                     registerMicLifecycleOnce()
+                    val clickMs = SystemClock.elapsedRealtime()
                     return micQueue.execute {
                         try {
                             wantRecording = true
-                            if (keepAlive) {
-                                updateService(wantMic = true, waitForApply = true)
+                            val fgsSeq = if (keepAlive && !KeepAliveService.actualMic) {
+                                val seqBefore = KeepAliveService.currentApplySeq()
+                                updateService(wantMic = true, waitForApply = false)
+                                seqBefore
+                            } else {
+                                null
                             }
-                            startLocked()
+                            startLocked(clickMs = clickMs, awaitFgsSeq = fgsSeq)
                             reply.success(null)
                         } catch (_: Exception) {
                             stopLocked(emitClosed = true, resetWant = true)
@@ -961,11 +970,40 @@ class RemoteInput : MyGoPlugin {
                 JSONObject().put("ready", false).put("reason", "silenced").put("silenced", true)
             )
         } else {
+            recoveryAttemptCount = 0
+            lastRecoveryFailureAtMs = 0L
             if (prev == true) {
                 Log.i("Mypeless", "AudioRecord unsilenced (session=${audio.audioSessionId})")
             }
+            if (micClickElapsedMs > 0L) {
+                val micLiveMs = SystemClock.elapsedRealtime() - micClickElapsedMs
+                Log.i("MypelessMicTiming", "scenario=$micTimingScenario micLive=${micLiveMs}ms")
+            }
             PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", true).put("reason", "live"))
         }
+    }
+
+    private fun currentRecoveryCooldownMs(): Long {
+        if (recoveryAttemptCount <= 0) return 0L
+        val idx = (recoveryAttemptCount - 1).coerceAtMost(MIC_RECOVERY_BACKOFF_MS.lastIndex)
+        return MIC_RECOVERY_BACKOFF_MS[idx]
+    }
+
+    private fun detectMicScenario(warm: Boolean): String {
+        val am = PluginHost.context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            val isBluetooth = if (Build.VERSION.SDK_INT >= 23) {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS or AudioManager.GET_DEVICES_INPUTS).any {
+                    it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        (Build.VERSION.SDK_INT >= 31 && it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+            } else {
+                false
+            }
+            if (isBluetooth) return "bluetooth"
+        }
+        return if (warm) "warm" else "cold"
     }
 
     private fun maybeRecoverMicOnForeground(source: String) {
@@ -973,9 +1011,12 @@ class RemoteInput : MyGoPlugin {
         val needsServiceUpgrade = keepAlive && !KeepAliveService.actualMic
         val needsRecorder = recorder == null || clientSilenced
         if (!needsServiceUpgrade && !needsRecorder) return
-        val now = SystemClock.elapsedRealtime()
-        val prev = lastRebuildAtMs
-        if (prev != 0L && now - prev < MIC_REBUILD_COOLDOWN_MS) return
+        val cooldown = currentRecoveryCooldownMs()
+        if (cooldown > 0L) {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastRecoveryFailureAtMs
+            if (prev != 0L && now - prev < cooldown) return
+        }
         micQueue.execute {
             recoverMicLocked(source)
         }
@@ -986,34 +1027,53 @@ class RemoteInput : MyGoPlugin {
         val needsServiceUpgrade = keepAlive && !KeepAliveService.actualMic
         val needsRecorder = recorder == null || clientSilenced
         if (!needsServiceUpgrade && !needsRecorder) return
-        val now = SystemClock.elapsedRealtime()
-        val prev = lastRebuildAtMs
-        if (prev != 0L && now - prev < MIC_REBUILD_COOLDOWN_MS) return
-        lastRebuildAtMs = now
+        val cooldown = currentRecoveryCooldownMs()
+        if (cooldown > 0L) {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastRecoveryFailureAtMs
+            if (prev != 0L && now - prev < cooldown) return
+        }
+        val clickMs = SystemClock.elapsedRealtime()
         val hadSilenced = clientSilenced
         val hadRecorder = recorder != null
         val hadActualMic = KeepAliveService.actualMic
         try {
-            if (keepAlive) {
-                updateService(wantMic = true, waitForApply = true)
+            val fgsSeq = if (keepAlive && !KeepAliveService.actualMic) {
+                val seqBefore = KeepAliveService.currentApplySeq()
+                updateService(wantMic = true, waitForApply = false)
+                seqBefore
+            } else {
+                null
             }
             val shouldRebuildRecorder = recorder == null || clientSilenced ||
-                (hadRecorder && keepAlive && !hadActualMic && KeepAliveService.actualMic)
+                (hadRecorder && keepAlive && !hadActualMic && (KeepAliveService.actualMic || fgsSeq != null))
             if (shouldRebuildRecorder) {
                 Log.i(
                     "Mypeless",
-                    "Recovering AudioRecord on foreground (source=$source, hadRecorder=$hadRecorder, silenced=$hadSilenced, prevMicFgs=$hadActualMic, nowMicFgs=${KeepAliveService.actualMic})"
+                    "Recovering AudioRecord on foreground (source=$source, attempt=${recoveryAttemptCount + 1}, hadRecorder=$hadRecorder, silenced=$hadSilenced, prevMicFgs=$hadActualMic, nowMicFgs=${KeepAliveService.actualMic})"
                 )
                 stopLocked(emitClosed = false, resetWant = false)
-                startLocked()
-            } else if (hadActualMic != KeepAliveService.actualMic) {
-                Log.i(
-                    "Mypeless",
-                    "KeepAliveService microphone FGS updated on foreground (source=$source, nowMicFgs=${KeepAliveService.actualMic})"
-                )
+                startLocked(clickMs = clickMs, awaitFgsSeq = fgsSeq)
+            } else if (fgsSeq != null) {
+                KeepAliveService.awaitApplied(fgsSeq, SERVICE_APPLY_WAIT_MS)
+                if (hadActualMic != KeepAliveService.actualMic) {
+                    Log.i(
+                        "Mypeless",
+                        "KeepAliveService microphone FGS updated on foreground (source=$source, nowMicFgs=${KeepAliveService.actualMic})"
+                    )
+                }
+            }
+            if (clientSilenced) {
+                recoveryAttemptCount++
+                lastRecoveryFailureAtMs = SystemClock.elapsedRealtime()
+            } else {
+                recoveryAttemptCount = 0
+                lastRecoveryFailureAtMs = 0L
             }
         } catch (e: Exception) {
-            Log.w("Mypeless", "AudioRecord foreground recovery failed (source=$source): ${e.javaClass.simpleName}")
+            recoveryAttemptCount++
+            lastRecoveryFailureAtMs = SystemClock.elapsedRealtime()
+            Log.w("Mypeless", "AudioRecord foreground recovery failed (source=$source, attempt=$recoveryAttemptCount): ${e.javaClass.simpleName}")
             stopLocked(emitClosed = true, resetWant = false)
         }
     }
@@ -1024,7 +1084,10 @@ class RemoteInput : MyGoPlugin {
         synchronized(micStateLock) {
             if (resetWant) {
                 wantRecording = false
-                lastRebuildAtMs = 0L
+                recoveryAttemptCount = 0
+                lastRecoveryFailureAtMs = 0L
+                micClickElapsedMs = 0L
+                micFirstPCMLogged = false
             }
             audio = recorder
             recorder = null
@@ -1045,10 +1108,15 @@ class RemoteInput : MyGoPlugin {
         }
     }
 
-    private fun startLocked() {
+    private fun startLocked(clickMs: Long = SystemClock.elapsedRealtime(), awaitFgsSeq: Long? = null) {
         if (recorder != null) return
+        val scenario = detectMicScenario(warm = KeepAliveService.actualMic || !keepAlive)
+        micClickElapsedMs = clickMs
+        micTimingScenario = scenario
+        micFirstPCMLogged = false
         val channels = AudioFormat.CHANNEL_IN_MONO
         val format = AudioFormat.ENCODING_PCM_16BIT
+        // Construct AudioRecord in parallel with any pending KeepAliveService microphone FGS upgrade.
         val size = AudioRecord.getMinBufferSize(16000, channels, format)
         val audio = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, channels, format, maxOf(size, 2560))
         synchronized(micStateLock) {
@@ -1070,8 +1138,22 @@ class RemoteInput : MyGoPlugin {
                 captureCallback = callback
             }
         }
+        // Preserve Android silenced-FGS ordering: wait only for remaining FGS apply budget after AudioRecord init.
+        if (awaitFgsSeq != null && !KeepAliveService.actualMic && Looper.myLooper() != Looper.getMainLooper()) {
+            val spent = SystemClock.elapsedRealtime() - clickMs
+            val remaining = (SERVICE_APPLY_WAIT_MS - spent).coerceAtLeast(0L)
+            if (remaining > 0L) {
+                KeepAliveService.awaitApplied(awaitFgsSeq, remaining)
+            }
+        }
+        val sessionActiveMs = SystemClock.elapsedRealtime() - clickMs
         audio.startRecording()
         check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        val recordStartedMs = SystemClock.elapsedRealtime() - clickMs
+        Log.i(
+            "MypelessMicTiming",
+            "scenario=$scenario click=0ms sessionActive=${sessionActiveMs}ms recordStarted=${recordStartedMs}ms fgsMic=${KeepAliveService.actualMic}"
+        )
         val initialSilenced = Build.VERSION.SDK_INT >= 29 && audio.activeRecordingConfiguration?.isClientSilenced == true
         applySilencedState(audio, initialSilenced, force = true)
         Thread {
@@ -1084,6 +1166,11 @@ class RemoteInput : MyGoPlugin {
                 }
                 if (count <= 0 || recorder !== audio) break
                 if (clientSilenced) continue
+                if (!micFirstPCMLogged && micClickElapsedMs > 0L) {
+                    micFirstPCMLogged = true
+                    val firstPCMMs = SystemClock.elapsedRealtime() - micClickElapsedMs
+                    Log.i("MypelessMicTiming", "scenario=$scenario firstPCM=${firstPCMMs}ms")
+                }
                 val encoded = Base64.encodeToString(data, 0, count, Base64.NO_WRAP)
                 PluginHost.emit("remoteinput", "pcm", JSONObject().put("data", encoded))
             }
