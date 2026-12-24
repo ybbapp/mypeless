@@ -23,6 +23,49 @@ type adaptive struct {
 	sent                               *frameWindow
 	changed, stable, lastReport, burst time.Time
 	losses                             int
+	bweBitrate                         int
+	bweReference                       int
+	bweAt                              time.Time
+}
+
+// applyBWE folds a GCC estimate into the continuous bitrate scale. Estimates
+// are smoothed and bounded so a quiet desktop cannot be mistaken for loss of
+// capacity while still allowing congestion to reduce bitrate quickly.
+func (policy *adaptive) applyBWE(now time.Time, estimate int, sentFPS float64) bool {
+	if estimate <= 0 {
+		return false
+	}
+	if sentFPS < 1 && policy.bweBitrate > 0 && estimate < policy.bweBitrate/2 {
+		return false
+	}
+	const minBWE = 800_000
+	estimate = max(minBWE, estimate)
+	if policy.bweBitrate == 0 {
+		policy.bweBitrate, policy.bweReference, policy.bweAt = estimate, estimate, now
+		return false
+	}
+	previous := policy.bweBitrate
+	if estimate < previous {
+		estimate = max(estimate, previous*80/100)
+	} else {
+		estimate = min(estimate, previous+max(200_000, previous/5))
+	}
+	policy.bweBitrate, policy.bweAt = estimate, now
+	base := max(1, policy.bweReference)
+	scale := float64(estimate) / float64(base)
+	scale = min(1.0, max(0.55, scale))
+	if abs(scale-policy.bitrateScale) < 0.02 {
+		return false
+	}
+	policy.bitrateScale = scale
+	return true
+}
+
+func abs(value float64) float64 {
+	if value < 0 {
+		return -value
+	}
+	return value
 }
 
 type frameWindow struct {
