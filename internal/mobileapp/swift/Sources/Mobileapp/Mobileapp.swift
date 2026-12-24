@@ -27,19 +27,25 @@ final class NativeScreenTexture: ScreenTexture {
     func decode(tex: NativeTexture, input: NativeBuffer, length: Int, hevc: Bool, width: Int, height: Int) -> Int64 {
         guard length > 0, length <= input.count else { return 0 }
         let bytes = input.bytes.bindMemory(to: UInt8.self)
-        var starts = [Int](), i = 0
-        while i + 3 < length { if bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1 { starts.append(i); i += 4 } else { i += 1 } }
+        var starts = [(offset: Int, prefix: Int)](), i = 0
+        while i + 2 < length {
+            if i + 3 < length && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1 { starts.append((i, 4)); i += 4 }
+            else if bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 1 { starts.append((i, 3)); i += 3 }
+            else { i += 1 }
+        }
         guard !starts.isEmpty else { return 0 }
         var sets = [Data](), payload = Data()
         for n in starts.indices {
-            let start = starts[n] + 4, end = n + 1 < starts.count ? starts[n+1] : length
+            let start = starts[n].offset + starts[n].prefix
+            let end = n + 1 < starts.count ? starts[n + 1].offset : length
             guard end > start else { continue }
             let nal = Data(bytes: bytes + start, count: end - start)
             let type = hevc ? Int((nal[nal.startIndex] >> 1) & 63) : Int(nal[nal.startIndex] & 31)
             if hevc ? (32...34).contains(type) : (7...8).contains(type) { sets.append(nal) }
             else { var size = UInt32(nal.count).bigEndian; withUnsafeBytes(of: &size) { payload.append(contentsOf: $0) }; payload.append(nal) }
         }
-        guard !sets.isEmpty, !payload.isEmpty, configure(sets, hevc: hevc, attrs: tex.pixelBufferAttributes), let session, let format else { return 0 }
+        if !sets.isEmpty && !configure(sets, hevc: hevc, attrs: tex.pixelBufferAttributes) { return 0 }
+        guard !payload.isEmpty, let session, let format else { return 0 }
         var block: CMBlockBuffer?, sample: CMSampleBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: payload.count, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: payload.count, flags: 0, blockBufferOut: &block) == noErr, let block else { return 0 }
         guard payload.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: payload.count) }) == noErr else { return 0 }

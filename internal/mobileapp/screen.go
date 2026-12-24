@@ -126,6 +126,7 @@ type screenFeed struct {
 	texture        *native.Texture
 	textureDecoder ScreenTexture
 	texturePool    chan *native.Buffer
+	caps           mobileVideoCaps
 }
 
 func newScreenFeed() *screenFeed {
@@ -227,7 +228,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 	defer decoder.close()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var stats screenStats
+	stats := screenStats{ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 	var failures, stalls int
 	last := time.Now()
 	var keyAt time.Time
@@ -262,9 +263,10 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			if stalls > 0 || f.needKey.Load() {
 				requestKey()
 			}
-			stats = screenStats{Width: stats.Width, Height: stats.Height}
+			stats = screenStats{Width: stats.Width, Height: stats.Height, ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 		case unit := <-f.frames:
-			if f.textureDecoder != nil && f.pushTexture(unit) {
+			if w, h, ok := f.pushTexture(unit); ok {
+				stats.Width, stats.Height = w, h
 				stats.FPS++
 				continue
 			}
@@ -712,6 +714,17 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 			}
 		})
 	}
+	defer func() {
+		f.textureDecoder, f.texture, f.texturePool = nil, nil, nil
+		post(func() {
+			if a.desktop.feed == f {
+				a.desktop.texture = nil
+				if a.desktop.surface != nil {
+					a.desktop.surface.Repaint()
+				}
+			}
+		})
+	}()
 	failed := func() {
 		post(func() {
 			a.screenFailure("decoder")
@@ -740,10 +753,11 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 			})
 			f.texturePool = make(chan *native.Buffer, 4)
 			for range 4 {
-				f.texturePool <- native.NewBuffer(maxScreenBytes)
+				f.texturePool <- native.NewBuffer(1 << 20)
 			}
 			caps := mobileVideoCapabilities()
 			caps.ZeroCopy = true
+			f.caps = caps
 			_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
 		}
 	}
@@ -764,15 +778,25 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 	f.run(decoder, send, rtt, wake, failed)
 }
 
-func (f *screenFeed) pushTexture(unit accessUnit) bool {
+func (f *screenFeed) pushTexture(unit accessUnit) (int, int, bool) {
 	if f.textureDecoder == nil || f.texture == nil || f.texturePool == nil {
-		return false
+		return 0, 0, false
 	}
 	buf := <-f.texturePool
+	pooled := true
+	if len(unit.data) > len(buf.Bytes()) {
+		buf = native.NewBuffer(len(unit.data))
+		pooled = false
+	}
 	copy(buf.Bytes(), unit.data)
 	result := f.textureDecoder.Decode(f.texture, buf, len(unit.data), unit.hevc, unit.width, unit.height)
-	f.texturePool <- buf
-	return result != 0
+	if pooled {
+		f.texturePool <- buf
+	}
+	if result == 0 {
+		return 0, 0, false
+	}
+	return int(result >> 32), int(uint32(result)), true
 }
 
 func (v *desktopView) present(frame *ui.YUVImage) {
