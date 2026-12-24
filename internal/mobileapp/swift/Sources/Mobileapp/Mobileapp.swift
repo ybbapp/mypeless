@@ -27,6 +27,7 @@ final class NativeScreenTexture: ScreenTexture {
     func decode(tex: NativeTexture, input: NativeBuffer, length: Int, hevc: Bool, width: Int, height: Int) -> Int64 {
         guard length > 0, length <= input.count else { return 0 }
         let bytes = input.bytes.bindMemory(to: UInt8.self)
+        guard let base = bytes.baseAddress else { return 0 }
         var starts = [(offset: Int, prefix: Int)](), i = 0
         while i + 2 < length {
             if i + 3 < length && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1 { starts.append((i, 4)); i += 4 }
@@ -39,7 +40,7 @@ final class NativeScreenTexture: ScreenTexture {
             let start = starts[n].offset + starts[n].prefix
             let end = n + 1 < starts.count ? starts[n + 1].offset : length
             guard end > start else { continue }
-            let nal = Data(bytes: bytes + start, count: end - start)
+            let nal = Data(bytes: base + start, count: end - start)
             let type = hevc ? Int((nal[nal.startIndex] >> 1) & 63) : Int(nal[nal.startIndex] & 31)
             if hevc ? (32...34).contains(type) : (7...8).contains(type) { sets.append(nal) }
             else { var size = UInt32(nal.count).bigEndian; withUnsafeBytes(of: &size) { payload.append(contentsOf: $0) }; payload.append(nal) }
