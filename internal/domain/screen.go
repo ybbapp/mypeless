@@ -21,6 +21,9 @@ type ScreenSample struct {
 type ScreenClientStats struct {
 	FPS                           float64
 	Dropped, RTTMs, Width, Height int
+	ZeroCopy                      bool
+	MaxRefreshHz                  int
+	HEVCMain10, HEVCMain444       bool
 }
 
 type ScreenDisplay struct {

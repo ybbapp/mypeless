@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 import CallKit
 import CoreMotion
 import MediaPlayer
@@ -1005,6 +1006,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "screenVideoCapabilities":
+                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), "hevcMain444": false]))
             case "applyIMEPack", "imePackState":
                 IMEPackStore.writer.async {
                     do {

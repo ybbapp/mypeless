@@ -951,6 +951,14 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	}
 }
 
+func (service *streamer) SetClientVideoCaps(zeroCopy bool, maxRefreshHz int) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.current != nil {
+		service.current.policy.setClientVideoCaps(zeroCopy, maxRefreshHz)
+	}
+}
+
 func (run *capture) adjust() {
 	defer autoreleasePool()()
 	run.frames.Lock()

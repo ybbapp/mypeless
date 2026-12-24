@@ -9,6 +9,11 @@ import java.nio.ByteBuffer
 
 // MyGo's binary module ABI keeps decoded pixels out of JSON and the UI thread.
 object ScreenStream : NativeModule() {
+    fun capabilities(): org.json.JSONObject {
+        val hz = PluginHost.activity?.display?.refreshRate ?: 60f
+        val hevc = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { i -> !i.isEncoder && i.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } } }.getOrDefault(false)
+        return org.json.JSONObject().put("zeroCopy", false).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
+    }
     override fun direct(sym: String, h: Long, args: LongArray): Long {
         if (sym != "supportsHEVC") return 0
         val supported = runCatching {

@@ -2490,7 +2490,15 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			if v.bitmap != nil {
+			if v.texture != nil {
+				z := float32(localZoom.Peek())
+				img := r
+				img.X += float32(pan.x) - img.W*(z-1)/2
+				img.Y += float32(pan.y) - img.H*(z-1)/2
+				img.W *= z
+				img.H *= z
+				p.Image(v.texture, img, ui.Contain)
+			} else if v.bitmap != nil {
 				z := float32(localZoom.Peek())
 				img := r
 				img.X += float32(pan.x) - img.W*(z-1)/2

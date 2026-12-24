@@ -34,6 +34,7 @@ type displayController interface {
 	RestoreAllDisplays() error
 }
 
+<<<<<<< HEAD
 type appDisplayFollower interface {
 	FocusAppDisplay(pid int) (switched bool, targetDisplayID uint32, err error)
 }
@@ -74,6 +75,9 @@ func (s *Service) focusScreenForApp(pid int) bool {
 	switched, _, err := follower.FocusAppDisplay(pid)
 	return err == nil && switched
 }
+=======
+type videoCapabilityReceiver interface{ SetClientVideoCaps(bool, int) }
+>>>>>>> feat/zerocopy-120hz-hevc10
 
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
@@ -308,6 +312,9 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		return
 	case msg.Type == "screen-stats":
 		if screen.cancel != nil {
+			if caps, ok := screen.streamer.(videoCapabilityReceiver); ok {
+				caps.SetClientVideoCaps(msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz)
+			}
 			screen.streamer.UpdateStats(msg.Stats)
 		}
 	case msg.Action == "keyframe":

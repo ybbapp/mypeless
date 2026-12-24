@@ -160,7 +160,9 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			if v.bitmap != nil {
+			if v.texture != nil {
+				p.Image(v.texture, r, ui.Contain)
+			} else if v.bitmap != nil {
 				p.Image(v.bitmap, r, ui.Contain)
 				a.drawLocalCursor(p, r)
 			}
