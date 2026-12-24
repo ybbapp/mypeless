@@ -252,6 +252,18 @@ func (a *app) fullscreenQualityBtn(detailed bool, width, height float32) {
 	})
 }
 
+func (a *app) fullscreenTransportBtn(width, height float32) {
+	ctx := ui.Current()
+	watch(a, func() string { return normalizeScreenTransport(a.prefs.ScreenTransport) }, func() {
+		transport := normalizeScreenTransport(a.prefs.ScreenTransport)
+		title := "WebRTC"
+		if transport == screenTransportUDPFEC {
+			title = "UDP·FEC"
+		}
+		a.fullscreenDarkTextBtn(title, func() { a.lastActivity = ctx.Now(); a.cycleScreenTransport() }, width, height, transport == screenTransportUDPFEC).Label("屏幕传输")
+	})
+}
+
 func (a *app) fullscreenMuteBtn(width, height float32) {
 	ctx := ui.Current()
 	watch(a, func() bool { return a.muted }, func() {
@@ -524,6 +536,7 @@ func (a *app) renderFullscreenUtilityWingItems(toggleZoom, cycleZoomLevel, exitF
 	a.fullscreenZoomToggleBtn(toggleZoom, 0, 34)
 	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 34)
 	a.fullscreenQualityBtn(false, 0, 34)
+	a.fullscreenTransportBtn(0, 34)
 	a.fullscreenModifierPill("cmd", "⌘", 34)
 	a.fullscreenClipboardBtn(0, 34)
 	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, 34)

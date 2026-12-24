@@ -44,6 +44,11 @@ const (
 	screenQualityUltra  = "ultra"
 )
 
+const (
+	screenTransportWebRTC = "webrtc"
+	screenTransportUDPFEC = "udp_fec"
+)
+
 func normalizeScreenQuality(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case screenQualitySmooth:
@@ -57,6 +62,13 @@ func normalizeScreenQuality(raw string) string {
 	}
 }
 
+func normalizeScreenTransport(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), screenTransportUDPFEC) {
+		return screenTransportUDPFEC
+	}
+	return screenTransportWebRTC
+}
+
 type preferences struct {
 	EdgeArrowsEnabled    bool    `json:"edgeArrowsEnabled"`
 	Theme                string  `json:"theme"`
@@ -66,6 +78,7 @@ type preferences struct {
 	ScreenZoom           float64 `json:"screenZoom,omitempty"`
 	ScreenZoomLevel      float64 `json:"screenZoomLevel,omitempty"`
 	ScreenQuality        string  `json:"screenQuality,omitempty"`
+	ScreenTransport      string  `json:"screenTransport,omitempty"`
 	KeepAlive            bool    `json:"keepAlive"`
 	CallKitKeepAlive     bool    `json:"callKitKeepAlive"`
 	ProximityAudio       bool    `json:"proximityAudio"`
@@ -76,7 +89,7 @@ type preferences struct {
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -86,6 +99,7 @@ func decodePreferences(data []byte) preferences {
 	}
 	prefs.KeyboardHeight = normalizeKeyboardHeight(prefs.KeyboardHeight)
 	prefs.ScreenQuality = normalizeScreenQuality(prefs.ScreenQuality)
+	prefs.ScreenTransport = normalizeScreenTransport(prefs.ScreenTransport)
 	return prefs
 }
 

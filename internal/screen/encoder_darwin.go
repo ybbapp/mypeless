@@ -139,12 +139,24 @@ const maxEncoderInFlight = 2
 type encoder struct {
 	session, id   uintptr
 	codec         domain.ScreenCodec
+	profile       encoderProfile
 	inFlight      atomic.Int32
 	busy, force   atomic.Bool
 	started, last time.Time
 	output        func(domain.ScreenSample)
 	failed        func(error)
 	idle          func()
+}
+
+func (enc *encoder) profileToHEVC() HEVCProfile {
+	switch enc.profile {
+	case profileMain444:
+		return HEVCMain444
+	case profileMain10:
+		return HEVCMain10
+	default:
+		return HEVCMain8
+	}
 }
 
 func (enc *encoder) saturated() bool {
@@ -156,16 +168,25 @@ func option(key string) objc.ID {
 	return send[objc.ID](class("NSDictionary"), "dictionaryWithObject:forKey:", boolean(true), vt.keys[key])
 }
 
-func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSample), failed func(error)) (*encoder, error) {
+func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSample), failed func(error), requested ...HEVCProfile) (*encoder, error) {
 	if err := loadVideo(); err != nil {
 		return nil, err
 	}
 	defer autoreleasePool()()
 	codec, profile := uint32(0x61766331), "kVTProfileLevel_H264_High_AutoLevel"
+	videoProfile := profileH264
 	if status.Codec == domain.ScreenCodecHEVC {
-		codec, profile = 0x68766331, "kVTProfileLevel_HEVC_Main_AutoLevel"
+		codec, profile, videoProfile = 0x68766331, "kVTProfileLevel_HEVC_Main_AutoLevel", profileMain8
+		if len(requested) > 0 {
+			switch requested[0] {
+			case HEVCMain444:
+				profile, videoProfile = "kVTProfileLevel_HEVC_Main444_AutoLevel", profileMain444
+			case HEVCMain10:
+				profile, videoProfile = "kVTProfileLevel_HEVC_Main10_AutoLevel", profileMain10
+			}
+		}
 	}
-	enc := &encoder{id: uintptr(nextEncoder.Add(1)), codec: status.Codec, started: time.Now(), output: output, failed: failed}
+	enc := &encoder{id: uintptr(nextEncoder.Add(1)), codec: status.Codec, profile: videoProfile, started: time.Now(), output: output, failed: failed}
 	spec := option("kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder")
 	if code := vt.create(0, int32(status.Width), int32(status.Height), codec, spec, 0, 0, vt.callback, enc.id, &enc.session); code != 0 {
 		return nil, fmt.Errorf("VTCompressionSessionCreate: %d", code)
@@ -183,6 +204,29 @@ func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSampl
 	enc.force.Store(true)
 	encoders.Store(enc.id, enc)
 	return enc, nil
+}
+
+// newEncoderWithFallback tries the negotiated profile and immediately steps
+// down through Main10, Main8, and H.264 when VideoToolbox rejects a profile.
+func newEncoderWithFallback(status domain.ScreenStreamStatus, output func(domain.ScreenSample), failed func(error), requested HEVCProfile) (*encoder, error) {
+	if status.Codec != domain.ScreenCodecHEVC {
+		return newEncoder(status, output, failed)
+	}
+	profiles := []HEVCProfile{requested, HEVCMain10, HEVCMain8}
+	seen := map[HEVCProfile]bool{}
+	for _, profile := range profiles {
+		if seen[profile] {
+			continue
+		}
+		seen[profile] = true
+		enc, err := newEncoder(status, output, failed, profile)
+		if err == nil {
+			return enc, nil
+		}
+	}
+	h264 := status
+	h264.Codec = domain.ScreenCodecH264
+	return newEncoder(h264, output, failed)
 }
 
 // updateBitrate adjusts AverageBitRate and DataRateLimits in-place without

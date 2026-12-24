@@ -159,6 +159,7 @@ type command struct {
 	Lease          bool     `json:"lease,omitempty"`
 	Text           string   `json:"text,omitempty"`
 	Action         string   `json:"action,omitempty"`
+	Transport      string   `json:"transport,omitempty"`
 	Kind           string   `json:"kind,omitempty"`
 	SelStart       int      `json:"selStart,omitempty"`
 	SelEnd         int      `json:"selEnd,omitempty"`

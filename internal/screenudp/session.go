@@ -183,3 +183,25 @@ func WaitForUDP(s *Session, d time.Duration) error {
 	}
 	return ErrFallback
 }
+
+// WaitForPeer completes the lightweight hello handshake without consuming
+// media frames, allowing the sender to begin transmitting immediately after
+// the receiver dials.
+func (s *Session) WaitForPeer(timeout time.Duration) error {
+	if s == nil || s.conn == nil {
+		return ErrFallback
+	}
+	_ = s.conn.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 64)
+	for {
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			return ErrFallback
+		}
+		if n == 1 && buf[0] == controlHello {
+			s.peer = addr
+			_, _ = s.conn.WriteToUDP([]byte{controlHello}, addr)
+			return nil
+		}
+	}
+}

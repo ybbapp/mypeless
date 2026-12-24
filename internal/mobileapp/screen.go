@@ -3,9 +3,11 @@ package mobileapp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
+	"net"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/screenudp"
 )
 
 type screenState struct {
@@ -27,6 +30,9 @@ type screenState struct {
 	Codec                                            string
 	Width, Height, FPS, Tier                         int
 	Zoom                                             float64
+	Transport                                        string
+	UDPPort                                          int
+	UDPKey                                           string
 	Displays                                         []domain.ScreenDisplay
 }
 
@@ -127,6 +133,31 @@ type screenFeed struct {
 	textureDecoder ScreenTexture
 	texturePool    chan *native.Buffer
 	caps           mobileVideoCaps
+	udpStarted     atomic.Bool
+}
+
+func (f *screenFeed) pushUDP(frame *screenudp.Frame) {
+	if frame == nil || len(frame.Payload) == 0 {
+		return
+	}
+	hevc := frame.Codec != 0
+	keyframe := frame.Keyframe || isKeyframeAccessUnit(frame.Payload, hevc)
+	if f.needKey.Load() && !keyframe {
+		return
+	}
+	if keyframe {
+		f.needKey.Store(false)
+	}
+	unit := accessUnit{data: append([]byte(nil), frame.Payload...), hevc: hevc}
+	if state := f.dimensions.Load(); state != nil {
+		unit.width, unit.height = state.Width, state.Height
+	}
+	select {
+	case f.frames <- unit:
+	default:
+		f.dropped.Add(1)
+		f.needKey.Store(true)
+	}
 }
 
 func newScreenFeed() *screenFeed {
@@ -511,6 +542,18 @@ func (a *app) cycleScreenQuality() {
 	a.refresh()
 }
 
+func (a *app) cycleScreenTransport() {
+	if normalizeScreenTransport(a.prefs.ScreenTransport) == screenTransportUDPFEC {
+		a.prefs.ScreenTransport = screenTransportWebRTC
+	} else {
+		a.prefs.ScreenTransport = screenTransportUDPFEC
+	}
+	a.savePreferences()
+	if a.desktop.open && a.desktop.state.Active {
+		a.screenZoom("start", max(1, a.desktop.zoom))
+	}
+}
+
 var screenZoomPresets = [...]float64{1.6, 2.2, 3, 4}
 
 func (a *app) rememberedZoomLevel() float64 {
@@ -633,6 +676,7 @@ func (a *app) updateScreen(state screenState) {
 	a.bumpTouchBar()
 	if v.feed != nil && state.Active {
 		v.feed.dimensions.Store(&state)
+		a.startUDPFeed(state, v.feed)
 	}
 	if !v.open {
 		// Automatically open fullscreen desktop on large screens (iPad/tablets)
@@ -653,6 +697,41 @@ func (a *app) updateScreen(state screenState) {
 	default:
 		a.bumpTouchBar()
 	}
+}
+
+func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
+	if feed == nil || state.Transport != screenTransportUDPFEC || state.UDPPort <= 0 || state.UDPKey == "" || feed.udpStarted.Swap(true) {
+		return
+	}
+	key, err := base64.StdEncoding.DecodeString(state.UDPKey)
+	ip := net.ParseIP(strings.TrimSpace(a.info.ConnectedIP))
+	if err != nil || len(key) != 32 || ip == nil {
+		feed.udpStarted.Store(false)
+		return
+	}
+	go func() {
+		session, err := screenudp.Dial(&net.UDPAddr{IP: ip, Port: state.UDPPort}, screenudp.Config{Key: key})
+		if err != nil {
+			feed.udpStarted.Store(false)
+			return
+		}
+		defer session.Close()
+		deadline := time.Now().Add(300 * time.Millisecond)
+		first := true
+		for time.Now().Before(deadline) || !first {
+			frame, err := session.Receive(time.Until(deadline))
+			if err != nil {
+				if first {
+					feed.udpStarted.Store(false)
+					_ = a.pad.send(command{Type: "screen", Action: "transport", Transport: screenTransportWebRTC})
+				}
+				return
+			}
+			feed.pushUDP(frame)
+			first = false
+			deadline = time.Now().Add(24 * time.Hour)
+		}
+	}()
 }
 
 func (a *app) screenZoom(action string, zoom float64) {
@@ -681,6 +760,7 @@ func (a *app) screenZoom(action string, zoom float64) {
 		cursorSep := true
 		cmd.CursorSep = &cursorSep
 		cmd.MaxEdge = a.preferredMaxEdge()
+		cmd.Transport = normalizeScreenTransport(a.prefs.ScreenTransport)
 	}
 	if !a.pad.send(cmd) {
 		a.screenFailure("screen_unavailable")

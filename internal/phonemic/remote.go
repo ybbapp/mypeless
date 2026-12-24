@@ -702,6 +702,7 @@ type remoteCommand struct {
 	Count                       int
 	Key, Text, Action, BundleID string
 	HostID, Reason              string
+	Transport                   string
 	Modifiers                   []domain.RemoteModifier
 	ModifierMode                string
 	ModifierLease               bool

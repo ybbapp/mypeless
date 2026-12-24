@@ -146,6 +146,7 @@ type capture struct {
 	capW, capH       int
 	policy           adaptive
 	status           domain.ScreenStreamStatus
+	videoProfile     HEVCProfile
 	encoder          *encoder
 	pixel            uintptr // last ready-to-encode buffer (outW x outH)
 	rawPixel         uintptr // last captured source buffer (capW x capH)
@@ -317,7 +318,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	defer release(display)
 	activeID := send[uint32](display, "displayID")
 	physW, physH := displayPixelSize(activeID, send[int](display, "width"), send[int](display, "height"))
-	run := &capture{owner: service, displayID: activeID, width: physW, height: physH, policy: newAdaptive(), onSample: onSample, onStatus: onStatus, settleStep: len(postStopSettleDelays)}
+	run := &capture{owner: service, displayID: activeID, width: physW, height: physH, policy: newAdaptive(), onSample: onSample, onStatus: onStatus, settleStep: len(postStopSettleDelays), videoProfile: HEVCMain8}
 	run.policy.setDisplayHz(displayRefreshHz(activeID))
 	run.tracker.Reset(activeID)
 	if codec == domain.ScreenCodecH264 {
@@ -342,7 +343,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	run.status.CursorSep = service.cursorSep.Load()
 	run.status.Displays = service.listDisplaysLocked(activeID)
 	run.capW, run.capH = captureSize(run.width, run.height, run.status.Width, run.status.Height, camera.cropped())
-	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
+	run.encoder, err = newEncoderWithFallback(run.status, run.onSample, run.fail, run.videoProfile)
 	if err != nil {
 		return err
 	}
@@ -568,7 +569,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 	run.camera.initialized = false
 	run.cacheRaw(0)
 	if next.Width != run.status.Width || next.Height != run.status.Height {
-		replacement, err := newEncoder(next, run.onSample, run.fail)
+		replacement, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
 		if err != nil {
 			run.frames.Unlock()
 			run.fail(err)
@@ -617,6 +618,7 @@ func (service *streamer) SetCursorSeparation(enabled bool) {
 	if run == nil {
 		return
 	}
+	run.frames.Lock()
 	run.frames.Lock()
 	if run.closed {
 		run.frames.Unlock()
@@ -939,6 +941,27 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	if run == nil {
 		return
 	}
+	if run.status.Codec == domain.ScreenCodecHEVC {
+		want := chooseProfile(stats, false, stats.HEVCMain10)
+		if want == H264Fallback {
+			want = HEVCMain8
+		}
+		if want != run.videoProfile {
+			run.frames.Lock()
+			if !run.closed {
+				if replacement, err := newEncoderWithFallback(run.status, run.onSample, run.fail, want); err == nil {
+					old := run.encoder
+					run.encoder = replacement
+					run.videoProfile = replacement.profileToHEVC()
+					replacement.idle = run.encoderIdle
+					old.close()
+				} else {
+					log.Printf("screen: HEVC profile %s unavailable, retaining previous encoder: %v", want, err)
+				}
+			}
+			run.frames.Unlock()
+		}
+	}
 	switch run.policy.step(time.Now(), stats) {
 	case adaptiveTierChanged:
 		run.adjust()
@@ -997,7 +1020,7 @@ func (run *capture) adjust() {
 	}
 	run.capW, run.capH = nextCapW, nextCapH
 	if next.Width != run.status.Width || next.Height != run.status.Height {
-		replacement, err := newEncoder(next, run.onSample, run.fail)
+		replacement, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
 		if err != nil {
 			run.fail(err)
 			return
