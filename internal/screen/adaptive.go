@@ -26,6 +26,9 @@ type adaptive struct {
 	bweBitrate                         int
 	bweReference                       int
 	bweAt                              time.Time
+	clientZeroCopy                     bool
+	clientRefreshHz                    int
+	fpsCap                             int
 }
 
 // applyBWE folds a GCC estimate into the continuous bitrate scale. Estimates
@@ -66,9 +69,6 @@ func abs(value float64) float64 {
 		return -value
 	}
 	return value
-	clientZeroCopy                     bool
-	clientRefreshHz                    int
-	fpsCap                             int
 }
 
 type frameWindow struct {
