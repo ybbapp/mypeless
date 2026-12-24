@@ -147,6 +147,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var accelGravityInit = false
     private var lastCallReady: Bool?
     private var isNear = false
+    private var pendingProximityWork: DispatchWorkItem?
+    private var bridgeWaitObservers: [NSObjectProtocol] = []
+    private var bridgeWaitFallbackWork: DispatchWorkItem?
     private var callHostName = ""
     private var recording = false
     private var tapped = false
@@ -223,6 +226,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     deinit {
+        cancelBridgeWindowWait()
+        pendingProximityWork?.cancel()
+        pendingProximityWork = nil
         volumeObservation?.invalidate()
         volumeObservation = nil
         hostVoiceBridge.shutdown()
@@ -464,24 +470,39 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     @objc private func proximityChanged() {
-        guard UIDevice.current.isProximityMonitoringEnabled else { return }
+        guard UIDevice.current.isProximityMonitoringEnabled, proximityWanted else { return }
         let near = UIDevice.current.proximityState
         PluginHost.emit("remoteinput", "proximity", ["epoch": handsetEpoch, "near": near])
         // Audio routing can roll back independently of the physical sensor.
-        guard near != isNear else { return }
-        isNear = near
-        PluginHost.emit("remoteinput", "audioProfile", ["profile": near ? "earpiece" : "open", "near": near])
-        guard bridge == nil, !interrupted else { return }
-        guard activeCallUUID == nil ? recording : callAudioActive else { return }
-        // Rebuild the tap for the new hardware format. If routing fails, restore
-        // the previous working mode instead of leaving the engine stopped.
-        let previous = sessionMode == .voiceChat
-        releaseEngine()
-        do { try updateAudio() } catch {
-            releaseEngine()
-            isNear = previous
-            recoverAudio()
+        guard near != isNear else {
+            pendingProximityWork?.cancel()
+            pendingProximityWork = nil
+            return
         }
+        // Debounce proximity sensor flips to avoid spurious engine teardown and 300-1500ms BT/HFP renegotiation.
+        pendingProximityWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingProximityWork = nil
+            guard UIDevice.current.isProximityMonitoringEnabled, self.proximityWanted else { return }
+            let confirmedNear = UIDevice.current.proximityState
+            guard confirmedNear != self.isNear else { return }
+            self.isNear = confirmedNear
+            PluginHost.emit("remoteinput", "audioProfile", ["profile": confirmedNear ? "earpiece" : "open", "near": confirmedNear])
+            guard self.bridge == nil, !self.interrupted else { return }
+            guard self.activeCallUUID == nil ? self.recording : self.callAudioActive else { return }
+            // Rebuild the tap for the new hardware format. If routing fails, restore
+            // the previous working mode instead of leaving the engine stopped.
+            let previous = self.sessionMode == .voiceChat
+            self.releaseEngine()
+            do { try self.updateAudio() } catch {
+                self.releaseEngine()
+                self.isNear = previous
+                self.recoverAudio()
+            }
+        }
+        pendingProximityWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     @objc private func engineChanged(_ note: Notification) {
@@ -834,17 +855,57 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         return prefs
     }
 
+    private func cancelBridgeWindowWait() {
+        bridgeWaitFallbackWork?.cancel()
+        bridgeWaitFallbackWork = nil
+        if !bridgeWaitObservers.isEmpty {
+            let center = NotificationCenter.default
+            for obs in bridgeWaitObservers {
+                center.removeObserver(obs)
+            }
+            bridgeWaitObservers.removeAll()
+        }
+    }
+
+    private func scheduleBridgeCheckWhenWindowReady(requestTime: Double?) {
+        guard let time = requestTime, Date().timeIntervalSince1970 - time < 90 else {
+            cancelBridgeWindowWait()
+            return
+        }
+        guard bridgeWaitObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let wake: (Notification) -> Void = { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.checkBridge()
+            }
+        }
+        bridgeWaitObservers = [
+            center.addObserver(forName: UIWindow.didBecomeVisibleNotification, object: nil, queue: .main, using: wake),
+            center.addObserver(forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main, using: wake),
+            center.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main, using: wake),
+        ]
+        // Short deadlock-guard fallback in case window attached before observer registration.
+        let fallback = DispatchWorkItem { [weak self] in
+            self?.cancelBridgeWindowWait()
+            self?.checkBridge()
+        }
+        bridgeWaitFallbackWork = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: fallback)
+    }
+
     @objc private func checkBridge() {
         guard UIApplication.shared.applicationState == .active, bridge == nil,
-              let pending = IMEStore.load("request") else { return }
+              let pending = IMEStore.load("request") else {
+            cancelBridgeWindowWait()
+            return
+        }
         let mode = pending["mode"] as? String
         if mode == "voice-arm" {
             guard let root = PluginHost.window?.rootViewController, root.viewIfLoaded?.window != nil else {
-                if let time = pending["time"] as? Double, Date().timeIntervalSince1970 - time < 90 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.checkBridge() }
-                }
+                scheduleBridgeCheckWhenWindowReady(requestTime: pending["time"] as? Double)
                 return
             }
+            cancelBridgeWindowWait()
             guard let request = IMEStore.take("request", within: 90) else { return }
             clearKeyboardCaptureForVoiceArm()
             let selected = resolveHostConfig(preferredToken: request["target"] as? String,
@@ -856,11 +917,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         guard let root = PluginHost.window?.rootViewController, root.viewIfLoaded?.window != nil,
               root.presentedViewController == nil else {
-            if let time = pending["time"] as? Double, Date().timeIntervalSince1970 - time < 90 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.checkBridge() }
-            }
+            scheduleBridgeCheckWhenWindowReady(requestTime: pending["time"] as? Double)
             return
         }
+        cancelBridgeWindowWait()
         guard let config = loadIMEConfig(), let request = IMEStore.take("request", within: 90),
               let device = request["value"] as? String, device == config["deviceID"] as? String else { return }
         guard let token = request["target"] as? String,
@@ -1847,7 +1907,13 @@ private final class HostVoiceBridge {
 
     private weak var owner: RemoteInput?
     private let storeQueue = DispatchQueue(label: "mypeless.host.voice.store", qos: .userInitiated)
+    private let audioQueue = DispatchQueue(label: "mypeless.host.voice.audio", qos: .userInteractive)
     private let audioLock = NSLock()
+    private var preparedEngine: AVAudioEngine?
+    private var preparedTargetFormat: AVAudioFormat?
+    private var timingClickUptimeMs: Double = 0
+    private var timingScenario: String = "cold"
+    private var timingFirstPCMLogged = false
 
     private(set) var isArmed = false
     private var everArmed = false
@@ -1947,6 +2013,44 @@ private final class HostVoiceBridge {
         }
         // Clear any stale armed record left over from a previous terminated process.
         persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
+        preprepareEngine()
+    }
+
+    // Pre-allocate reusable AVAudioEngine and target PCM format off the main thread.
+    // Does NOT touch AVAudioSession, inputNode, or start() — zero mic usage, zero privacy yellow dot.
+    func preprepareEngine() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.audioLock.lock()
+            let needEngine = self.preparedEngine == nil && self.engine == nil
+            let needFormat = self.preparedTargetFormat == nil
+            self.audioLock.unlock()
+            let newEngine = needEngine ? AVAudioEngine() : nil
+            let newFormat = needFormat ? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false) : nil
+            self.audioLock.lock()
+            if self.preparedEngine == nil && self.engine == nil, let newEngine {
+                self.preparedEngine = newEngine
+            }
+            if self.preparedTargetFormat == nil, let newFormat {
+                self.preparedTargetFormat = newFormat
+            }
+            self.audioLock.unlock()
+        }
+    }
+
+    private func detectTimingScenario(borrowed: Bool, warm: Bool) -> String {
+        if borrowed { return "borrowed" }
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if outputs.contains(where: {
+            $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE
+        }) {
+            return "bluetooth"
+        }
+        return warm ? "warm" : "cold"
+    }
+
+    private func nowUptimeMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
     }
 
     func shutdown() {
@@ -1963,6 +2067,8 @@ private final class HostVoiceBridge {
     func handleDidBecomeActive() {
         if isArmed {
             refreshCardUI()
+        } else {
+            preprepareEngine()
         }
     }
 
@@ -2145,6 +2251,7 @@ private final class HostVoiceBridge {
             latestRMS = 0
         }
         stopArmedEngine()
+        preprepareEngine()
         dismissStatusCard()
         if wasArmed || notifyKeyboard {
             persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
@@ -2205,15 +2312,32 @@ private final class HostVoiceBridge {
         return true
     }
 
-    private func startArmedEngineIfNeeded() throws {
+    private func startArmedEngineIfNeeded(clickUptimeMs: Double? = nil) throws {
+        let startMs = clickUptimeMs ?? nowUptimeMs()
         if owner?.hasLiveRemoteInputTap == true {
             borrowedFromOwner = true
+            let scenario = detectTimingScenario(borrowed: true, warm: true)
+            audioLock.withLock {
+                timingClickUptimeMs = startMs
+                timingScenario = scenario
+                timingFirstPCMLogged = false
+            }
+            NSLog("[MypelessMicTiming] scenario=%@ click=0ms sessionActive=0ms engineStarted=0ms", scenario)
             return
         }
         borrowedFromOwner = false
         if let existing = engine, existing.isRunning, tapped {
+            let scenario = detectTimingScenario(borrowed: false, warm: true)
+            audioLock.withLock {
+                timingClickUptimeMs = startMs
+                timingScenario = scenario
+                timingFirstPCMLogged = false
+            }
+            NSLog("[MypelessMicTiming] scenario=%@ click=0ms sessionActive=0ms engineStarted=0ms", scenario)
             return
         }
+        let hadPrepared = audioLock.withLock { preparedEngine != nil }
+        let scenario = detectTimingScenario(borrowed: false, warm: hadPrepared)
         stopArmedEngine(deactivateSession: false)
         let session = AVAudioSession.sharedInstance()
         if owner?.hasActiveCallKitAudio != true {
@@ -2225,9 +2349,15 @@ private final class HostVoiceBridge {
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try session.setActive(true)
         }
+        let sessionActiveMs = Int(nowUptimeMs() - startMs)
         guard session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
 
-        let audio = AVAudioEngine()
+        let (reusedEngine, cachedTargetFormat) = audioLock.withLock { () -> (AVAudioEngine?, AVAudioFormat?) in
+            let eng = preparedEngine
+            preparedEngine = nil
+            return (eng, preparedTargetFormat)
+        }
+        let audio = reusedEngine ?? AVAudioEngine()
         // Ultra-low-power silent source keeps the background audio pipeline warm across apps.
         let silence = AVAudioSourceNode { silent, _, _, buffers in
             silent.pointee = true
@@ -2242,7 +2372,7 @@ private final class HostVoiceBridge {
         let input = audio.inputNode
         let sourceFormat = input.outputFormat(forBus: 0)
         guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0,
-              let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
+              let targetFormat = cachedTargetFormat ?? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
             throw CocoaError(.featureUnsupported)
         }
@@ -2267,6 +2397,26 @@ private final class HostVoiceBridge {
         audio.prepare()
         try audio.start()
         engine = audio
+        let engineStartedMs = Int(nowUptimeMs() - startMs)
+        audioLock.withLock {
+            timingClickUptimeMs = startMs
+            timingScenario = scenario
+            timingFirstPCMLogged = false
+        }
+        NSLog("[MypelessMicTiming] scenario=%@ click=0ms sessionActive=%dms engineStarted=%dms prepared=%d",
+              scenario, sessionActiveMs, engineStartedMs, hadPrepared ? 1 : 0)
+    }
+
+    private func startArmedEngineAsync(clickUptimeMs: Double, completion: @escaping (Error?) -> Void) {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.startArmedEngineIfNeeded(clickUptimeMs: clickUptimeMs)
+                DispatchQueue.main.async { completion(nil) }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
     }
 
     private func stopArmedEngine(deactivateSession: Bool = true) {
@@ -2284,6 +2434,8 @@ private final class HostVoiceBridge {
 
     private func appendPCM(_ data: Data) {
         let rms = Self.computeRMS(pcm16: data)
+        var firstPCMElapsedMs: Int?
+        var scenario = ""
         audioLock.lock()
         if recordingFlag {
             let remaining = Self.maxRecordBytes - pcmBuffer.count
@@ -2291,8 +2443,16 @@ private final class HostVoiceBridge {
                 pcmBuffer.append(data.prefix(remaining))
             }
             latestRMS = rms
+            if !timingFirstPCMLogged && timingClickUptimeMs > 0 {
+                timingFirstPCMLogged = true
+                firstPCMElapsedMs = Int(nowUptimeMs() - timingClickUptimeMs)
+                scenario = timingScenario
+            }
         }
         audioLock.unlock()
+        if let firstPCMElapsedMs {
+            NSLog("[MypelessMicTiming] scenario=%@ firstPCM=%dms", scenario, firstPCMElapsedMs)
+        }
     }
 
     private static func computeRMS(pcm16: Data) -> Double {
@@ -2378,20 +2538,13 @@ private final class HostVoiceBridge {
                               error: "未配对电脑，请先在 Mypeless Remote 配对", context: context)
             return
         }
-        do {
-            try startArmedEngineIfNeeded()
-        } catch {
-            disarm(reason: "audio_error")
-            publishVoiceState(sessionID: sessionID, phase: "error", rms: 0, text: "", final: false,
-                              error: "not_armed", context: context)
-            return
-        }
 
         // Cancel any previous in-flight session cleanly while remaining armed.
         stopTelemetryAndLimits()
         previewTask?.cancel(); previewTask = nil
         submitTask?.cancel(); submitTask = nil
 
+        let clickMs = nowUptimeMs()
         let now = Date().timeIntervalSince1970
         armedUntil = now + Self.idleTimeoutSeconds
         persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: false)
@@ -2412,18 +2565,44 @@ private final class HostVoiceBridge {
             pcmBuffer.removeAll(keepingCapacity: true)
             latestRMS = 0
             recordingFlag = true
+            timingClickUptimeMs = clickMs
+            timingFirstPCMLogged = false
         }
 
+        // Optimistically notify UI/IME immediately so the user gets instant feedback while audio starts asynchronously.
         publishVoiceState(sessionID: sessionID, phase: "recording", rms: 0, text: "", final: false,
                           error: "", context: context)
         refreshCardUI()
 
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in
-            self?.tickRecordingTelemetry()
-        }
-        maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+        let alreadyLive = (owner?.hasLiveRemoteInputTap == true) || (engine?.isRunning == true && tapped)
+        let activateTimers = { [weak self] in
             guard let self, self.activeSessionID == sessionID, self.isRecording else { return }
-            self.stopSession(sendToCompute: true)
+            let micLiveMs = Int(self.nowUptimeMs() - clickMs)
+            NSLog("[MypelessMicTiming] scenario=%@ micLive=%dms", self.audioLock.withLock { self.timingScenario }, micLiveMs)
+            self.telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in
+                self?.tickRecordingTelemetry()
+            }
+            self.maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+                guard let self, self.activeSessionID == sessionID, self.isRecording else { return }
+                self.stopSession(sendToCompute: true)
+            }
+        }
+        if alreadyLive {
+            borrowedFromOwner = owner?.hasLiveRemoteInputTap == true
+            let scenario = detectTimingScenario(borrowed: borrowedFromOwner, warm: true)
+            audioLock.withLock { timingScenario = scenario }
+            activateTimers()
+        } else {
+            startArmedEngineAsync(clickUptimeMs: clickMs) { [weak self] error in
+                guard let self, self.activeSessionID == sessionID else { return }
+                if error != nil {
+                    self.disarm(reason: "audio_error")
+                    self.publishVoiceState(sessionID: sessionID, phase: "error", rms: 0, text: "", final: false,
+                                           error: "not_armed", context: context)
+                    return
+                }
+                activateTimers()
+            }
         }
     }
 

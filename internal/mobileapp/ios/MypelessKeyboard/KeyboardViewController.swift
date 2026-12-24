@@ -77,6 +77,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var lastHostBridgeSeq = -1
     private var hostBridgeDeliveredSessionID: String?
     private var hostStartAckTimer: Timer?
+    private var voiceTapAtUptime: TimeInterval = 0
+    private var voiceLiveLogged = false
     private var hostProcessingTimeout: Timer?
     private var hostPingTimer: Timer?
     private var awaitingHostPing = false
@@ -3291,6 +3293,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func fail(_ reason: String) {
+        if voiceTapAtUptime > 0 {
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - voiceTapAtUptime) * 1000)
+            NSLog("[MypelessMicTiming] scenario=fromIME event=rollback elapsed=%dms", elapsedMs)
+            voiceTapAtUptime = 0
+            voiceLiveLogged = false
+        }
         UINotificationFeedbackGenerator().notificationOccurred(.error)
         invalidateVoiceTimers()
         let clearActions = inlineTracker.cancel(
@@ -3456,6 +3464,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         guard phase == .idle, pending == nil else { return }
+        // Optimistic UI + haptic immediately on tap (0ms feedback, rollback in fail() if start fails).
+        triggerSoftVoiceHaptic()
+        voiceTapAtUptime = ProcessInfo.processInfo.systemUptime
+        voiceLiveLogged = false
         setDrawerOpen(false)
         dismissRevertToRaw(syncStrip: false)
         generation += 1
@@ -3470,6 +3482,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         feedbackMessage = nil
         fallback = false
         needsVoiceArm = false
+        render("正在开启…")
         if host == nil, discovery != nil { render("正在寻找电脑…"); return }
         beginCapture()
     }
@@ -3807,6 +3820,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let seq = state["seq"] as? Int ?? 0
         guard seq >= lastHostBridgeSeq else { return }
         lastHostBridgeSeq = seq
+        if statePhase == "recording", !voiceLiveLogged, voiceTapAtUptime > 0 {
+            voiceLiveLogged = true
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - voiceTapAtUptime) * 1000)
+            NSLog("[MypelessMicTiming] scenario=fromIME event=micLive elapsed=%dms", elapsedMs)
+        }
 
         let telemetryPatch = IMEStreamTelemetry.parse(from: state)
         if !telemetryPatch.isEmpty {

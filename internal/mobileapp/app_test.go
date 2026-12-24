@@ -175,3 +175,93 @@ func TestMaybeResumeMicOnForeground(t *testing.T) {
 		})
 	}
 }
+
+type countingHaptics struct {
+	lights    int
+	successes int
+}
+
+func (h *countingHaptics) Light()     { h.lights++ }
+func (h *countingHaptics) Medium()    {}
+func (h *countingHaptics) Selection() {}
+func (h *countingHaptics) Success()   { h.successes++ }
+
+func TestStartVoiceOptimisticAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	setConnLogDir(dir)
+	t.Cleanup(func() { setConnLogDir("") })
+
+	haptics := &countingHaptics{}
+	view := render(t, nil)
+	remote := view.remote
+	remote.pad.haptic = haptics
+	remote.window = new(mygo.Window)
+	remote.peer = new(client)
+	remote.connected = true
+	remote.micAuthorized = true
+	remote.micCancel = func() {}
+	remote.micOpening = true
+	remote.micLive = false
+	remote.micReason = "opening"
+
+	// Tap mic while mic is not live yet -> immediate optimistic starting state + light haptic without blocking.
+	remote.startVoice()
+	if !remote.starting {
+		t.Fatal("expected optimistic starting=true while mic is opening")
+	}
+	if haptics.lights != 1 {
+		t.Fatalf("expected 1 light haptic on tap, got %d", haptics.lights)
+	}
+	if remote.voiceTapAt.IsZero() {
+		t.Fatal("expected voiceTapAt to be recorded on tap")
+	}
+	if len(view.messages) != 0 {
+		t.Fatalf("expected no dictation start message before micLive, got %v", view.messages)
+	}
+
+	// Duplicate tap while starting must not emit duplicate haptic.
+	remote.startVoice()
+	if haptics.lights != 1 {
+		t.Fatalf("expected no duplicate haptic on repeated tap, got %d", haptics.lights)
+	}
+
+	// When micState transitions to live, pending optimistic start resumes immediately and logs timing.
+	if !remote.handleMicState([]byte(`{"ready":true,"reason":"live"}`)) {
+		t.Fatal("expected live micState to be handled")
+	}
+	if remote.starting {
+		t.Fatal("expected starting=false after resuming dictation")
+	}
+	if !remote.voiceTapAt.IsZero() {
+		t.Fatal("expected voiceTapAt to be cleared after micLive")
+	}
+	if len(view.messages) != 1 || view.last().Action != "start" {
+		t.Fatalf("expected dictation start message, got %v", view.messages)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, connLogFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mic timing: event=micLive") {
+		t.Fatalf("expected micLive timing log, got:\n%s", string(data))
+	}
+
+	// Cleanup / rollback clears optimistic starting state and timestamp.
+	remote.micLive = false
+	remote.pendingStart = false
+	remote.localVoice = false
+	remote.starting = true
+	remote.voiceTapAt = remote.now()
+	remote.cleanupVoice()
+	if remote.starting || !remote.voiceTapAt.IsZero() {
+		t.Fatalf("expected rollback to clear starting and voiceTapAt, got starting=%t voiceTapAt=%v", remote.starting, remote.voiceTapAt)
+	}
+
+	// Disconnected tap must not enter optimistic starting state or fire haptic.
+	haptics.lights = 0
+	remote.connected = false
+	remote.startVoice()
+	if remote.starting || haptics.lights != 0 {
+		t.Fatalf("expected no optimistic start when disconnected, starting=%t lights=%d", remote.starting, haptics.lights)
+	}
+}

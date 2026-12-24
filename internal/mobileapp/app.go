@@ -64,6 +64,7 @@ type app struct {
 	lastAutoRaw                            string
 	connected, connecting                  bool
 	pendingStart, pendingStop, starting    bool
+	voiceTapAt                             time.Time
 	localVoice                             bool // Only cancel locally initiated recordings on backgrounding.
 	micLive, micOpening, micAuthorized     bool
 	micReason                              string
@@ -336,6 +337,10 @@ func Open() {
 		if remote.acceptPCM() && json.Unmarshal(raw, &frame) == nil && len(frame.Data) > 0 && len(frame.Data)%2 == 0 {
 			if !remote.micLive {
 				remote.micLive, remote.micReason = true, ""
+				if !remote.voiceTapAt.IsZero() {
+					logConn("mic timing: event=firstPCM elapsed=%dms", remote.now().Sub(remote.voiceTapAt).Milliseconds())
+					remote.voiceTapAt = time.Time{}
+				}
 				remote.resumeVoice()
 				remote.refresh()
 			}
@@ -1364,11 +1369,18 @@ func (remote *app) startVoice() {
 	}
 	remote.syncMic()
 	if remote.window != nil && !remote.micLive {
+		wasStarting := remote.starting
 		remote.starting = remote.wantMic()
+		if remote.starting && !wasStarting {
+			remote.voiceTapAt = remote.now()
+			// Optimistic haptic feedback on tap while mic opens asynchronously.
+			remote.pad.haptic.Light()
+		}
 		remote.refresh()
 		return
 	}
 	remote.starting = false
+	remote.voiceTapAt = time.Time{}
 	remote.pendingStart = remote.pad.send(command{Type: "dictation", Action: "start"})
 	remote.localVoice = remote.pendingStart
 	if remote.pendingStart {
@@ -1458,6 +1470,7 @@ func (remote *app) armMic() {
 			remote.micOpening = false
 			if !ok {
 				remote.micLive, remote.micAuthorized, remote.starting = false, false, false
+				remote.voiceTapAt = time.Time{}
 				remote.micCancel = nil
 				cancel()
 				remote.micReason = "interrupted"
@@ -1507,6 +1520,10 @@ func (remote *app) handleMicState(raw []byte) bool {
 	remote.micLive = ready
 	if ready {
 		remote.micReason = ""
+		if !remote.voiceTapAt.IsZero() {
+			logConn("mic timing: event=micLive elapsed=%dms", remote.now().Sub(remote.voiceTapAt).Milliseconds())
+			remote.voiceTapAt = time.Time{}
+		}
 		remote.resumeVoice()
 	} else if reason != "" {
 		remote.micReason = reason
@@ -1556,6 +1573,7 @@ func (remote *app) micBlockedText() string {
 
 func (remote *app) stopVoice(action string) {
 	remote.starting = false
+	remote.voiceTapAt = time.Time{}
 	remote.resetVoiceLevel()
 	if remote.hasControl() && remote.voiceControls().recording && remote.pad.send(command{Type: "dictation", Action: action}) {
 		remote.pendingStop = true
@@ -1570,6 +1588,7 @@ func (remote *app) stopVoice(action string) {
 
 func (remote *app) cleanupVoice() {
 	remote.starting = false
+	remote.voiceTapAt = time.Time{}
 	remote.resetVoiceLevel()
 	if remote.localVoice && remote.hasControl() {
 		remote.stopVoice("cancel")
