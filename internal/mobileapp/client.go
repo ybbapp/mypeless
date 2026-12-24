@@ -884,6 +884,11 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		return err
 	}
 	registry.Add(twccFactory)
+	twccSender, err := twcc.NewSenderInterceptor()
+	if err != nil {
+		return err
+	}
+	registry.Add(twccSender)
 	connection, err := webrtc.NewAPI(
 		webrtc.WithSettingEngine(settings),
 		webrtc.WithMediaEngine(engine),

@@ -76,6 +76,7 @@ func (s *Service) focusScreenForApp(pid int) bool {
 }
 
 type videoCapabilityReceiver interface{ SetClientVideoCaps(bool, int) }
+type bweReceiver interface{ ApplyBWE(int) }
 
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
@@ -429,6 +430,9 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
 			if bps := latestBWEBitrate.Load(); bps > 0 {
+				if bwe, ok := streamer.(bweReceiver); ok {
+					bwe.ApplyBWE(int(bps))
+				}
 				pacer.SetBitrate(int(bps))
 			}
 			pacer.Send(sample)

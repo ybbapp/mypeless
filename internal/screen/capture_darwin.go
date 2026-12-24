@@ -951,6 +951,24 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	}
 }
 
+func (service *streamer) ApplyBWE(bps int) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	run := service.current
+	if run == nil || bps <= 0 {
+		return
+	}
+	now := time.Now()
+	if !run.policy.applyBWE(now, bps, run.policy.sent.fps(now)) {
+		return
+	}
+	run.frames.Lock()
+	defer run.frames.Unlock()
+	if !run.closed && run.encoder != nil {
+		_ = run.encoder.updateBitrate(run.policy.targetBitrate(run.status))
+	}
+}
+
 func (service *streamer) SetClientVideoCaps(zeroCopy bool, maxRefreshHz int) {
 	service.mu.Lock()
 	defer service.mu.Unlock()

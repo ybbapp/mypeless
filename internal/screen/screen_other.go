@@ -23,4 +23,5 @@ func (unsupported) Stop() error                          { return errors.ErrUnsu
 func (unsupported) Status() domain.ScreenStreamStatus    { return domain.ScreenStreamStatus{} }
 func (unsupported) RequestKeyframe()                     {}
 func (unsupported) UpdateStats(domain.ScreenClientStats) {}
+func (unsupported) ApplyBWE(int)                         {}
 func (unsupported) SetClientVideoCaps(bool, int)         {}

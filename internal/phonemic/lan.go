@@ -15,6 +15,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/mdns/v2"
 	"github.com/pion/sdp/v3"
@@ -480,6 +481,18 @@ func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	if err != nil {
 		return nil, err
 	}
+	ccFactory, err := cc.NewInterceptor(nil)
+	if err != nil {
+		return nil, err
+	}
+	ccFactory.OnNewPeerConnection(func(_ string, estimator cc.BandwidthEstimator) {
+		estimator.OnTargetBitrateChange(func(bitrate int) {
+			if bitrate > 0 {
+				latestBWEBitrate.Store(int64(bitrate))
+			}
+		})
+	})
+	registry.Add(ccFactory)
 	registry.Add(twccFactory)
 	return webrtc.NewAPI(
 		webrtc.WithSettingEngine(settings),
