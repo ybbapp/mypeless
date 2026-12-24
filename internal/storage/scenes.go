@@ -189,7 +189,7 @@ func (s *SQLiteStore) DeleteScene(ctx context.Context, id string) error {
 // ListAppStyleRules returns all app style rules ordered by ID.
 func (s *SQLiteStore) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleRule, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, bundle_id, app_name, scene_id, instructions, enabled
+		SELECT id, bundle_id, app_name, host, scene_id, instructions, enabled
 		FROM app_style_rules
 		ORDER BY updated_at DESC, sync_id ASC
 	`)
@@ -215,7 +215,7 @@ func (s *SQLiteStore) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleR
 // GetAppStyleRule returns an app style rule by ID or domain.ErrNotFound.
 func (s *SQLiteStore) GetAppStyleRule(ctx context.Context, id int64) (domain.AppStyleRule, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, bundle_id, app_name, scene_id, instructions, enabled
+		SELECT id, bundle_id, app_name, host, scene_id, instructions, enabled
 		FROM app_style_rules
 		WHERE id = ?
 	`, id)
@@ -233,10 +233,11 @@ func (s *SQLiteStore) GetAppStyleRule(ctx context.Context, id int64) (domain.App
 func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyleRule) (domain.AppStyleRule, error) {
 	rule.BundleID = strings.TrimSpace(rule.BundleID)
 	rule.AppName = strings.TrimSpace(rule.AppName)
+	rule.Host = scenes.NormalizeHost(rule.Host)
 	rule.SceneID = strings.TrimSpace(rule.SceneID)
 	rule.Instructions = strings.TrimSpace(rule.Instructions)
-	if rule.BundleID == "" && rule.AppName == "" {
-		return domain.AppStyleRule{}, fmt.Errorf("%w: bundleId or appName is required", domain.ErrInvalidConfig)
+	if rule.BundleID == "" && rule.AppName == "" && rule.Host == "" {
+		return domain.AppStyleRule{}, fmt.Errorf("%w: bundleId, appName, or host is required", domain.ErrInvalidConfig)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -246,9 +247,9 @@ func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyle
 	defer tx.Rollback()
 	if rule.ID == 0 {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO app_style_rules (sync_id,updated_at,bundle_id, app_name, scene_id, instructions, enabled)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, newID(), time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled))
+			INSERT INTO app_style_rules (sync_id,updated_at,bundle_id, app_name, host, scene_id, instructions, enabled)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, newID(), time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.Host, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled))
 		if err != nil {
 			return domain.AppStyleRule{}, fmt.Errorf("create app style rule: %w", err)
 		}
@@ -262,9 +263,9 @@ func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyle
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE app_style_rules
-		SET updated_at=?,bundle_id = ?, app_name = ?, scene_id = ?, instructions = ?, enabled = ?
+		SET updated_at=?,bundle_id = ?, app_name = ?, host = ?, scene_id = ?, instructions = ?, enabled = ?
 		WHERE id = ?
-	`, time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled), rule.ID)
+	`, time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.Host, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled), rule.ID)
 	if err != nil {
 		return domain.AppStyleRule{}, fmt.Errorf("update app style rule: %w", err)
 	}
@@ -328,7 +329,7 @@ func scanScene(row rowScanner) (domain.Scene, error) {
 func scanAppStyleRule(row rowScanner) (domain.AppStyleRule, error) {
 	var rule domain.AppStyleRule
 	var enabled int
-	if err := row.Scan(&rule.ID, &rule.BundleID, &rule.AppName, &rule.SceneID, &rule.Instructions, &enabled); err != nil {
+	if err := row.Scan(&rule.ID, &rule.BundleID, &rule.AppName, &rule.Host, &rule.SceneID, &rule.Instructions, &enabled); err != nil {
 		return domain.AppStyleRule{}, err
 	}
 	rule.Enabled = enabled != 0

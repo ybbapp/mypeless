@@ -117,8 +117,9 @@ func renderSceneRules(s *appState, lang domain.Language) {
 				if name == "" {
 					name = rule.BundleID
 				}
+				display := formatRuleTarget(name, rule.Host)
 				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
-					mygoui.Text(name).Style(style.Grow(1))
+					mygoui.Text(display).Style(style.Grow(1))
 					mygoui.Text(labelForOption(opts, rule.SceneID)).Style(mutedTextStyle)
 					renderRuleEditor(s, opts, rule, name)
 				})
@@ -126,6 +127,19 @@ func renderSceneRules(s *appState, lang domain.Language) {
 			renderRuleEditor(s, opts, domain.AppStyleRule{Enabled: true}, "")
 		})
 	})
+}
+
+func formatRuleTarget(appName, host string) string {
+	appName = strings.TrimSpace(appName)
+	host = strings.TrimSpace(host)
+	switch {
+	case appName != "" && host != "":
+		return appName + " · " + host
+	case host != "":
+		return host
+	default:
+		return appName
+	}
 }
 
 func renderRuleEditor(s *appState, opts []selectOption, rule domain.AppStyleRule, name string) {
@@ -138,21 +152,29 @@ func renderRuleEditor(s *appState, opts []selectOption, rule domain.AppStyleRule
 	mygoui.Dialog(open, func(panel mygoui.Element) {
 		panel.Style(style.Width(440), style.Gap(12), style.Padding(20))
 		app := mygoui.NewSignal(name)
+		host := mygoui.NewSignal(rule.Host)
 		instructions := mygoui.NewSignal(rule.Instructions)
 		scene := mygoui.NewSignal(labelForOption(opts, rule.SceneID))
 		busy := mygoui.NewSignal(false)
 		if rule.ID == 0 {
 			mygoui.TextInput(app).Placeholder(s.TPeek("appStyles.appName")).Label(s.TPeek("appStyles.appName"))
 		} else {
-			mygoui.Text(name).Style(sectionTitleStyle)
+			mygoui.Text(formatRuleTarget(name, rule.Host)).Style(sectionTitleStyle)
 		}
+		mygoui.Column().Style(style.Gap(4)).Children(func() {
+			mygoui.TextInput(host).Placeholder(s.TPeek("appStyles.hostPlaceholder")).Label(s.TPeek("appStyles.host"))
+			mygoui.Text(s.TPeek("appStyles.hostHint")).Style(mutedTextStyle, style.FontSize(12))
+		})
 		mygoui.Select(scene, optionLabels(opts)).Label(s.TPeek("appStyles.scene"))
 		mygoui.TextArea(instructions).Lines(3, 6).Placeholder(s.TPeek("appStyles.instructions")).Label(s.TPeek("appStyles.instructions"))
-		mygoui.PrimaryButton(s.TPeek("common.save")).Disabled(func() bool { return busy.Get() || strings.TrimSpace(app.Get()) == "" }).OnClick(func() {
+		mygoui.PrimaryButton(s.TPeek("common.save")).Disabled(func() bool {
+			return busy.Get() || (strings.TrimSpace(app.Get()) == "" && strings.TrimSpace(host.Get()) == "")
+		}).OnClick(func() {
 			next := rule
 			if next.ID == 0 {
 				next.AppName = strings.TrimSpace(app.Peek())
 			}
+			next.Host = strings.TrimSpace(host.Peek())
 			next.Instructions = instructions.Peek()
 			if scene.Peek() != labelForOption(opts, rule.SceneID) {
 				next.SceneID, _ = valueForOption(opts, scene.Peek())
