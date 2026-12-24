@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,8 +130,29 @@ func NewOpenAIClient(secrets domain.SecretStore, opts ...Option) *OpenAIClient {
 }
 
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string                   `json:"role"`
+	Content string                   `json:"content"`
+	Images  []domain.ImageAttachment `json:"-"`
+}
+
+func (m chatMessage) MarshalJSON() ([]byte, error) {
+	if len(m.Images) == 0 {
+		type plain chatMessage
+		return json.Marshal(plain(m))
+	}
+	parts := make([]map[string]any, 0, len(m.Images)+1)
+	parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+	for _, img := range m.Images {
+		mime := img.MIME
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)}})
+	}
+	return json.Marshal(struct {
+		Role    string `json:"role"`
+		Content any    `json:"content"`
+	}{m.Role, parts})
 }
 
 type chatCompletionRequest struct {
@@ -243,7 +265,10 @@ func (c *OpenAIClient) polish(ctx context.Context, config domain.LLMConfig, requ
 	}
 	messages := []chatMessage{
 		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: userPrompt},
+		{Role: "user", Content: userPrompt, Images: request.Images},
+	}
+	if strings.TrimSpace(request.ScreenContext) != "" {
+		messages[1].Content += "\nScreen context:\n" + request.ScreenContext
 	}
 	if emit := onDelta; emit != nil && !strings.ContainsAny(request.Text, "【】") {
 		onDelta = func(chunk string) {
@@ -319,6 +344,7 @@ func (c *OpenAIClient) Complete(ctx context.Context, config domain.LLMConfig, re
 		messages = append(messages, chatMessage{
 			Role:    mapRole(m.Role),
 			Content: m.Text,
+			Images:  m.Images,
 		})
 	}
 	if len(messages) == 0 {

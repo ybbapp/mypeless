@@ -59,7 +59,7 @@ func (c *Controller) CLIDictation(ctx context.Context, buf domain.AudioBuffer, d
 	if err != nil {
 		return result, err
 	}
-	rec := &recordingSession{mode: domain.HotkeyPTT, settings: settings, engine: engine, cli: &result, startedAt: c.now()}
+	rec := &recordingSession{mode: domain.HotkeyPTT, settings: settings, engine: engine, cli: &result, startedAt: c.now(), visual: NewVisualCaptureCollector(c.now())}
 	if c.deps.Native != nil {
 		if target, err := c.deps.Native.ActiveApp(ctx); err == nil {
 			target.SelectedText = ""

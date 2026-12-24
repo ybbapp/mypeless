@@ -3,6 +3,7 @@ package llm
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,10 @@ type messageBlock struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
 }
+type anthropicMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
 
 type messageEvent struct {
 	Type    string         `json:"type"`
@@ -42,11 +47,11 @@ type messageEvent struct {
 func (c *OpenAIClient) messages(ctx context.Context, cfg domain.LLMConfig, base, key string, chat chatCompletionRequest, onDelta func(string)) (string, error) {
 	started := time.Now()
 	payload := struct {
-		Model     string        `json:"model"`
-		System    string        `json:"system,omitempty"`
-		Messages  []chatMessage `json:"messages"`
-		MaxTokens int           `json:"max_tokens"`
-		Stream    bool          `json:"stream"`
+		Model     string             `json:"model"`
+		System    string             `json:"system,omitempty"`
+		Messages  []anthropicMessage `json:"messages"`
+		MaxTokens int                `json:"max_tokens"`
+		Stream    bool               `json:"stream"`
 	}{Model: chat.Model, MaxTokens: chat.MaxTokens, Stream: chat.Stream}
 	if payload.MaxTokens <= 0 {
 		payload.MaxTokens = 4096
@@ -56,7 +61,19 @@ func (c *OpenAIClient) messages(ctx context.Context, cfg domain.LLMConfig, base,
 		if msg.Role == "system" {
 			system = append(system, msg.Content)
 		} else {
-			payload.Messages = append(payload.Messages, msg)
+			if len(msg.Images) == 0 {
+				payload.Messages = append(payload.Messages, anthropicMessage{Role: msg.Role, Content: msg.Content})
+				continue
+			}
+			blocks := []map[string]any{{"type": "text", "text": msg.Content}}
+			for _, img := range msg.Images {
+				media := img.MIME
+				if media == "" {
+					media = "image/jpeg"
+				}
+				blocks = append(blocks, map[string]any{"type": "image", "source": map[string]string{"type": "base64", "media_type": media, "data": base64.StdEncoding.EncodeToString(img.Data)}})
+			}
+			payload.Messages = append(payload.Messages, anthropicMessage{Role: msg.Role, Content: blocks})
 		}
 	}
 	payload.System = strings.Join(system, "\n\n")

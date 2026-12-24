@@ -155,6 +155,17 @@ type PolishRequest struct {
 	StructuredPrompt   bool
 	PromptCacheKey     string
 	CanRequestFullASR  bool
+	Images             []ImageAttachment
+	ScreenContext      string
+}
+
+type ImageAttachment struct {
+	Seq          int    `json:"seq"`
+	CapturedAtMS int64  `json:"capturedAtMs"`
+	MIME         string `json:"mime"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	Data         []byte `json:"-"`
 }
 
 type TranslateRequest struct {
@@ -172,8 +183,9 @@ const (
 )
 
 type CompletionMessage struct {
-	Role CompletionRole
-	Text string
+	Role   CompletionRole
+	Text   string
+	Images []ImageAttachment
 }
 
 type CompletionRequest struct {

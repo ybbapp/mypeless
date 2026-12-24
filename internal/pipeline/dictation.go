@@ -125,6 +125,7 @@ type recordingSession struct {
 	mode              domain.HotkeyMode
 	target            domain.ActiveAppContext
 	startedAt         time.Time
+	visual            *VisualCaptureCollector
 	stopping          bool
 	cancelled         bool
 	cancelResetGen    uint64
@@ -355,6 +356,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		mode:              mode,
 		target:            target,
 		startedAt:         c.now(),
+		visual:            NewVisualCaptureCollector(c.now()),
 		levelsStop:        levelsCancel,
 		levelsDone:        make(chan struct{}),
 		settings:          settings,
@@ -1072,6 +1074,10 @@ func (c *Controller) runDictationPipeline(
 		finalRaw = inputText
 		buildReq := func(text string, canReplay bool) domain.PolishRequest {
 			req := resolved.polishRequest(text, trans.Language, target)
+			if rec.visual != nil {
+				req.Images = rec.visual.Images()
+				req.ScreenContext = VisualMarkers(req.Images)
+			}
 			req.CanRequestFullASR = canReplay
 			if settings.ContextAdaptation {
 				if resolved.scene.Kind == domain.SceneSocialReply {
