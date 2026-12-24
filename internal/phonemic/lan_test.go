@@ -239,17 +239,70 @@ func TestLANInterfaceFilter(t *testing.T) {
 	if !fallback("lo") || !fallback("docker0") || !fallback("utun0") {
 		t.Fatal("fallback filter must not block interfaces when no physical NIC is present")
 	}
+
+	// Tailscale/overlay interfaces carrying 100.64.0.0/10 are allowed; proxy Fake-IP utun5 stays blocked.
+	makeAddr := func(cidr string) []net.Addr {
+		ip, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []net.Addr{&net.IPNet{IP: ip, Mask: network.Mask}}
+	}
+	overlayFilter := lanInterfaceFilterWithAddrs([]net.Interface{
+		{Name: "lo0", Flags: net.FlagUp | net.FlagLoopback},
+		{Name: "en0", Flags: net.FlagUp},
+		{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint},
+		{Name: "tailscale0", Flags: net.FlagUp | net.FlagPointToPoint},
+		{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint},
+		{Name: "bridge100", Flags: net.FlagUp},
+	}, func(iface *net.Interface) ([]net.Addr, error) {
+		switch iface.Name {
+		case "en0":
+			return makeAddr("192.168.50.50/23"), nil
+		case "utun4":
+			return makeAddr("100.64.0.251/32"), nil
+		case "tailscale0":
+			return makeAddr("100.64.0.10/32"), nil
+		case "utun5":
+			return makeAddr("198.18.0.1/30"), nil
+		default:
+			return nil, nil
+		}
+	})
+	if !overlayFilter("en0") || !overlayFilter("utun4") || !overlayFilter("tailscale0") {
+		t.Fatal("filter must allow physical NIC and Tailscale CGNAT overlay interfaces")
+	}
+	if overlayFilter("utun5") || overlayFilter("bridge100") || overlayFilter("awdl0") {
+		t.Fatal("filter must still block fake-IP utun5 and non-overlay virtual interfaces")
+	}
 }
 
 func TestLANCandidates(t *testing.T) {
-	for _, address := range []string{"10.1.2.3", "172.16.0.1", "172.31.0.1", "192.168.0.1", "169.254.1.2", "127.0.0.1", "::1", "fc00::1", "fd00::1", "::ffff:10.1.2.3", "phone-01.local"} {
+	for _, address := range []string{"10.1.2.3", "172.16.0.1", "172.31.0.1", "192.168.0.1", "169.254.1.2", "127.0.0.1", "::1", "fc00::1", "fd00::1", "::ffff:10.1.2.3", "100.64.0.1", "100.64.0.251", "phone-01.local"} {
 		if _, ok := candidateAddress(candidateLine(address, "host")); !ok {
 			t.Errorf("rejected LAN candidate %s", address)
 		}
 	}
-	for _, address := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "198.18.0.1", "198.19.255.254", "fe80::1", "2606:4700::1", "::ffff:8.8.8.8", "100.64.0.1", "phone.example", "phone.local.example", "224.0.0.1", "0.0.0.0"} {
+	for _, address := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "198.18.0.1", "198.19.255.254", "fe80::1", "2606:4700::1", "::ffff:8.8.8.8", "phone.example", "phone.local.example", "224.0.0.1", "0.0.0.0"} {
 		if _, ok := candidateAddress(candidateLine(address, "host")); ok {
 			t.Errorf("accepted non-LAN candidate %s", address)
+		}
+	}
+	for _, tcpCand := range []string{
+		"1 1 TCP 1518280447 192.168.1.2 9 typ host tcptype active",
+		"1 1 TCP 1518280447 100.64.0.251 54321 typ host tcptype passive",
+		"1 1 TCP 1518280447 100.64.0.251 54322 typ prflx raddr 100.64.0.1 rport 5000 tcptype passive",
+	} {
+		if _, isTCP, ok := candidateInfo(tcpCand); !ok || !isTCP {
+			t.Errorf("rejected valid TCP candidate %q (ok=%v isTCP=%v)", tcpCand, ok, isTCP)
+		}
+	}
+	for _, badTCP := range []string{
+		"1 1 TCP 1518280447 8.8.8.8 9 typ host tcptype active",
+		"1 1 TCP 1518280447 198.18.0.1 54321 typ host tcptype passive",
+	} {
+		if _, _, ok := candidateInfo(badTCP); ok {
+			t.Errorf("accepted invalid TCP candidate %q", badTCP)
 		}
 	}
 	for _, kind := range []string{"relay", "srflx"} {
@@ -260,6 +313,11 @@ func TestLANCandidates(t *testing.T) {
 	prflx := &webrtc.ICECandidate{Address: "192.168.1.2", Typ: webrtc.ICECandidateTypePrflx, Protocol: webrtc.ICEProtocolUDP}
 	if !selectedLAN(prflx) {
 		t.Fatal("private peer-reflexive pair is LAN")
+	}
+	prflx.Address = "100.64.0.251"
+	prflx.Protocol = webrtc.ICEProtocolTCP
+	if !selectedLAN(prflx) {
+		t.Fatal("Tailscale CGNAT TCP peer-reflexive pair should be accepted")
 	}
 	prflx.Address = "8.8.8.8"
 	if selectedLAN(prflx) {
@@ -295,6 +353,149 @@ func TestSDPAndTrickleUseSameLANPolicy(t *testing.T) {
 	p.addCandidate(webrtc.ICECandidateInit{Candidate: "candidate:" + allowed})
 	if len(p.pending) != 1 || p.pending[0] != candidates[0] {
 		t.Fatal("trickle and SDP accepted different candidates")
+	}
+}
+
+func TestFilterOfferAllowsTCPAndCGNAT(t *testing.T) {
+	phone := newSender(t)
+	offer, err := phone.pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpLAN := candidateLine("192.168.50.101", "host")
+	tcpPassiveTS := "2 1 TCP 1518280447 100.64.0.251 54321 typ host tcptype passive"
+	tcpActiveLAN := "3 1 TCP 1518280447 192.168.50.101 9 typ host tcptype active"
+	fakeIP := candidateLine("198.18.0.1", "host")
+	publicIP := candidateLine("8.8.8.8", "host")
+	raw := offer.SDP +
+		"a=candidate:" + udpLAN + "\r\n" +
+		"a=candidate:" + tcpPassiveTS + "\r\n" +
+		"a=candidate:" + tcpActiveLAN + "\r\n" +
+		"a=candidate:" + fakeIP + "\r\n" +
+		"a=candidate:" + publicIP + "\r\n"
+	clean, candidates, stats, err := filterOfferStats(raw)
+	if err != nil {
+		t.Fatalf("filterOfferStats failed: %v", err)
+	}
+	if strings.Contains(clean, "a=candidate:") {
+		t.Fatal("filtered SDP should strip raw candidate lines")
+	}
+	if len(candidates) != 3 || stats.udp != 1 || stats.tcp != 2 || stats.filtered != 2 {
+		t.Fatalf("unexpected filter stats: candidates=%d stats=%+v", len(candidates), stats)
+	}
+}
+
+func TestICETCPLoopbackDataChannel(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := webrtc.NewICETCPMux(nil, ln, 8)
+	t.Cleanup(func() {
+		_ = mux.Close()
+		_ = ln.Close()
+	})
+
+	var hostSettings webrtc.SettingEngine
+	hostSettings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4})
+	hostSettings.SetIncludeLoopbackCandidate(true)
+	hostSettings.SetICETCPMux(mux)
+	hostSettings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	hostSettings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	hostPC, err := webrtc.NewAPI(webrtc.WithSettingEngine(hostSettings)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hostPC.Close() })
+
+	var clientSettings webrtc.SettingEngine
+	clientSettings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4})
+	clientSettings.SetIncludeLoopbackCandidate(true)
+	clientSettings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	clientSettings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	clientPC, err := webrtc.NewAPI(webrtc.WithSettingEngine(clientSettings)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientPC.Close() })
+
+	received := make(chan string, 1)
+	hostPC.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			received <- string(msg.Data)
+		})
+	})
+
+	dc, err := clientPC.CreateDataChannel("control", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan struct{}, 1)
+	dc.OnOpen(func() {
+		_ = dc.SendText("ice-tcp-ok")
+		select {
+		case opened <- struct{}{}:
+		default:
+		}
+	})
+
+	clientGather := webrtc.GatheringCompletePromise(clientPC)
+	offer, err := clientPC.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := clientPC.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-clientGather
+
+	cleanSDP, embedded, stats, err := filterOfferStats(clientPC.LocalDescription().SDP)
+	if err != nil {
+		t.Fatalf("filterOfferStats failed: %v", err)
+	}
+	if stats.udp != 0 {
+		t.Fatalf("expected 0 UDP candidates in TCP-only test, got %+v", stats)
+	}
+
+	if err := hostPC.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: cleanSDP}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cand := range embedded {
+		_ = hostPC.AddICECandidate(cand)
+	}
+	hostGather := webrtc.GatheringCompletePromise(hostPC)
+	answer, err := hostPC.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostPC.SetLocalDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+	<-hostGather
+
+	if err := clientPC.SetRemoteDescription(*hostPC.LocalDescription()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("ICE-TCP DataChannel did not open (host=%s client=%s)", hostPC.ConnectionState(), clientPC.ConnectionState())
+	}
+	select {
+	case msg := <-received:
+		if msg != "ice-tcp-ok" {
+			t.Fatalf("unexpected message %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not receive message over ICE-TCP DataChannel")
+	}
+	pair, err := hostPC.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		t.Fatalf("missing selected candidate pair: pair=%v err=%v", pair, err)
+	}
+	if pair.Local.Protocol != webrtc.ICEProtocolTCP || pair.Remote.Protocol != webrtc.ICEProtocolTCP {
+		t.Fatalf("expected TCP selected candidate pair, got local=%s remote=%s", pair.Local.Protocol, pair.Remote.Protocol)
 	}
 }
 

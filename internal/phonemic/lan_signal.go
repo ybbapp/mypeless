@@ -137,7 +137,7 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 			case msg.Type == "offer":
 				device, invalidReason := msg.verifyIdentity(challenge)
 				challenge = ""
-				sdp, embedded, err := filterOffer(msg.SDP)
+				sdp, embedded, offerStats, err := filterOfferStats(msg.SDP)
 				if invalidReason != "" {
 					logDevice := "<invalid>"
 					if validDeviceID.MatchString(msg.DeviceID) {
@@ -185,6 +185,9 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 					log.Printf("phonemic: offer answer failed (route=lan, client=%s, device=%s)", clientID, device.DeviceID)
 					s.peerError(room)
 					continue
+				}
+				if offerStats.filtered > 0 {
+					p.remoteFiltered.Add(int32(offerStats.filtered))
 				}
 				for _, candidate := range embedded {
 					p.addCandidate(candidate)

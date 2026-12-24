@@ -464,7 +464,7 @@ func isCGNATIP(address net.IP) bool {
 }
 
 func isNonLANIP(address net.IP) bool {
-	return isFakeOrBenchmarkIP(address) || isCGNATIP(address)
+	return isFakeOrBenchmarkIP(address)
 }
 
 func isUsableLANIP(address net.IP) bool {
@@ -475,7 +475,7 @@ func isUsableLANIP(address net.IP) bool {
 	if ip4 == nil {
 		return false
 	}
-	if isNonLANIP(ip4) || ip4.IsLinkLocalUnicast() || ip4.IsLoopback() {
+	if isFakeOrBenchmarkIP(ip4) || isCGNATIP(ip4) || ip4.IsLinkLocalUnicast() || ip4.IsLoopback() {
 		return false
 	}
 	return ip4.IsPrivate()
@@ -485,10 +485,10 @@ func localIP(address net.IP) bool {
 	if address == nil {
 		return false
 	}
-	if isNonLANIP(address) || address.IsLinkLocalUnicast() {
+	if isFakeOrBenchmarkIP(address) || address.IsLinkLocalUnicast() {
 		return false
 	}
-	return address.IsPrivate() || address.IsLoopback()
+	return address.IsPrivate() || address.IsLoopback() || isCGNATIP(address)
 }
 
 var excludedMobileInterfacePrefixes = []string{
@@ -496,7 +496,7 @@ var excludedMobileInterfacePrefixes = []string{
 	"rmnet", "ccmni", "pdp_ip", "wwan", "clat", "v4-rmnet", "r_rmnet",
 	// Container / virtual / VPN / peer-to-peer / VLAN interfaces
 	"docker", "br-", "veth", "virbr", "cni", "flannel", "kube", "podman",
-	"tun", "tap", "wg", "utun", "tailscale", "zt",
+	"tun", "tap", "wg", "zt",
 	"bridge", "awdl", "llw", "anpi", "vlan", "feth", "vmenet", "vmnet",
 	"gif", "stf", "pktap", "iptap", "xhc",
 }
@@ -873,7 +873,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	settings.SetInterfaceFilter(isAllowedMobileLANInterface)
 	settings.SetIPFilter(localIP)
 	settings.SetRemoteIPFilter(localIP)
-	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4})
 	engine := &webrtc.MediaEngine{}
 	if err := engine.RegisterDefaultCodecs(); err != nil {
 		return err

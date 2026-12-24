@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -88,6 +89,16 @@ func isVirtualInterfaceName(name string) bool {
 	}
 	for _, sub := range virtualInterfaceSubstrings {
 		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOverlayInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"utun", "tailscale", "wg"} {
+		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
 	}
@@ -363,7 +374,7 @@ func lanIP(ip netip.Addr) bool {
 	if !ip.IsValid() || isFakeOrBenchmarkIP(ip) {
 		return false
 	}
-	if ip.IsPrivate() || ip.IsLoopback() {
+	if ip.IsPrivate() || ip.IsLoopback() || isCGNATIP(ip) {
 		return true
 	}
 	return ip.Is4() && ip.IsLinkLocalUnicast()
@@ -375,14 +386,39 @@ func lanAddress(address string) bool {
 }
 
 func lanInterfaceFilter(ifaces []net.Interface) func(string) bool {
+	return lanInterfaceFilterWithAddrs(ifaces, func(iface *net.Interface) ([]net.Addr, error) {
+		if iface.Index <= 0 {
+			return nil, nil
+		}
+		return iface.Addrs()
+	})
+}
+
+func lanInterfaceFilterWithAddrs(ifaces []net.Interface, addrs func(*net.Interface) ([]net.Addr, error)) func(string) bool {
 	loopbackNames := make(map[string]struct{})
+	overlayNames := make(map[string]struct{})
 	hasRealNIC := false
 	for _, iface := range ifaces {
+		lower := strings.ToLower(strings.TrimSpace(iface.Name))
 		if iface.Flags&net.FlagLoopback != 0 {
-			loopbackNames[strings.ToLower(strings.TrimSpace(iface.Name))] = struct{}{}
+			loopbackNames[lower] = struct{}{}
 			continue
 		}
-		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagPointToPoint == 0 && !isVirtualInterfaceName(iface.Name) {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if isOverlayInterfaceName(lower) && addrs != nil {
+			if list, err := addrs(&iface); err == nil {
+				for _, address := range list {
+					if ip, _, ok := parseInterfaceAddr(address); ok && isCGNATIP(ip) {
+						overlayNames[lower] = struct{}{}
+						break
+					}
+				}
+			}
+			continue
+		}
+		if iface.Flags&net.FlagPointToPoint == 0 && !isVirtualInterfaceName(iface.Name) {
 			hasRealNIC = true
 		}
 	}
@@ -392,6 +428,9 @@ func lanInterfaceFilter(ifaces []net.Interface) func(string) bool {
 	return func(name string) bool {
 		lower := strings.ToLower(strings.TrimSpace(name))
 		if _, ok := loopbackNames[lower]; ok || isLoopbackInterfaceName(lower) {
+			return true
+		}
+		if _, ok := overlayNames[lower]; ok {
 			return true
 		}
 		return !isVirtualInterfaceName(lower)
@@ -434,11 +473,34 @@ func h264Level(fmtp string) int {
 	return 31
 }
 
+var (
+	defaultTCPMuxMu  sync.Mutex
+	defaultTCPMuxVal ice.TCPMux
+)
+
+func sharedDefaultTCPMux() ice.TCPMux {
+	defaultTCPMuxMu.Lock()
+	defer defaultTCPMuxMu.Unlock()
+	if defaultTCPMuxVal != nil {
+		return defaultTCPMuxVal
+	}
+	ln, err := net.Listen("tcp4", ":0")
+	if err != nil {
+		return nil
+	}
+	defaultTCPMuxVal = webrtc.NewICETCPMux(nil, ln, 8)
+	return defaultTCPMuxVal
+}
+
 func lanPeerConnection() (*webrtc.PeerConnection, error) {
+	return lanPeerConnectionWithTCPMux(sharedDefaultTCPMux())
+}
+
+func lanPeerConnectionWithTCPMux(tcpMux ice.TCPMux) (*webrtc.PeerConnection, error) {
 	var settings webrtc.SettingEngine
 	preferPrivate := false
 	if ifaces, err := net.Interfaces(); err == nil {
-		settings.SetInterfaceFilter(lanInterfaceFilter(ifaces))
+		settings.SetInterfaceFilter(lanInterfaceFilterWithAddrs(ifaces, (*net.Interface).Addrs))
 		preferPrivate = hostHasPrivateLAN(ifaces, (*net.Interface).Addrs)
 	}
 	localFilter := func(ip net.IP) bool {
@@ -459,7 +521,10 @@ func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	settings.SetIPFilter(localFilter)
 	settings.SetRemoteIPFilter(remoteFilter)
 	settings.SetIncludeLoopbackCandidate(true)
-	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4})
+	if tcpMux != nil {
+		settings.SetICETCPMux(tcpMux)
+	}
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	engine := &webrtc.MediaEngine{}
 	_ = engine.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: transportCCURI}, webrtc.RTPCodecTypeVideo)
@@ -501,27 +566,47 @@ func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	).NewPeerConnection(webrtc.Configuration{})
 }
 
-func candidateAddress(raw string) (string, bool) {
+type candidateFilterStats struct {
+	udp      int
+	tcp      int
+	filtered int
+}
+
+func candidateInfo(raw string) (address string, isTCP bool, ok bool) {
 	candidate, err := ice.UnmarshalCandidate(raw)
-	if err != nil || !candidate.NetworkType().IsUDP() || candidate.Component() != 1 ||
-		candidate.Port() < 1 || candidate.Port() > 65535 {
-		return "", false
+	if err != nil || candidate.Component() != 1 || candidate.Port() < 1 || candidate.Port() > 65535 {
+		return "", false, false
 	}
-	address := candidate.Address()
+	nt := candidate.NetworkType()
+	if !nt.IsUDP() && !nt.IsTCP() {
+		return "", false, false
+	}
+	address = candidate.Address()
 	switch candidate.Type() {
 	case ice.CandidateTypeHost:
-		return address, lanAddress(address) || isMDNS(address)
+		return address, nt.IsTCP(), lanAddress(address) || isMDNS(address)
 	case ice.CandidateTypePeerReflexive:
-		return address, lanAddress(address)
+		return address, nt.IsTCP(), lanAddress(address)
 	default:
-		return "", false
+		return "", false, false
 	}
 }
 
+func candidateAddress(raw string) (string, bool) {
+	address, _, ok := candidateInfo(raw)
+	return address, ok
+}
+
 func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
+	clean, candidates, _, err := filterOfferStats(raw)
+	return clean, candidates, err
+}
+
+func filterOfferStats(raw string) (string, []webrtc.ICECandidateInit, candidateFilterStats, error) {
 	var offer sdp.SessionDescription
+	var stats candidateFilterStats
 	if err := offer.UnmarshalString(raw); err != nil {
-		return "", nil, err
+		return "", nil, stats, err
 	}
 	var applications, videos int
 	for _, media := range offer.MediaDescriptions {
@@ -536,18 +621,18 @@ func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
 				case "recvonly":
 					directions++
 				case "sendrecv", "sendonly", "inactive":
-					return "", nil, errors.New("expected receive-only video")
+					return "", nil, stats, errors.New("expected receive-only video")
 				}
 			}
 			if directions != 1 {
-				return "", nil, errors.New("expected receive-only video")
+				return "", nil, stats, errors.New("expected receive-only video")
 			}
 		default:
-			return "", nil, errors.New("unexpected phone media")
+			return "", nil, stats, errors.New("unexpected phone media")
 		}
 	}
 	if applications != 1 || videos > 1 {
-		return "", nil, errors.New("unexpected phone media count")
+		return "", nil, stats, errors.New("unexpected phone media count")
 	}
 	var candidates []webrtc.ICECandidateInit
 	strip := func(attributes []sdp.Attribute) []sdp.Attribute {
@@ -555,8 +640,15 @@ func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
 		for _, attribute := range attributes {
 			switch attribute.Key {
 			case "candidate":
-				if _, ok := candidateAddress(attribute.Value); ok && len(candidates) < 256 {
+				if _, isTCP, ok := candidateInfo(attribute.Value); ok && len(candidates) < 256 {
+					if isTCP {
+						stats.tcp++
+					} else {
+						stats.udp++
+					}
 					candidates = append(candidates, webrtc.ICECandidateInit{Candidate: "candidate:" + attribute.Value})
+				} else {
+					stats.filtered++
 				}
 			case "end-of-candidates", "remote-candidates":
 			default:
@@ -570,11 +662,13 @@ func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
 		media.Attributes = strip(media.Attributes)
 	}
 	clean, err := offer.Marshal()
-	return string(clean), candidates, err
+	return string(clean), candidates, stats, err
 }
 
 func selectedLAN(candidate *webrtc.ICECandidate) bool {
-	return candidate != nil && candidate.Protocol == webrtc.ICEProtocolUDP && lanAddress(candidate.Address) &&
+	return candidate != nil &&
+		(candidate.Protocol == webrtc.ICEProtocolUDP || candidate.Protocol == webrtc.ICEProtocolTCP) &&
+		lanAddress(candidate.Address) &&
 		(candidate.Typ == webrtc.ICECandidateTypeHost || candidate.Typ == webrtc.ICECandidateTypePrflx)
 }
 
@@ -605,10 +699,10 @@ func candidatePairSummary(pc *webrtc.PeerConnection) string {
 	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
 		return ""
 	}
-	return fmt.Sprintf("local=%s:%d remote=%s:%d pair=%s/%s",
+	return fmt.Sprintf("local=%s:%d remote=%s:%d pair=%s/%s proto=%s",
 		pair.Local.Address, pair.Local.Port,
 		pair.Remote.Address, pair.Remote.Port,
-		pair.Local.Typ, pair.Remote.Typ)
+		pair.Local.Typ, pair.Remote.Typ, pair.Local.Protocol)
 }
 
 func openMDNS() *mdns.Conn {

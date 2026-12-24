@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
 	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/ybbapp/mypeless/internal/buildinfo"
@@ -62,6 +65,9 @@ type Service struct {
 	lifecycle          sync.Mutex // serializes room replacement and shutdown
 	closed             bool
 	closing            chan struct{}
+	tcpMuxMu           sync.Mutex
+	tcpListener        net.Listener
+	tcpMux             ice.TCPMux
 	mu                 sync.Mutex // protects the room, snapshot, subscribers and audio
 	room               *pairing
 	discovery          discoveryState
@@ -301,6 +307,7 @@ func (s *Service) Close() {
 	close(s.closing)
 	s.SetDiscoveryActive(false)
 	s.disconnect()
+	s.closeTCPMux()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, watchers := range []map[chan struct{}]struct{}{s.changes, s.devices} {
@@ -308,6 +315,36 @@ func (s *Service) Close() {
 			delete(watchers, ch)
 			close(ch)
 		}
+	}
+}
+
+func (s *Service) ensureTCPMux() ice.TCPMux {
+	s.tcpMuxMu.Lock()
+	defer s.tcpMuxMu.Unlock()
+	if s.tcpMux != nil {
+		return s.tcpMux
+	}
+	ln, err := net.Listen("tcp4", ":0")
+	if err != nil {
+		return nil
+	}
+	s.tcpListener = ln
+	s.tcpMux = webrtc.NewICETCPMux(nil, ln, 8)
+	return s.tcpMux
+}
+
+func (s *Service) closeTCPMux() {
+	s.tcpMuxMu.Lock()
+	mux := s.tcpMux
+	ln := s.tcpListener
+	s.tcpMux = nil
+	s.tcpListener = nil
+	s.tcpMuxMu.Unlock()
+	if mux != nil {
+		_ = mux.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
 	}
 }
 

@@ -423,8 +423,8 @@ func TestLocalIPVirtualSubnetFilter(t *testing.T) {
 		"198.19.12.34":  false,
 		"169.254.60.8":  false,
 		"fe80::1":       false,
-		"100.64.0.251":  false,
-		"100.127.255.1": false,
+		"100.64.0.251":  true,
+		"100.127.255.1": true,
 		"8.8.8.8":       false,
 	} {
 		ip := net.ParseIP(ipStr)
@@ -473,7 +473,8 @@ func TestMobileLANInterfaceFilter(t *testing.T) {
 		{"tun0", false},
 		{"tap0", false},
 		{"wg0", false},
-		{"utun4", false},
+		{"utun4", true},
+		{"tailscale0", true},
 		{"bridge100", false},
 		{"veth1234", false},
 		{"virbr0", false},

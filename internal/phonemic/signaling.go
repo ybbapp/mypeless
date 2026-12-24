@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -67,6 +68,17 @@ type peer struct {
 	resolveOnce      sync.Once
 	resolver         *mdns.Conn
 	resolving        chan struct{}
+	localUDP         atomic.Int32
+	localTCP         atomic.Int32
+	remoteUDP        atomic.Int32
+	remoteTCP        atomic.Int32
+	remoteFiltered   atomic.Int32
+}
+
+func (p *peer) candidateSummary() string {
+	return fmt.Sprintf("local_cand=udp:%d/tcp:%d, remote_cand=udp:%d/tcp:%d/filtered:%d",
+		p.localUDP.Load(), p.localTCP.Load(),
+		p.remoteUDP.Load(), p.remoteTCP.Load(), p.remoteFiltered.Load())
 }
 
 const (
@@ -366,7 +378,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, candidates cha
 			case msg.Type == "offer":
 				device, invalidReason := msg.verifyIdentity(challenges[id])
 				delete(challenges, id)
-				sdp, embedded, err := filterOffer(msg.SDP)
+				sdp, embedded, offerStats, err := filterOfferStats(msg.SDP)
 				if invalidReason != "" {
 					logDevice := "<invalid>"
 					if validDeviceID.MatchString(msg.DeviceID) {
@@ -412,6 +424,9 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, candidates cha
 				if err != nil {
 					s.peerError(room)
 					continue
+				}
+				if offerStats.filtered > 0 {
+					p.remoteFiltered.Add(int32(offerStats.filtered))
 				}
 				for _, candidate := range embedded {
 					p.addCandidate(candidate)
@@ -552,7 +567,7 @@ func (s *Service) newPeer(room *pairing, id string, candidates chan<- localCandi
 }
 
 func (s *Service) newPeerWithRoute(room *pairing, id, route string, candidates chan<- localCandidate) (*peer, error) {
-	pc, err := lanPeerConnection()
+	pc, err := lanPeerConnectionWithTCPMux(s.ensureTCPMux())
 	if err != nil {
 		return nil, err
 	}
@@ -572,6 +587,11 @@ func (s *Service) newPeerWithRoute(room *pairing, id, route string, candidates c
 		if candidate == nil || !selectedLAN(candidate) {
 			return
 		}
+		if candidate.Protocol == webrtc.ICEProtocolTCP {
+			p.localTCP.Add(1)
+		} else {
+			p.localUDP.Add(1)
+		}
 		select {
 		case candidates <- localCandidate{peer: p, init: candidate.ToJSON()}:
 		default: // keep Pion callbacks independent of WebSocket backpressure
@@ -587,6 +607,9 @@ func (s *Service) newPeerWithRoute(room *pairing, id, route string, candidates c
 				if summary := candidatePairSummary(p.pc); summary != "" {
 					extra = ", " + summary
 				}
+			}
+			if state == webrtc.PeerConnectionStateFailed {
+				extra += ", " + p.candidateSummary()
 			}
 			log.Printf("phonemic: peer %s (%s%s)", state, p.logFields(), extra)
 			s.updateMediaStateLocked(room, p)
@@ -658,9 +681,15 @@ func matchesOffer(candidate webrtc.ICECandidateInit, sdp string) bool {
 }
 
 func (p *peer) addCandidate(candidate webrtc.ICECandidateInit) {
-	address, ok := candidateAddress(candidate.Candidate)
+	address, isTCP, ok := candidateInfo(candidate.Candidate)
 	if !ok {
+		p.remoteFiltered.Add(1)
 		return
+	}
+	if isTCP {
+		p.remoteTCP.Add(1)
+	} else {
+		p.remoteUDP.Add(1)
 	}
 	if desc := p.pc.RemoteDescription(); desc != nil && matchesOffer(candidate, desc.SDP) {
 		if isMDNS(address) {
