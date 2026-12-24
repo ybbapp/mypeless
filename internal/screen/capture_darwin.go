@@ -23,6 +23,11 @@ var graphics struct {
 	event              func(uintptr) uintptr
 	location           func(uintptr) cgPoint
 	bounds             func(uint32) cgRect
+	copyMode           func(uint32) uintptr
+	modePixelW         func(uintptr) uintptr
+	modePixelH         func(uintptr) uintptr
+	modeRefresh        func(uintptr) float64
+	releaseMode        func(uintptr)
 }
 
 var loadGraphics = sync.OnceValue(func() error {
@@ -37,8 +42,39 @@ var loadGraphics = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&graphics.event, handle, "CGEventCreate")
 	purego.RegisterLibFunc(&graphics.location, handle, "CGEventGetLocation")
 	purego.RegisterLibFunc(&graphics.bounds, handle, "CGDisplayBounds")
+	purego.RegisterLibFunc(&graphics.copyMode, handle, "CGDisplayCopyDisplayMode")
+	purego.RegisterLibFunc(&graphics.modePixelW, handle, "CGDisplayModeGetPixelWidth")
+	purego.RegisterLibFunc(&graphics.modePixelH, handle, "CGDisplayModeGetPixelHeight")
+	purego.RegisterLibFunc(&graphics.modeRefresh, handle, "CGDisplayModeGetRefreshRate")
+	purego.RegisterLibFunc(&graphics.releaseMode, handle, "CGDisplayModeRelease")
 	return nil
 })
+
+func displayPixelSize(displayID uint32, fallbackW, fallbackH int) (int, int) {
+	if graphics.copyMode != nil {
+		if mode := graphics.copyMode(displayID); mode != 0 {
+			defer graphics.releaseMode(mode)
+			pw, ph := int(graphics.modePixelW(mode)), int(graphics.modePixelH(mode))
+			if pw > 0 && ph > 0 {
+				return pw, ph
+			}
+		}
+	}
+	return fallbackW, fallbackH
+}
+
+func displayRefreshHz(displayID uint32) int {
+	if graphics.copyMode != nil && graphics.modeRefresh != nil {
+		if mode := graphics.copyMode(displayID); mode != 0 {
+			defer graphics.releaseMode(mode)
+			hz := int(graphics.modeRefresh(mode) + 0.5)
+			if hz >= 30 && hz <= 240 {
+				return hz
+			}
+		}
+	}
+	return 60
+}
 
 var captureAPI struct {
 	queue                 func(string, uintptr) uintptr
@@ -89,9 +125,11 @@ var loadCapture = sync.OnceValue(func() error {
 var errCapture = errors.New("screen: capture unavailable")
 
 type streamer struct {
-	mu      sync.Mutex
-	current *capture
-	initial zoomCamera
+	mu               sync.Mutex
+	current          *capture
+	initial          zoomCamera
+	initialMaxEdge   int
+	disabledDisplays map[uint32]domain.ScreenDisplay
 }
 
 type capture struct {
@@ -109,6 +147,8 @@ type capture struct {
 	rawPixel         uintptr // last captured source buffer (capW x capH)
 	lens             *lensCompositor
 	lastFrame        time.Time
+	lastContentAt    time.Time
+	settleStep       int
 	pending          atomic.Bool
 	onSample         func(domain.ScreenSample)
 	onStatus         func(domain.ScreenStreamStatus)
@@ -246,6 +286,8 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	camera := service.initial
 	service.initial = zoomCamera{}
+	maxEdge := service.initialMaxEdge
+	service.initialMaxEdge = 0
 	if codec != domain.ScreenCodecHEVC && codec != domain.ScreenCodecH264 || onSample == nil || onStatus == nil {
 		return errCapture
 	}
@@ -270,10 +312,15 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	defer release(display)
 	activeID := send[uint32](display, "displayID")
-	run := &capture{owner: service, displayID: activeID, width: send[int](display, "width"), height: send[int](display, "height"), policy: newAdaptive(), onSample: onSample, onStatus: onStatus}
+	physW, physH := displayPixelSize(activeID, send[int](display, "width"), send[int](display, "height"))
+	run := &capture{owner: service, displayID: activeID, width: physW, height: physH, policy: newAdaptive(), onSample: onSample, onStatus: onStatus, settleStep: len(postStopSettleDelays)}
+	run.policy.setDisplayHz(displayRefreshHz(activeID))
 	run.tracker.Reset(activeID)
 	if codec == domain.ScreenCodecH264 {
 		run.policy.limitH264(level)
+	}
+	if maxEdge > 0 {
+		run.policy.applyMaxEdge(maxEdge)
 	}
 	run.onSample = func(sample domain.ScreenSample) {
 		onSample(sample)
@@ -288,6 +335,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	run.camera = camera
 	run.status.Zoom, run.status.FollowCursor = camera.zoom, camera.follow
+	run.status.Displays = service.listDisplaysLocked(activeID)
 	run.capW, run.capH = captureSize(run.width, run.height, run.status.Width, run.status.Height, camera.cropped())
 	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
 	if err != nil {
@@ -317,9 +365,64 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	service.current = run
 	run.done = make(chan struct{})
 	go run.watchDisplay()
+	go run.settleZoom()
 	run.cancel = context.AfterFunc(ctx, func() { service.stop(run) })
 	onStatus(run.status)
 	return nil
+}
+
+// After desktop motion stops, ScreenCaptureKit emits no more frames, leaving
+// the viewer on a motion-quantized P-frame. Re-encoding 2 lightweight static
+// refinement frames (without mutating VideoToolbox session properties!) lets
+// the encoder spend its full residual budget to sharpen text/UI cleanly.
+var postStopSettleDelays = [...]time.Duration{
+	60 * time.Millisecond,
+	150 * time.Millisecond,
+}
+
+func (run *capture) settleZoom() {
+	ticker := time.NewTicker(16 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-run.done:
+			return
+		case now := <-ticker.C:
+			if !run.frames.TryLock() {
+				continue
+			}
+			if run.closed || run.rawPixel == 0 {
+				run.frames.Unlock()
+				continue
+			}
+			// 1. Zoom lens centering settle.
+			if run.camera.cropped() && run.camera.follow {
+				if run.lastFrame.IsZero() || now.Sub(run.lastFrame) >= 15*time.Millisecond {
+					cursor := run.cursorPosition()
+					if run.camera.needsSettle(cursor.X, cursor.Y, run.status.Width, run.status.Height) {
+						func() {
+							defer autoreleasePool()()
+							run.processFrameLocked(run.rawPixel, now)
+						}()
+						run.frames.Unlock()
+						continue
+					}
+				}
+			}
+			// 2. Post-stop sharpness settle: sharpen static desktop text cleanly
+			// without mutating VideoToolbox properties (zero scroll-resume stall).
+			if run.settleStep < len(postStopSettleDelays) && !run.lastContentAt.IsZero() &&
+				now.Sub(run.lastContentAt) >= postStopSettleDelays[run.settleStep] &&
+				run.encoder != nil && !run.encoder.saturated() {
+				run.settleStep++
+				func() {
+					defer autoreleasePool()()
+					run.processFrameLocked(run.rawPixel, now)
+				}()
+			}
+			run.frames.Unlock()
+		}
+	}
 }
 
 func (run *capture) watchDisplay() {
@@ -365,12 +468,13 @@ func (run *capture) switchDisplay(targetID uint32) {
 	if resolvedID == run.displayID {
 		return
 	}
-	dispW, dispH := send[int](display, "width"), send[int](display, "height")
+	dispW, dispH := displayPixelSize(resolvedID, send[int](display, "width"), send[int](display, "height"))
 	bounds := graphics.bounds(resolvedID)
 	filter := send[objc.ID](send[objc.ID](class("SCContentFilter"), "alloc"), "initWithDisplay:excludingWindows:", display, send[objc.ID](class("NSArray"), "array"))
 	defer release(filter)
 
 	run.frames.Lock()
+	run.policy.setDisplayHz(displayRefreshHz(resolvedID))
 	next := run.policy.status(run.status.Codec, dispW, dispH)
 	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
 	nextCapW, nextCapH := captureSize(dispW, dispH, next.Width, next.Height, run.camera.cropped())
@@ -414,6 +518,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 		run.fail(err)
 		return
 	}
+	next.Displays = run.owner.listDisplaysLocked(resolvedID)
 	run.status = next
 	run.pending.Store(true)
 	run.frames.Unlock()
@@ -434,6 +539,22 @@ func (run *capture) reconfigure(status domain.ScreenStreamStatus, capW, capH int
 	config := configureStream(status, capW, capH)
 	defer release(config)
 	return run.command(context.Background(), "updateConfiguration:completionHandler:", config)
+}
+
+func (service *streamer) SetQuality(maxEdge int) {
+	if maxEdge <= 0 {
+		return
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	run := service.current
+	if run == nil {
+		service.initialMaxEdge = maxEdge
+		return
+	}
+	if run.policy.applyMaxEdge(maxEdge) {
+		run.adjust()
+	}
 }
 
 func (service *streamer) SetZoom(zoom float64, follow bool) {
@@ -507,10 +628,16 @@ func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind 
 		}
 	}
 	run.cacheRaw(pixel)
-	run.processFrameLocked(pixel, time.Now())
+	now := time.Now()
+	run.lastContentAt = now
+	run.settleStep = 0
+	run.processFrameLocked(pixel, now)
 }
 
 func (run *capture) processFrameLocked(srcPixel uintptr, now time.Time) {
+	if run.encoder != nil && run.encoder.saturated() {
+		return
+	}
 	pw, ph := captureAPI.width(srcPixel), captureAPI.height(srcPixel)
 	outW, outH := run.status.Width, run.status.Height
 	dt := time.Duration(0)
@@ -599,7 +726,7 @@ func (run *capture) resizeCache(next domain.ScreenStreamStatus) {
 }
 
 func (run *capture) submit() {
-	if run.pixel == 0 || run.encoder.busy.Load() {
+	if run.pixel == 0 || run.encoder.saturated() {
 		return
 	}
 	if run.pending.Swap(false) {
@@ -659,16 +786,21 @@ func (run *capture) fail(error)       { go run.owner.stop(run) }
 func (service *streamer) Stop() error { return service.stop(nil) }
 func (service *streamer) stop(expected *capture) error {
 	service.mu.Lock()
-	defer service.mu.Unlock()
 	run := service.current
 	if run == nil || expected != nil && expected != run {
+		service.mu.Unlock()
 		return nil
 	}
 	service.current = nil
+	hasDisabled := len(service.disabledDisplays) > 0
+	service.mu.Unlock()
 	if run.done != nil {
 		close(run.done)
 	}
 	err := run.close()
+	if hasDisabled {
+		_ = service.RestoreAllDisplays()
+	}
 	run.onStatus(domain.ScreenStreamStatus{})
 	return err
 }
@@ -677,9 +809,11 @@ func (service *streamer) Status() domain.ScreenStreamStatus {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if service.current == nil {
-		return domain.ScreenStreamStatus{}
+		return domain.ScreenStreamStatus{Displays: service.listDisplaysLocked(0)}
 	}
-	return service.current.status
+	st := service.current.status
+	st.Displays = service.listDisplaysLocked(service.current.displayID)
+	return st
 }
 
 func (service *streamer) RequestKeyframe() {
@@ -698,8 +832,19 @@ func (service *streamer) RequestKeyframe() {
 func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if run := service.current; run != nil && run.policy.update(time.Now(), stats) {
+	run := service.current
+	if run == nil {
+		return
+	}
+	switch run.policy.step(time.Now(), stats) {
+	case adaptiveTierChanged:
 		run.adjust()
+	case adaptiveBitrateOnly:
+		run.frames.Lock()
+		if !run.closed && run.encoder != nil {
+			_ = run.encoder.updateBitrate(run.policy.targetBitrate(run.status))
+		}
+		run.frames.Unlock()
 	}
 }
 
@@ -708,6 +853,7 @@ func (run *capture) adjust() {
 	run.frames.Lock()
 	next := run.policy.status(run.status.Codec, run.width, run.height)
 	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
+	next.Displays = run.status.Displays
 	nextCapW, nextCapH := captureSize(run.width, run.height, next.Width, next.Height, run.camera.cropped())
 	run.frames.Unlock()
 
@@ -730,8 +876,9 @@ func (run *capture) adjust() {
 		run.encoder.close()
 		run.encoder = replacement
 		run.encoder.idle = run.encoderIdle
+		_ = run.encoder.configureRate(next, run.policy.targetBitrate(next), false)
 		run.resizeCache(next)
-	} else if err := run.encoder.configure(next); err != nil {
+	} else if err := run.encoder.configureRate(next, run.policy.targetBitrate(next), false); err != nil {
 		run.fail(err)
 		return
 	}

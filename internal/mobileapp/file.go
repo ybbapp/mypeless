@@ -33,12 +33,26 @@ type fileChannel interface {
 	BufferedAmount() uint64
 }
 
-var errFileSize = errors.New("请选择 25 MiB 以内的非空文件")
+var (
+	errFileSize       = errors.New("请选择 25 MiB 以内的非空文件")
+	errFileUnreadable = errors.New("无法读取所选文件，请重试")
+	errFileIsDir      = errors.New("暂不支持直接发送文件夹")
+)
 
 var pickFilesFn = defaultPickFiles
 
 func defaultPickFiles(ctx context.Context, photo bool) ([]string, error) {
 	if photo {
+		if runtime.GOOS == "ios" {
+			var r struct {
+				Paths []string `json:"paths"`
+			}
+			if err := mygo.Native("remoteinput").Call(ctx, "pickPhotos", map[string]any{"limit": maxBatchFiles}, &r); err == nil {
+				return r.Paths, nil
+			} else if !strings.Contains(err.Error(), "NoMethod") {
+				return nil, err
+			}
+		}
 		return imagepicker.Pick(ctx, imagepicker.Options{Kind: imagepicker.Images, Limit: maxBatchFiles})
 	}
 	return mygo.Dialog.Open(mygo.OpenDialogOptions{Multiple: true})
@@ -100,13 +114,49 @@ type droppedEntry struct {
 	Path      string `json:"path"`
 	Name      string `json:"name"`
 	TempOwned bool   `json:"-"`
+	TempRoot  string `json:"-"`
 	Size      int64  `json:"-"`
 }
 
 func removeIfTemp(entry droppedEntry) {
-	if entry.TempOwned && entry.Path != "" {
-		_ = os.Remove(entry.Path)
+	if !entry.TempOwned {
+		return
 	}
+	if entry.TempRoot != "" {
+		_ = os.RemoveAll(entry.TempRoot)
+		return
+	}
+	if entry.Path == "" {
+		return
+	}
+	if info, err := os.Stat(entry.Path); err == nil && info.IsDir() {
+		_ = os.RemoveAll(entry.Path)
+		return
+	}
+	_ = os.Remove(entry.Path)
+}
+
+func resolveLivePhotoBundleImage(dirPath string) (string, os.FileInfo, bool) {
+	if !strings.EqualFold(filepath.Ext(dirPath), ".pvt") {
+		return "", nil, false
+	}
+	items, err := os.ReadDir(dirPath)
+	if err != nil {
+		return "", nil, false
+	}
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif"} {
+		for _, item := range items {
+			if item.IsDir() || !strings.EqualFold(filepath.Ext(item.Name()), ext) {
+				continue
+			}
+			full := filepath.Join(dirPath, item.Name())
+			info, err := os.Stat(full)
+			if err == nil && !info.IsDir() && info.Size() > 0 {
+				return full, info, true
+			}
+		}
+	}
+	return "", nil, false
 }
 
 type transferBatchState struct {
@@ -289,6 +339,8 @@ func validateBatchEntries(entries []droppedEntry) (accepted []droppedEntry, tota
 	}
 
 	skippedFileSize := 0
+	skippedDir := 0
+	skippedUnreadable := 0
 	skippedBatchCap := 0
 	accepted = make([]droppedEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -296,7 +348,26 @@ func validateBatchEntries(entries []droppedEntry) (accepted []droppedEntry, tota
 			continue
 		}
 		info, err := os.Stat(entry.Path)
-		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDropFileBytes {
+		if err != nil {
+			removeIfTemp(entry)
+			skippedUnreadable++
+			continue
+		}
+		if info.IsDir() {
+			if imgPath, imgInfo, ok := resolveLivePhotoBundleImage(entry.Path); ok {
+				if entry.TempOwned && entry.TempRoot == "" {
+					entry.TempRoot = entry.Path
+				}
+				entry.Path = imgPath
+				entry.Name = filepath.Base(imgPath)
+				info = imgInfo
+			} else {
+				removeIfTemp(entry)
+				skippedDir++
+				continue
+			}
+		}
+		if info.Size() <= 0 || info.Size() > maxDropFileBytes {
 			removeIfTemp(entry)
 			skippedFileSize++
 			continue
@@ -318,6 +389,12 @@ func validateBatchEntries(entries []droppedEntry) (accepted []droppedEntry, tota
 	if skippedFileSize > 0 {
 		notes = append(notes, fmt.Sprintf("已跳过 %d 个超过 25 MiB 或空文件", skippedFileSize))
 	}
+	if skippedDir > 0 {
+		notes = append(notes, fmt.Sprintf("已跳过 %d 个文件夹", skippedDir))
+	}
+	if skippedUnreadable > 0 {
+		notes = append(notes, fmt.Sprintf("已跳过 %d 个无法读取的文件", skippedUnreadable))
+	}
 	if skippedBatchCap > 0 {
 		notes = append(notes, fmt.Sprintf("已跳过 %d 个超出 100 MiB 总量上限的文件", skippedBatchCap))
 	}
@@ -325,8 +402,12 @@ func validateBatchEntries(entries []droppedEntry) (accepted []droppedEntry, tota
 
 	if len(accepted) == 0 {
 		switch {
-		case skippedFileSize > 0 && skippedBatchCap == 0:
+		case skippedFileSize > 0 && skippedBatchCap == 0 && skippedDir == 0 && skippedUnreadable == 0:
 			emptyErr = errFileSize.Error()
+		case skippedUnreadable > 0 && skippedFileSize == 0 && skippedDir == 0 && skippedBatchCap == 0:
+			emptyErr = errFileUnreadable.Error()
+		case skippedDir > 0 && skippedFileSize == 0 && skippedUnreadable == 0 && skippedBatchCap == 0:
+			emptyErr = errFileIsDir.Error()
 		case skippedBatchCap > 0:
 			emptyErr = "单次累计不能超过 100 MiB"
 		case truncated > 0:
@@ -418,8 +499,27 @@ func (remote *app) handleDroppedFile(entry droppedEntry) {
 	}
 	if remote.stopTransfer != nil {
 		info, err := os.Stat(entry.Path)
-		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDropFileBytes {
-			_ = os.Remove(entry.Path)
+		if err != nil {
+			removeIfTemp(entry)
+			remote.status = errFileUnreadable.Error()
+			remote.refresh()
+			return
+		}
+		if info.IsDir() {
+			if imgPath, imgInfo, ok := resolveLivePhotoBundleImage(entry.Path); ok {
+				entry.TempRoot = entry.Path
+				entry.Path = imgPath
+				entry.Name = filepath.Base(imgPath)
+				info = imgInfo
+			} else {
+				removeIfTemp(entry)
+				remote.status = errFileIsDir.Error()
+				remote.refresh()
+				return
+			}
+		}
+		if info.Size() <= 0 || info.Size() > maxDropFileBytes {
+			removeIfTemp(entry)
 			remote.status = errFileSize.Error()
 			remote.refresh()
 			return
@@ -587,6 +687,8 @@ func (remote *app) transfer(photo bool) {
 				}
 				if errors.Is(err, context.Canceled) {
 					remote.status = ""
+				} else if strings.Contains(err.Error(), "PhotoLoadFailed") {
+					remote.status = "无法读取所选照片，请确认照片已下载到本地后重试"
 				} else {
 					remote.status = "发送失败，请检查连接或文件权限"
 				}

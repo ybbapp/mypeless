@@ -71,10 +71,17 @@ func TestScreenSplit(t *testing.T) {
 	for _, z := range []string{"2.2×", "3×", "4×"} {
 		v.click(z)
 	}
+	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1.6 || msg.Follow == nil || !*msg.Follow {
+		t.Fatal(msg)
+	}
+	v.click("缩放")
 	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1 || msg.Follow == nil || *msg.Follow {
 		t.Fatal(msg)
 	}
-	v.click("跟随")
+	v.click("缩放")
+	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1.6 || msg.Follow == nil || !*msg.Follow {
+		t.Fatal(msg)
+	}
 	v.message(`{"type":"caption","phase":"listening","partialText":"实时字幕"}`)
 	v.Advance(200 * time.Millisecond)
 	if v.bounds("触控板").H != pad.H {
@@ -226,5 +233,50 @@ func TestScreenStallRequestsKeyframe(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("no feedback", kind)
 		}
+	}
+}
+
+func TestScreenFeedKeyframeGatingOnDrop(t *testing.T) {
+	// Verify isKeyframeAccessUnit detects H.264 IDR (type 5) and HEVC IRAP (16..21)
+	// and rejects non-keyframe P-frames.
+	h264IDR := []byte{0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2}
+	h264P := []byte{0, 0, 0, 1, 0x41, 2}
+	hevcIDR := []byte{0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x26, 1, 2}
+	hevcP := []byte{0, 0, 0, 1, 0x02, 1, 2}
+	if !isKeyframeAccessUnit(h264IDR, false) || isKeyframeAccessUnit(h264P, false) {
+		t.Fatal("H.264 keyframe detection failed")
+	}
+	if !isKeyframeAccessUnit(hevcIDR, true) || isKeyframeAccessUnit(hevcP, true) {
+		t.Fatal("HEVC keyframe detection failed")
+	}
+
+	// Simulate packet gap (seq 1 -> seq 3) with timestamp advancing past
+	// SampleBuilder's 120ms (10800 ticks) NACK wait window: feed must drop the
+	// broken P-frame, set needKey, signal immediate keyframe request, and only
+	// resume pushing once a clean IDR arrives.
+	f := newScreenFeed()
+	f.builder = screenBuilder(false)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 3000, Marker: true}, Payload: []byte{0x65, 1}}, false)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 3, Timestamp: 6000, Marker: true}, Payload: []byte{0x41, 2}}, false)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 4, Timestamp: 20000, Marker: true}, Payload: []byte{0x41, 3}}, false)
+	if !f.needKey.Load() {
+		t.Fatal("expected needKey set after RTP drop on P-frame")
+	}
+	select {
+	case <-f.keyReq:
+	default:
+		t.Fatal("expected immediate keyReq signal on drop")
+	}
+	// Drain initial IDR; the two corrupted/post-drop P-frames must NOT be queued.
+	if len(f.frames) != 1 {
+		t.Fatalf("expected only initial IDR queued (broken P-frames dropped), got %d", len(f.frames))
+	}
+	<-f.frames
+	// Push fresh IDR + next packet (SampleBuilder buffers 1 packet ahead to
+	// confirm sample boundaries) -> clears needKey and queues cleanly.
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 5, Timestamp: 23000, Marker: true}, Payload: []byte{0x65, 4}}, false)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 6, Timestamp: 26000, Marker: true}, Payload: []byte{0x41, 5}}, false)
+	if f.needKey.Load() || len(f.frames) != 1 {
+		t.Fatalf("expected recovery on IDR: needKey=%v queued=%d", f.needKey.Load(), len(f.frames))
 	}
 }

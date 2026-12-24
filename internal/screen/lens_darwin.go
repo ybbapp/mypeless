@@ -97,10 +97,13 @@ func ciRoundedRect(r rect, radius float64, color objc.ID) objc.ID {
 	return ciOutput(f)
 }
 
+const lensPoolSize = 4
+
 type lensCompositor struct {
 	ctx        objc.ID
 	colorSpace uintptr
-	outPixel   uintptr
+	outPixels  [lensPoolSize]uintptr
+	outNext    int
 	outW, outH int
 }
 
@@ -126,20 +129,30 @@ func newLensCompositor(outW, outH int) (*lensCompositor, error) {
 }
 
 func (c *lensCompositor) resize(outW, outH int) error {
-	if c.outPixel != 0 && c.outW == outW && c.outH == outH {
+	if c.outPixels[0] != 0 && c.outW == outW && c.outH == outH {
 		return nil
 	}
-	if c.outPixel != 0 {
-		vt.release(c.outPixel)
-		c.outPixel = 0
+	for i := range c.outPixels {
+		if c.outPixels[i] != 0 {
+			vt.release(c.outPixels[i])
+			c.outPixels[i] = 0
+		}
 	}
 	emptyDict := send[objc.ID](class("NSDictionary"), "dictionary")
 	attrs := send[objc.ID](class("NSDictionary"), "dictionaryWithObject:forKey:", emptyDict, ciAPI.iosurfaceKey)
-	var pixel uintptr
-	if code := ciAPI.createPixel(0, outW, outH, pixelFormatBGRA, uintptr(attrs), &pixel); code != 0 || pixel == 0 {
-		return errors.New("screen: failed to allocate lens output buffer")
+	for i := range c.outPixels {
+		var pixel uintptr
+		if code := ciAPI.createPixel(0, outW, outH, pixelFormatBGRA, uintptr(attrs), &pixel); code != 0 || pixel == 0 {
+			for j := 0; j < i; j++ {
+				vt.release(c.outPixels[j])
+				c.outPixels[j] = 0
+			}
+			return errors.New("screen: failed to allocate lens output buffer")
+		}
+		c.outPixels[i] = pixel
 	}
-	c.outPixel, c.outW, c.outH = pixel, outW, outH
+	c.outNext = 0
+	c.outW, c.outH = outW, outH
 	return nil
 }
 
@@ -147,9 +160,11 @@ func (c *lensCompositor) close() {
 	if c == nil {
 		return
 	}
-	if c.outPixel != 0 {
-		vt.release(c.outPixel)
-		c.outPixel = 0
+	for i := range c.outPixels {
+		if c.outPixels[i] != 0 {
+			vt.release(c.outPixels[i])
+			c.outPixels[i] = 0
+		}
 	}
 	if c.colorSpace != 0 {
 		ciAPI.releaseColorSpace(c.colorSpace)
@@ -163,8 +178,10 @@ func (c *lensCompositor) close() {
 
 // Render composites the full desktop as a softly dimmed background with a
 // floating shadowed, glass-bordered Retina magnifier lens around the cursor.
+// It rotates across a ring of IOSurface buffers so VideoToolbox never encodes
+// from a buffer being overwritten by CoreImage.
 func (c *lensCompositor) Render(srcPixel uintptr, layout lensLayout) (uintptr, error) {
-	if c == nil || c.ctx == 0 || c.outPixel == 0 || srcPixel == 0 || !layout.Active {
+	if c == nil || c.ctx == 0 || c.outPixels[0] == 0 || srcPixel == 0 || !layout.Active {
 		return 0, errors.New("screen: invalid lens render state")
 	}
 	capW, capH := float64(ciAPI.width(srcPixel)), float64(ciAPI.height(srcPixel))
@@ -219,6 +236,8 @@ func (c *lensCompositor) Render(srcPixel uintptr, layout lensLayout) (uintptr, e
 	ciSet(blend, "inputMaskImage", mask)
 	finalImg := ciCrop(ciOutput(blend), frameRect)
 
-	send[objc.ID](c.ctx, "render:toCVPixelBuffer:bounds:colorSpace:", finalImg, c.outPixel, cgRect(frameRect), c.colorSpace)
-	return c.outPixel, nil
+	dstPixel := c.outPixels[c.outNext]
+	c.outNext = (c.outNext + 1) % len(c.outPixels)
+	send[objc.ID](c.ctx, "render:toCVPixelBuffer:bounds:colorSpace:", finalImg, dstPixel, cgRect(frameRect), c.colorSpace)
+	return dstPixel, nil
 }

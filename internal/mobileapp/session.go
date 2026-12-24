@@ -37,21 +37,46 @@ func normalizeKeyboardHeight(raw string) string {
 	}
 }
 
+const (
+	screenQualityAuto   = "auto"
+	screenQualitySmooth = "smooth"
+	screenQualityHD     = "hd"
+	screenQualityUltra  = "ultra"
+)
+
+func normalizeScreenQuality(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case screenQualitySmooth:
+		return screenQualitySmooth
+	case screenQualityHD:
+		return screenQualityHD
+	case screenQualityUltra:
+		return screenQualityUltra
+	default:
+		return screenQualityAuto
+	}
+}
+
 type preferences struct {
-	EdgeArrowsEnabled bool   `json:"edgeArrowsEnabled"`
-	Theme             string `json:"theme"`
-	KeyboardHeight    string `json:"keyboardHeight,omitempty"`
-	KeepAlive         bool   `json:"keepAlive"`
-	CallKitKeepAlive  bool   `json:"callKitKeepAlive"`
-	ProximityAudio    bool   `json:"proximityAudio"`
-	KeepScreenOn      bool   `json:"keepScreenOn"`
-	HapticsEnabled    bool   `json:"hapticsEnabled"`
-	OLEDAutoBlackout  bool   `json:"oledAutoBlackout"`
-	NaturalScroll     bool   `json:"naturalScroll"`
+	EdgeArrowsEnabled    bool    `json:"edgeArrowsEnabled"`
+	Theme                string  `json:"theme"`
+	KeyboardHeight       string  `json:"keyboardHeight,omitempty"`
+	PreferSystemKeyboard bool    `json:"preferSystemKeyboard,omitempty"`
+	FullscreenMirrorHand bool    `json:"fullscreenMirrorHand,omitempty"`
+	ScreenZoom           float64 `json:"screenZoom,omitempty"`
+	ScreenZoomLevel      float64 `json:"screenZoomLevel,omitempty"`
+	ScreenQuality        string  `json:"screenQuality,omitempty"`
+	KeepAlive            bool    `json:"keepAlive"`
+	CallKitKeepAlive     bool    `json:"callKitKeepAlive"`
+	ProximityAudio       bool    `json:"proximityAudio"`
+	KeepScreenOn         bool    `json:"keepScreenOn"`
+	HapticsEnabled       bool    `json:"hapticsEnabled"`
+	OLEDAutoBlackout     bool    `json:"oledAutoBlackout"`
+	NaturalScroll        bool    `json:"naturalScroll"`
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -60,6 +85,7 @@ func decodePreferences(data []byte) preferences {
 		prefs.Theme = "auto"
 	}
 	prefs.KeyboardHeight = normalizeKeyboardHeight(prefs.KeyboardHeight)
+	prefs.ScreenQuality = normalizeScreenQuality(prefs.ScreenQuality)
 	return prefs
 }
 
@@ -87,6 +113,7 @@ func (remote *app) loadPreferences(data []byte) {
 
 func (remote *app) savePreferences() {
 	remote.prefs.KeyboardHeight = normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
+	remote.prefs.ScreenQuality = normalizeScreenQuality(remote.prefs.ScreenQuality)
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
@@ -105,6 +132,10 @@ type powerState struct {
 	host                              string
 }
 
+func (remote *app) suppressProximitySensor() bool {
+	return remote.desktop.open || (remote.desktop.viewportW > 0 && remote.desktop.viewportW > remote.desktop.viewportH)
+}
+
 func (remote *app) syncPower() {
 	if remote.power == nil {
 		return
@@ -117,7 +148,7 @@ func (remote *app) syncPower() {
 	remote.power <- powerState{
 		alive:     active && remote.prefs.KeepAlive,
 		callKit:   active && remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive,
-		proximity: active && remote.prefs.ProximityAudio,
+		proximity: active && remote.prefs.ProximityAudio && !remote.suppressProximitySensor(),
 		screen:    active && remote.prefs.KeepScreenOn,
 		host:      remote.info.HostName,
 	}
@@ -297,6 +328,9 @@ func (remote *app) updateControl(message event, now time.Time) {
 	}
 	remote.syncMic()
 	remote.syncVolumeControl()
+	if remote.hasControl() {
+		remote.maybeAutoOpenScreen()
+	}
 }
 
 func (remote *app) remaining(now time.Time) int {

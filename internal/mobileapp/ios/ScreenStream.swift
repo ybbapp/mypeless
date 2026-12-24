@@ -35,6 +35,9 @@ final class ScreenStream: NSObject {
         guard VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
             decoderSpecification: nil, imageBufferAttributes: attrs as CFDictionary,
             outputCallback: nil, decompressionSessionOut: &next) == noErr else { return false }
+        if let next {
+            VTSessionSetProperty(next, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        }
         if let session { VTDecompressionSessionInvalidate(session) }
         session = next
         format = description
@@ -42,28 +45,42 @@ final class ScreenStream: NSObject {
         return true
     }
 
+    private static func findStartCode(_ buf: UnsafeBufferPointer<UInt8>, from offset: Int) -> Int? {
+        let limit = buf.count - 3
+        var i = offset
+        while i < limit {
+            if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
     @objc(decode:length:hevc:output:capacity:)
     func decode(_ input: UnsafePointer<UInt8>, length: Int, hevc: Bool,
                 output: UnsafeMutablePointer<UInt8>, capacity: Int) -> Int64 {
         autoreleasepool {
-            let data = Data(bytes: input, count: length)
-            let prefix = Data([0, 0, 0, 1])
-            var start = data.range(of: prefix)?.upperBound ?? length
+            let buf = UnsafeBufferPointer(start: input, count: length)
+            guard let first = Self.findStartCode(buf, from: 0) else { return 0 }
+            var start = first + 4
             var sets = [Data]()
             var payload = Data()
+            payload.reserveCapacity(length)
             while start < length {
-                let next = data.range(of: prefix, in: start ..< length)
-                let end = next?.lowerBound ?? length
+                let next = Self.findStartCode(buf, from: start)
+                let end = next ?? length
                 if end <= start { return -1 }
-                let type = hevc ? (data[start] >> 1) & 63 : data[start] & 31
+                let type = hevc ? (buf[start] >> 1) & 63 : buf[start] & 31
                 if hevc ? (32...34).contains(type) : (7...8).contains(type) {
-                    sets.append(data.subdata(in: start ..< end))
+                    sets.append(Data(bytes: input + start, count: end - start))
                 } else {
                     var size = UInt32(end - start).bigEndian
                     withUnsafeBytes(of: &size) { payload.append(contentsOf: $0) }
-                    payload.append(data[start ..< end])
+                    payload.append(input + start, count: end - start)
                 }
-                start = next?.upperBound ?? length
+                guard let nextPos = next else { break }
+                start = nextPos + 4
             }
             if !sets.isEmpty && !configure(sets, hevc: hevc) { return -1 }
             guard let session, let format, !payload.isEmpty else { return 0 }
@@ -81,10 +98,23 @@ final class ScreenStream: NSObject {
                 let sample else { return -1 }
             // No async or temporal processing flags: the callback finishes before return.
             var picture: CVPixelBuffer?
-            let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
+            var status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
                 flags: [], infoFlagsOut: nil) { code, _, image, _, _ in
                     if code == noErr { picture = image }
                 }
+            if status == kVTInvalidSessionErr && !parameters.isEmpty {
+                // Rebuild VideoToolbox session cleanly after iOS background/foreground transitions.
+                VTDecompressionSessionInvalidate(session)
+                self.session = nil
+                let cached = parameters
+                parameters = []
+                if configure(cached, hevc: hevc), let rebuilt = self.session {
+                    status = VTDecompressionSessionDecodeFrame(rebuilt, sampleBuffer: sample,
+                        flags: [], infoFlagsOut: nil) { code, _, image, _, _ in
+                            if code == noErr { picture = image }
+                        }
+                }
+            }
             guard status == noErr, let picture else { return -1 }
             let w = CVPixelBufferGetWidth(picture), h = CVPixelBufferGetHeight(picture)
             guard w * h * 3 / 2 <= capacity, CVPixelBufferGetPlaneCount(picture) == 2,
@@ -93,8 +123,14 @@ final class ScreenStream: NSObject {
             for plane in 0...1 {
                 guard let base = CVPixelBufferGetBaseAddressOfPlane(picture, plane) else { return -1 }
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(picture, plane)
-                for row in 0..<(plane == 0 ? h : h / 2) {
-                    memcpy(output + plane * w * h + row * w, base + row * stride, w)
+                let rows = plane == 0 ? h : h / 2
+                let dst = output + plane * w * h
+                if stride == w {
+                    memcpy(dst, base, w * rows)
+                } else {
+                    for row in 0..<rows {
+                        memcpy(dst + row * w, base + row * stride, w)
+                    }
                 }
             }
             return Int64(w) << 32 | Int64(h)

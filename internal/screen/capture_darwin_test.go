@@ -18,7 +18,7 @@ func TestStreamConfiguration(t *testing.T) {
 	config := configureStream(status, status.Width, status.Height)
 	defer release(config)
 	interval := send[cmTime](config, "minimumFrameInterval")
-	if interval.Value != 1 || interval.Scale != 24 || interval.Flags != 1 || interval.Epoch != 0 || send[int](config, "width") != 1280 || send[int](config, "height") != 720 {
+	if interval.Value != 1 || interval.Scale != 45 || interval.Flags != 1 || interval.Epoch != 0 || send[int](config, "width") != 1600 || send[int](config, "height") != 900 {
 		t.Fatal(interval)
 	}
 }
@@ -90,16 +90,19 @@ func TestLensCompositorDarwin(t *testing.T) {
 	}
 
 	start := time.Now()
-	out, err := comp.Render(src, layout)
+	out1, err := comp.Render(src, layout)
 	cold := time.Since(start)
-	if err != nil || out == 0 {
+	if err != nil || out1 == 0 {
 		t.Fatalf("Render failed: %v", err)
 	}
 	warmStart := time.Now()
-	out, err = comp.Render(src, layout)
+	out, err := comp.Render(src, layout)
 	warm := time.Since(warmStart)
 	if err != nil || out == 0 {
 		t.Fatalf("Warm Render failed: %v", err)
+	}
+	if out == out1 {
+		t.Fatalf("expected lensCompositor to rotate across distinct CVPixelBuffers to avoid encoder race, got same buffer %#x", out)
 	}
 	t.Logf("Metal GPU lens render %dx%d -> %dx%d cold=%s warm=%s (dest=%+v)", capW, capH, outW, outH, cold, warm, layout.Dest)
 

@@ -23,12 +23,24 @@ type ScreenClientStats struct {
 	Dropped, RTTMs, Width, Height int
 }
 
+type ScreenDisplay struct {
+	ID      uint32 `json:"id"`
+	Name    string `json:"name"`
+	Main    bool   `json:"main,omitempty"`
+	Builtin bool   `json:"builtin,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Active  bool   `json:"active,omitempty"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
+}
+
 type ScreenStreamStatus struct {
 	Active                   bool
 	Codec                    ScreenCodec
 	Width, Height, FPS, Tier int
 	Zoom                     float64
 	FollowCursor             bool
+	Displays                 []ScreenDisplay
 }
 
 type ScreenStreamer interface {

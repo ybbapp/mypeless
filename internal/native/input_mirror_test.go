@@ -197,8 +197,11 @@ type fakeInputMirrorAX struct {
 	editableRegion bool
 	selRange       axRange
 	hasSelection   bool
-	setValueStatus int32
-	setRangeStatus int32
+	setValueStatus  int32
+	setRangeStatus  int32
+	placeholder     string
+	domBacked       bool
+	ignoreValueSet  bool
 
 	valueReads  int
 	rangeReads  int
@@ -271,9 +274,18 @@ func (f *fakeInputMirrorAX) stringAttr(_ uintptr, attr string) (string, bool) {
 	case axValue:
 		f.valueReads++
 		return f.value, true
+	case axPlaceholderValueAttr:
+		return f.placeholder, f.placeholder != ""
 	default:
 		return "", false
 	}
+}
+
+func (f *fakeInputMirrorAX) hasAttr(_ uintptr, attr string) bool {
+	if f.domBacked && (attr == axDOMClassListAttr || attr == axDOMIdentifierAttr) {
+		return true
+	}
+	return false
 }
 
 func (f *fakeInputMirrorAX) isAttrSettable(_ uintptr, attr string) bool {
@@ -296,7 +308,9 @@ func (f *fakeInputMirrorAX) setStringAttr(_ uintptr, attr, value string) int32 {
 		if f.setValueStatus != 0 {
 			return f.setValueStatus
 		}
-		f.value = value
+		if !f.ignoreValueSet {
+			f.value = value
+		}
 		return 0
 	}
 	return axUnsupportedAttr
@@ -457,20 +471,30 @@ func TestReadOnlyVsEditableAndNonInputClassification(t *testing.T) {
 			wantEditable: true,
 		},
 		{
-			name:         "read-only electron text area",
+			name:         "read-only electron text area (slack excluded as rich text)",
 			role:         "AXTextArea",
 			bundleID:     "com.tinyspeck.slackmacgap",
 			settable:     false,
-			wantActive:   true,
+			wantActive:   false,
 			wantEditable: false,
-			wantWriteErr: errInputMirrorReadOnly,
+			wantWriteErr: domain.ErrInvalidConfig,
 		},
 		{
-			name:         "settable web area",
+			name:         "feishu lark rich text excluded even when settable",
+			role:         "AXTextArea",
+			bundleID:     "com.electron.lark",
+			settable:     true,
+			wantActive:   false,
+			wantEditable: false,
+			wantWriteErr: domain.ErrInvalidConfig,
+		},
+		{
+			name:         "settable web area excluded from AXValue mirror",
 			role:         "AXWebArea",
 			settable:     true,
-			wantActive:   true,
-			wantEditable: true,
+			wantActive:   false,
+			wantEditable: false,
+			wantWriteErr: domain.ErrInvalidConfig,
 		},
 		{
 			name:         "non-settable web area is inactive",
@@ -594,4 +618,57 @@ func TestWriteFocusedInputEmojiSelectionAndPermissions(t *testing.T) {
 		t.Fatalf("untrusted write err = %v, want ErrPermissionRequired", err)
 	}
 	ax.assertNoLeaks(t)
+}
+
+func TestInputMirrorExcludesDOMPlaceholderAndUnreflectedWrite(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. DOM-backed AXTextArea (Chromium/WebKit contenteditable) must not mirror.
+	domAX := newFakeInputMirrorAX()
+	domAX.frontBundleID = "com.google.Chrome"
+	domAX.role = "AXTextArea"
+	domAX.valueSettable = true
+	domAX.domBacked = true
+	domAX.value = "发送给 张三"
+	snap, err := readFocusedInputWithAX(ctx, domAX)
+	if err != nil {
+		t.Fatalf("readFocusedInputWithAX error: %v", err)
+	}
+	if snap.Active || snap.Editable {
+		t.Fatalf("DOM-backed text area must be inactive, got %+v", snap)
+	}
+
+	// 2. Native field where AXValue equals AXPlaceholderValue must report empty text (never leak placeholder).
+	phAX := newFakeInputMirrorAX()
+	phAX.role = "AXTextField"
+	phAX.value = "输入搜索词"
+	phAX.placeholder = "输入搜索词"
+	snap, err = readFocusedInputWithAX(ctx, phAX)
+	if err != nil {
+		t.Fatalf("readFocusedInputWithAX error: %v", err)
+	}
+	if !snap.Active || !snap.Editable || snap.Text != "" {
+		t.Fatalf("placeholder must be stripped to empty text, got %+v", snap)
+	}
+
+	// 3. Missing AXSelectedTextRange must default caret to end of text, not 0.
+	selAX := newFakeInputMirrorAX()
+	selAX.value = "你好"
+	selAX.hasSelection = false
+	snap, err = readFocusedInputWithAX(ctx, selAX)
+	if err != nil {
+		t.Fatalf("readFocusedInputWithAX error: %v", err)
+	}
+	if snap.SelStart != 2 || snap.SelEnd != 2 {
+		t.Fatalf("expected caret at end (2,2) when selection unavailable, got (%d,%d)", snap.SelStart, snap.SelEnd)
+	}
+
+	// 4. WriteFocusedInput must detect silent no-op AXValue writes and return ErrInputMirrorReadOnly.
+	noopAX := newFakeInputMirrorAX()
+	noopAX.value = ""
+	noopAX.ignoreValueSet = true
+	post, err := writeFocusedInputWithAX(ctx, noopAX, domain.InputMirrorEdit{Text: "hello", SelStart: 5, SelEnd: 5})
+	if !errors.Is(err, domain.ErrInputMirrorReadOnly) || post.Active {
+		t.Fatalf("expected ErrInputMirrorReadOnly and inactive snapshot on unreflected write, got err=%v snap=%+v", err, post)
+	}
 }

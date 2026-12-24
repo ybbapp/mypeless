@@ -364,3 +364,60 @@ func TestTransferFromKeyboardModePreservesComposerMode(t *testing.T) {
 		t.Fatalf("expected keyboard mode preserved after transfer completion: got %s", a.composerModeValue())
 	}
 }
+
+func TestValidateBatchEntriesDistinguishesMissingDirAndOversized(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Missing/unreadable path must not report the misleading 25 MiB error.
+	_, _, _, errMsg := validateBatchEntries([]droppedEntry{{Path: filepath.Join(dir, "missing.jpg")}})
+	if errMsg != errFileUnreadable.Error() {
+		t.Fatalf("expected %q for missing file, got %q", errFileUnreadable.Error(), errMsg)
+	}
+
+	// 2. Plain directory must report directory error (and be cleaned up when temp-owned).
+	plainDir := filepath.Join(dir, "folder")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, plainDir, "nested.txt", 32)
+	_, _, _, errMsg = validateBatchEntries([]droppedEntry{{Path: plainDir, TempOwned: true}})
+	if errMsg != errFileIsDir.Error() {
+		t.Fatalf("expected %q for plain directory, got %q", errFileIsDir.Error(), errMsg)
+	}
+	if _, err := os.Stat(plainDir); !os.IsNotExist(err) {
+		t.Fatalf("expected temp-owned directory to be cleaned up, err=%v", err)
+	}
+
+	// 3. Empty file still reports errFileSize.
+	empty := writeSizedFile(t, dir, "empty.jpg", 0)
+	_, _, _, errMsg = validateBatchEntries([]droppedEntry{{Path: empty, TempOwned: true}})
+	if errMsg != errFileSize.Error() {
+		t.Fatalf("expected %q for empty file, got %q", errFileSize.Error(), errMsg)
+	}
+}
+
+func TestValidateBatchEntriesExtractsLivePhotoBundleImage(t *testing.T) {
+	dir := t.TempDir()
+	pvt := filepath.Join(dir, "0-IMG_1234.pvt")
+	if err := os.MkdirAll(pvt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, pvt, "IMG_1234.mov", 4096)
+	still := writeSizedFile(t, pvt, "IMG_1234.heic", 2048)
+
+	accepted, totalBytes, notice, emptyErr := validateBatchEntries([]droppedEntry{{
+		Path:      pvt,
+		Name:      "0-IMG_1234.pvt",
+		TempOwned: true,
+	}})
+	if emptyErr != "" || notice != "" {
+		t.Fatalf("unexpected error=%q notice=%q", emptyErr, notice)
+	}
+	if len(accepted) != 1 || accepted[0].Path != still || accepted[0].Name != "IMG_1234.heic" || totalBytes != 2048 {
+		t.Fatalf("expected extracted still image %s (2048 bytes), got %+v total=%d", still, accepted, totalBytes)
+	}
+	removeIfTemp(accepted[0])
+	if _, err := os.Stat(pvt); !os.IsNotExist(err) {
+		t.Fatalf("expected entire temp-owned .pvt bundle cleaned up, err=%v", err)
+	}
+}

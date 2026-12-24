@@ -30,6 +30,13 @@ type app struct {
 	revision                               *ui.Signal[int]
 	toolsSig                               *ui.Signal[string]
 	composerMode                           *ui.Signal[string]
+	keyboardSource                         *ui.Signal[string]
+	builtinKeyboardSupported               bool
+	builtinKeyboardVisible                 bool
+	builtinKbdHeight                       *ui.Signal[float32]
+	builtinPreedit                         *ui.Signal[string]
+	builtinLastSent                        *ui.Signal[string]
+	builtinKeyboardFn                      func(method string, payload map[string]any)
 	voiceLevel                             *ui.Signal[float32]
 	voiceLevelAt                           time.Time
 	pendingKeyboardFocus                   bool
@@ -109,6 +116,7 @@ type app struct {
 	keyboardPlatform                       string
 	openSettingsAction                     func(picker bool)
 	showMicModesAction                     func()
+	setOrientationFn                       func(mode string)
 	remoteEnabled                          bool
 	remoteAccessibility                    bool
 	appSwitcher                            bool
@@ -153,9 +161,30 @@ func (remote *app) syncSystemBars(dark bool) {
 	}
 	mygo.SystemBars.SetStyle(style)
 	go mygo.Native("remoteinput").Call(context.Background(), "setSystemBarTheme", map[string]any{
-		"dark": dark,
-		"bg":   bg,
+		"dark":      dark,
+		"bg":        bg,
+		"immersive": false,
 	}, nil)
+	remote.syncBuiltinKeyboardState()
+}
+
+func (remote *app) setFullscreenSystemBars(immersive bool) {
+	if remote.window == nil {
+		return
+	}
+	if immersive {
+		mygo.SystemBars.SetStyle(mygo.BarStyleLight)
+		mygo.SystemBars.SetHidden(true)
+		go mygo.Native("remoteinput").Call(context.Background(), "setSystemBarTheme", map[string]any{
+			"dark":      true,
+			"bg":        "#050810",
+			"immersive": true,
+		}, nil)
+		return
+	}
+	mygo.SystemBars.SetHidden(false)
+	remote.systemBarSynced = false
+	remote.syncSystemBars(remote.dark)
 }
 
 func newApp(haptic HapticDriver, send func(command) bool) *app {
@@ -165,8 +194,13 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		routes:               ui.NewSignal(0),
 		toolsSig:             ui.NewSignal(""),
-		composerMode:         ui.NewSignal("voice"),
-		voiceLevel:           ui.NewSignal[float32](0),
+		composerMode:             ui.NewSignal("voice"),
+		keyboardSource:           ui.NewSignal(keyboardSourceSystem),
+		builtinKeyboardSupported: defaultBuiltinKeyboardSupported(),
+		builtinKbdHeight:         ui.NewSignal[float32](0),
+		builtinPreedit:           ui.NewSignal(""),
+		builtinLastSent:          ui.NewSignal(""),
+		voiceLevel:               ui.NewSignal[float32](0),
 		keyboardOpen:         ui.NewSignal(false),
 		keyboardBlurDebounce: defaultKeyboardBlurDebounce,
 		captionTick:          ui.NewSignal(0),
@@ -277,6 +311,20 @@ func Open() {
 			remote.refresh()
 		}
 	})
+	offFoldMetrics := plugin.On("foldMetrics", func(raw []byte) {
+		var payload struct {
+			SplitY float32 `json:"splitY"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			if payload.SplitY < 0 {
+				payload.SplitY = 0
+			}
+			if remote.desktop.foldSplitY != payload.SplitY {
+				remote.desktop.foldSplitY = payload.SplitY
+				remote.refresh()
+			}
+		}
+	})
 	go plugin.Call(context.Background(), "observe", nil, nil)
 	remote.refreshNativeStatus()
 	offMic := plugin.On("micState", func(raw []byte) {
@@ -324,10 +372,19 @@ func Open() {
 	offLAN := plugin.On("lanDevices", func(raw []byte) {
 		remote.handleLANDevices(raw)
 	})
+	offBuiltinKbdMetrics := plugin.On("builtinKeyboardMetrics", func(raw []byte) {
+		remote.handleBuiltinKeyboardMetrics(raw)
+	})
+	offBuiltinKbdEvent := plugin.On("builtinKeyboardEvent", func(raw []byte) {
+		remote.handleBuiltinKeyboardEvent(raw)
+	})
 	onHide := func() {
 		remote.releaseModifiersOnBackground()
 		remote.stopLANDiscovery()
 		remote.hideWithScreen()
+		if remote.isBuiltinKeyboardActive() {
+			remote.dismissKeyboard()
+		}
 	}
 	remote.window.OnHide(onHide)
 	offBackground := plugin.On("background", func([]byte) { onHide() })
@@ -342,6 +399,7 @@ func Open() {
 		remote.syncModifierLease(false)
 		remote.syncVolumeControl()
 		remote.packRefresh(false)
+		remote.maybeAutoOpenScreen()
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
@@ -361,6 +419,8 @@ func Open() {
 		remote.ime.updates = nil
 		offBackground()
 		offLAN()
+		offBuiltinKbdMetrics()
+		offBuiltinKbdEvent()
 		offAudio()
 		offMic()
 		offTwo()
@@ -374,6 +434,7 @@ func Open() {
 		offDropHover()
 		offDroppedFile()
 		offAudioProfile()
+		offFoldMetrics()
 		remote.stopLANDiscovery()
 		remote.handset.close()
 		remote.disconnect()
@@ -623,7 +684,7 @@ func (remote *app) resetPeer() {
 	remote.dismissKeyboard()
 	remote.clearModifiers()
 	remote.closeScreen()
-	remote.desktop = desktopView{}
+	remote.desktop.resetSession()
 	remote.releaseBackspace()
 	remote.clearDropQueue()
 	remote.finishTransfer("")
@@ -938,7 +999,7 @@ func (remote *app) receive(message event) {
 		if !message.IsController {
 			remote.dismissKeyboard()
 			remote.closeScreen()
-			remote.desktop = desktopView{}
+			remote.desktop.resetSession()
 		}
 		remote.updateControl(message, remote.now())
 	case "caption":

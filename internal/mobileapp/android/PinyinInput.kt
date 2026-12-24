@@ -23,61 +23,9 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private val store by lazy { IMEPackStore(File(ime.noBackupFilesDir, "ime"), Os::rename) }
+    private val engine by lazy { SharedPinyinEngine(ime) }
 
-    private data class Version(val active: IMEPackStore.Active, val inode: Long)
-
-    private fun readVersionOnWorker(): Version? = runCatching {
-        val active = store.active()
-        if (active.source.isEmpty()) null else Version(active, Os.stat(store.file(active).path).st_ino)
-    }.getOrNull()
-
-    private fun openAssetPack(assetPath: String, maxBytes: Int): PinyinPack? = runCatching {
-        ime.assets.openFd(assetPath).use { fd ->
-            FileInputStream(fd.fileDescriptor).use {
-                PinyinPack.map(it.channel, fd.startOffset, fd.length, personal = false, maxBytes = maxBytes)
-            }
-        }
-    }.getOrNull()
-
-    private fun openAssetAssoc(assetPath: String): AssocPack? = runCatching {
-        ime.assets.openFd(assetPath).use { fd ->
-            FileInputStream(fd.fileDescriptor).use {
-                AssocPack.map(it.channel, fd.startOffset, fd.length)
-            }
-        }
-    }.getOrNull()
-
-    private val base by lazy { openAssetPack("ime/base-zh.pack", PinyinPack.BASE_LIMIT) }
-    private val english by lazy { openAssetPack("ime/base-en.pack", PinyinPack.ENGLISH_LIMIT) }
-    private val assoc by lazy { openAssetAssoc("ime/assoc-zh.pack") }
-
-    // Worker-thread-only dictionary state
-    private var loadedPersonalVersion: Version? = null
-    private var loadedDomainsStamp: String = ""
-    private var personalPack: PinyinPack? = null
-    private var domainPacks: List<PinyinPack> = emptyList()
-    private var cachedDecoder: PinyinDecoder? = null
-
-    private fun decoderOnWorker(): PinyinDecoder {
-        var dirty = cachedDecoder == null
-        val version = readVersionOnWorker()
-        if (loadedPersonalVersion != version) {
-            personalPack = version?.let { runCatching { store.read(it.active) }.getOrNull() }
-            loadedPersonalVersion = version.takeIf { personalPack != null }
-            dirty = true
-        }
-        val stamp = runCatching { store.domainsFingerprint() }.getOrDefault("")
-        if (loadedDomainsStamp != stamp) {
-            domainPacks = runCatching { store.readDomains() }.getOrDefault(emptyList())
-            loadedDomainsStamp = stamp
-            dirty = true
-        }
-        if (dirty) {
-            cachedDecoder = PinyinDecoder(base, personalPack, domainPacks, english, assoc)
-        }
-        return cachedDecoder!!
-    }
+    private fun decoderOnWorker(): PinyinDecoder = engine.decoder()
 
     private var preferChinese = true
     private var currentProfile = InputFieldProfile.classify(0)
@@ -385,16 +333,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     private fun extractEnglishWordBeforeCursor(connection: InputConnection): String {
         val before = connection.getTextBeforeCursor(32, 0)?.toString().orEmpty()
-        if (before.isEmpty()) return ""
-        var i = before.length
-        while (i > 0) {
-            val c = before[i - 1]
-            if (c in 'a'..'z' || c in 'A'..'Z') i-- else break
-        }
-        if (i == before.length) return ""
-        // Skip paths/URLs/identifiers with preceding ., /, :, _, @
-        if (i > 0 && before[i - 1] in "./:_@#") return ""
-        return before.substring(i)
+        return SharedPinyinEngine.extractEnglishWord(before)
     }
 
     fun applyEnglishSuggestion(item: Candidate) {

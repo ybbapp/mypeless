@@ -1,0 +1,517 @@
+package mobileapp
+
+import (
+	"testing"
+	"time"
+)
+
+func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
+	t.Run("iPhone SE landscape uses dual-wing with centered stage", func(t *testing.T) {
+		l := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 667, ViewportH: 375, StreamW: 1280, StreamH: 800,
+		})
+		if l.Mode != fullscreenDockDualWing || !l.CompactChrome {
+			t.Fatalf("expected dual-wing compact for iPhone SE landscape, got %+v", l)
+		}
+		if l.LeftWingW < 54 || l.RightWingW < 54 || l.LeftWingW != l.RightWingW {
+			t.Fatalf("expected symmetric thumb wings, got L=%.1f R=%.1f", l.LeftWingW, l.RightWingW)
+		}
+		stageW := 667 - l.LeftWingW - l.RightWingW
+		if stageW < 500 {
+			t.Fatalf("expected generous center stage width >=500pt, got %.1f", stageW)
+		}
+	})
+
+	t.Run("iPhone 17 and wide Android landscape use 2-column dual-wing without shrinking Mac stage", func(t *testing.T) {
+		l := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 874, ViewportH: 402, StreamW: 1280, StreamH: 800,
+		})
+		if l.Mode != fullscreenDockDualWing || l.WingCols != 2 {
+			t.Fatalf("expected 2-column dual-wing for iPhone 17 landscape, got %+v", l)
+		}
+		if l.LeftWingW < 104 || l.RightWingW < 104 {
+			t.Fatalf("expected spacious 2-col wings on 874x402, got L=%.1f R=%.1f", l.LeftWingW, l.RightWingW)
+		}
+		stageW := 874 - l.LeftWingW - l.RightWingW
+		if stageW < 600 {
+			t.Fatalf("stage should keep generous width (>=600pt), got %.1f", stageW)
+		}
+
+		mz := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 915, ViewportH: 412, StreamW: 1280, StreamH: 800,
+		})
+		if mz.Mode != fullscreenDockDualWing || mz.WingCols != 2 || mz.LeftWingW < 110 {
+			t.Fatalf("expected wide 2-col wings on 915x412 Android phone, got %+v", mz)
+		}
+	})
+
+	t.Run("iPad mini landscape uses spacious 2-col side-rail edge dock and supports mirror hand", func(t *testing.T) {
+		normal := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 1133, ViewportH: 744, StreamW: 1280, StreamH: 800,
+		})
+		if normal.Mode != fullscreenDockSideRail || normal.WingCols != 2 || normal.RightWingW < 108 || normal.LeftWingW != 0 {
+			t.Fatalf("expected 2-col right side-rail on iPad landscape, got %+v", normal)
+		}
+		mirrored := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 1133, ViewportH: 744, StreamW: 1280, StreamH: 800, MirrorHand: true,
+		})
+		if mirrored.Mode != fullscreenDockSideRail || mirrored.WingCols != 2 || mirrored.LeftWingW < 108 || mirrored.RightWingW != 0 {
+			t.Fatalf("expected mirrored 2-col left side-rail on iPad landscape, got %+v", mirrored)
+		}
+	})
+
+	t.Run("iPad portrait and iPhone portrait use top-stage with dedicated trackpad", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			w, h float32
+		}{
+			{"iPad mini portrait", 744, 1133},
+			{"iPhone 17 portrait", 402, 874},
+			{"iPhone SE portrait", 375, 667},
+		} {
+			l := resolveFullscreenLayout(fullscreenLayoutInput{
+				ViewportW: tc.w, ViewportH: tc.h, StreamW: 1280, StreamH: 800,
+			})
+			if l.Mode != fullscreenDockTopStage || !l.ShowTrackpad || l.StageHeight < 170 {
+				t.Fatalf("%s: expected top-stage with trackpad, got %+v", tc.name, l)
+			}
+			if l.TopBarHeight+l.StageHeight+l.BottomDeckH > tc.h+1 {
+				t.Fatalf("%s: vertical sum exceeds viewport: %+v", tc.name, l)
+			}
+		}
+	})
+
+	t.Run("iPhone Duo / Android Fold unfolded stays top-stage with crease gap in both orientations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			w, h float32
+		}{
+			{"Duo unfolded portrait", 780, 860},
+			{"Duo unfolded landscape", 860, 780},
+			{"Android Fold unfolded", 840, 700},
+		} {
+			l := resolveFullscreenLayout(fullscreenLayoutInput{
+				ViewportW: tc.w, ViewportH: tc.h, StreamW: 1280, StreamH: 800,
+			})
+			if l.Mode != fullscreenDockTopStage || !l.FoldCrease || l.CreaseGap <= 0 {
+				t.Fatalf("%s: expected top-stage with fold crease gap, got %+v", tc.name, l)
+			}
+			// Top stage must finish above the midpoint hinge so Mac video does not straddle crease.
+			if stageBottom := l.TopBarHeight + l.StageHeight; stageBottom > tc.h*0.50 {
+				t.Fatalf("%s: top stage bottom %.1f straddles midpoint %.1f", tc.name, stageBottom, tc.h*0.50)
+			}
+		}
+	})
+
+	t.Run("Explicit Android hinge FoldSplitY constrains top stage above hinge", func(t *testing.T) {
+		l := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 900, ViewportH: 720, StreamW: 1280, StreamH: 800, FoldSplitY: 360,
+		})
+		if l.Mode != fullscreenDockTopStage || !l.FoldCrease {
+			t.Fatalf("expected fold top-stage with explicit FoldSplitY, got %+v", l)
+		}
+		if l.TopBarHeight+l.StageHeight > 360-l.CreaseGap/2+0.5 {
+			t.Fatalf("stage crossed explicit foldSplitY=360: %+v", l)
+		}
+	})
+
+	t.Run("Keyboard open switches landscape to top-stage above keyboard", func(t *testing.T) {
+		l := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 874, ViewportH: 402, StreamW: 1280, StreamH: 800,
+			KeyboardOpen: true, BuiltinKeyboardH: 220,
+		})
+		if l.Mode != fullscreenDockTopStage || l.ShowTrackpad || l.StageHeight < 80 {
+			t.Fatalf("expected keyboard-safe top-stage without trackpad, got %+v", l)
+		}
+	})
+
+	t.Run("Collapsed mode gives pure fullscreen unless keyboard opens", func(t *testing.T) {
+		c := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 1133, ViewportH: 744, Collapsed: true,
+		})
+		if c.Mode != fullscreenDockCollapsed {
+			t.Fatalf("expected collapsed mode, got %+v", c)
+		}
+		withKbd := resolveFullscreenLayout(fullscreenLayoutInput{
+			ViewportW: 1133, ViewportH: 744, Collapsed: true, KeyboardOpen: true,
+		})
+		if withKbd.Mode != fullscreenDockTopStage {
+			t.Fatalf("keyboard open should override collapsed mode, got %+v", withKbd)
+		}
+	})
+}
+
+func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
+	v := render(t, nil)
+	v.message(availableScreen)
+	v.click("看桌面")
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":24,"tier":2,"codec":"hevc","zoom":2.2,"follow":true}`)
+
+	// 1. Enter fullscreen in portrait (390x844 -> top-stage with non-overlapping top bar, stage, trackpad, bottom deck).
+	v.click("全屏")
+	topBar := v.bounds("全屏顶栏")
+	stage := v.bounds("桌面画面")
+	pad := v.bounds("触控板")
+	if stage.Y < topBar.Y+topBar.H-1 {
+		t.Fatalf("portrait fullscreen stage overlapped top bar: topBar=%+v stage=%+v", topBar, stage)
+	}
+	if pad.Y < stage.Y+stage.H-1 {
+		t.Fatalf("portrait fullscreen dedicated trackpad overlapped stage: stage=%+v pad=%+v", stage, pad)
+	}
+	// Zoom button is accessible directly in fullscreen top bar.
+	v.click("2.2×")
+	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 3 {
+		t.Fatalf("expected zoom cycle to 3x in fullscreen, got %+v", msg)
+	}
+
+	// 2. Rotate to iPhone 17 / SE landscape (667x375 -> centered stage + left/right wings, zero overlap,
+	// and right wing reaches the full right edge of the usable safe area without shifting off-center).
+	v.Resize(667, 375)
+	v.Frame()
+	leftWing := v.bounds("左侧控栏")
+	centerStage := v.bounds("桌面画面")
+	rightWing := v.bounds("右侧控栏")
+	if centerStage.X < leftWing.X+leftWing.W-1 || rightWing.X < centerStage.X+centerStage.W-1 {
+		t.Fatalf("dual-wing overlapped center stage: left=%+v stage=%+v right=%+v", leftWing, centerStage, rightWing)
+	}
+	if rightWing.X+rightWing.W < 660 {
+		t.Fatalf("dual-wing right wing stopped short of right edge (negative-margin shrink bug): right=%+v", rightWing)
+	}
+	// Mirror hand swaps utility/primary wings cleanly.
+	v.click("切换左右手")
+	if !v.remote.prefs.FullscreenMirrorHand {
+		t.Fatal("expected FullscreenMirrorHand toggled true")
+	}
+	// Enter key works directly in dual-wing mode.
+	v.click("回车")
+	if msg := v.last(); msg.Type != "key" || msg.Key != "enter" {
+		t.Fatalf("expected enter key from wing, got %+v", msg)
+	}
+
+	// 3. Resize to iPad mini landscape (1133x744 -> edge-docked stage + single vertical side rail).
+	v.Resize(1133, 744)
+	v.Frame()
+	rail := v.bounds("侧边控轨")
+	ipadStage := v.bounds("桌面画面")
+	// Currently MirrorHand=true -> rail on left, stage on right.
+	if ipadStage.X < rail.X+rail.W-1 {
+		t.Fatalf("mirrored iPad side-rail overlapped stage: rail=%+v stage=%+v", rail, ipadStage)
+	}
+	v.click("切换左右手")
+	if v.remote.prefs.FullscreenMirrorHand {
+		t.Fatal("expected FullscreenMirrorHand toggled back to false")
+	}
+	rail = v.bounds("侧边控轨")
+	ipadStage = v.bounds("桌面画面")
+	if rail.X < ipadStage.X+ipadStage.W-1 {
+		t.Fatalf("default iPad side-rail should sit right of stage without overlap: stage=%+v rail=%+v", ipadStage, rail)
+	}
+
+	// 4. Resize to iPhone Duo / Fold unfolded landscape (860x780 -> top-stage with crease clearance, NOT dual-wing).
+	v.Resize(860, 780)
+	v.Frame()
+	duoTop := v.bounds("全屏顶栏")
+	duoStage := v.bounds("桌面画面")
+	duoPad := v.bounds("触控板")
+	if duoStage.Y+duoStage.H > 780*0.50+2 {
+		t.Fatalf("Duo unfolded stage straddled fold midpoint: top=%+v stage=%+v", duoTop, duoStage)
+	}
+	if duoPad.Y < duoStage.Y+duoStage.H {
+		t.Fatalf("Duo unfolded bottom trackpad overlapped stage: stage=%+v pad=%+v", duoStage, duoPad)
+	}
+
+	// 5. Collapse to pure fullscreen and expand back.
+	v.click("收起或展开浮控")
+	v.bounds("全屏悬浮控制")
+	if _, ok := v.Find("全屏顶栏"); ok {
+		t.Fatal("collapsed fullscreen must hide top bar")
+	}
+	v.click("收起或展开浮控")
+	v.bounds("全屏顶栏")
+
+	// 6. Voice dictation stop/cancel and rich shortcuts/quality preset work inside iPad landscape side-rail.
+	v.Resize(1133, 744)
+	v.Frame()
+	v.click("画质档位")
+	if v.remote.prefs.ScreenQuality != screenQualityHD || v.last().MaxEdge != 2560 {
+		t.Fatalf("expected quality cycle to hd (2560), got pref=%q cmd=%+v", v.remote.prefs.ScreenQuality, v.last())
+	}
+	v.click("画质档位")
+	if v.remote.prefs.ScreenQuality != screenQualityUltra || v.last().MaxEdge != 3200 {
+		t.Fatalf("expected quality cycle to ultra (3200), got pref=%q cmd=%+v", v.remote.prefs.ScreenQuality, v.last())
+	}
+	v.click("⌘C")
+	if msg := v.last(); msg.Type != "key" || msg.Key != "c" || len(msg.Modifiers) != 1 || msg.Modifiers[0] != "cmd" {
+		t.Fatalf("expected ⌘C shortcut from side rail, got %+v", msg)
+	}
+	v.click("↑")
+	if msg := v.last(); msg.Type != "key" || msg.Key != "up" {
+		t.Fatalf("expected up arrow from side rail, got %+v", msg)
+	}
+	v.message(`{"type":"caption","phase":"listening","partialText":"实时字幕"}`)
+	v.Advance(100 * time.Millisecond)
+	v.bounds("取消听写")
+	v.click("停止听写")
+	if msg := v.last(); msg.Action != "stop" {
+		t.Fatalf("expected stop dictation from side rail, got %+v", msg)
+	}
+}
+
+func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
+	v := render(t, nil)
+	// Resize to iPad mini landscape BEFORE screen-state arrives.
+	v.Resize(1133, 744)
+	v.Frame()
+
+	// Receiving available screen-state on iPad automatically opens fullscreen desktop
+	// at 1x with Retina 2560px maxEdge.
+	v.message(availableScreen)
+	if !v.remote.desktop.open || !v.remote.desktop.full {
+		t.Fatalf("expected iPad to auto-open fullscreen desktop: open=%v full=%v", v.remote.desktop.open, v.remote.desktop.full)
+	}
+	startMsg := v.last()
+	if startMsg.Action != "start" || startMsg.Zoom != 1 || startMsg.MaxEdge != 2560 {
+		t.Fatalf("expected iPad start with zoom=1 maxEdge=2560, got %+v", startMsg)
+	}
+	v.bounds("侧边控轨")
+
+	// User toggles zoom on (restores default 2.2x), cycles ratio to 3x, toggles off (1x),
+	// and toggles back on -> restores remembered 3x!
+	v.click("缩放")
+	if v.remote.prefs.ScreenZoom != 2.2 || v.remote.desktop.zoom != 2.2 {
+		t.Fatalf("expected zoom toggle on to restore 2.2x, got pref=%v cur=%v", v.remote.prefs.ScreenZoom, v.remote.desktop.zoom)
+	}
+	v.click("2.2×")
+	if v.remote.prefs.ScreenZoom != 3 || v.remote.prefs.ScreenZoomLevel != 3 {
+		t.Fatalf("expected ratio cycle to 3x, got zoom=%v level=%v", v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	}
+	v.click("缩放")
+	if v.remote.desktop.zoom != 1 || v.remote.prefs.ScreenZoom != 1 || v.remote.prefs.ScreenZoomLevel != 3 {
+		t.Fatalf("expected zoom toggle off to 1x while remembering 3x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	}
+	// Adjusting ratio while zoom is OFF auto-enables zoom to the next preset (4x).
+	v.click("3×")
+	if v.remote.desktop.zoom != 4 || v.remote.prefs.ScreenZoom != 4 || v.remote.prefs.ScreenZoomLevel != 4 {
+		t.Fatalf("expected ratio click while off to auto-enable zoom at 4x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	}
+	// Toggle off then on again -> restores 4x.
+	v.click("缩放")
+	v.click("缩放")
+	if v.remote.desktop.zoom != 4 {
+		t.Fatalf("expected second toggle on to restore remembered 4x, got %v", v.remote.desktop.zoom)
+	}
+
+	// Manually exit fullscreen and close desktop -> subsequent screen-state must NOT force reopen.
+	v.click("退出全屏")
+	v.click("关闭桌面")
+	if v.remote.desktop.open {
+		t.Fatal("expected desktop closed")
+	}
+	v.message(availableScreen)
+	if v.remote.desktop.open {
+		t.Fatal("manual close must not be overridden by auto-open in same connection")
+	}
+
+	// Manually reopening desktop uses the remembered 4x zoom!
+	v.click("看桌面")
+	reopenMsg := v.last()
+	if reopenMsg.Action != "start" || reopenMsg.Zoom != 4 || reopenMsg.MaxEdge != 2560 {
+		t.Fatalf("expected reopened desktop to restore remembered zoom=4, got %+v", reopenMsg)
+	}
+}
+
+func TestProximitySuppressedWhileDesktopOpenOrLandscape(t *testing.T) {
+	v := render(t, nil)
+	v.remote.power = make(chan powerState, 1)
+	v.remote.prefs.ProximityAudio = true
+	v.remote.syncPower()
+	if st := <-v.remote.power; !st.proximity {
+		t.Fatal("expected proximity enabled in portrait non-desktop mode")
+	}
+
+	// 1. Opening desktop screen in portrait suppresses proximity blackout.
+	v.message(availableScreen)
+	v.click("看桌面")
+	if !v.remote.suppressProximitySensor() {
+		t.Fatal("expected proximity suppressed while desktop screen is open")
+	}
+	if st := <-v.remote.power; st.proximity {
+		t.Fatal("powerState.proximity must be false while desktop screen is open")
+	}
+
+	// 2. Closing desktop restores proximity in portrait.
+	v.click("关闭桌面")
+	if v.remote.suppressProximitySensor() {
+		t.Fatal("expected proximity re-enabled after closing desktop in portrait")
+	}
+	if st := <-v.remote.power; !st.proximity {
+		t.Fatal("powerState.proximity must restore true after closing desktop in portrait")
+	}
+
+	// 3. Rotating to landscape suppresses proximity and auto-opens fullscreen desktop.
+	v.Resize(844, 390)
+	v.Frame()
+	if !v.remote.suppressProximitySensor() {
+		t.Fatal("expected proximity suppressed in landscape orientation")
+	}
+	if st := <-v.remote.power; st.proximity {
+		t.Fatal("powerState.proximity must be false in landscape orientation")
+	}
+	if !v.remote.desktop.open {
+		t.Fatal("expected rotating to landscape to auto-open desktop screen")
+	}
+	v.bounds("左侧控栏")
+	v.bounds("右侧控栏")
+}
+
+func TestLandscapeAutoOpensFullscreenDesktop(t *testing.T) {
+	// 1. Connecting while already in landscape opens desktop automatically.
+	v := render(t, nil)
+	v.Resize(874, 402)
+	v.Frame()
+	v.message(availableScreen)
+	if !v.remote.desktop.open {
+		t.Fatal("expected phone already in landscape to auto-open desktop")
+	}
+	v.bounds("左侧控栏")
+	v.bounds("右侧控栏")
+
+	// Exiting fullscreen and closing desktop while staying in landscape does NOT force reopen.
+	v.click("退出全屏")
+	v.click("关闭桌面")
+	if v.remote.desktop.open {
+		t.Fatal("expected desktop closed")
+	}
+	v.message(availableScreen)
+	if v.remote.desktop.open {
+		t.Fatal("manual close in landscape must not be overridden immediately")
+	}
+
+	// Rotating back to portrait resets exitLandscape; rotating to landscape again auto-opens!
+	v.Resize(402, 874)
+	v.Frame()
+	if v.remote.desktop.open {
+		t.Fatal("portrait should stay closed until rotated")
+	}
+	v.Resize(874, 402)
+	v.Frame()
+	if !v.remote.desktop.open {
+		t.Fatal("expected rotating back to landscape to auto-open fullscreen desktop again")
+	}
+	v.bounds("左侧控栏")
+}
+
+func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
+	// 1. iPad mini landscape (1133x744, 16:10 stream) has >100pt vertical slack -> dual-row OLED deck.
+	ipad := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW: 1133, ViewportH: 744, StreamW: 1280, StreamH: 800,
+	})
+	if ipad.BottomStrip != fullscreenStripDual {
+		t.Fatalf("expected iPad landscape to mount dual-row OLED deck, got %+v", ipad)
+	}
+
+	// 2. iPhone 17 landscape with safe insets (874x402, L=62 R=62 B=12) has ~56pt vertical slack -> single-row OLED bar.
+	iphone17 := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW: 874, ViewportH: 402, SafeLeft: 62, SafeRight: 62, SafeBottom: 12,
+		StreamW: 1280, StreamH: 800,
+	})
+	if iphone17.BottomStrip != fullscreenStripSingle {
+		t.Fatalf("expected iPhone 17 landscape to mount single-row merged OLED bar, got %+v", iphone17)
+	}
+
+	// 3. UI verification: render both iPad (dual-row) and iPhone 17 (single-row)
+	// with live apps + Touch Bar items, ensuring zero overlap with stage and clickable shortcuts.
+	v := render(t, nil)
+	v.message(`{"type":"apps","items":[{"pid":10,"bundleId":"com.apple.Safari","name":"Safari","active":true},{"pid":11,"bundleId":"com.microsoft.VSCode","name":"Code"}]}`)
+	v.Resize(1133, 744)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	stage := v.bounds("桌面画面")
+	bottomBar := v.bounds("全屏底栏")
+	if bottomBar.Y < stage.Y+stage.H-1 {
+		t.Fatalf("iPad bottom OLED bar overlapped stage: stage=%+v bar=%+v", stage, bottomBar)
+	}
+	v.click("Code")
+	if msg := v.last(); msg.Type != "activate-app" || msg.PID != 11 {
+		t.Fatalf("expected activate-app PID 11 from fullscreen bottom app switcher, got %+v", msg)
+	}
+	v.click("查找")
+	if msg := v.last(); msg.Type != "key" || msg.Key != "f" {
+		t.Fatalf("expected Touch Bar shortcut (Cmd+F) from fullscreen bottom deck, got %+v", msg)
+	}
+
+	// Switch to iPhone 17 landscape with 16:9 stream (~45pt slack -> single-row merged bar).
+	v.Resize(874, 402)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1080,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+	pStage := v.bounds("桌面画面")
+	pBar := v.bounds("全屏底栏")
+	if pBar.Y < pStage.Y+pStage.H-1 {
+		t.Fatalf("phone bottom single-row OLED bar overlapped stage: stage=%+v bar=%+v", pStage, pBar)
+	}
+	v.click("Safari")
+	if msg := v.last(); msg.Type != "activate-app" || msg.PID != 10 {
+		t.Fatalf("expected activate-app PID 10 from single-row fullscreen bar, got %+v", msg)
+	}
+}
+
+func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
+	// 1. Tapping 看桌面 on portrait phone requests landscape orientation, and
+	// closing desktop restores orientation.
+	var orientations []string
+	v := render(t, func(a *app) {
+		a.setOrientationFn = func(mode string) { orientations = append(orientations, mode) }
+	})
+	v.message(availableScreen)
+	v.click("看桌面")
+	if len(orientations) != 1 || orientations[0] != "landscape" {
+		t.Fatalf("expected phone 看桌面 to request landscape orientation, got %v", orientations)
+	}
+	v.click("关闭桌面")
+	if len(orientations) != 2 || (orientations[1] != "auto" && orientations[1] != "portrait") {
+		t.Fatalf("expected closing desktop to restore orientation, got %v", orientations)
+	}
+
+	// 2. Multi-display Touch Bar pills appear when >=2 displays are reported
+	// and send select-display / solo-display / restore-displays commands.
+	v.Resize(1133, 744)
+	v.Frame()
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","main":true,"builtin":true,"enabled":true,"active":true},{"id":2,"name":"屏1","enabled":true,"active":false}]}`)
+	v.Frame()
+	v.click("屏1")
+	if msg := v.last(); msg.Type != "screen" || msg.Action != "select-display" || msg.DisplayID != 2 {
+		t.Fatalf("expected select-display 2, got %+v", msg)
+	}
+	v.click("仅此屏")
+	if msg := v.last(); msg.Type != "screen" || msg.Action != "solo-display" || msg.DisplayID != 1 {
+		t.Fatalf("expected solo-display 1, got %+v", msg)
+	}
+	// Simulate Mac response with display 2 temporarily disabled -> shows 恢复多屏.
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","main":true,"builtin":true,"enabled":true,"active":true},{"id":2,"name":"屏1","enabled":false,"active":false}]}`)
+	v.Frame()
+	v.bounds("屏1·关")
+	v.click("恢复多屏")
+	if msg := v.last(); msg.Type != "screen" || msg.Action != "restore-displays" {
+		t.Fatalf("expected restore-displays, got %+v", msg)
+	}
+
+	// 3. Proactive landscape check: if screen-state arrives BEFORE control-state
+	// while already in landscape, gaining control immediately auto-opens desktop.
+	v2 := render(t, func(a *app) {
+		a.control = event{Type: "control-state", IsController: false}
+	})
+	v2.Resize(874, 402)
+	v2.Frame()
+	v2.message(availableScreen)
+	if v2.remote.desktop.open {
+		t.Fatal("should not open before control is granted")
+	}
+	v2.message(`{"type":"control-state","isController":true}`)
+	v2.Frame()
+	if !v2.remote.desktop.open {
+		t.Fatal("expected gaining control while already in landscape to proactively open desktop")
+	}
+}

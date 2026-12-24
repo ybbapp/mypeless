@@ -10,7 +10,7 @@
     "distribution": "development",
     "buildNumber": "3102",
     "backgroundModes": ["audio", "voip"],
-    "orientations": ["portrait"],
+    "orientations": ["portrait", "landscape"],
     "infoPlist": {
       "NSAppTransportSecurity": {"NSAllowsLocalNetworking": true},
       "NSBonjourServices": ["_mypeless._tcp"],

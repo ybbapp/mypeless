@@ -4,16 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 type screenTrack struct {
-	track *webrtc.TrackLocalStaticSample
+	track *webrtc.TrackLocalStaticRTP
 	codec domain.ScreenCodec
 	level int
 }
@@ -24,6 +22,16 @@ type levelStreamer interface {
 
 type zoomStreamer interface {
 	SetZoom(zoom float64, follow bool)
+}
+
+type qualityStreamer interface {
+	SetQuality(maxEdge int)
+}
+
+type displayController interface {
+	SelectDisplay(displayID uint32) error
+	SoloDisplay(keepID uint32) error
+	RestoreAllDisplays() error
 }
 
 func (s *Service) reserveScreen(p *peer) error {
@@ -46,7 +54,7 @@ func (s *Service) reserveScreen(p *peer) error {
 				if err := transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
 					return err
 				}
-				track, err := webrtc.NewTrackLocalStaticSample(codec.RTPCodecCapability, "screen", "mypeless-screen")
+				track, err := webrtc.NewTrackLocalStaticRTP(codec.RTPCodecCapability, "screen", "mypeless-screen")
 				if err != nil {
 					return err
 				}
@@ -152,11 +160,15 @@ func sendScreenState(p *peer, available, permission bool, status domain.ScreenSt
 	if status.Zoom <= 0 {
 		status.Zoom = 1
 	}
-	data, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"type": "screen-state", "active": status.Active, "available": available, "permission": permission,
 		"codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier,
 		"zoom": status.Zoom, "follow": status.FollowCursor,
-	})
+	}
+	if len(status.Displays) > 0 {
+		payload["displays"] = status.Displays
+	}
+	data, _ := json.Marshal(payload)
 	_ = p.control.SendText(string(data))
 }
 
@@ -164,9 +176,9 @@ func (screen *screenSession) sendState() {
 	if screen.peer == nil || screen.streamer == nil {
 		return
 	}
-	var status domain.ScreenStreamStatus
-	if screen.running() {
-		status = screen.streamer.Status()
+	status := screen.streamer.Status()
+	if !screen.running() {
+		status.Active = false
 	}
 	sendScreenState(screen.peer, screen.peer.video.track != nil, screen.permission, status)
 }
@@ -250,7 +262,30 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else {
 			screen.sendState()
 		}
+	case msg.Action == "select-display":
+		if dcCtrl, ok := screen.streamer.(displayController); ok {
+			_ = dcCtrl.SelectDisplay(msg.DisplayID)
+		} else {
+			screen.sendState()
+		}
+	case msg.Action == "solo-display":
+		if dcCtrl, ok := screen.streamer.(displayController); ok {
+			_ = dcCtrl.SoloDisplay(msg.DisplayID)
+		} else {
+			screen.sendState()
+		}
+	case msg.Action == "restore-displays":
+		if dcCtrl, ok := screen.streamer.(displayController); ok {
+			_ = dcCtrl.RestoreAllDisplays()
+		} else {
+			screen.sendState()
+		}
 	case msg.Action == "zoom" && screen.cancel != nil:
+		if msg.MaxEdge > 0 {
+			if q, ok := screen.streamer.(qualityStreamer); ok {
+				q.SetQuality(msg.MaxEdge)
+			}
+		}
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
 			zoomer.SetZoom(msg.Zoom, msg.Follow)
 		} else {
@@ -259,6 +294,11 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 	case screen.cancel != nil || msg.Action == "zoom":
 		screen.sendState()
 	default:
+		if msg.MaxEdge > 0 {
+			if q, ok := screen.streamer.(qualityStreamer); ok {
+				q.SetQuality(msg.MaxEdge)
+			}
+		}
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
 			zoomer.SetZoom(msg.Zoom, msg.Follow)
 		}
@@ -276,9 +316,15 @@ func (s *Service) startScreenLocked(p *peer) {
 
 func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
 	video := p.video
+	pacer := newScreenPacer(ctx, video.track, video.codec, func() {
+		if ctx.Err() == nil {
+			streamer.RequestKeyframe()
+		}
+	})
+	context.AfterFunc(ctx, pacer.Close)
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
-			_ = video.track.WriteSample(media.Sample{Data: sample.Data, Duration: min(sample.Duration, 200*time.Millisecond)})
+			pacer.Send(sample)
 		}
 	}
 	onStatus := func(status domain.ScreenStreamStatus) {
@@ -296,6 +342,18 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 			}()
 			return
 		}
+		// Scale pacer ceiling with resolution/fps tier so high-bitrate streams
+		// stay smooth without artificial throttling.
+		estBps := 12_000_000
+		switch {
+		case status.Tier >= 5:
+			estBps = 32_000_000
+		case status.Tier >= 4:
+			estBps = 22_000_000
+		case status.Tier >= 3:
+			estBps = 14_000_000
+		}
+		pacer.SetBitrate(estBps)
 		s.updateScreen(ctx, status)
 		if ctx.Err() == nil {
 			sendScreenState(p, true, true, status)

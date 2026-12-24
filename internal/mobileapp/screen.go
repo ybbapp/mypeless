@@ -1,7 +1,10 @@
 package mobileapp
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"image"
 	"runtime"
 	"strings"
@@ -9,12 +12,14 @@ import (
 	"time"
 
 	"github.com/ebitengine/purego"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 type screenState struct {
@@ -22,6 +27,7 @@ type screenState struct {
 	Codec                                 string
 	Width, Height, FPS, Tier              int
 	Zoom                                  float64
+	Displays                              []domain.ScreenDisplay
 }
 
 type screenStats struct {
@@ -45,6 +51,9 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 		}
 		for _, c := range t.Receiver().GetParameters().Codecs {
 			if strings.EqualFold(c.MimeType, mime) && !strings.Contains(c.SDPFmtpLine, "packetization-mode=0") {
+				if mime == webrtc.MimeTypeH264 && strings.Contains(c.SDPFmtpLine, "level-asymmetry-allowed=1") {
+					c.SDPFmtpLine = strings.Replace(c.SDPFmtpLine, "42e01f", "42e033", 1)
+				}
 				preferred = append(preferred, c)
 			}
 		}
@@ -79,7 +88,10 @@ func screenBuilder(hevc bool) *samplebuilder.SampleBuilder {
 	if hevc {
 		unpack = &codecs.H265Depacketizer{}
 	}
-	return samplebuilder.New(128, unpack, 90000, samplebuilder.WithMaxTimeDelay(120*time.Millisecond))
+	// 1024-packet jitter/reassembly window (~1.2 MB) so high-bitrate 1920/3200
+	// Retina keyframes never overflow; 80ms delay gives Wi-Fi NACK retransmissions
+	// comfortable headroom during rapid 60fps scroll bursts without false drops.
+	return samplebuilder.New(1024, unpack, 90000, samplebuilder.WithMaxTimeDelay(80*time.Millisecond))
 }
 
 type accessUnit struct {
@@ -91,21 +103,86 @@ type accessUnit struct {
 type screenFeed struct {
 	builder    *samplebuilder.SampleBuilder
 	frames     chan accessUnit
+	keyReq     chan struct{}
 	done       chan struct{}
+	needKey    atomic.Bool
 	dropped    atomic.Int64
 	dimensions atomic.Pointer[screenState]
 	latest     atomic.Pointer[ui.YUVImage]
+	release    func(*ui.YUVImage)
 }
 
 func newScreenFeed() *screenFeed {
-	return &screenFeed{frames: make(chan accessUnit, 3), done: make(chan struct{})}
+	return &screenFeed{
+		frames: make(chan accessUnit, 8),
+		keyReq: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+}
+
+func (f *screenFeed) recycle(img *ui.YUVImage) {
+	if img != nil && f.release != nil {
+		f.release(img)
+	}
+}
+
+func (f *screenFeed) signalKeyframe() {
+	select {
+	case f.keyReq <- struct{}{}:
+	default:
+	}
+}
+
+var annexBStart = []byte{0, 0, 0, 1}
+
+// isKeyframeAccessUnit checks whether an Annex-B access unit contains an IDR
+// (or HEVC IRAP) slice so we can safely resume hardware decoding after packet
+// or queue loss without feeding broken P-frame references that smear/corrupt.
+func isKeyframeAccessUnit(data []byte, hevc bool) bool {
+	i := bytes.Index(data, annexBStart)
+	for i >= 0 {
+		nalStart := i + len(annexBStart)
+		if nalStart >= len(data) {
+			break
+		}
+		header := data[nalStart]
+		if hevc {
+			nalType := (header >> 1) & 63
+			if nalType >= 16 && nalType <= 21 {
+				return true
+			}
+		} else {
+			nalType := header & 31
+			if nalType == 5 {
+				return true
+			}
+		}
+		next := bytes.Index(data[nalStart:], annexBStart)
+		if next < 0 {
+			break
+		}
+		i = nalStart + next
+	}
+	return false
 }
 
 func (f *screenFeed) push(packet *rtp.Packet, hevc bool) {
 	f.builder.Push(packet)
 	for sample := f.builder.Pop(); sample != nil; sample = f.builder.Pop() {
+		keyframe := isKeyframeAccessUnit(sample.Data, hevc)
 		if sample.PrevDroppedPackets != 0 {
 			f.dropped.Add(1)
+			f.signalKeyframe()
+			if !keyframe {
+				f.needKey.Store(true)
+				continue
+			}
+		}
+		if f.needKey.Load() {
+			if !keyframe {
+				continue
+			}
+			f.needKey.Store(false)
 		}
 		unit := accessUnit{data: sample.Data, hevc: hevc}
 		if state := f.dimensions.Load(); state != nil {
@@ -114,7 +191,12 @@ func (f *screenFeed) push(packet *rtp.Packet, hevc bool) {
 		select {
 		case f.frames <- unit:
 		default:
+			// Dropping any mid-GOP P-frame breaks subsequent references until
+			// the next IDR; gate cleanly on a fresh keyframe instead of
+			// letting the hardware decoder smear corrupted macroblocks.
 			f.dropped.Add(1)
+			f.needKey.Store(true)
+			f.signalKeyframe()
 		}
 	}
 }
@@ -133,10 +215,18 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 	var failures, stalls int
 	last := time.Now()
 	var keyAt time.Time
+	requestKey := func() {
+		if time.Since(keyAt) > 500*time.Millisecond {
+			send(command{Type: "screen", Action: "keyframe"})
+			keyAt = time.Now()
+		}
+	}
 	for {
 		select {
 		case <-f.done:
 			return
+		case <-f.keyReq:
+			requestKey()
 		case now := <-ticker.C:
 			stats.Dropped = int(min(f.dropped.Swap(0), 100000))
 			if stats.FPS == 0 {
@@ -153,8 +243,8 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				failed()
 				return
 			}
-			if stalls > 0 || stats.Dropped > 0 {
-				send(command{Type: "screen", Action: "keyframe"})
+			if stalls > 0 || f.needKey.Load() {
+				requestKey()
 			}
 			stats = screenStats{Width: stats.Width, Height: stats.Height}
 		case unit := <-f.frames:
@@ -162,14 +252,12 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			if err != nil {
 				failures++
 				f.dropped.Add(1)
+				f.needKey.Store(true)
 				if failures >= 10 {
 					failed()
 					return
 				}
-				if time.Since(keyAt) > 400*time.Millisecond {
-					send(command{Type: "screen", Action: "keyframe"})
-					keyAt = time.Now()
-				}
+				requestKey()
 				continue
 			}
 			if frame == nil {
@@ -178,10 +266,10 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			failures = 0
 			stats.Width, stats.Height = frame.Width, frame.Height
 			stats.FPS++
-			if f.latest.Swap(frame) == nil {
+			if prev := f.latest.Swap(frame); prev == nil {
 				wake()
 			} else {
-				f.dropped.Add(1)
+				f.recycle(prev)
 			}
 		}
 	}
@@ -190,6 +278,11 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 type desktopView struct {
 	state                     screenState
 	open, full, exitLandscape bool
+	collapsed                 bool
+	autoOpened                bool
+	forcedLandscape           bool
+	foldSplitY                float32
+	viewportW, viewportH      float32
 	notice                    string
 	zoom                      float64
 	feed                      *screenFeed
@@ -197,6 +290,256 @@ type desktopView struct {
 	surface                   *ui.Element
 	blockUntil                time.Time
 	touching                  bool
+}
+
+func (v *desktopView) isLargeScreen() bool {
+	return min(v.viewportW, v.viewportH) >= 560
+}
+
+func (v *desktopView) isLandscape() bool {
+	return v.viewportW > 0 && v.viewportW > v.viewportH
+}
+
+func (a *app) requestOrientation(mode string) {
+	if a.setOrientationFn != nil {
+		a.setOrientationFn(mode)
+		return
+	}
+	if a.window == nil {
+		return
+	}
+	go mygo.Native("remoteinput").Call(context.Background(), "setOrientation", map[string]string{"mode": mode}, nil)
+}
+
+func (a *app) restoreOrientationIfForced() {
+	if !a.desktop.forcedLandscape {
+		return
+	}
+	a.desktop.forcedLandscape = false
+	if runtime.GOOS == "ios" {
+		a.requestOrientation("portrait")
+	} else {
+		a.requestOrientation("auto")
+	}
+}
+
+func (a *app) canAutoOpenScreen() bool {
+	v := &a.desktop
+	return !v.open && !a.settings && v.state.Available && v.state.Permission &&
+		a.connected && !a.reconnecting && a.hasControl() && !a.backgrounded
+}
+
+func (a *app) autoOpenScreen(keepFullInPortrait bool) {
+	v := &a.desktop
+	v.autoOpened = true
+	v.full = keepFullInPortrait
+	v.exitLandscape = false
+	a.startScreen()
+}
+
+// maybeAutoOpenScreen proactively opens fullscreen desktop viewing whenever
+// the device is already in landscape (even without a rotation transition) or
+// on a large tablet display, while respecting an explicit manual exit.
+func (a *app) maybeAutoOpenScreen() {
+	v := &a.desktop
+	if !a.canAutoOpenScreen() || v.exitLandscape {
+		return
+	}
+	if v.isLandscape() {
+		a.autoOpenScreen(v.isLargeScreen())
+		return
+	}
+	if v.isLargeScreen() && !v.autoOpened {
+		a.autoOpenScreen(true)
+	}
+}
+
+func (a *app) activeDisplayID() uint32 {
+	for _, d := range a.desktop.state.Displays {
+		if d.Active {
+			return d.ID
+		}
+	}
+	for _, d := range a.desktop.state.Displays {
+		if d.Enabled {
+			return d.ID
+		}
+	}
+	return 0
+}
+
+func (a *app) hasDisabledDisplays() bool {
+	for _, d := range a.desktop.state.Displays {
+		if !d.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) selectDisplay(id uint32) {
+	if id == 0 {
+		return
+	}
+	a.pad.send(command{Type: "screen", Action: "select-display", DisplayID: id})
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
+}
+
+func (a *app) soloDisplay(id uint32) {
+	if id == 0 {
+		id = a.activeDisplayID()
+	}
+	a.pad.send(command{Type: "screen", Action: "solo-display", DisplayID: id})
+	if a.pad.haptic != nil {
+		a.pad.haptic.Medium()
+	}
+}
+
+func (a *app) restoreDisplays() {
+	a.pad.send(command{Type: "screen", Action: "restore-displays"})
+	if a.pad.haptic != nil {
+		a.pad.haptic.Medium()
+	}
+}
+
+func (v *desktopView) resetSession() {
+	*v = desktopView{
+		foldSplitY: v.foldSplitY,
+		viewportW:  v.viewportW,
+		viewportH:  v.viewportH,
+	}
+}
+
+func (a *app) screenQualityPreset() string {
+	return normalizeScreenQuality(a.prefs.ScreenQuality)
+}
+
+func (a *app) preferredMaxEdge() int {
+	switch a.screenQualityPreset() {
+	case screenQualityUltra:
+		return 3200
+	case screenQualityHD:
+		return 2560
+	case screenQualitySmooth:
+		return 1600
+	default:
+		if a.desktop.isLargeScreen() {
+			return 2560
+		}
+		return 1920
+	}
+}
+
+func (a *app) screenQualityShortName() string {
+	switch a.screenQualityPreset() {
+	case screenQualityUltra:
+		return "原画"
+	case screenQualityHD:
+		return "超清"
+	case screenQualitySmooth:
+		return "流畅"
+	default:
+		return "自动"
+	}
+}
+
+func (a *app) screenQualityBadge(detailed bool) string {
+	name := a.screenQualityShortName()
+	st := a.desktop.state
+	if detailed && st.Active && st.Width > 0 && st.FPS > 0 {
+		longEdge := max(st.Width, st.Height)
+		return fmt.Sprintf("%s %d·%d", name, longEdge, st.FPS)
+	}
+	return name
+}
+
+func (a *app) cycleScreenQuality() {
+	order := []string{screenQualityAuto, screenQualityHD, screenQualityUltra, screenQualitySmooth}
+	cur := a.screenQualityPreset()
+	next := order[0]
+	for i, preset := range order {
+		if preset == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	a.prefs.ScreenQuality = next
+	a.savePreferences()
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
+	if a.desktop.open && a.desktop.notice == "" {
+		zoom := a.desktop.zoom
+		if zoom < 1 {
+			zoom = 1
+		}
+		follow := zoom > 1
+		a.pad.send(command{
+			Type:    "screen",
+			Action:  "zoom",
+			Zoom:    zoom,
+			Follow:  &follow,
+			MaxEdge: a.preferredMaxEdge(),
+		})
+	}
+	a.refresh()
+}
+
+var screenZoomPresets = [...]float64{1.6, 2.2, 3, 4}
+
+func (a *app) rememberedZoomLevel() float64 {
+	if a.prefs.ScreenZoomLevel >= 1.2 && a.prefs.ScreenZoomLevel <= 4 {
+		return a.prefs.ScreenZoomLevel
+	}
+	if a.prefs.ScreenZoom > 1.05 && a.prefs.ScreenZoom <= 4 {
+		return a.prefs.ScreenZoom
+	}
+	return 2.2
+}
+
+func (a *app) displayZoomLevel() float64 {
+	if a.desktop.zoom > 1.01 {
+		return a.desktop.zoom
+	}
+	return a.rememberedZoomLevel()
+}
+
+func (a *app) toggleScreenZoom() {
+	if a.desktop.zoom > 1.01 {
+		if a.prefs.ScreenZoomLevel != a.desktop.zoom {
+			a.prefs.ScreenZoomLevel = a.desktop.zoom
+		}
+		a.screenZoom("zoom", 1)
+		return
+	}
+	a.screenZoom("zoom", a.rememberedZoomLevel())
+}
+
+func (a *app) cycleScreenZoomLevel() {
+	cur := a.displayZoomLevel()
+	next := screenZoomPresets[0]
+	for _, level := range screenZoomPresets {
+		if level > cur+0.05 {
+			next = level
+			break
+		}
+	}
+	a.prefs.ScreenZoomLevel = next
+	a.screenZoom("zoom", next)
+}
+
+func (a *app) resolvedStartZoom() float64 {
+	if a.prefs.ScreenZoom >= 1 && a.prefs.ScreenZoom <= 4 {
+		return a.prefs.ScreenZoom
+	}
+	// Tablets / iPads / unfolded foldables default to 1x full Retina desktop;
+	// phones default to 2.2x cursor magnifier for legibility.
+	if a.desktop.isLargeScreen() {
+		return 1
+	}
+	return 2.2
 }
 
 func (v *desktopView) blockScroll(now time.Time) bool {
@@ -214,6 +557,9 @@ func (a *app) stopFeed() {
 		if a.peer != nil {
 			a.peer.video.CompareAndSwap(v.feed, nil)
 		}
+		if prev := v.feed.latest.Swap(nil); prev != nil {
+			v.feed.recycle(prev)
+		}
 		close(v.feed.done)
 		v.feed = nil
 	}
@@ -225,8 +571,18 @@ func (a *app) closeScreen() {
 		return
 	}
 	a.stopFeed()
+	a.restoreOrientationIfForced()
 	a.pad.send(command{Type: "screen", Action: "stop"})
-	a.desktop = desktopView{state: a.desktop.state}
+	a.desktop = desktopView{
+		state:         a.desktop.state,
+		autoOpened:    a.desktop.autoOpened,
+		exitLandscape: a.desktop.exitLandscape,
+		foldSplitY:    a.desktop.foldSplitY,
+		viewportW:     a.desktop.viewportW,
+		viewportH:     a.desktop.viewportH,
+	}
+	a.syncPower()
+	a.handset.sync()
 	a.refresh()
 }
 
@@ -249,10 +605,14 @@ func (a *app) updateScreen(state screenState) {
 	v := &a.desktop
 	wasActive := v.state.Active
 	v.state = state
+	a.bumpTouchBar()
 	if v.feed != nil && state.Active {
 		v.feed.dimensions.Store(&state)
 	}
 	if !v.open {
+		// Automatically open fullscreen desktop on large screens (iPad/tablets)
+		// or when connected while already held in landscape orientation.
+		a.maybeAutoOpenScreen()
 		return
 	}
 	switch {
@@ -264,6 +624,9 @@ func (a *app) updateScreen(state screenState) {
 		a.closeScreen()
 	case state.Active && state.Zoom >= 1 && state.Zoom <= 4:
 		v.zoom = state.Zoom
+		a.bumpTouchBar()
+	default:
+		a.bumpTouchBar()
 	}
 }
 
@@ -271,10 +634,28 @@ func (a *app) screenZoom(action string, zoom float64) {
 	v := &a.desktop
 	v.zoom = min(4, max(1, zoom))
 	follow := v.zoom > 1
+	if action == "zoom" {
+		changed := false
+		if a.prefs.ScreenZoom != v.zoom {
+			a.prefs.ScreenZoom = v.zoom
+			changed = true
+		}
+		if v.zoom > 1.05 && a.prefs.ScreenZoomLevel != v.zoom {
+			a.prefs.ScreenZoomLevel = v.zoom
+			changed = true
+		}
+		if changed {
+			a.savePreferences()
+		}
+	}
 	if v.notice != "" {
 		return
 	}
-	if !a.pad.send(command{Type: "screen", Action: action, Zoom: v.zoom, Follow: &follow}) {
+	cmd := command{Type: "screen", Action: action, Zoom: v.zoom, Follow: &follow}
+	if action == "start" {
+		cmd.MaxEdge = a.preferredMaxEdge()
+	}
+	if !a.pad.send(cmd) {
 		a.screenFailure("screen_unavailable")
 	}
 	a.refresh()
@@ -288,6 +669,8 @@ func (a *app) startScreen() {
 	a.stopFeed()
 	v.open, v.notice = true, ""
 	v.state.Active = false
+	a.syncPower()
+	a.handset.sync()
 	peer := a.peer
 	if peer != nil && a.window != nil {
 		f := newScreenFeed()
@@ -295,7 +678,7 @@ func (a *app) startScreen() {
 		peer.video.Store(f)
 		go a.decodeScreen(peer, f)
 	}
-	a.screenZoom("start", 2.2)
+	a.screenZoom("start", a.resolvedStartZoom())
 }
 
 func (a *app) decodeScreen(peer *client, f *screenFeed) {
@@ -318,12 +701,23 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		failed()
 		return
 	}
+	if recycler, ok := decoder.(interface{ recycle(*ui.YUVImage) }); ok {
+		f.release = recycler.recycle
+	}
 	send := func(c command) bool { return peer.video.Load() == f && peer.send(c) }
 	rtt := func() int {
 		stats, _ := peer.control.Transport().Transport().ICETransport().GetSelectedCandidatePairStats()
 		return int(stats.CurrentRoundTripTime * 1000)
 	}
-	wake := func() { post(func() { a.desktop.present(f.latest.Swap(nil)) }) }
+	wake := func() {
+		post(func() {
+			frame := f.latest.Swap(nil)
+			if frame != nil {
+				a.desktop.present(frame)
+				f.recycle(frame)
+			}
+		})
+	}
 	f.run(decoder, send, rtt, wake, failed)
 }
 
@@ -339,7 +733,8 @@ func (v *desktopView) present(frame *ui.YUVImage) {
 
 // Both bridges return tightly packed NV12. The dimensions travel with the
 // decoded picture since an encoder tier change can race a control message.
-const maxScreenBytes = 2048 * 2048 * 3 / 2
+// Sized for up to 3840x2400 (covers 3200px native Retina Ultra streams).
+const maxScreenBytes = 3840 * 2400 * 3 / 2
 
 var androidScreen = native.Module{Name: "ScreenStream", Langs: []string{"kotlin"}, Kotlin: "dev.mygo.ScreenStream"}
 
@@ -355,9 +750,12 @@ func canReceiveHEVC() bool {
 	return probe.Direct("supportsHEVC") != 0
 }
 
+const screenBufferPoolSize = 4
+
 type phoneDecoder struct {
 	android                *native.Object
-	pixels                 *native.Buffer
+	pool                   chan *native.Buffer
+	byPtr                  map[*byte]*native.Buffer
 	ios, selector, release uintptr
 	invoke                 func(uintptr, uintptr, *byte, int, bool, *byte, int) int64
 	dispose                func(uintptr, uintptr)
@@ -392,8 +790,28 @@ func newScreenDecoder() (screenDecoder, error) {
 	default:
 		return nil, errors.ErrUnsupported
 	}
-	d.pixels = native.NewBuffer(maxScreenBytes)
+	d.pool = make(chan *native.Buffer, screenBufferPoolSize)
+	d.byPtr = make(map[*byte]*native.Buffer, screenBufferPoolSize)
+	for range screenBufferPoolSize {
+		buf := native.NewBuffer(maxScreenBytes)
+		d.pool <- buf
+		if b := buf.Bytes(); len(b) > 0 {
+			d.byPtr[&b[0]] = buf
+		}
+	}
 	return d, nil
+}
+
+func (d *phoneDecoder) recycle(img *ui.YUVImage) {
+	if img == nil || len(img.Planes[0]) == 0 {
+		return
+	}
+	if buf, ok := d.byPtr[&img.Planes[0][0]]; ok {
+		select {
+		case d.pool <- buf:
+		default:
+		}
+	}
 }
 
 func (d *phoneDecoder) close() {
@@ -409,6 +827,22 @@ func (d *phoneDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 		return nil, errors.ErrUnsupported
 	}
 	defer runtime.KeepAlive(d)
+	var buf *native.Buffer
+	var pooled bool
+	select {
+	case buf = <-d.pool:
+		pooled = true
+	default:
+		buf = native.NewBuffer(maxScreenBytes)
+	}
+	putBack := func() {
+		if pooled {
+			select {
+			case d.pool <- buf:
+			default:
+			}
+		}
+	}
 	var size int64
 	if d.android != nil {
 		args := native.NewEncoder()
@@ -416,25 +850,29 @@ func (d *phoneDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 		args.Int(int64(unit.height))
 		args.Bool(unit.hevc)
 		args.Bytes(unit.data)
-		args.Buffer(d.pixels)
+		args.Buffer(buf)
 		result, err := d.android.Call("decode", 0, args)
 		if err != nil {
+			putBack()
 			return nil, err
 		}
 		size = result.Int()
 		if err = result.Close(); err != nil {
+			putBack()
 			return nil, err
 		}
 	} else {
-		size = d.invoke(d.ios, d.selector, &unit.data[0], len(unit.data), unit.hevc, &d.pixels.Bytes()[0], maxScreenBytes)
+		size = d.invoke(d.ios, d.selector, &unit.data[0], len(unit.data), unit.hevc, &buf.Bytes()[0], maxScreenBytes)
 	}
 	if size == 0 {
+		putBack()
 		return nil, nil
 	}
 	w, h := int(size>>32), int(uint32(size))
 	if w <= 0 || h <= 0 || w > 4096 || h > 4096 || w%2 != 0 || h%2 != 0 || w*h*3/2 > maxScreenBytes {
+		putBack()
 		return nil, errors.New("invalid screen dimensions")
 	}
-	pixels := append([]byte(nil), d.pixels.Bytes()[:w*h*3/2]...)
+	pixels := buf.Bytes()[:w*h*3/2]
 	return &ui.YUVImage{Format: ui.NV12, Width: w, Height: h, Matrix: ui.BT709, Strides: [3]int{w, w}, Planes: [3][]byte{pixels[:w*h], pixels[w*h:]}}, nil
 }

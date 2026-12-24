@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/egoist/mygo"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
@@ -141,8 +142,10 @@ func (room pairing) endpoint() string {
 }
 
 type command struct {
-	Zoom   float64 `json:"zoom,omitempty"`
-	Follow *bool   `json:"follow,omitempty"`
+	Zoom      float64 `json:"zoom,omitempty"`
+	Follow    *bool   `json:"follow,omitempty"`
+	MaxEdge   int     `json:"maxEdge,omitempty"`
+	DisplayID uint32  `json:"displayId,omitempty"`
 	*screenStats
 	Muted     *bool    `json:"muted,omitempty"`
 	Type      string   `json:"type"`
@@ -849,7 +852,19 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	settings.SetIPFilter(localIP)
 	settings.SetRemoteIPFilter(localIP)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
-	connection, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	engine := &webrtc.MediaEngine{}
+	if err := engine.RegisterDefaultCodecs(); err != nil {
+		return err
+	}
+	registry := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(engine, registry); err != nil {
+		return err
+	}
+	connection, err := webrtc.NewAPI(
+		webrtc.WithSettingEngine(settings),
+		webrtc.WithMediaEngine(engine),
+		webrtc.WithInterceptorRegistry(registry),
+	).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return err
 	}

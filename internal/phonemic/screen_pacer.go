@@ -1,0 +1,218 @@
+package phonemic
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const (
+	screenRTPMTU         = 1200
+	screenRTPClockRate   = 90000
+	screenPacerDirectMax = 24 // frames <= ~28 KB bypass pacer for 0ms latency
+	screenPacerMaxChunks = 4  // at most 3 tiny sleeps (<= 3-4ms total) even on huge keyframes
+	screenPacerMaxSpread = 4 * time.Millisecond
+	screenPacerQueueCap  = 16
+)
+
+type pacedFrame struct {
+	packets  []*rtp.Packet
+	keyframe bool
+	bytes    int
+}
+
+// screenPacer smooths large IDR/high-motion video frames into tight sub-ms
+// micro-bursts so Wi-Fi AP TX queues never overflow on 15-35 Mbps streams,
+// while letting tiny delta frames pass straight through with zero latency.
+type screenPacer struct {
+	track      *webrtc.TrackLocalStaticRTP
+	packetizer rtp.Packetizer
+	onOverflow func()
+
+	mu        sync.Mutex
+	targetBps int64
+	closed    bool
+
+	queue chan pacedFrame
+	done  chan struct{}
+}
+
+func newScreenPacer(ctx context.Context, track *webrtc.TrackLocalStaticRTP, codec domain.ScreenCodec, onOverflow func()) *screenPacer {
+	var payloader rtp.Payloader = &codecs.H264Payloader{}
+	if codec == domain.ScreenCodecHEVC {
+		payloader = &codecs.H265Payloader{}
+	}
+	p := &screenPacer{
+		track:      track,
+		packetizer: rtp.NewPacketizer(screenRTPMTU, 0, 0, payloader, rtp.NewRandomSequencer(), screenRTPClockRate),
+		onOverflow: onOverflow,
+		targetBps:  40_000_000,
+		queue:      make(chan pacedFrame, screenPacerQueueCap),
+		done:       make(chan struct{}),
+	}
+	go p.loop(ctx)
+	return p
+}
+
+// SetBitrate hints the current encoder bitrate so pacing scales smoothly with
+// stream bandwidth (always keeping >= 2.5x headroom to minimize queueing delay).
+func (p *screenPacer) SetBitrate(bps int) {
+	if p == nil || bps <= 0 {
+		return
+	}
+	paced := max(int64(32_000_000), int64(bps)*5/2)
+	p.mu.Lock()
+	p.targetBps = paced
+	p.mu.Unlock()
+}
+
+func (p *screenPacer) Send(sample domain.ScreenSample) {
+	if p == nil || len(sample.Data) == 0 {
+		return
+	}
+	dur := min(sample.Duration, 200*time.Millisecond)
+	samples := uint32(dur.Seconds() * screenRTPClockRate)
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	packets := p.packetizer.Packetize(sample.Data, samples)
+	if len(packets) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	// Fast path: small P-frames bypass the pacer goroutine whenever the queue
+	// is already drained, adding zero scheduling jitter.
+	if len(packets) <= screenPacerDirectMax && len(p.queue) == 0 {
+		for _, pkt := range packets {
+			_ = p.track.WriteRTP(pkt)
+		}
+		p.mu.Unlock()
+		return
+	}
+	frame := pacedFrame{
+		packets:  packets,
+		keyframe: sample.Keyframe,
+		bytes:    len(sample.Data),
+	}
+	select {
+	case p.queue <- frame:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	// Queue saturated under severe Wi-Fi stall: drop stale queued frames rather
+	// than accumulating bufferbloat, and ask for a clean keyframe if needed.
+	droppedNonKey := !frame.keyframe
+	if frame.keyframe {
+		for {
+			select {
+			case <-p.queue:
+			default:
+				goto enqueueKey
+			}
+		}
+	enqueueKey:
+		select {
+		case p.queue <- frame:
+		default:
+		}
+	}
+	p.mu.Unlock()
+	if droppedNonKey && p.onOverflow != nil {
+		p.onOverflow()
+	}
+}
+
+func (p *screenPacer) loop(ctx context.Context) {
+	defer close(p.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame, ok := <-p.queue:
+			if !ok {
+				return
+			}
+			p.writePaced(ctx, frame)
+		}
+	}
+}
+
+func (p *screenPacer) writePaced(ctx context.Context, frame pacedFrame) {
+	n := len(frame.packets)
+	if n <= screenPacerDirectMax {
+		for _, pkt := range frame.packets {
+			_ = p.track.WriteRTP(pkt)
+		}
+		return
+	}
+	// Never sleep more than screenPacerMaxChunks-1 times per frame, and track
+	// wall-clock budget so macOS timer slack can NEVER make the pacer fall
+	// behind 60fps scroll frames.
+	chunkSize := max(screenPacerDirectMax, (n+screenPacerMaxChunks-1)/screenPacerMaxChunks)
+	chunks := (n + chunkSize - 1) / chunkSize
+	p.mu.Lock()
+	bps := p.targetBps
+	p.mu.Unlock()
+	if bps < 32_000_000 {
+		bps = 32_000_000
+	}
+	totalSpread := time.Duration(float64(frame.bytes*8) / float64(bps) * float64(time.Second))
+	if totalSpread > screenPacerMaxSpread {
+		totalSpread = screenPacerMaxSpread
+	}
+	// If more frames are already queued behind us, skip sleeping to drain immediately.
+	start := time.Now()
+	var timer *time.Timer
+	chunkIdx := 0
+	for i := 0; i < n; i += chunkSize {
+		end := min(n, i+chunkSize)
+		for _, pkt := range frame.packets[i:end] {
+			_ = p.track.WriteRTP(pkt)
+		}
+		chunkIdx++
+		if end >= n || len(p.queue) > 0 || chunks <= 1 {
+			continue
+		}
+		targetAt := start.Add(totalSpread * time.Duration(chunkIdx) / time.Duration(chunks-1))
+		wait := time.Until(targetAt)
+		if wait < 400*time.Microsecond {
+			continue
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+func (p *screenPacer) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.queue)
+	}
+	p.mu.Unlock()
+	<-p.done
+}

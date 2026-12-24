@@ -388,6 +388,30 @@ func (c *inputMirrorCoordinator) ApplyEdit(ctx context.Context, edit domain.Inpu
 
 	snap, err := backend.WriteFocusedInput(ctx, edit)
 	if err != nil {
+		if errors.Is(err, domain.ErrInputMirrorReadOnly) {
+			// Target app rejected or failed to reflect AXValue write; immediately drop mirror
+			// so the client exits mirror editing cleanly instead of looping broken writes.
+			var sendFn func(string) error
+			inactive := domain.InputMirrorSnapshot{
+				Active:   false,
+				Editable: false,
+				AppName:  snap.AppName,
+				BundleID: snap.BundleID,
+				Role:     snap.Role,
+			}
+			c.mu.Lock()
+			c.revision++
+			inactive.Revision = c.revision
+			c.last = inactive
+			c.echoUntil = time.Time{}
+			if c.gen == gen {
+				sendFn = c.sendFn
+			}
+			c.mu.Unlock()
+			if sendFn != nil {
+				_ = sendInputMirrorState(sendFn, inactive)
+			}
+		}
 		return domain.InputMirrorSnapshot{}, err
 	}
 

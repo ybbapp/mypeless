@@ -1,7 +1,27 @@
 {
   "mobile": {
     "id": "remoteinput",
-    "ios": {"sources": ["ios/*.swift"], "class": "RemoteInput", "frameworks": ["AVFoundation", "CallKit", "CoreMotion", "MediaPlayer", "UniformTypeIdentifiers", "WatchConnectivity"]},
+    "ios": {
+      "sources": [
+        "ios/*.swift",
+        "ios/MypelessKeyboard/KeyboardPalette.swift",
+        "ios/MypelessKeyboard/KeyboardLayoutSpec.swift",
+        "ios/MypelessKeyboard/InputFieldProfile.swift",
+        "ios/MypelessKeyboard/MypelessGlyphs.swift",
+        "ios/MypelessKeyboard/KeyPopupView.swift",
+        "ios/MypelessKeyboard/CandidateBar.swift",
+        "ios/MypelessKeyboard/CandidateGridPanel.swift",
+        "ios/MypelessKeyboard/KeyboardGrid.swift",
+        "ios/MypelessKeyboard/PinyinPack.swift",
+        "ios/MypelessKeyboard/PinyinDecoder.swift",
+        "ios/MypelessKeyboard/PinyinSession.swift",
+        "ios/MypelessKeyboard/SharedPinyinWorker.swift",
+        "ios/MypelessKeyboard/EnglishSuggestions.swift",
+        "ios/MypelessKeyboard/SupplementaryLexicon.swift"
+      ],
+      "class": "RemoteInput",
+      "frameworks": ["AVFoundation", "CallKit", "CoreMotion", "MediaPlayer", "PhotosUI", "UniformTypeIdentifiers", "WatchConnectivity"]
+    },
     "android": {
       "sources": ["android/*.kt"], "class": "RemoteInput",
       "application": [

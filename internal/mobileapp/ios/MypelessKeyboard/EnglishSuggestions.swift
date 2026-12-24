@@ -118,14 +118,18 @@ final class EnglishSuggestions: UIView {
         }
     }
 
-    static func wordPrefix(_ proxy: UITextDocumentProxy) -> String? {
-        guard proxy.isSecureTextEntry != true,
-              proxy.selectedText?.isEmpty != false,
-              proxy.documentContextAfterInput?.first?.isLetter != true,
-              let before = proxy.documentContextBeforeInput else { return nil }
+    static func wordPrefix(from before: String?) -> String? {
+        guard let before, !before.isEmpty else { return nil }
         let letters = before.suffix(33).reversed().prefix { $0.isASCII && $0.isLetter }
         guard (2...32).contains(letters.count) else { return nil }
         return String(letters.reversed())
+    }
+
+    static func wordPrefix(_ proxy: UITextDocumentProxy) -> String? {
+        guard proxy.isSecureTextEntry != true,
+              proxy.selectedText?.isEmpty != false,
+              proxy.documentContextAfterInput?.first?.isLetter != true else { return nil }
+        return wordPrefix(from: proxy.documentContextBeforeInput)
     }
 
     static func prefix(_ proxy: UITextDocumentProxy) -> String? {
@@ -141,9 +145,18 @@ final class EnglishSuggestions: UIView {
         display([], prefix: nil)
     }
 
+    func update(beforeInput: String?, enabled: Bool, allowSpelling: Bool = true, force: Bool = false) {
+        let word = enabled ? Self.wordPrefix(from: beforeInput) : nil
+        runUpdate(word: word, allowSpelling: allowSpelling, force: force)
+    }
+
     func update(_ proxy: UITextDocumentProxy, enabled: Bool, force: Bool = false) {
         let allowSpelling = proxy.autocorrectionType != .no && proxy.spellCheckingType != .no
         let word = enabled ? Self.wordPrefix(proxy) : nil
+        runUpdate(word: word, allowSpelling: allowSpelling, force: force)
+    }
+
+    private func runUpdate(word: String?, allowSpelling: Bool, force: Bool) {
         guard force || word != requested else { return }
         requested = word
         revision += 1

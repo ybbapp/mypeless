@@ -129,6 +129,14 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 			painter.Fill(ui.Rect{X: cx + dx - 1, Y: cy - 3.2, W: 2, H: 2}, color, 0.7)
 		}
 		painter.Fill(ui.Rect{X: cx - 4.5, Y: cy + 1.2, W: 9, H: 2}, color, 1)
+	case "globe":
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 8), 1.7, color)
+		strokeLine(painter, cx-7.8, cy, cx+7.8, cy, 1.5, color)
+		strokeLine(painter, cx, cy-7.8, cx, cy+7.8, 1.5, color)
+		leftMeridian := new(ui.Path).MoveTo(cx, cy-8).QuadTo(cx-5.5, cy, cx, cy+8)
+		rightMeridian := new(ui.Path).MoveTo(cx, cy-8).QuadTo(cx+5.5, cy, cx, cy+8)
+		painter.StrokePath(leftMeridian, 1.4, color)
+		painter.StrokePath(rightMeridian, 1.4, color)
 	case "paperclip":
 		p := new(ui.Path).MoveTo(cx+5.5, cy-2.5).
 			LineTo(cx-1.5, cy+4.5).

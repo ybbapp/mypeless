@@ -6,6 +6,7 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.Intent
 import android.graphics.Color
 import android.media.AudioFormat
@@ -69,6 +70,8 @@ class RemoteInput : MyGoPlugin {
     private var askedNotifications = false
     private var systemBarDark: Boolean? = null
     private var systemBarColor: Int? = null
+    private var foldListenerInstalled = false
+    private var lastFoldSplitDp: Float = -1f
 
     private val micQueue = Executors.newSingleThreadExecutor()
     private val packQueue = Executors.newSingleThreadExecutor()
@@ -82,7 +85,9 @@ class RemoteInput : MyGoPlugin {
         override fun onActivityResumed(activity: Activity) {
             maybeRecoverMicOnForeground("activityResumed")
         }
-        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) {
+            embeddedKeyboard.hide()
+        }
         override fun onActivityStopped(activity: Activity) = Unit
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
         override fun onActivityDestroyed(activity: Activity) = Unit
@@ -109,6 +114,7 @@ class RemoteInput : MyGoPlugin {
     private val userLexicon by lazy { UserLexiconStore(PluginHost.context.noBackupFilesDir) }
     private val syncedClipboard by lazy { SyncedClipboardStore(PluginHost.context.noBackupFilesDir) }
     private val lanBrowser by lazy { LANBrowser(PluginHost.context) }
+    private val embeddedKeyboard by lazy { EmbeddedKeyboardController(PluginHost.context, packs, userLexicon) }
 
     private fun readSystemClipboardText(): String = runCatching {
         val cm = PluginHost.context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching ""
@@ -503,6 +509,9 @@ class RemoteInput : MyGoPlugin {
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
                 "saveIMEPrefs" -> saveIMEPrefs(args)
                 "loadIMEPrefs" -> return reply.success(loadIMEPrefs())
+                "showBuiltinKeyboard" -> embeddedKeyboard.show(args)
+                "updateBuiltinKeyboard" -> embeddedKeyboard.update(args)
+                "hideBuiltinKeyboard" -> embeddedKeyboard.hide()
                 "startLANDiscovery" -> lanBrowser.start()
                 "stopLANDiscovery" -> lanBrowser.stop()
                 "keyboardStatus" -> return reply.success(keyboardStatus())
@@ -515,6 +524,7 @@ class RemoteInput : MyGoPlugin {
                         val original = window.callback
                         if (original != null && original !is Observer) window.callback = Observer(original)
                         installDropListener(activity, window.decorView)
+                        installFoldObserver(activity, window.decorView)
                         applySystemBarTheme()
                     }
                 }
@@ -539,6 +549,18 @@ class RemoteInput : MyGoPlugin {
                         if (bgHex.isNotEmpty()) Color.parseColor(bgHex) else null
                     }.getOrNull() ?: if (dark) 0xFF090C11.toInt() else 0xFFF2F5F9.toInt()
                     applySystemBarTheme()
+                }
+                "setOrientation" -> {
+                    val mode = args.optString("mode", "auto").lowercase()
+                    PluginHost.activity?.let { act ->
+                        act.runOnUiThread {
+                            act.requestedOrientation = when (mode) {
+                                "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            }
+                        }
+                    }
                 }
                 "keepAlive" -> {
                     registerMicLifecycleOnce()
@@ -651,6 +673,43 @@ class RemoteInput : MyGoPlugin {
         }
     }
 
+    private fun installFoldObserver(activity: Activity, decorView: View) {
+        if (foldListenerInstalled) {
+            emitFoldMetrics(activity, decorView)
+            return
+        }
+        foldListenerInstalled = true
+        decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            emitFoldMetrics(activity, decorView)
+        }
+        emitFoldMetrics(activity, decorView)
+    }
+
+    private fun emitFoldMetrics(activity: Activity, decorView: View) {
+        runCatching {
+            val w = decorView.width
+            val h = decorView.height
+            if (w <= 0 || h <= 0) return
+            val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+            var splitDp = 0f
+            if (Build.VERSION.SDK_INT >= 28) {
+                val rects = decorView.rootWindowInsets?.displayCutout?.boundingRects.orEmpty()
+                for (r in rects) {
+                    val spansWidth = r.width() >= (w * 0.75f).toInt()
+                    val isInteriorY = r.top > (h * 0.25f).toInt() && r.bottom < (h * 0.75f).toInt()
+                    if (spansWidth && isInteriorY) {
+                        splitDp = ((r.top + r.bottom) * 0.5f) / density
+                        break
+                    }
+                }
+            }
+            if (splitDp != lastFoldSplitDp) {
+                lastFoldSplitDp = splitDp
+                PluginHost.emit("remoteinput", "foldMetrics", JSONObject().put("splitY", splitDp.toDouble()))
+            }
+        }
+    }
+
     private fun stageAndEmitDroppedUri(uri: Uri) {
         val context = PluginHost.context
         val resolver = context.contentResolver
@@ -747,6 +806,9 @@ class RemoteInput : MyGoPlugin {
         }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (embeddedKeyboard.ownsTouch(event)) {
+                return callback.dispatchTouchEvent(event)
+            }
             val action = event.actionMasked
             val activeCount = when (action) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0

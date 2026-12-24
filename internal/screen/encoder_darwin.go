@@ -87,7 +87,7 @@ var loadVideo = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&vt.h264, media, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex")
 	purego.RegisterLibFunc(&vt.hevc, media, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex")
 	vt.keys = make(map[string]objc.ID)
-	for _, key := range []string{"RealTime", "AllowFrameReordering", "ProfileLevel", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "AverageBitRate", "ExpectedFrameRate", "kVTProfileLevel_H264_Baseline_AutoLevel", "kVTProfileLevel_HEVC_Main_AutoLevel", "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "kVTEncodeFrameOptionKey_ForceKeyFrame"} {
+	for _, key := range []string{"RealTime", "AllowFrameReordering", "ProfileLevel", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "AverageBitRate", "DataRateLimits", "ExpectedFrameRate", "Quality", "kVTProfileLevel_H264_High_AutoLevel", "kVTProfileLevel_HEVC_Main_AutoLevel", "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "kVTEncodeFrameOptionKey_ForceKeyFrame"} {
 		symbol := key
 		if key[0] != 'k' {
 			symbol = "kVTCompressionPropertyKey_" + key
@@ -118,14 +118,21 @@ func (*streamer) SupportsCodec(codec domain.ScreenCodec) bool {
 	return codec == domain.ScreenCodecH264 || codec == domain.ScreenCodecHEVC && supportsHEVC()
 }
 
+const maxEncoderInFlight = 2
+
 type encoder struct {
 	session, id   uintptr
 	codec         domain.ScreenCodec
+	inFlight      atomic.Int32
 	busy, force   atomic.Bool
 	started, last time.Time
 	output        func(domain.ScreenSample)
 	failed        func(error)
 	idle          func()
+}
+
+func (enc *encoder) saturated() bool {
+	return enc.inFlight.Load() >= maxEncoderInFlight
 }
 
 func boolean(value bool) objc.ID { return send[objc.ID](class("NSNumber"), "numberWithBool:", value) }
@@ -138,7 +145,7 @@ func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSampl
 		return nil, err
 	}
 	defer autoreleasePool()()
-	codec, profile := uint32(0x61766331), "kVTProfileLevel_H264_Baseline_AutoLevel"
+	codec, profile := uint32(0x61766331), "kVTProfileLevel_H264_High_AutoLevel"
 	if status.Codec == domain.ScreenCodecHEVC {
 		codec, profile = 0x68766331, "kVTProfileLevel_HEVC_Main_AutoLevel"
 	}
@@ -162,14 +169,62 @@ func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSampl
 	return enc, nil
 }
 
-func (enc *encoder) configure(status domain.ScreenStreamStatus) error {
+// updateBitrate adjusts AverageBitRate and DataRateLimits in-place without
+// touching Quality/MaxKeyFrameInterval so VideoToolbox never stalls mid-scroll.
+func (enc *encoder) updateBitrate(targetBps int) error {
 	defer autoreleasePool()()
-	for key, value := range map[string]int{"AverageBitRate": bitrate(status), "ExpectedFrameRate": status.FPS, "MaxKeyFrameInterval": status.FPS * 2} {
+	if targetBps <= 0 {
+		return nil
+	}
+	number := send[objc.ID](class("NSNumber"), "numberWithInt:", int32(targetBps))
+	if code := vt.set(enc.session, vt.keys["AverageBitRate"], number); code != 0 {
+		return fmt.Errorf("VT AverageBitRate: %d", code)
+	}
+	const windowSec = 0.5
+	bytesLimit := max(80_000, int64(float64(targetBps)/8.0*1.75*windowSec))
+	limits := send[objc.ID](class("NSMutableArray"), "arrayWithCapacity:", 2)
+	send[objc.ID](limits, "addObject:", send[objc.ID](class("NSNumber"), "numberWithLongLong:", bytesLimit))
+	send[objc.ID](limits, "addObject:", send[objc.ID](class("NSNumber"), "numberWithDouble:", windowSec))
+	_ = vt.set(enc.session, vt.keys["DataRateLimits"], limits)
+	return nil
+}
+
+func (enc *encoder) configure(status domain.ScreenStreamStatus) error {
+	return enc.configureRate(status, bitrate(status), false)
+}
+
+func (enc *encoder) configureRate(status domain.ScreenStreamStatus, targetBps int, settle bool) error {
+	defer autoreleasePool()()
+	if targetBps <= 0 {
+		targetBps = bitrate(status)
+	}
+	for key, value := range map[string]int{"AverageBitRate": targetBps, "ExpectedFrameRate": status.FPS, "MaxKeyFrameInterval": status.FPS * 2} {
 		number := send[objc.ID](class("NSNumber"), "numberWithInt:", int32(value))
 		if code := vt.set(enc.session, vt.keys[key], number); code != 0 {
 			return fmt.Errorf("VT %s: %d", key, code)
 		}
 	}
+	const windowSec = 0.5
+	burstMult := 1.75
+	if settle {
+		burstMult = 2.00
+	}
+	bytesLimit := max(80_000, int64(float64(targetBps)/8.0*burstMult*windowSec))
+	limits := send[objc.ID](class("NSMutableArray"), "arrayWithCapacity:", 2)
+	send[objc.ID](limits, "addObject:", send[objc.ID](class("NSNumber"), "numberWithLongLong:", bytesLimit))
+	send[objc.ID](limits, "addObject:", send[objc.ID](class("NSNumber"), "numberWithDouble:", windowSec))
+	_ = vt.set(enc.session, vt.keys["DataRateLimits"], limits)
+
+	quality := 0.78
+	switch {
+	case status.Tier >= 5:
+		quality = 0.90
+	case status.Tier >= 4:
+		quality = 0.86
+	case status.Tier >= 3:
+		quality = 0.82
+	}
+	_ = vt.set(enc.session, vt.keys["Quality"], send[objc.ID](class("NSNumber"), "numberWithDouble:", quality))
 	return nil
 }
 
@@ -180,9 +235,10 @@ func (enc *encoder) close() {
 }
 
 func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
-	if enc.busy.Load() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
+	if enc.saturated() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
 		return
 	}
+	enc.inFlight.Add(1)
 	enc.busy.Store(true)
 	var options objc.ID
 	if enc.force.Swap(false) {
@@ -194,11 +250,17 @@ func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
 	duration := cmTime{Value: 1, Scale: int32(fps), Flags: 1}
 	var flags uint32
 	if code := vt.encode(enc.session, pixel, pts, duration, options, uintptr(elapsed), &flags); code != 0 {
-		enc.busy.Store(false)
+		if enc.inFlight.Add(-1) <= 0 {
+			enc.inFlight.Store(0)
+			enc.busy.Store(false)
+		}
 		enc.failed(fmt.Errorf("VT encode: %d", code))
 	} else if flags&2 != 0 {
 		enc.force.Store(true)
-		enc.busy.Store(false)
+		if enc.inFlight.Add(-1) <= 0 {
+			enc.inFlight.Store(0)
+			enc.busy.Store(false)
+		}
 	}
 }
 
@@ -209,7 +271,10 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 	}
 	enc := value.(*encoder)
 	defer func() {
-		enc.busy.Store(false)
+		if enc.inFlight.Add(-1) <= 0 {
+			enc.inFlight.Store(0)
+			enc.busy.Store(false)
+		}
 		if enc.idle != nil {
 			enc.idle()
 		}

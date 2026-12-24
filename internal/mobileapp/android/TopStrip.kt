@@ -43,8 +43,8 @@ import kotlin.math.roundToInt
  */
 internal class TopStrip(
     private val keyboard: IMEKeyboard,
-    private val ime: MypelessIME
-) : FrameLayout(ime) {
+    private val ime: IMEKeyboardHost
+) : FrameLayout(ime.hostContext) {
     private enum class Slot {
         IDLE,
         DRAWER,
@@ -105,7 +105,7 @@ internal class TopStrip(
     }
 
     // Slot 2: Unified Desktop-Capsule Voice status bar
-    private val voiceCancelBtn = ImageView(ime).apply {
+    private val voiceCancelBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "取消语音返回键盘"
         setImageDrawable(CloseXDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
@@ -116,7 +116,7 @@ internal class TopStrip(
             ime.cancelVoiceAndReturn()
         }
     }
-    private val voiceStageDot = View(ime)
+    private val voiceStageDot = View(context)
     private val voiceStatusLabel = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         textSize = if (keyboard.landscape) 12f else 12.5f
@@ -133,7 +133,7 @@ internal class TopStrip(
         fontFeatureSettings = "tnum"
         visibility = GONE
     }
-    private val voiceCenterGroup = LinearLayout(ime).apply {
+    private val voiceCenterGroup = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(8), 0, keyboard.dp(6), 0)
@@ -154,7 +154,7 @@ internal class TopStrip(
         ellipsize = TextUtils.TruncateAt.END
         setPadding(keyboard.dp(11), 0, keyboard.dp(11), 0)
     }
-    private val voiceBar = LinearLayout(ime).apply {
+    private val voiceBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
@@ -167,7 +167,7 @@ internal class TopStrip(
     private var lastVoiceDotColor: Int = Int.MIN_VALUE
 
     // Slot 2b: Drawer top bar ([⌃] + [💻 <主机名> · 在线 ● ▾] + [⚙])
-    private val drawerBackBtn = ImageView(ime).apply {
+    private val drawerBackBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "返回键盘"
         setImageDrawable(ChevronVerticalDrawable(up = true, keyboard.ink, keyboard.dpf(1f)))
@@ -178,7 +178,7 @@ internal class TopStrip(
             ime.returnToTyping()
         }
     }
-    private val drawerHostIcon = ImageView(ime).apply {
+    private val drawerHostIcon = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         setImageDrawable(MypelessHostDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
     }
@@ -190,12 +190,12 @@ internal class TopStrip(
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
     }
-    private val drawerHostDot = View(ime)
-    private val drawerHostChevron = ImageView(ime).apply {
+    private val drawerHostDot = View(context)
+    private val drawerHostChevron = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         setImageDrawable(ChevronSmallDrawable(up = false, keyboard.secondaryInk, keyboard.dpf(1f)))
     }
-    private val drawerHostPill = LinearLayout(ime).apply {
+    private val drawerHostPill = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         contentDescription = "切换算力电脑"
@@ -217,7 +217,7 @@ internal class TopStrip(
             ime.toggleDrawerHostPicker()
         }
     }
-    private val drawerCenterSlot = FrameLayout(ime).apply {
+    private val drawerCenterSlot = FrameLayout(context).apply {
         addView(
             drawerHostPill,
             LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
@@ -226,7 +226,7 @@ internal class TopStrip(
             }
         )
     }
-    private val drawerSettingsBtn = ImageView(ime).apply {
+    private val drawerSettingsBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "键盘设置"
         setImageDrawable(MypelessSettingsDrawable(keyboard.ink, keyboard.dpf(1f)))
@@ -237,7 +237,7 @@ internal class TopStrip(
             ime.openMainAppSettings()
         }
     }
-    private val drawerBar = LinearLayout(ime).apply {
+    private val drawerBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
@@ -258,7 +258,7 @@ internal class TopStrip(
         ellipsize = TextUtils.TruncateAt.START
         setPadding(keyboard.dp(12), 0, keyboard.dp(8), 0)
     }
-    private val collapseBtn = ImageView(ime).apply {
+    private val collapseBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "收起候选面板"
         background = keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = 4f)
@@ -269,12 +269,12 @@ internal class TopStrip(
             ime.setCandidateExpanded(false)
         }
     }
-    private val expandedHeader = LinearLayout(ime).apply {
+    private val expandedHeader = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         visibility = GONE
         addView(expandedPreedit, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(18)))
+        addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(18)))
         addView(collapseBtn, LinearLayout.LayoutParams(keyboard.dp(44), LayoutParams.MATCH_PARENT))
     }
 
@@ -282,11 +282,11 @@ internal class TopStrip(
     val candidateBar = CandidateBar(keyboard, ime)
     private val quickVoiceCircleDp = if (keyboard.landscape) 32 else 34
     private val quickVoiceCirclePx = keyboard.dp(quickVoiceCircleDp)
-    private val candidateQuickVoiceDivider = View(ime).apply {
+    private val candidateQuickVoiceDivider = View(context).apply {
         setBackgroundColor(keyboard.hairlineColor)
         visibility = GONE
     }
-    private val candidateQuickVoiceBtn = ImageView(ime).apply {
+    private val candidateQuickVoiceBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         isClickable = false
         isFocusable = false
@@ -298,7 +298,7 @@ internal class TopStrip(
             borderWidthDp = 0.5f
         )
     }
-    private val candidateQuickVoiceHost = FrameLayout(ime).apply {
+    private val candidateQuickVoiceHost = FrameLayout(context).apply {
         contentDescription = "语音输入"
         background = keyboard.flatRipple(
             fill = Color.TRANSPARENT,
@@ -317,7 +317,7 @@ internal class TopStrip(
             ime.triggerVoice()
         }
     }
-    private val candidateSlotRow = LinearLayout(ime).apply {
+    private val candidateSlotRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         visibility = GONE
@@ -327,7 +327,7 @@ internal class TopStrip(
     }
 
     // Slot 3c: Android 11+ Inline Autofill strip (hardware-accelerated SurfaceView-safe container)
-    private val inlineDrawerBtn = ImageView(ime).apply {
+    private val inlineDrawerBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "快捷功能与主机"
         background = squircleBg()
@@ -337,12 +337,12 @@ internal class TopStrip(
             ime.toggleDrawer()
         }
     }
-    private val inlineStrip = LinearLayout(ime).apply {
+    private val inlineStrip = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(4), 0, keyboard.dp(4), 0)
     }
-    private val inlineScroll = object : HorizontalScrollView(ime) {
+    private val inlineScroll = object : HorizontalScrollView(context) {
         init {
             isHorizontalScrollBarEnabled = false
             overScrollMode = OVER_SCROLL_ALWAYS
@@ -378,7 +378,7 @@ internal class TopStrip(
             }
         }
     }
-    private val inlineMicBtn = ImageView(ime).apply {
+    private val inlineMicBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "语音输入"
         setImageDrawable(WaveformPulseDrawable(keyboard.voiceMintIcon, keyboard.dpf(1f)))
@@ -389,7 +389,7 @@ internal class TopStrip(
             ime.triggerVoice()
         }
     }
-    private val inlineAutofillBar = LinearLayout(ime).apply {
+    private val inlineAutofillBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
@@ -402,7 +402,7 @@ internal class TopStrip(
     private var lastInlineDrawerColor: Int = Int.MIN_VALUE
 
     // Slot 5 / 6: Precision Slate × Mint Wave Idle Toolbar + Optional Clipboard Quick-Paste Capsule
-    private val drawerToggleBtn = ImageView(ime).apply {
+    private val drawerToggleBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "快捷功能与主机"
         background = squircleBg()
@@ -488,7 +488,7 @@ internal class TopStrip(
             ime.pasteQuickClipboardLink()
         }
     }
-    private val clipDivider1 = View(ime).apply {
+    private val clipDivider1 = View(context).apply {
         setBackgroundColor(keyboard.hairlineColor)
         visibility = GONE
     }
@@ -511,11 +511,11 @@ internal class TopStrip(
             ime.pasteQuickClipboard()
         }
     }
-    private val clipDivider2 = View(ime).apply {
+    private val clipDivider2 = View(context).apply {
         setBackgroundColor(keyboard.hairlineColor)
         visibility = GONE
     }
-    private val clipDismissBtn = ImageView(ime).apply {
+    private val clipDismissBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "忽略剪贴板提示"
         setImageDrawable(CloseXDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
@@ -530,7 +530,7 @@ internal class TopStrip(
             if (clipModeSynced) ime.dismissSyncedClipboard() else ime.dismissQuickClipboard()
         }
     }
-    private val clipCapsule = LinearLayout(ime).apply {
+    private val clipCapsule = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         background = keyboard.cardDrawable(
@@ -568,7 +568,7 @@ internal class TopStrip(
         }
     }
 
-    private val centerSlot = FrameLayout(ime).apply {
+    private val centerSlot = FrameLayout(context).apply {
         addView(
             clipCapsule,
             LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
@@ -586,7 +586,7 @@ internal class TopStrip(
     }
 
     // Mypeless Mint Wave `语音输入` capsule — smoothly collapses into a Mint Squircle when clipboard is visible or on narrow screens
-    private val voiceWaveIcon = ImageView(ime).apply {
+    private val voiceWaveIcon = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         setImageDrawable(WaveformPulseDrawable(keyboard.voiceMintIcon, keyboard.dpf(1f)))
     }
@@ -596,7 +596,7 @@ internal class TopStrip(
         setTextColor(keyboard.voiceMintText)
         setSingleLine()
     }
-    private val voicePillBtn = LinearLayout(ime).apply {
+    private val voicePillBtn = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER
         contentDescription = "语音输入"
@@ -614,7 +614,7 @@ internal class TopStrip(
     }
     private var voiceCompactMode = false
 
-    private val polishBtn = ImageView(ime).apply {
+    private val polishBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "AI 润色"
         setImageDrawable(MypelessSparkDrawable(keyboard.indigoInk, keyboard.dpf(1f)))
@@ -627,7 +627,7 @@ internal class TopStrip(
         }
     }
 
-    private val idleBar = LinearLayout(ime).apply {
+    private val idleBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
@@ -642,7 +642,7 @@ internal class TopStrip(
     private var activeSlot: Slot = Slot.IDLE
     private var lastDrawerDotColor: Int = Int.MIN_VALUE
 
-    private val bottomHairline = View(ime).apply {
+    private val bottomHairline = View(context).apply {
         setBackgroundColor(keyboard.hairlineColor)
         isClickable = false
         isFocusable = false

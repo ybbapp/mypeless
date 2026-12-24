@@ -338,7 +338,7 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 	tap("展开键盘")
 	v.Type("甲")
 	editor := v.remote.editor
-	for _, name := range []string{"静音", "解除静音", "看桌面", "跟随", "→", "Tab", "Esc"} {
+	for _, name := range []string{"静音", "解除静音", "看桌面", "缩放", "→", "Tab", "Esc"} {
 		if name == "→" {
 			v.Scroll(v.bounds("Tab").Center(), 100, 0)
 			v.Advance(300 * time.Millisecond)

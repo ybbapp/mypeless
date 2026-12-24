@@ -844,7 +844,7 @@ func (h *handsetMode) sync() {
 		h.practice = false
 		h.update(handsetGate{})
 	}
-	ready := !r.backgrounded || (h.ready && r.prefs.KeepAlive && !r.powerFailed)
+	ready := (!r.backgrounded || (h.ready && r.prefs.KeepAlive && !r.powerFailed)) && !r.suppressProximitySensor()
 	voice := r.voiceControls()
 	if h.automatic && !h.gate.practice && !voice.recording {
 		if !r.hasControl() || r.muted || !ready {

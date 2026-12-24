@@ -50,9 +50,9 @@ internal enum class BodyMode {
 }
 
 internal class IMEKeyboard(
-    private val ime: MypelessIME,
+    private val ime: IMEKeyboardHost,
     val heightPreset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
-) : FrameLayout(ime) {
+) : FrameLayout(ime.hostContext) {
     val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -124,23 +124,23 @@ internal class IMEKeyboard(
     val currentHeightPx: Int
         get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density, preset = heightPreset)
 
-    private val audioManager: AudioManager? = ime.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val audioManager: AudioManager? = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private val rootColumn = LinearLayout(ime).apply {
+    private val rootColumn = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         layoutDirection = View.LAYOUT_DIRECTION_LTR
     }
     val topStrip = TopStrip(this, ime)
-    private val bodyHost = FrameLayout(ime)
+    private val bodyHost = FrameLayout(context)
     internal val surface = KeyboardSurface(this, ime)
     val candidateGrid = CandidateGridPanel(this, ime)
-    val drawerPanel = LinearLayout(ime).apply {
+    val drawerPanel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(canvasBg)
         setPadding(dp(10), dp(4), dp(10), dp(8))
         visibility = GONE
     }
-    val voicePanel = LinearLayout(ime).apply {
+    val voicePanel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(canvasBg)
         setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -219,7 +219,7 @@ internal class IMEKeyboard(
         runCatching { audioManager?.playSoundEffect(effect) }
     }
 
-    fun hairline() = View(ime).apply { setBackgroundColor(hairlineColor) }
+    fun hairline() = View(context).apply { setBackgroundColor(hairlineColor) }
 
     fun dotDrawable(color: Int, sizeDp: Int = 7) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
@@ -264,7 +264,7 @@ internal class IMEKeyboard(
         return InsetDrawable(drawable, h, v, h, v)
     }
 
-    fun label(title: CharSequence) = TextView(ime).apply {
+    fun label(title: CharSequence) = TextView(context).apply {
         text = title
         setTextColor(ink)
         textSize = 15f
@@ -418,8 +418,8 @@ internal class IMEKeyboard(
  */
 internal class KeyboardSurface(
     private val keyboard: IMEKeyboard,
-    private val ime: MypelessIME
-) : View(ime) {
+    private val ime: IMEKeyboardHost
+) : View(ime.hostContext) {
     private enum class KeyKind {
         CHAR,
         COMPOUND_PUNCT,
@@ -503,7 +503,7 @@ internal class KeyboardSurface(
     private val activateTrackpadRunnable = Runnable {
         val track = activePointers[trackpadPointerId] ?: return@Runnable
         if (track.committed || track.movedTooFarForHold || track.startKey.kind != KeyKind.SPACE) return@Runnable
-        if (ime.input.session.composing || keyboard.bodyMode != BodyMode.TYPING) return@Runnable
+        if (ime.imeSession.composing || keyboard.bodyMode != BodyMode.TYPING) return@Runnable
         lastSingleSpaceMs = 0L
         enterTrackpadMode()
     }
@@ -538,7 +538,7 @@ internal class KeyboardSurface(
             if (deletePointerId < 0) return
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             ime.dismissVoiceRevertOffer()
-            ime.input.backspace()
+            ime.imeBackspace()
             deleteRepeatCount++
             val nextDelay = if (deleteRepeatCount >= 8) 40L else 85L
             postDelayed(this, nextDelay)
@@ -612,10 +612,10 @@ internal class KeyboardSurface(
     }
 
     fun syncLanguageAndAction() {
-        val chinese = ime.input.session.chinese
-        val secure = ime.input.session.secure
+        val chinese = ime.imeSession.chinese
+        val secure = ime.imeSession.secure
         val disablePinyin = profile.disablePinyin
-        val nextEnter = resolveEnterTitle(ime.currentInputEditorInfo)
+        val nextEnter = resolveEnterTitle(ime.currentEditorInfo)
         if (chinese != lastChinese || secure != lastSecure || disablePinyin != lastDisablePinyin || nextEnter != enterTitle) {
             enterTitle = nextEnter
             rebuildKeySpecs()
@@ -632,8 +632,8 @@ internal class KeyboardSurface(
     fun syncComposingLeftKeyInPlace() {
         if (page != KeyboardPage.LETTERS) return
         val wantApostrophe = IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(
-            chinese = ime.input.session.chinese,
-            composing = ime.input.session.composing
+            chinese = ime.imeSession.chinese,
+            composing = ime.imeSession.composing
         )
         val leftKey = keys.firstOrNull { it.row == 2 && (it.kind == KeyKind.SHIFT || it.kind == KeyKind.APOSTROPHE) }
             ?: return
@@ -663,9 +663,9 @@ internal class KeyboardSurface(
 
     private fun refreshAutoCapitalize() {
         if (page != KeyboardPage.LETTERS || locked) return
-        val session = ime.input.session
+        val session = ime.imeSession
         if (!IMEKeyboardLayoutSpec.allowsEnglishAssist(session.chinese, profile, session.composing)) return
-        val shouldCap = IMEKeyboardLayoutSpec.shouldAutoCapitalize(ime.input.textBeforeCursor(16))
+        val shouldCap = IMEKeyboardLayoutSpec.shouldAutoCapitalize(ime.imeTextBeforeCursor(16))
         if (shift != shouldCap) {
             shift = shouldCap
             updateCaseInPlace()
@@ -708,9 +708,9 @@ internal class KeyboardSurface(
     private fun rebuildKeySpecs() {
         keys.clear()
         val letters = page == KeyboardPage.LETTERS
-        val chineseSession = ime.input.session.chinese
-        val composing = ime.input.session.composing
-        val secure = ime.input.session.secure
+        val chineseSession = ime.imeSession.chinese
+        val composing = ime.imeSession.composing
+        val secure = ime.imeSession.secure
         val disablePinyin = profile.disablePinyin
         lastChinese = chineseSession
         lastSecure = secure
@@ -1041,7 +1041,7 @@ internal class KeyboardSurface(
         if (r.width() <= 0f || r.height() <= 0f) return false
         val nx = (x - r.left) / r.width()
         val ny = (y - r.top) / r.height()
-        return if (ime.input.session.composing) {
+        return if (ime.imeSession.composing) {
             nx < 0.24f || nx > 0.76f || ny < 0.34f
         } else {
             nx < 0.18f || nx > 0.82f || ny < 0.24f
@@ -1129,7 +1129,7 @@ internal class KeyboardSurface(
                     KeyKind.BACKSPACE -> {
                         track.committed = true
                         lastSingleSpaceMs = 0L
-                        ime.input.backspace()
+                        ime.imeBackspace()
                         refreshAutoCapitalize()
                         deletePointerId = pointerId
                         deleteRepeatCount = 0
@@ -1137,7 +1137,7 @@ internal class KeyboardSurface(
                         postDelayed(repeatDeleteRunnable, 380L)
                     }
                     KeyKind.SPACE -> {
-                        if (!ime.input.session.composing) {
+                        if (!ime.imeSession.composing) {
                             trackpadPointerId = pointerId
                             removeCallbacks(activateTrackpadRunnable)
                             postDelayed(activateTrackpadRunnable, 340L)
@@ -1440,7 +1440,7 @@ internal class KeyboardSurface(
     }
 
     private fun commitKey(key: KeySpec, track: PointerTrack? = null) {
-        val session = ime.input.session
+        val session = ime.imeSession
         when (key.kind) {
             KeyKind.CHAR, KeyKind.APOSTROPHE -> {
                 lastSingleSpaceMs = 0L
@@ -1458,9 +1458,9 @@ internal class KeyboardSurface(
                     key.value.length == 1 &&
                     key.value[0].isLetter()
                 if (directShiftedEnglish) {
-                    ime.input.commitDirect(key.value)
+                    ime.imeCommitDirect(key.value)
                 } else {
-                    ime.input.type(key.value)
+                    ime.imeType(key.value)
                 }
                 if (page == KeyboardPage.LETTERS && shift && !locked) {
                     shift = false
@@ -1477,7 +1477,7 @@ internal class KeyboardSurface(
                     dyPx = dy,
                     density = resources.displayMetrics.density
                 )
-                ime.input.type(out)
+                ime.imeType(out)
                 if (page == KeyboardPage.LETTERS && shift && !locked) {
                     shift = false
                     updateCaseInPlace()
@@ -1494,13 +1494,13 @@ internal class KeyboardSurface(
                 )
                 val elapsed = if (lastSingleSpaceMs > 0L) now - lastSingleSpaceMs else Long.MAX_VALUE
                 if (englishAssist &&
-                    IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(elapsed, ime.input.textBeforeCursor(2)) &&
-                    ime.input.replaceTrailingSpaceWithPeriod()
+                    IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(elapsed, ime.imeTextBeforeCursor(2)) &&
+                    ime.imeReplaceTrailingSpaceWithPeriod()
                 ) {
                     lastSingleSpaceMs = 0L
                     refreshAutoCapitalize()
                 } else {
-                    ime.input.type(" ")
+                    ime.imeType(" ")
                     lastSingleSpaceMs = if (englishAssist) now else 0L
                     syncComposingLeftKeyInPlace()
                     refreshAutoCapitalize()
@@ -1517,7 +1517,7 @@ internal class KeyboardSurface(
             KeyKind.BACKSPACE -> {
                 lastSingleSpaceMs = 0L
                 ime.dismissVoiceRevertOffer()
-                ime.input.backspace()
+                ime.imeBackspace()
                 syncComposingLeftKeyInPlace()
                 refreshAutoCapitalize()
             }
@@ -1535,7 +1535,7 @@ internal class KeyboardSurface(
             }
             KeyKind.LANG_TOGGLE -> {
                 lastSingleSpaceMs = 0L
-                ime.input.toggle {
+                ime.imeToggleLanguage {
                     shift = false
                     locked = false
                     rebuildKeySpecs()
@@ -1546,7 +1546,7 @@ internal class KeyboardSurface(
             KeyKind.RETURN -> {
                 lastSingleSpaceMs = 0L
                 ime.onUserTypingKey()
-                ime.input.returnKey()
+                ime.imeReturnKey()
                 syncComposingLeftKeyInPlace()
                 refreshAutoCapitalize()
             }
@@ -1562,7 +1562,7 @@ internal class KeyboardSurface(
     }
 
     private fun changePage(target: KeyboardPage) {
-        ime.input.settle {
+        ime.imeSettle {
             page = target
             rebuildKeySpecs()
             if (target == KeyboardPage.LETTERS) {

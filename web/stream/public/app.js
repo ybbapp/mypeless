@@ -1,4 +1,10 @@
 import { FRAME_BYTES } from './pcm.js';
+import {
+  createBuiltinKeyboardController,
+  mountBuiltinKeyboardDOM,
+  readPreferSystemKeyboardPref,
+  writePreferSystemKeyboardPref,
+} from './builtin-keyboard.js';
 import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
 import {
@@ -400,6 +406,10 @@ async function checkWebUpdate({ force = false } = {}) {
 }
 const naturalScrollToggle = el('natural-scroll');
 const cardinalDpadToggle = el('cardinal-dpad');
+const preferSystemKeyboardToggle = el('prefer-system-keyboard');
+const kbdSourceToggleBtn = el('kbd-source-toggle');
+const kbdDirectStatusEl = el('kbd-direct-status');
+const builtinKeyboardPanelEl = el('builtin-keyboard-panel');
 const hapticsToggle = el('haptics-enabled');
 const reducedMotionQuery = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -434,6 +444,8 @@ let meterDecayTimer = null;
 let autoBlackoutEnabled = readAutoBlackoutPref(safeLocalStorage());
 let naturalScrollEnabled = readNaturalScrollPref(safeLocalStorage());
 let cardinalDpadEnabled = readCardinalDpadPref(safeLocalStorage());
+let preferSystemKeyboard = readPreferSystemKeyboardPref(safeLocalStorage());
+let keyboardSource = preferSystemKeyboard ? 'system' : 'builtin';
 const savedHostProbeMap = new Map();
 let savedHostProbeAbort = null;
 let deviceSwitcherOpen = false;
@@ -504,6 +516,7 @@ oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = wakeLockController.enabled;
 naturalScrollToggle.checked = naturalScrollEnabled;
 if (cardinalDpadToggle) cardinalDpadToggle.checked = cardinalDpadEnabled;
+if (preferSystemKeyboardToggle) preferSystemKeyboardToggle.checked = preferSystemKeyboard;
 
 const systemLightMedia = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-color-scheme: light)')
@@ -1187,6 +1200,7 @@ function syncComposer() {
   const mirrorState = (typeof inputMirrorController !== 'undefined' && inputMirrorController)
     ? inputMirrorController.getState()
     : null;
+  const usingBuiltin = activeWebKeyboardSource() === 'builtin';
   const mirrorMode = mirrorState?.mode ?? 'fallback';
   const hasText = Boolean(kbdInput.value);
   const hasDraftBadge = mirrorMode === 'fallback'
@@ -1196,6 +1210,23 @@ function syncComposer() {
   if (composerCard) {
     composerCard.dataset.hasDraft = String(hasDraftBadge);
     composerCard.dataset.mirrorMode = mirrorMode;
+    composerCard.dataset.kbdSource = activeWebKeyboardSource();
+  }
+  if (typeof remoteWorkspaceEl !== 'undefined' && remoteWorkspaceEl) {
+    remoteWorkspaceEl.dataset.kbdSource = activeWebKeyboardSource();
+  }
+  if (typeof kbdSourceToggleBtn !== 'undefined' && kbdSourceToggleBtn) {
+    kbdSourceToggleBtn.dataset.source = activeWebKeyboardSource();
+    const switchLabel = usingBuiltin ? '切换到系统键盘' : '切换到内置键盘';
+    kbdSourceToggleBtn.setAttribute('aria-label', switchLabel);
+    kbdSourceToggleBtn.title = switchLabel;
+  }
+  const showDirectStatus = usingBuiltin && mirrorMode !== 'mirror';
+  if (typeof kbdDirectStatusEl !== 'undefined' && kbdDirectStatusEl) {
+    kbdDirectStatusEl.hidden = !showDirectStatus;
+  }
+  if (typeof kbdInputWrap !== 'undefined' && kbdInputWrap) {
+    kbdInputWrap.hidden = showDirectStatus;
   }
   if (voiceKbdBtn) {
     voiceKbdBtn.dataset.hasDraft = String(hasDraftBadge);
@@ -1217,6 +1248,11 @@ function syncComposer() {
     kbdSendBtn.disabled = composing;
     kbdSendBtn.setAttribute?.('aria-label', '同步并回车');
     kbdSendBtn.title = '同步并回车';
+  } else if (usingBuiltin) {
+    kbdSendBtn.dataset.empty = 'true';
+    kbdSendBtn.disabled = false;
+    kbdSendBtn.setAttribute?.('aria-label', '回车');
+    kbdSendBtn.title = '回车';
   } else {
     kbdSendBtn.dataset.empty = String(!hasText);
     kbdSendBtn.disabled = composing;
@@ -1228,11 +1264,17 @@ function syncComposer() {
   if (activeMods.length > 0) {
     const armed = activeMods.map(mod => MOD_SYMBOLS[mod] ?? mod).join('');
     kbdInput.placeholder = `已按住 ${armed} · 输入按键发快捷键`;
+    if (typeof kbdDirectStatusEl !== 'undefined' && kbdDirectStatusEl) kbdDirectStatusEl.textContent = `已按住 ${armed} · 按键发快捷键`;
   } else if (mirrorMode === 'secure') {
     kbdInput.placeholder = '安全输入密码（单向发送，不回显明文）';
+    if (typeof kbdDirectStatusEl !== 'undefined' && kbdDirectStatusEl) kbdDirectStatusEl.textContent = '内置键盘 · 安全直发密码';
   } else if (mirrorMode === 'mirror') {
     kbdInput.placeholder = '正在与电脑输入框实时同步…';
   } else {
+    const lastSent = (typeof builtinKeyboardController !== 'undefined' && builtinKeyboardController?.getState?.().lastSent) || '';
+    if (typeof kbdDirectStatusEl !== 'undefined' && kbdDirectStatusEl) {
+      kbdDirectStatusEl.textContent = lastSent ? `已发 ${lastSent}` : '内置键盘 · 按键直发电脑';
+    }
     kbdInput.placeholder = '输入文字或指令';
   }
 }
@@ -1340,10 +1382,213 @@ function tapModifierKey(mod) {
   renderModifiers();
   syncModifierLeaseTimers({ resetIdle: true });
   noteRemoteActivity();
-  if (keyboardOpen) {
+  if (keyboardOpen && activeWebKeyboardSource() === 'system') {
     kbdInput.focus?.({ preventScroll: true });
   }
   return true;
+}
+
+let builtinKeyboardView = null;
+const builtinKeyboardController = typeof createBuiltinKeyboardController === 'function'
+  ? createBuiltinKeyboardController({
+      modifiers: modifierController,
+      isMirrorEditing: () => (
+        typeof inputMirrorController !== 'undefined'
+        && inputMirrorController
+        && inputMirrorController.getState().mode === 'mirror'
+      ),
+      isSecureField: () => (
+        typeof inputMirrorController !== 'undefined'
+        && inputMirrorController
+        && inputMirrorController.getState().mode === 'secure'
+      ),
+      onSendKey: (keyName, mods) => {
+        const msg = buildKeyMessage(keyName, mods);
+        if (!msg) return false;
+        const ok = sendControl(msg);
+        if (ok) {
+          renderModifiers();
+          syncModifiersToHost();
+          syncModifierLeaseTimers({ resetIdle: true });
+          noteRemoteActivity();
+        }
+        return ok;
+      },
+      onSendText: text => {
+        const messages = buildTextMessages(text);
+        if (!messages.length) return false;
+        let ok = true;
+        for (const msg of messages) {
+          if (!sendControl(msg)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) noteRemoteActivity();
+        return ok;
+      },
+      onMirrorInsert: text => {
+        const start = kbdInput.selectionStart ?? kbdInput.value.length;
+        const end = kbdInput.selectionEnd ?? kbdInput.value.length;
+        if (typeof kbdInput.setRangeText === 'function') {
+          kbdInput.setRangeText(text, start, end, 'end');
+        } else {
+          kbdInput.value = kbdInput.value.slice(0, start) + text + kbdInput.value.slice(end);
+        }
+        if (typeof inputMirrorController !== 'undefined' && inputMirrorController) {
+          inputMirrorController.handleLocalInput({
+            text: kbdInput.value,
+            selStart: kbdInput.selectionStart,
+            selEnd: kbdInput.selectionEnd,
+            isComposing: false,
+          });
+        }
+        syncComposer();
+        noteRemoteActivity();
+      },
+      onMirrorDelete: () => {
+        const val = kbdInput.value;
+        let start = kbdInput.selectionStart ?? val.length;
+        let end = kbdInput.selectionEnd ?? val.length;
+        if (start === end) {
+          if (start <= 0) return;
+          start -= 1;
+        }
+        if (typeof kbdInput.setRangeText === 'function') {
+          kbdInput.setRangeText('', start, end, 'end');
+        } else {
+          kbdInput.value = val.slice(0, start) + val.slice(end);
+        }
+        if (typeof inputMirrorController !== 'undefined' && inputMirrorController) {
+          inputMirrorController.handleLocalInput({
+            text: kbdInput.value,
+            selStart: kbdInput.selectionStart,
+            selEnd: kbdInput.selectionEnd,
+            isComposing: false,
+          });
+        }
+        syncComposer();
+        noteRemoteActivity();
+      },
+      onMirrorEnter: () => {
+        if (typeof inputMirrorController !== 'undefined' && inputMirrorController) {
+          inputMirrorController.flush();
+        }
+        const msg = buildKeyMessage('enter', modifierController.getActiveModifiers());
+        if (msg && sendControl(msg)) {
+          consumeOnceModifiersAndSync();
+          noteRemoteActivity();
+        }
+      },
+      onMoveCursor: delta => {
+        if (!delta) return;
+        const mirrorActive = typeof inputMirrorController !== 'undefined'
+          && inputMirrorController
+          && inputMirrorController.getState().mode === 'mirror';
+        if (mirrorActive && !modifierController.hasAnyModifier()) {
+          const val = kbdInput.value;
+          const pos = delta < 0
+            ? (kbdInput.selectionStart ?? val.length)
+            : (kbdInput.selectionEnd ?? val.length);
+          const next = Math.max(0, Math.min(val.length, pos + delta));
+          kbdInput.setSelectionRange?.(next, next);
+          inputMirrorController.handleLocalInput({
+            text: val,
+            selStart: next,
+            selEnd: next,
+            isComposing: false,
+          });
+          inputMirrorController.flush();
+          return;
+        }
+        const keyName = delta < 0 ? 'left' : 'right';
+        const steps = Math.min(12, Math.abs(delta));
+        const mods = modifierController.getActiveModifiers();
+        let sent = false;
+        for (let i = 0; i < steps; i += 1) {
+          const msg = buildKeyMessage(keyName, mods);
+          if (msg && sendControl(msg)) sent = true;
+        }
+        if (sent && mods.length > 0) {
+          consumeOnceModifiersAndSync();
+        }
+        noteRemoteActivity();
+      },
+      onRequestDecode: req => {
+        sendControl({
+          type: 'ime-decode',
+          gen: req.gen,
+          mode: req.mode,
+          raw: req.raw ?? '',
+          prev: req.prev ?? '',
+          limit: req.limit ?? 24,
+        });
+      },
+      onSwitchSystem: () => {
+        switchKeyboardSource('system');
+      },
+      onHide: () => {
+        setComposerMode('voice');
+      },
+      onStateChange: () => {
+        builtinKeyboardView?.render();
+        syncComposer();
+      },
+      onHaptic: kind => {
+        if (kind === 'selection') haptics.selectionTick();
+        else haptics.tapLight();
+      },
+    })
+  : null;
+
+if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl && builtinKeyboardController && typeof mountBuiltinKeyboardDOM === 'function') {
+  builtinKeyboardView = mountBuiltinKeyboardDOM(builtinKeyboardPanelEl, builtinKeyboardController);
+}
+
+function hasBuiltinKeyboardPanel() {
+  return typeof builtinKeyboardPanelEl !== 'undefined' && Boolean(builtinKeyboardPanelEl) && Boolean(builtinKeyboardController);
+}
+
+function defaultWebKeyboardSource() {
+  if (!hasBuiltinKeyboardPanel()) return 'system';
+  return (typeof preferSystemKeyboard !== 'undefined' && preferSystemKeyboard) ? 'system' : 'builtin';
+}
+
+function activeWebKeyboardSource() {
+  if (!hasBuiltinKeyboardPanel()) return 'system';
+  return (typeof keyboardSource !== 'undefined' && keyboardSource === 'builtin') ? 'builtin' : 'system';
+}
+
+function switchKeyboardSource(nextSource) {
+  const target = (nextSource === 'builtin' && hasBuiltinKeyboardPanel()) ? 'builtin' : 'system';
+  if (typeof keyboardSource !== 'undefined') {
+    keyboardSource = target;
+  }
+  if (composerMode !== 'keyboard' || !keyboardOpen) {
+    setComposerMode('keyboard', { focusInput: true, source: target });
+    return;
+  }
+  if (target === 'builtin') {
+    if (typeof document !== 'undefined' && document.activeElement === kbdInput) {
+      kbdInput.blur?.();
+    }
+    if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl) {
+      builtinKeyboardPanelEl.hidden = false;
+      builtinKeyboardView?.render();
+    }
+  } else {
+    if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl) {
+      builtinKeyboardView?.stopRepeat();
+      builtinKeyboardPanelEl.hidden = true;
+    }
+    kbdInput.focus?.({ preventScroll: true });
+    if (typeof flushPendingMirrorSelection === 'function') {
+      flushPendingMirrorSelection();
+    }
+  }
+  syncComposer();
+  syncViewportMetrics();
+  syncPadSize();
 }
 
 function applyComposerModeUI(mode) {
@@ -1362,10 +1607,15 @@ function applyComposerModeUI(mode) {
   }
 }
 
-function setComposerMode(mode, { focusInput = false } = {}) {
+function setComposerMode(mode, { focusInput = false, source = null } = {}) {
   const nextMode = mode === 'keyboard' ? 'keyboard' : 'voice';
   const isKeyboard = nextMode === 'keyboard';
   if (isKeyboard && focusInput && !requireControl()) return;
+  if (isKeyboard && typeof keyboardSource !== 'undefined') {
+    keyboardSource = source === 'system' || source === 'builtin'
+      ? (source === 'builtin' && !hasBuiltinKeyboardPanel() ? 'system' : source)
+      : defaultWebKeyboardSource();
+  }
   applyComposerModeUI(nextMode);
   if (isKeyboard) {
     syncComposer();
@@ -1395,11 +1645,16 @@ function setKeyboardOpen(open) {
   if (!next) {
     imeSeenShrunk = false;
   }
+  const activeSource = activeWebKeyboardSource();
   if (remoteWorkspaceEl) {
     remoteWorkspaceEl.dataset.imeOpen = String(next);
     remoteWorkspaceEl.dataset.kbdOpen = String(next);
+    remoteWorkspaceEl.dataset.kbdSource = activeSource;
   }
-  if (composerCard) composerCard.dataset.kbdOpen = String(next);
+  if (composerCard) {
+    composerCard.dataset.kbdOpen = String(next);
+    composerCard.dataset.kbdSource = activeSource;
+  }
   if (kbdToggleBtn) {
     kbdToggleBtn.setAttribute('aria-expanded', String(next));
     const toggleLabel = next ? '收起键盘' : '展开键盘';
@@ -1407,12 +1662,31 @@ function setKeyboardOpen(open) {
     kbdToggleBtn.setAttribute('aria-label', toggleLabel);
   }
   if (next) {
-    kbdInput.focus?.({ preventScroll: true });
-    if (typeof flushPendingMirrorSelection === 'function') {
-      flushPendingMirrorSelection();
+    if (activeSource === 'builtin') {
+      if (typeof document !== 'undefined' && document.activeElement === kbdInput) {
+        kbdInput.blur?.();
+      }
+      if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl) {
+        builtinKeyboardController?.reset();
+        builtinKeyboardPanelEl.hidden = false;
+        builtinKeyboardView?.render();
+      }
+    } else {
+      if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl) {
+        builtinKeyboardView?.stopRepeat();
+        builtinKeyboardPanelEl.hidden = true;
+      }
+      kbdInput.focus?.({ preventScroll: true });
+      if (typeof flushPendingMirrorSelection === 'function') {
+        flushPendingMirrorSelection();
+      }
     }
     syncComposer();
   } else {
+    if (typeof builtinKeyboardPanelEl !== 'undefined' && builtinKeyboardPanelEl) {
+      builtinKeyboardView?.stopRepeat();
+      builtinKeyboardPanelEl.hidden = true;
+    }
     if (typeof inputMirrorController !== 'undefined' && inputMirrorController && inputMirrorController.getState().mode === 'mirror') {
       inputMirrorController.flush();
     }
@@ -3471,6 +3745,9 @@ function preparePeer(current, includeVideo = true) {
       if (message.type === 'input-mirror-state' && typeof inputMirrorController !== 'undefined' && inputMirrorController) {
         inputMirrorController.applyRemoteState(message);
       }
+      if (message.type === 'ime-candidates' && typeof builtinKeyboardController !== 'undefined' && builtinKeyboardController) {
+        builtinKeyboardController.receiveCandidates(message);
+      }
       if (
         (message.type === 'clipboard-sync' || message.type === 'clipboard-offer' || message.type === 'clipboard-history')
         && typeof handleClipboardControlMessage === 'function'
@@ -4150,6 +4427,21 @@ if (cardinalDpadToggle) {
   });
 }
 
+if (preferSystemKeyboardToggle) {
+  preferSystemKeyboardToggle.addEventListener('change', () => {
+    preferSystemKeyboard = preferSystemKeyboardToggle.checked;
+    writePreferSystemKeyboardPref(safeLocalStorage(), preferSystemKeyboard);
+    haptics.selectionTick();
+  });
+}
+
+if (kbdSourceToggleBtn) {
+  kbdSourceToggleBtn.addEventListener('click', () => {
+    haptics.selectionTick();
+    switchKeyboardSource(keyboardSource === 'builtin' ? 'system' : 'builtin');
+  });
+}
+
 function handleDeviceSwitcherListClick(event) {
   const itemBtn = event.target.closest('.device-switcher-item');
   if (!itemBtn) return;
@@ -4269,7 +4561,7 @@ function syncViewportMetrics() {
 function handleVisualViewportResize() {
   syncViewportMetrics();
   const vv = window.visualViewport;
-  if (vv && keyboardOpen && composerMode === 'keyboard') {
+  if (vv && keyboardOpen && composerMode === 'keyboard' && activeWebKeyboardSource() === 'system') {
     const vvh = Math.max(0, Math.round(vv.height || 0));
     const baseline = Math.max(vvBaselineHeight, Math.round(window.innerHeight || 0));
     const inset = baseline - vvh;
@@ -4910,6 +5202,24 @@ kbdPasteBtn?.addEventListener('click', async () => {
       showDropToast('剪贴板没有文字', 'info', 1600);
       return;
     }
+    const mirrorActive = typeof inputMirrorController !== 'undefined'
+      && inputMirrorController
+      && inputMirrorController.getState().mode === 'mirror';
+    if (activeWebKeyboardSource() === 'builtin' && !mirrorActive) {
+      const messages = buildTextMessages(text);
+      let ok = true;
+      for (const msg of messages) {
+        if (!sendControl(msg)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        builtinKeyboardController?.setLastSent(text);
+        haptics.selectionTick();
+      }
+      return;
+    }
     const start = kbdInput.selectionStart ?? kbdInput.value.length;
     const end = kbdInput.selectionEnd ?? kbdInput.value.length;
     if (typeof kbdInput.setRangeText === 'function') {
@@ -4917,7 +5227,7 @@ kbdPasteBtn?.addEventListener('click', async () => {
     } else {
       kbdInput.value = kbdInput.value.slice(0, start) + text + kbdInput.value.slice(end);
     }
-    if (typeof inputMirrorController !== 'undefined' && inputMirrorController && inputMirrorController.getState().mode === 'mirror') {
+    if (mirrorActive) {
       inputMirrorController.handleLocalInput({
         text: kbdInput.value,
         selStart: kbdInput.selectionStart,
@@ -4926,7 +5236,7 @@ kbdPasteBtn?.addEventListener('click', async () => {
       });
     }
     syncComposer();
-    if (keyboardOpen) {
+    if (keyboardOpen && activeWebKeyboardSource() === 'system') {
       kbdInput.focus?.({ preventScroll: true });
     }
     haptics.selectionTick();
@@ -4984,6 +5294,10 @@ kbdInput.addEventListener('focus', () => {
     requireControl();
     return;
   }
+  if (activeWebKeyboardSource() === 'builtin') {
+    switchKeyboardSource('system');
+    return;
+  }
   if (!keyboardOpen && phase === 'connected' && !oledActive && settingsDrawer.hidden) {
     setKeyboardOpen(true);
   } else if (typeof flushPendingMirrorSelection === 'function') {
@@ -4992,6 +5306,9 @@ kbdInput.addEventListener('focus', () => {
 });
 
 kbdInput.addEventListener('blur', event => {
+  if (activeWebKeyboardSource() === 'builtin') {
+    return;
+  }
   if (pendingAttachPointer || (typeof kbdAttachBtn !== 'undefined' && kbdAttachBtn && event?.relatedTarget === kbdAttachBtn)) {
     return;
   }

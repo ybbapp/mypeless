@@ -42,6 +42,43 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class MypelessIME : InputMethodService() {
+    private val keyboardHost: IMEKeyboardHost = object : IMEKeyboardHost {
+        override val hostContext: Context get() = this@MypelessIME
+        override val imeSession: PinyinSession get() = input.session
+        override val currentEditorInfo: EditorInfo? get() = currentInputEditorInfo
+        override fun imeTextBeforeCursor(maxChars: Int): String = input.textBeforeCursor(maxChars)?.toString().orEmpty()
+        override fun imeType(text: String) = input.type(text)
+        override fun imeCommitDirect(text: String) = input.commitDirect(text)
+        override fun imeReplaceTrailingSpaceWithPeriod(): Boolean = input.replaceTrailingSpaceWithPeriod()
+        override fun imeBackspace() = input.backspace()
+        override fun imeReturnKey() = input.returnKey()
+        override fun imeToggleLanguage(onAfter: () -> Unit) = input.toggle(onAfter)
+        override fun imeSettle(onAfter: () -> Unit) = input.settle(onAfter)
+        override fun imeApplyEnglishSuggestion(item: Candidate) = input.applyEnglishSuggestion(item)
+        override fun onCandidatePicked(item: Candidate) = this@MypelessIME.onCandidatePicked(item)
+        override fun setCandidateExpanded(expanded: Boolean) = this@MypelessIME.setCandidateExpanded(expanded)
+        override fun moveCursorByDpad(dir: Int): Boolean = this@MypelessIME.moveCursorByDpad(dir)
+        override fun showSystemImePicker() = this@MypelessIME.showSystemImePicker()
+        override fun onUserTypingKey() = this@MypelessIME.onUserTypingKey()
+        override fun dismissVoiceRevertOffer(refresh: Boolean) = this@MypelessIME.dismissVoiceRevertOffer(refresh)
+        override fun onTrackpadStateChanged(active: Boolean) = this@MypelessIME.onTrackpadStateChanged(active)
+        override fun setOneHandedMode(mode: OneHandedMode) = this@MypelessIME.setOneHandedMode(mode)
+        override fun refreshTopStrip() = this@MypelessIME.refreshTopStrip()
+        override fun onDismissSuggestionsOrDrawer() = this@MypelessIME.onDismissSuggestionsOrDrawer()
+        override fun cancelVoiceAndReturn() = this@MypelessIME.cancelVoiceAndReturn()
+        override fun returnToTyping() = this@MypelessIME.returnToTyping()
+        override fun toggleDrawerHostPicker() = this@MypelessIME.toggleDrawerHostPicker()
+        override fun openMainAppSettings() = this@MypelessIME.openMainAppSettings()
+        override fun triggerVoice() = this@MypelessIME.triggerVoice()
+        override fun toggleDrawer() = this@MypelessIME.toggleDrawer()
+        override fun pasteSyncedClipboard() = this@MypelessIME.pasteSyncedClipboard()
+        override fun pasteQuickClipboard() = this@MypelessIME.pasteQuickClipboard()
+        override fun pasteQuickClipboardLink() = this@MypelessIME.pasteQuickClipboardLink()
+        override fun dismissSyncedClipboard() = this@MypelessIME.dismissSyncedClipboard()
+        override fun dismissQuickClipboard() = this@MypelessIME.dismissQuickClipboard()
+        override fun revertPolishedToRaw() = this@MypelessIME.revertPolishedToRaw()
+        override fun triggerPolish() = this@MypelessIME.triggerPolish()
+    }
     companion object {
         private const val CLIP_TTL_MS = 5 * 60 * 1000L
         private const val CLIP_MAX_CHARS = 65536
@@ -306,7 +343,7 @@ class MypelessIME : InputMethodService() {
             if (::keyboard.isInitialized) {
                 keyboard.cleanup()
             }
-            keyboard = IMEKeyboard(this, desiredPreset)
+            keyboard = IMEKeyboard(keyboardHost, desiredPreset)
             setInputView(keyboard)
         }
     }
@@ -361,7 +398,7 @@ class MypelessIME : InputMethodService() {
         if (::keyboard.isInitialized) {
             keyboard.cleanup()
         }
-        keyboard = IMEKeyboard(this, readKeyboardHeightPreset())
+        keyboard = IMEKeyboard(keyboardHost, readKeyboardHeightPreset())
         syncImeWindowSystemBars()
         return keyboard
     }

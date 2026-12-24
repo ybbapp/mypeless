@@ -24,6 +24,9 @@ var (
 
 const (
 	axFocusedUIElementAttr = "AXFocusedUIElement"
+	axPlaceholderValueAttr = "AXPlaceholderValue"
+	axDOMClassListAttr     = "AXDOMClassList"
+	axDOMIdentifierAttr    = "AXDOMIdentifier"
 	axMirrorTimeoutSeconds = 0.3
 )
 
@@ -55,6 +58,7 @@ type inputMirrorAX interface {
 	copyFocusedElement(parent uintptr) (uintptr, int32)
 	elementPID(elem uintptr) (int32, bool)
 	stringAttr(elem uintptr, attr string) (string, bool)
+	hasAttr(elem uintptr, attr string) bool
 	isAttrSettable(elem uintptr, attr string) bool
 	inEditableRegion(elem uintptr) bool
 	selectionRange(elem uintptr) (axRange, bool)
@@ -138,6 +142,18 @@ func (m macInputMirrorAX) stringAttr(elem uintptr, attr string) (string, bool) {
 		return "", false
 	}
 	return m.api.axStringPresent(elem, attr)
+}
+
+func (m macInputMirrorAX) hasAttr(elem uintptr, attr string) bool {
+	if elem == 0 || m.api == nil {
+		return false
+	}
+	ref, status := m.api.copyAX(elem, attr)
+	if status != 0 || ref == 0 {
+		return false
+	}
+	m.api.release(ref)
+	return true
 }
 
 func (m macInputMirrorAX) isAttrSettable(elem uintptr, attr string) bool {
@@ -275,11 +291,42 @@ func hasTextRoleSemantics(role string, editableRegion bool) bool {
 	return strings.Contains(role, "Text") || strings.Contains(role, "Edit")
 }
 
-func classifyInputMirrorElement(role, subrole, bundleID string, valueSettable, editableRegion bool) inputMirrorKind {
+func isRichTextMirrorUnsafeBundleID(bundleID string) bool {
+	switch bundleID {
+	case "com.electron.lark",
+		"com.bytedance.feishu",
+		"com.tinyspeck.slackmacgap",
+		"notion.id",
+		"com.hnc.Discord",
+		"com.tencent.xinWeChat",
+		"com.alibaba.DingTalkMac",
+		"com.tencent.qq",
+		"ru.keepcoder.Telegram",
+		"com.microsoft.VSCode",
+		"com.microsoft.VSCodeInsiders",
+		"com.todesktop.230313mzl4w4u92":
+		return true
+	}
+	return strings.HasPrefix(bundleID, "com.larksuite.") ||
+		strings.HasPrefix(bundleID, "com.feishu.") ||
+		strings.HasPrefix(bundleID, "com.electron.")
+}
+
+func isDOMBackedElement(ax inputMirrorAX, elem uintptr) bool {
+	return ax.hasAttr(elem, axDOMClassListAttr) || ax.hasAttr(elem, axDOMIdentifierAttr)
+}
+
+func classifyInputMirrorElement(role, subrole, bundleID string, valueSettable, editableRegion, domBacked bool) inputMirrorKind {
 	if subrole == axSecureTextField || role == axSecureTextField {
 		return inputMirrorSecure
 	}
 	if isExcludedMirrorRole(role, subrole) {
+		return inputMirrorNone
+	}
+	// Chromium/WebKit/Electron rich-text editors (e.g. Feishu/Lark, Slack, Notion, web contenteditable)
+	// serialize placeholder DOM nodes and block newlines into AXValue and corrupt editor state on AXSet.
+	// Exclude them so typing falls back cleanly to direct keystroke/text injection.
+	if role == "AXWebArea" || domBacked || isRichTextMirrorUnsafeBundleID(bundleID) {
 		return inputMirrorNone
 	}
 	if role == "AXTextArea" && !valueSettable && isTerminalBundleID(bundleID) {
@@ -377,12 +424,13 @@ func readInputMirrorElement(ax inputMirrorAX, elem uintptr, appName, bundleID st
 	}
 
 	valueSettable := ax.isAttrSettable(elem, axValue)
+	domBacked := isDOMBackedElement(ax, elem)
 	editableRegion := false
-	if valueSettable && !isStandardTextRole(role, subrole) && !isExcludedMirrorRole(role, subrole) {
+	if valueSettable && !domBacked && !isStandardTextRole(role, subrole) && !isExcludedMirrorRole(role, subrole) {
 		editableRegion = ax.inEditableRegion(elem)
 	}
 
-	kind := classifyInputMirrorElement(role, subrole, bundleID, valueSettable, editableRegion)
+	kind := classifyInputMirrorElement(role, subrole, bundleID, valueSettable, editableRegion, domBacked)
 	if kind == inputMirrorNone {
 		return domain.InputMirrorSnapshot{
 			Active:   false,
@@ -394,9 +442,14 @@ func readInputMirrorElement(ax inputMirrorAX, elem uintptr, appName, bundleID st
 	}
 
 	rawText, _ := ax.stringAttr(elem, axValue)
+	if placeholder, ok := ax.stringAttr(elem, axPlaceholderValueAttr); ok && placeholder != "" {
+		if strings.TrimSpace(rawText) == strings.TrimSpace(placeholder) {
+			rawText = ""
+		}
+	}
 	text, truncated := truncateMirrorText(rawText, domain.MaxInputMirrorRunes)
 
-	selStart, selEnd := 0, 0
+	selStart, selEnd := utf8.RuneCountInString(text), utf8.RuneCountInString(text)
 	if r, ok := ax.selectionRange(elem); ok {
 		selStart, selEnd = domain.UTF16RangeToRuneRange(text, r.location, r.length)
 	}
@@ -453,12 +506,13 @@ func writeFocusedInputWithAX(ctx context.Context, ax inputMirrorAX, edit domain.
 	}
 
 	valueSettable := ax.isAttrSettable(elem, axValue)
+	domBacked := isDOMBackedElement(ax, elem)
 	editableRegion := false
-	if valueSettable && !isStandardTextRole(role, subrole) && !isExcludedMirrorRole(role, subrole) {
+	if valueSettable && !domBacked && !isStandardTextRole(role, subrole) && !isExcludedMirrorRole(role, subrole) {
 		editableRegion = ax.inEditableRegion(elem)
 	}
 
-	kind := classifyInputMirrorElement(role, subrole, bundleID, valueSettable, editableRegion)
+	kind := classifyInputMirrorElement(role, subrole, bundleID, valueSettable, editableRegion, domBacked)
 	switch kind {
 	case inputMirrorSecure:
 		return domain.InputMirrorSnapshot{}, errors.Join(domain.ErrSecureField, domain.ErrInvalidConfig)
@@ -478,7 +532,17 @@ func writeFocusedInputWithAX(ctx context.Context, ax inputMirrorAX, edit domain.
 	loc, length := domain.RuneRangeToUTF16Range(edit.Text, edit.SelStart, edit.SelEnd)
 	_ = ax.setSelectionRange(elem, axRange{location: loc, length: length})
 
-	return readInputMirrorElement(ax, elem, appName, bundleID), nil
+	post := readInputMirrorElement(ax, elem, appName, bundleID)
+	if !post.Truncated && post.Text != edit.Text {
+		return domain.InputMirrorSnapshot{
+			Active:   false,
+			Editable: false,
+			AppName:  appName,
+			BundleID: bundleID,
+			Role:     role,
+		}, fmt.Errorf("%w: AXValue write not reflected", errInputMirrorReadOnly)
+	}
+	return post, nil
 }
 
 func (b *bridge) inputMirrorAX(ctx context.Context) (*macDesktop, macInputMirrorAX, error) {

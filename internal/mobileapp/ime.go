@@ -140,6 +140,7 @@ func (remote *app) setKeyboardHeight(height string) {
 		remote.pad.haptic.Selection()
 	}
 	remote.syncIMEPrefs()
+	remote.syncBuiltinKeyboardState()
 	remote.savePreferences()
 }
 

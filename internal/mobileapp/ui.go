@@ -60,8 +60,9 @@ func (remote *app) view() {
 	})
 	safeArea := context.SafeArea()
 	// The system can hide its IME while leaving the text client focused.
+	// Only dismiss on safeArea collapse when the OS system keyboard is active.
 	ui.Watch(func() bool { return safeArea.Get().Bottom > 90 }, func(covered, wasCovered bool) {
-		if wasCovered && !covered {
+		if wasCovered && !covered && !remote.isBuiltinKeyboardActive() {
 			remote.dismissKeyboard()
 		}
 	})
@@ -73,6 +74,36 @@ func (remote *app) view() {
 	ui.DynamicOn(func() bool { remote.revision.Get(); return remote.blackout }, func(black bool) {
 		if !black {
 			size := context.Size()
+			ui.Watch(size.Get, func(sz, _ ui.Size) {
+				v := &remote.desktop
+				prevEdge := remote.preferredMaxEdge()
+				prevSuppress := remote.suppressProximitySensor()
+				v.viewportW, v.viewportH = sz.Width, sz.Height
+				nowLandscape := v.isLandscape()
+				if !nowLandscape {
+					v.exitLandscape = false
+				}
+				if remote.suppressProximitySensor() != prevSuppress {
+					remote.syncPower()
+					remote.handset.sync()
+				}
+				// Proactively open desktop whenever the viewport is landscape (including
+				// initial launch directly in landscape without a rotation transition).
+				if nowLandscape && !v.open {
+					remote.maybeAutoOpenScreen()
+					if v.open {
+						return
+					}
+				}
+				if v.open && v.state.Active && remote.preferredMaxEdge() != prevEdge {
+					follow := v.zoom > 1
+					remote.pad.send(command{Type: "screen", Action: "zoom", Zoom: max(1, v.zoom), Follow: &follow, MaxEdge: remote.preferredMaxEdge()})
+				}
+			})
+			if sz := size.Get(); sz.Width > 0 && sz.Height > 0 {
+				remote.desktop.viewportW, remote.desktop.viewportH = sz.Width, sz.Height
+				remote.maybeAutoOpenScreen()
+			}
 			ui.DynamicOn(func() bool {
 				remote.revision.Get()
 				v := &remote.desktop
@@ -83,6 +114,7 @@ func (remote *app) view() {
 				return v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
 			}, func(full bool) {
 				remote.dismissKeyboard()
+				remote.setFullscreenSystemBars(full)
 				if full {
 					remote.desktopViewport(true, nil)
 				} else {
@@ -338,6 +370,11 @@ func (remote *app) content() {
 						if remote.desktop.open {
 							remote.closeScreen()
 						} else {
+							remote.desktop.exitLandscape = false
+							if !remote.desktop.isLargeScreen() && !remote.desktop.isLandscape() {
+								remote.desktop.forcedLandscape = true
+								remote.requestOrientation("landscape")
+							}
 							remote.startScreen()
 						}
 					})
@@ -1105,6 +1142,10 @@ func (remote *app) preferences() {
 			toggleBtn("触控板边缘方向键", &remote.prefs.EdgeArrowsEnabled)
 		})
 		ui.Text("开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+		row(func() {
+			toggleBtn("默认使用系统键盘", &remote.prefs.PreferSystemKeyboard)
+		})
+		ui.Text("关闭时优先弹出内置拼音键盘（可随时在键盘栏一键切到系统键盘）。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 		row(func() {
 			toggleBtn("自然滚动", &remote.prefs.NaturalScroll)
 			toggleBtn("触感反馈", &remote.prefs.HapticsEnabled)
@@ -2396,24 +2437,24 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 }
 
 func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
+	if full {
+		a.fullscreenDesktop()
+		return
+	}
 	ctx := ui.Current()
 	size := ctx.Size()
 	v := &a.desktop
 	ratio := ui.NewSignal(float32(.4))
 	box := ui.Column().Style(s.Width(s.Fill), s.Background(s.Hex("#070b14")), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center))
-	if full {
-		box.Style(s.Height(s.Fill))
-	} else {
-		box.Style(s.Radius(17), s.Dynamic(func() s.Attr {
-			if a.keyboardOpen.Get() {
-				if stage.Get().Height < 220 {
-					return s.Height(s.Fill)
-				}
-				return s.Of(s.Height(145), s.NoShrink(true))
+	box.Style(s.Radius(17), s.Dynamic(func() s.Attr {
+		if a.keyboardOpen.Get() {
+			if stage.Get().Height < 220 {
+				return s.Height(s.Fill)
 			}
-			return s.Height(s.Percent(100 * ratio.Get()))
-		}))
-	}
+			return s.Of(s.Height(145), s.NoShrink(true))
+		}
+		return s.Height(s.Percent(100 * ratio.Get()))
+	}))
 	box.Children(func() {
 		controls := ui.NewSignal(float32(1))
 		var touched time.Time
@@ -2529,19 +2570,33 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 		}
 		ui.Show(func() bool { return controls.Get() > 0 }, func() {
 			ui.Row().Style(s.Position(s.Absolute), s.Top(6), s.Left(6), s.Right(6), s.Gap(5), s.Dynamic(func() s.Attr { return s.Opacity(controls.Get()) })).Children(func() {
-				watch(a, func() float64 { return max(localZoom.Get(), v.zoom) }, func() {
-					z := max(localZoom.Peek(), v.zoom)
-					button(fmt.Sprintf("%.2g×", z), func() {
-						for _, level := range []float64{1, 2.2, 3, 4} {
-							if level > z+.001 {
-								zoom(level)
-								return
-							}
-						}
-						zoom(1)
-					}).Style(s.Height(34), s.Basis(58), s.Grow(0))
+				watch(a, func() bool { return max(localZoom.Get(), v.zoom) > 1.01 }, func() {
+					active := max(localZoom.Peek(), v.zoom) > 1.01
+					btn := button("缩放", func() {
+						pan = point{}
+						localZoom.Set(1)
+						a.toggleScreenZoom()
+						reveal()
+					}).Style(s.Height(34), s.Basis(54), s.Grow(0))
+					if active {
+						btn.Style(s.Background(accent), s.TextColor(s.Hex("#ffffff")), s.BorderWidth(0))
+					}
 				})
-				button("跟随", func() { zoom(2.2) }).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				watch(a, func() float64 { return max(localZoom.Get(), a.displayZoomLevel()) }, func() {
+					z := max(localZoom.Peek(), a.displayZoomLevel())
+					button(fmt.Sprintf("%.2g×", z), func() {
+						pan = point{}
+						localZoom.Set(1)
+						a.cycleScreenZoomLevel()
+						reveal()
+					}).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				})
+				watch(a, func() string { return a.screenQualityPreset() }, func() {
+					button(a.screenQualityShortName(), func() {
+						a.cycleScreenQuality()
+						reveal()
+					}).Label("画质档位").Style(s.Height(34), s.Basis(54), s.Grow(0))
+				})
 				ui.Box().Style(s.Grow(1))
 				button("全屏", func() { a.dismissKeyboard(); v.full = true; v.exitLandscape = false; a.refresh() }).Style(s.Height(34), s.Basis(54), s.Grow(0))
 				iconButton("关闭桌面", "close", s.Palette.Text, a.closeScreen).Style(s.Height(34), s.Basis(36), s.Grow(0))
@@ -3295,6 +3350,7 @@ func (remote *app) remoteActions() {
 		})
 	})
 	remote.remoteComposer()
+	remote.builtinKeyboardSpacer()
 }
 
 func (a *app) remoteComposer() {
@@ -4022,6 +4078,161 @@ func (a *app) voiceAttachButton() {
 }
 
 func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
+	ui.Column().Style(s.Width(s.Fill), s.Align(s.Stretch)).Children(func() {
+		ui.DynamicOn(a.activeKeyboardSource, func(source string) {
+			if source == keyboardSourceBuiltin {
+				a.remoteBuiltinKeyboardDeck(send, size, insets)
+				return
+			}
+			a.remoteSystemKeyboardDeck(send, size, insets)
+		})
+	})
+}
+
+func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	a.inputMirrorKeyboardBar()
+	notice := ui.NewSignal("")
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
+	paste := func() {
+		a.lastActivity = ctx.Now()
+		if a.isComposingInput() {
+			return
+		}
+		if a.pad.haptic != nil {
+			a.pad.haptic.Selection()
+		}
+		value := ctx.Clipboard().Text()
+		if value == "" {
+			notice.Set(t("empty"))
+			if cancel != nil {
+				cancel()
+			}
+			cancel = ctx.After(1600*time.Millisecond, func() { notice.Set("") })
+			return
+		}
+		if a.isMirrorEditing() {
+			a.builtinMirrorInsert(value)
+			return
+		}
+		if a.sendDirectTextChunks(value) {
+			a.setBuiltinLastSent(value)
+			if a.pad.haptic != nil {
+				a.pad.haptic.Success()
+			}
+		}
+	}
+
+	// Compact status / mirror preview strip (no OS keyboard focus).
+	ui.Box().KeepFocus().Style(s.Width(s.Fill), s.MinHeight(26), s.Padding(2, 2, 4, 2), s.Align(s.Stretch), s.Justify(s.Center)).Children(func() {
+		ui.DynamicOn(func() [5]string {
+			a.revision.Get()
+			if a.mirrorTick != nil {
+				a.mirrorTick.Get()
+			}
+			preedit := ""
+			if a.builtinPreedit != nil {
+				preedit = a.builtinPreedit.Get()
+			}
+			lastSent := ""
+			if a.builtinLastSent != nil {
+				lastSent = a.builtinLastSent.Get()
+			}
+			mirrorText := ""
+			mirrorState := "direct"
+			if a.isMirrorEditing() {
+				mirrorState = "mirror"
+				if a.text != nil {
+					mirrorText = a.text.Get()
+				}
+			} else if a.isMirrorActive() && a.mirror.state.Secure {
+				mirrorState = "secure"
+			}
+			return [5]string{mirrorState, mirrorText, preedit, lastSent, a.modifierHint()}
+		}, func(st [5]string) {
+			th := remotePalette(ctx.Theme().Dark)
+			mirrorState, mirrorText, preedit, lastSent, mods := st[0], st[1], st[2], st[3], st[4]
+			switch {
+			case mods != "":
+				ui.Text(t("armed", mods)).Style(s.Width(s.Fill), s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+			case mirrorState == "mirror":
+				display := mirrorText
+				if preedit != "" {
+					if display != "" {
+						display += " " + preedit
+					} else {
+						display = preedit
+					}
+				}
+				if display == "" {
+					ui.Text(t("hint")).Style(s.Width(s.Fill), s.FontSize(15), s.TextColor(th.TextMuted), s.MaxLines(1))
+				} else {
+					ui.Text(display).Style(s.Width(s.Fill), s.FontSize(15), s.LineHeight(1.35), s.TextColor(th.Text), s.MaxLines(3), s.Ellipsis("…"))
+				}
+			case preedit != "":
+				ui.Text(preedit).Style(s.Width(s.Fill), s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+			case mirrorState == "secure":
+				ui.Text(t("directSecure")).Style(s.Width(s.Fill), s.FontSize(14), s.TextColor(th.WarningText), s.MaxLines(1))
+			case lastSent != "":
+				ui.Text(t("directSent", lastSent)).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+			default:
+				ui.Text(t("directHint")).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1))
+			}
+		})
+	})
+
+	ui.Row().Style(s.Width(s.Fill), s.AlignSelf(s.Stretch), s.Align(s.Center), s.Dynamic(func() s.Attr {
+		m := composerMetrics(size.Get())
+		return s.Of(s.Margin(0, m.kbdMarginRight, m.kbdMarginBot, m.kbdMarginLeft), s.Height(m.kbdRowH))
+	})).Children(func() {
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("hide")).OnClick(func() {
+			a.lastActivity = ctx.Now()
+			a.dismissKeyboard()
+			if a.pad.haptic != nil {
+				a.pad.haptic.Selection()
+			}
+		}).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
+			th := remotePalette(p.Theme().Dark)
+			p.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}, th.AccentSoft, radiusControl)
+			drawIcon(p, r, "keyboard-down", th.AccentText)
+		})
+		ui.Row().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Height(44), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() bool { return ctx.Theme().Dark }, func(dark bool) {
+				th := remotePalette(dark)
+				composerButton(t("paste"), "clipboard-paste", th.TextMuted, s.Transparent, paste)
+				a.attachmentButton(th.TextMuted)
+				composerButton(t("switchSystemKeyboard"), "globe", th.TextMuted, s.Transparent, func() {
+					a.switchKeyboardSource(keyboardSourceSystem)
+				})
+				ui.Box().Style(s.Grow(1))
+				a.micButtons(dark)
+				ui.Box().Style(s.Width(4))
+				white := s.Hex("#FFFFFF")
+				ui.Box().Role(ui.RoleButton).Label(t("return")).OnClick(send).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
+					circle := ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}
+					p.Fill(circle, composerColor(dark, "#4E7BF0", "#3969E9"), 20)
+					drawIcon(p, r, "enter", white)
+				})
+			})
+		})
+	})
+	ui.Show(func() bool { return notice.Get() != "" }, func() {
+		ui.Text(notice.Get).KeepFocus().Style(
+			s.Position(s.Absolute), s.Bottom(s.Percent(100)), s.Translate(0, -44), s.Left(12),
+			s.FontSize(13), s.Padding(6, 10),
+			s.Background(slateFloatingBg), s.TextColor(slateText),
+			s.BorderWidth(1), s.BorderColor(slateBorderStrong), s.Radius(radiusControl),
+		)
+	})
+}
+
+func (a *app) remoteSystemKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
 	ctx := ui.Current()
 	t := composerStrings(ctx)
 	a.inputMirrorKeyboardBar()
@@ -4110,7 +4321,7 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 		editor.ReplaceText(start, end, value)
 		pasting = false
 	}
-	ui.Row().Style(s.AlignSelf(s.Stretch), s.Align(s.Center), s.Dynamic(func() s.Attr {
+	ui.Row().Style(s.Width(s.Fill), s.AlignSelf(s.Stretch), s.Align(s.Center), s.Dynamic(func() s.Attr {
 		m := composerMetrics(size.Get())
 		return s.Of(s.Margin(0, m.kbdMarginRight, m.kbdMarginBot, m.kbdMarginLeft), s.Height(m.kbdRowH))
 	})).Children(func() {
@@ -4141,6 +4352,11 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 				th := remotePalette(dark)
 				composerButton(t("paste"), "clipboard-paste", th.TextMuted, s.Transparent, paste)
 				a.attachmentButton(th.TextMuted)
+				if a.builtinKeyboardSupported {
+					composerButton(t("switchBuiltinKeyboard"), "globe", th.AccentText, th.AccentSoft, func() {
+						a.switchKeyboardSource(keyboardSourceBuiltin)
+					})
+				}
 				ui.Box().Style(s.Grow(1))
 				a.micButtons(dark)
 				ui.Box().Style(s.Width(4))

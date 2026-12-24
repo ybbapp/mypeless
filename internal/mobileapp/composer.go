@@ -197,7 +197,7 @@ func (a *app) scheduleBlurDismiss(after func(time.Duration, func()) func(), edit
 }
 
 func (a *app) handleWindowBlur() {
-	if !a.keyboardActive() {
+	if !a.keyboardActive() || a.isBuiltinKeyboardActive() {
 		return
 	}
 	a.windowBlurred = true
@@ -212,6 +212,9 @@ func (a *app) handleWindowFocus() {
 func (a *app) bindKeyboardFocus(ctx *ui.Context, editor *ui.TextAreaElement, focus *ui.Signal[bool]) {
 	ui.Watch(focus.Get, func(open, wasOpen bool) {
 		if a.editor != editor {
+			return
+		}
+		if a.activeKeyboardSourcePeek() == keyboardSourceBuiltin {
 			return
 		}
 		if open {
@@ -242,6 +245,9 @@ func (a *app) bindKeyboardFocus(ctx *ui.Context, editor *ui.TextAreaElement, foc
 		if a.editor == editor {
 			a.cancelPendingBlurDismiss()
 			a.editor = nil
+			if a.activeKeyboardSourcePeek() == keyboardSourceBuiltin {
+				return
+			}
 			if a.keyboardOpen.Peek() || a.composerModePeek() == "keyboard" {
 				a.dismissKeyboard()
 			}
@@ -263,16 +269,7 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 		}
 		return
 	}
-	a.cancelPendingBlurDismiss()
-	a.windowBlurred = false
-	a.touchActivity()
-	a.pendingKeyboardFocus = focusInput
-	if a.composerMode != nil {
-		a.composerMode.Set("keyboard")
-	}
-	if focusInput {
-		a.requestInputMirrorIfSupported()
-	}
+	a.openKeyboardWithSource(a.defaultKeyboardSource(), focusInput)
 }
 
 func (a *app) dismissKeyboard() {
@@ -280,6 +277,7 @@ func (a *app) dismissKeyboard() {
 	a.windowBlurred = false
 	wasActive := a.keyboardActive()
 	a.pendingKeyboardFocus = false
+	a.hideBuiltinKeyboardNative()
 	a.keyboardOpen.Set(false)
 	a.closeHostMenu()
 	a.setTools("")
@@ -383,13 +381,20 @@ func (a *app) shortcut(previous string) {
 
 func (a *app) sendKeyboard(lost string) {
 	a.touchActivity()
-	if a.editor != nil && a.editor.Composing() {
+	if a.isComposingInput() {
 		return
 	}
 	if a.isMirrorEditing() {
 		if a.mirror.dirty || a.mirror.debounceCancel != nil {
 			a.flushInputMirrorEdit()
 		}
+		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+			a.consumeOnceModifiers()
+			a.pad.haptic.Success()
+		}
+		return
+	}
+	if a.isBuiltinKeyboardActive() {
 		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
 			a.consumeOnceModifiers()
 			a.pad.haptic.Success()

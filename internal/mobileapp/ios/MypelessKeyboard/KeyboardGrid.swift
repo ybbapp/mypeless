@@ -303,6 +303,11 @@ private final class GlobeKeyButton: UIButton {
 final class KeyboardGrid: UIView {
     weak var controller: UIInputViewController?
     weak var popupOverlay: KeyPopupView?
+    var embeddedMode = false
+    var embeddedShowsGlobe = false
+    var onEmbeddedGlobeTap: (() -> Void)?
+    var embeddedContextBefore: (() -> String?)?
+    var embeddedReturnKeyDisplay: (() -> InputFieldProfile.ReturnKeyDisplay)?
     var send: ((PinyinSession.Event) -> Void)?
     var onCharacterTyped: (() -> Void)?
     var onDoubleSpacePeriod: (() -> Void)?
@@ -503,17 +508,35 @@ final class KeyboardGrid: UIView {
     }
 
     func refresh() {
-        guard let controller else { return }
+        if let controller {
+            if !globeWired {
+                globeWired = true
+                globeButton.addAction(UIAction { [weak self] _ in
+                    self?.cancelAllTouches()
+                    self?.send?(.reset)
+                }, for: .touchDown)
+                globeButton.addTarget(controller, action: #selector(UIInputViewController.handleInputModeList(from:with:)), for: .allTouchEvents)
+            }
+            if rows.isEmpty || globe != controller.needsInputModeSwitchKey {
+                globe = controller.needsInputModeSwitchKey
+                configureLayout()
+            }
+            updateReturnKey()
+            syncAutoCapitalization()
+            return
+        }
+        guard embeddedMode else { return }
         if !globeWired {
             globeWired = true
+            globeButton.accessibilityLabel = "切换到系统键盘"
             globeButton.addAction(UIAction { [weak self] _ in
                 self?.cancelAllTouches()
                 self?.send?(.reset)
-            }, for: .touchDown)
-            globeButton.addTarget(controller, action: #selector(UIInputViewController.handleInputModeList(from:with:)), for: .allTouchEvents)
+                self?.onEmbeddedGlobeTap?()
+            }, for: .touchUpInside)
         }
-        if rows.isEmpty || globe != controller.needsInputModeSwitchKey {
-            globe = controller.needsInputModeSwitchKey
+        if rows.isEmpty || globe != embeddedShowsGlobe {
+            globe = embeddedShowsGlobe
             configureLayout()
         }
         updateReturnKey()
@@ -547,7 +570,8 @@ final class KeyboardGrid: UIView {
             }
             return
         }
-        let shouldCap = KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: proxy?.documentContextBeforeInput)
+        let beforeInput = proxy?.documentContextBeforeInput ?? embeddedContextBefore?()
+        let shouldCap = KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: beforeInput)
         if shouldCap && shift == .off {
             shift = .once
             autoShiftActive = true
@@ -755,7 +779,7 @@ final class KeyboardGrid: UIView {
             key.accessibilityLabel = "确认"
             return
         }
-        let display = InputFieldProfile.returnKeyDisplay(for: proxy?.returnKeyType ?? .default)
+        let display = embeddedReturnKeyDisplay?() ?? InputFieldProfile.returnKeyDisplay(for: proxy?.returnKeyType ?? .default)
         key.titleLabel.text = display.title
         key.titleLabel.font = .systemFont(ofSize: 15.5, weight: display.isAction ? .semibold : .medium)
         key.fill = display.isAction ? Self.action : Self.modifier
@@ -1382,7 +1406,7 @@ final class KeyboardGrid: UIView {
     // MARK: - Key Commit
 
     private func commit(_ stroke: KeyStroke, compoundSwipedUp: Bool = false) {
-        guard proxy != nil else { return }
+        guard proxy != nil || embeddedMode else { return }
         if stroke != .shift { lastShift = 0 }
         if stroke != .space { lastEnglishSpaceTime = 0 }
 
@@ -1430,7 +1454,8 @@ final class KeyboardGrid: UIView {
             if !chinese && !composing && !secure && allowsEnglishAutoText {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = lastEnglishSpaceTime > 0 ? (now - lastEnglishSpaceTime) : .greatestFiniteMagnitude
-                if KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: proxy?.documentContextBeforeInput, elapsed: elapsed) {
+                let beforeInput = proxy?.documentContextBeforeInput ?? embeddedContextBefore?()
+                if KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: beforeInput, elapsed: elapsed) {
                     lastEnglishSpaceTime = 0
                     onDoubleSpacePeriod?()
                     if page == .numbers || page == .symbols { page = .letters; configureLayout() }

@@ -23,9 +23,9 @@ import android.widget.TextView
  */
 internal class CandidateBar(
     private val keyboard: IMEKeyboard,
-    private val ime: MypelessIME
-) : LinearLayout(ime) {
-    private val drawerBtn = ImageView(ime).apply {
+    private val ime: IMEKeyboardHost
+) : LinearLayout(ime.hostContext) {
+    private val drawerBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "返回工具栏"
         background = keyboard.flatRipple(radiusDp = 9, hInsetDp = 2f, vInsetDp = 5f)
@@ -46,7 +46,7 @@ internal class CandidateBar(
             ime.onDismissSuggestionsOrDrawer()
         }
     }
-    private val leftDivider = View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }
+    private val leftDivider = View(context).apply { setBackgroundColor(keyboard.hairlineColor) }
 
     private val preview = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
@@ -59,20 +59,20 @@ internal class CandidateBar(
         setPadding(keyboard.dp(10), 0, keyboard.dp(8), 0)
     }
 
-    private val strip = LinearLayout(ime).apply {
+    private val strip = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(keyboard.dp(4), 0, keyboard.dp(18), 0)
     }
 
-    private val scrollView = HorizontalScrollView(ime).apply {
+    private val scrollView = HorizontalScrollView(context).apply {
         isHorizontalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_ALWAYS
         isFillViewport = false
         addView(strip, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
     }
 
-    private val fadeOverlay = View(ime).apply {
+    private val fadeOverlay = View(context).apply {
         isClickable = false
         isFocusable = false
         background = GradientDrawable(
@@ -81,8 +81,8 @@ internal class CandidateBar(
         )
     }
 
-    private val rightDivider = View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }
-    private val expandBtn = ImageView(ime).apply {
+    private val rightDivider = View(context).apply { setBackgroundColor(keyboard.hairlineColor) }
+    private val expandBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "展开候选面板"
         background = keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = 4f)
@@ -93,7 +93,7 @@ internal class CandidateBar(
             ime.setCandidateExpanded(true)
         }
     }
-    private val rightSlot = LinearLayout(ime).apply {
+    private val rightSlot = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(rightDivider, LayoutParams(1, keyboard.dp(18)))
@@ -119,10 +119,10 @@ internal class CandidateBar(
         addView(drawerBtn, LayoutParams(keyboard.dp(36), LayoutParams.MATCH_PARENT))
         addView(leftDivider, LayoutParams(1, keyboard.dp(18)))
 
-        val centerColumn = LinearLayout(ime).apply {
+        val centerColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             addView(preview, LayoutParams(LayoutParams.MATCH_PARENT, keyboard.dp(13)))
-            val scrollHost = FrameLayout(ime).apply {
+            val scrollHost = FrameLayout(context).apply {
                 addView(scrollView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                 addView(
                     fadeOverlay,
@@ -139,7 +139,7 @@ internal class CandidateBar(
         while (cellPool.size < count) {
             val idx = cellPool.size
             if (idx > 0) {
-                val div = View(ime).apply {
+                val div = View(context).apply {
                     setBackgroundColor(keyboard.hairlineColor)
                     visibility = GONE
                 }
@@ -157,7 +157,7 @@ internal class CandidateBar(
                     val item = boundItems.getOrNull(idx) ?: return@setOnClickListener
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
-                    if (boundEnglishMode) ime.input.applyEnglishSuggestion(item)
+                    if (boundEnglishMode) ime.imeApplyEnglishSuggestion(item)
                     else ime.onCandidatePicked(item)
                 }
             }

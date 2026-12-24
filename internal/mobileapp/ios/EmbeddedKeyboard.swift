@@ -1,0 +1,688 @@
+import UIKit
+
+// Hosts the native Mypeless keyboard (CandidateBar + EnglishSuggestions + CandidateGridPanel +
+// KeyboardGrid + OneHandedRail + KeyPopupView) docked flush to the bottom of the host UIWindow,
+// reusing the exact shared PinyinWorker, ExternalPackLoader, UserLexiconStore, and KeyboardLayoutSpec.
+final class EmbeddedKeyboardHostView: UIView {
+    private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let topHairline = UIView()
+    private let contentStack = UIView()
+    private let stripContainer = UIView()
+    private let bodyContainer = UIView()
+
+    private let candidateBar = CandidateBar()
+    private let englishSuggestions = EnglishSuggestions()
+    private let candidateGrid = CandidateGridPanel()
+    private let keyboardGrid = KeyboardGrid()
+    private let oneHandedRail = UIView()
+    private let oneHandedRestoreButton = UIButton(type: .system)
+    private let oneHandedFlipButton = UIButton(type: .system)
+    private let popupOverlay = KeyPopupView()
+
+    private let worker = PinyinWorker(packBundle: PinyinWorker.resolveAppexBundle())
+    private let packLoader = ExternalPackLoader()
+    private let lexiconQueue = DispatchQueue(label: "mypeless.embedded.lexicon", qos: .utility)
+    private var lexiconStore: UserLexiconStore?
+
+    private var session = PinyinSession()
+    private var heightPreset: KeyboardHeightPreset = .standard
+    private var oneHandedMode: OneHandedMode = .off
+    private var isDark = false
+    private var mirrorMode = false
+    private var secureField = false
+    private var contextBefore = ""
+    private var directEnglishBuffer = ""
+    private var expandedCandidates = false
+    private var hitLimit = false
+    private var decodeTask: Task<Void, Never>?
+    private var lastReportedHeight: CGFloat = -1
+
+    var onMetricsChanged: ((_ visible: Bool, _ contentHeight: CGFloat) -> Void)?
+    var onEvent: ((_ payload: [String: Any]) -> Void)?
+
+    private var sharedDefaults: UserDefaults {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group) {
+            return suite
+        }
+        return .standard
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = false
+        backgroundColor = .clear
+
+        oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
+
+        blurView.layer.cornerRadius = 18
+        blurView.layer.cornerCurve = .continuous
+        blurView.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        blurView.clipsToBounds = true
+        addSubview(blurView)
+
+        topHairline.backgroundColor = Palette.divider
+        topHairline.isUserInteractionEnabled = false
+        addSubview(topHairline)
+
+        contentStack.backgroundColor = .clear
+        contentStack.clipsToBounds = false
+        addSubview(contentStack)
+
+        stripContainer.backgroundColor = .clear
+        contentStack.addSubview(stripContainer)
+
+        bodyContainer.backgroundColor = .clear
+        bodyContainer.clipsToBounds = false
+        contentStack.addSubview(bodyContainer)
+
+        candidateBar.send = { [weak self] event in self?.handleSessionEvent(event) }
+        candidateBar.onToggleExpand = { [weak self] in self?.toggleExpandedCandidates() }
+        stripContainer.addSubview(candidateBar)
+
+        englishSuggestions.isHidden = true
+        englishSuggestions.offlineSuggest = { [weak self] word in
+            guard let self else { return [] }
+            return await self.worker.suggestEnglish(word)
+        }
+        englishSuggestions.pick = { [weak self] word, prefix in
+            self?.applyEnglishSuggestion(word, prefix: prefix)
+        }
+        englishSuggestions.onAvailabilityChanged = { [weak self] _ in
+            self?.syncStripVisibility()
+        }
+        stripContainer.addSubview(englishSuggestions)
+
+        keyboardGrid.embeddedMode = true
+        keyboardGrid.embeddedShowsGlobe = true
+        keyboardGrid.popupOverlay = popupOverlay
+        keyboardGrid.send = { [weak self] event in self?.handleSessionEvent(event) }
+        keyboardGrid.onEmbeddedGlobeTap = { [weak self] in
+            self?.emitEvent(["action": "switchSystem"])
+        }
+        keyboardGrid.embeddedContextBefore = { [weak self] in
+            self?.effectiveEnglishContext()
+        }
+        keyboardGrid.embeddedReturnKeyDisplay = {
+            InputFieldProfile.ReturnKeyDisplay(title: "换行", isAction: false)
+        }
+        keyboardGrid.onDoubleSpacePeriod = { [weak self] in
+            guard let self else { return }
+            self.directEnglishBuffer = ""
+            self.englishSuggestions.cancel()
+            self.emitEvent(["action": "delete"])
+            self.emitEvent(["action": "commit", "text": ". "])
+        }
+        keyboardGrid.onMoveCursor = { [weak self] delta in
+            self?.directEnglishBuffer = ""
+            self?.englishSuggestions.cancel()
+            self?.emitEvent(["action": "moveCursor", "delta": delta])
+            return true
+        }
+        bodyContainer.addSubview(keyboardGrid)
+
+        setupOneHandedRail()
+        bodyContainer.addSubview(oneHandedRail)
+
+        candidateGrid.isHidden = true
+        candidateGrid.onPick = { [weak self] index in
+            self?.handleSessionEvent(.pickCandidate(index))
+        }
+        candidateGrid.onDelete = { [weak self] in
+            self?.handleSessionEvent(.delete)
+        }
+        candidateGrid.onCollapse = { [weak self] in
+            self?.setExpandedCandidates(false)
+        }
+        bodyContainer.addSubview(candidateGrid)
+
+        popupOverlay.isUserInteractionEnabled = false
+        addSubview(popupOverlay)
+
+        lexiconQueue.async { [weak self] in
+            let store = UserLexiconStore()
+            DispatchQueue.main.async {
+                self?.lexiconStore = store
+            }
+        }
+        Task.detached(priority: .userInitiated) { [worker, packLoader] in
+            await worker.prewarmBundledPacks()
+            await packLoader.refreshPacks(shared: true, into: worker)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setupOneHandedRail() {
+        oneHandedRail.isHidden = true
+        oneHandedRail.backgroundColor = .clear
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        oneHandedRestoreButton.setImage(UIImage(systemName: "arrow.left.and.right", withConfiguration: cfg), for: .normal)
+        oneHandedRestoreButton.tintColor = Palette.primary
+        oneHandedRestoreButton.backgroundColor = Palette.surface
+        oneHandedRestoreButton.layer.cornerRadius = 18
+        oneHandedRestoreButton.layer.cornerCurve = .continuous
+        oneHandedRestoreButton.layer.borderWidth = 0.5
+        oneHandedRestoreButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        oneHandedRestoreButton.accessibilityLabel = "恢复全宽键盘"
+        oneHandedRestoreButton.addAction(UIAction { [weak self] _ in
+            self?.setOneHandedMode(.off)
+        }, for: .touchUpInside)
+        oneHandedRail.addSubview(oneHandedRestoreButton)
+
+        oneHandedFlipButton.tintColor = Palette.secondary
+        oneHandedFlipButton.backgroundColor = Palette.surface
+        oneHandedFlipButton.layer.cornerRadius = 18
+        oneHandedFlipButton.layer.cornerCurve = .continuous
+        oneHandedFlipButton.layer.borderWidth = 0.5
+        oneHandedFlipButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        oneHandedFlipButton.accessibilityLabel = "切换单手方向"
+        oneHandedFlipButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setOneHandedMode(self.oneHandedMode.flipped)
+        }, for: .touchUpInside)
+        oneHandedRail.addSubview(oneHandedFlipButton)
+    }
+
+    private func setOneHandedMode(_ mode: OneHandedMode) {
+        guard oneHandedMode != mode else { return }
+        oneHandedMode = mode
+        sharedDefaults.set(mode.rawValue, forKey: oneHandedDefaultsKey)
+        setNeedsLayout()
+    }
+
+    private func effectiveEnglishContext() -> String? {
+        if mirrorMode {
+            return contextBefore
+        }
+        return directEnglishBuffer.isEmpty ? nil : directEnglishBuffer
+    }
+
+    private func updateDirectEnglishBuffer(committed text: String) {
+        guard !mirrorMode else {
+            directEnglishBuffer = ""
+            return
+        }
+        for ch in text {
+            if ch.isASCII && ch.isLetter {
+                directEnglishBuffer.append(ch)
+                if directEnglishBuffer.count > 32 {
+                    directEnglishBuffer = String(directEnglishBuffer.suffix(32))
+                }
+            } else {
+                directEnglishBuffer = ""
+            }
+        }
+    }
+
+    private func applyEnglishSuggestion(_ word: String, prefix: String?) {
+        let deleteCount = prefix?.count ?? 0
+        for _ in 0..<deleteCount {
+            emitEvent(["action": "delete"])
+        }
+        emitEvent(["action": "commit", "text": word + " "])
+        directEnglishBuffer = ""
+        englishSuggestions.cancel()
+        syncStripVisibility()
+    }
+
+    private func refreshEnglishSuggestions(force: Bool = false) {
+        let enabled = !session.effectiveChinese && !secureField && !expandedCandidates
+        if !enabled {
+            englishSuggestions.cancel()
+            syncStripVisibility()
+            return
+        }
+        englishSuggestions.update(beforeInput: effectiveEnglishContext(), enabled: true, allowSpelling: true, force: force)
+        syncStripVisibility()
+    }
+
+    private func syncStripVisibility() {
+        let showEnglish = !session.effectiveChinese && !secureField && !expandedCandidates && englishSuggestions.hasSuggestions
+        englishSuggestions.isHidden = !showEnglish
+        candidateBar.isHidden = showEnglish
+    }
+
+    func configure(dark: Bool, heightPreset rawPreset: String?, secure: Bool, mirrorMode: Bool, contextBefore: String) {
+        self.isDark = dark
+        self.heightPreset = KeyboardHeightPreset.parse(rawPreset)
+        self.mirrorMode = mirrorMode
+        self.contextBefore = contextBefore
+        overrideUserInterfaceStyle = dark ? .dark : .light
+
+        let savedOneHanded = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
+        if savedOneHanded != oneHandedMode {
+            oneHandedMode = savedOneHanded
+        }
+
+        if self.secureField != secure {
+            self.secureField = secure
+            session.setSecure(secure)
+            if secure {
+                expandedCandidates = false
+                directEnglishBuffer = ""
+                englishSuggestions.cancel()
+                emitPreedit("")
+            }
+        } else if !session.composing && mirrorMode && !secure {
+            if session.effectiveChinese {
+                let tail = ContextAssociationSpec.extractHanTail(from: contextBefore, maxChars: 4)
+                if session.setContextPrevious(tail) && !tail.isEmpty {
+                    scheduleDecode(expanded: false)
+                }
+            } else {
+                refreshEnglishSuggestions()
+            }
+        }
+
+        keyboardGrid.show(session)
+        keyboardGrid.refresh()
+        refreshCandidates()
+        syncStripVisibility()
+        setNeedsLayout()
+
+        Task.detached(priority: .utility) { [worker, packLoader] in
+            await packLoader.refreshPacks(shared: true, into: worker)
+        }
+    }
+
+    func resetForShow() {
+        expandedCandidates = false
+        hitLimit = false
+        directEnglishBuffer = ""
+        englishSuggestions.cancel()
+        decodeTask?.cancel()
+        decodeTask = nil
+        _ = session.send(.reset)
+        keyboardGrid.reset(preferredLayout: .letters)
+        keyboardGrid.show(session)
+        refreshCandidates()
+        syncStripVisibility()
+        emitPreedit("")
+        setNeedsLayout()
+    }
+
+    func suspendForHide() {
+        decodeTask?.cancel()
+        decodeTask = nil
+        directEnglishBuffer = ""
+        englishSuggestions.cancel()
+        keyboardGrid.suspend()
+        candidateGrid.stopDeleting()
+        expandedCandidates = false
+        hitLimit = false
+        _ = session.send(.reset)
+        lastReportedHeight = -1
+    }
+
+    func preferredContentHeight(in containerSize: CGSize) -> CGFloat {
+        let isCompact = containerSize.width > containerSize.height && containerSize.height < 500
+        return heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField).totalHeight
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let safeBottom = safeAreaInsets.bottom
+        let isCompact = bounds.width > bounds.height && (window?.bounds.height ?? bounds.height) < 500
+        let metrics = heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField)
+
+        blurView.frame = bounds
+        topHairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 1.0 / UIScreen.main.scale)
+
+        let contentHeight = max(0, bounds.height - safeBottom)
+        contentStack.frame = CGRect(x: 0, y: 0, width: bounds.width, height: contentHeight)
+
+        let stripY = metrics.topInset
+        let stripH = metrics.stripHeight
+        stripContainer.frame = CGRect(x: 0, y: stripY, width: bounds.width, height: stripH)
+        stripContainer.isHidden = stripH <= 0
+        candidateBar.frame = stripContainer.bounds
+        englishSuggestions.frame = stripContainer.bounds
+
+        let bodyY = stripY + stripH
+        let bodyH = max(0, contentHeight - bodyY)
+        bodyContainer.frame = CGRect(x: 0, y: bodyY, width: bounds.width, height: bodyH)
+        candidateGrid.frame = bodyContainer.bounds
+
+        let effectiveOneHanded: OneHandedMode = (isCompact || expandedCandidates) ? .off : oneHandedMode
+        if effectiveOneHanded == .off {
+            oneHandedRail.isHidden = true
+            keyboardGrid.frame = bodyContainer.bounds
+        } else {
+            let frames = KeyboardLayoutSpec.oneHandedFrames(
+                containerWidth: bodyContainer.bounds.width,
+                containerHeight: bodyContainer.bounds.height,
+                mode: effectiveOneHanded,
+                isCompactHeight: isCompact
+            )
+            keyboardGrid.frame = frames.grid
+            if let rail = frames.rail, rail.width >= 28 {
+                oneHandedRail.frame = rail
+                oneHandedRail.isHidden = false
+                let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+                let arrowName = effectiveOneHanded == .left ? "chevron.right" : "chevron.left"
+                oneHandedFlipButton.setImage(UIImage(systemName: arrowName, withConfiguration: cfg), for: .normal)
+                let btnSize: CGFloat = min(36, max(28, rail.width - 10))
+                let cx = rail.width / 2
+                let cy = rail.height / 2
+                oneHandedRestoreButton.frame = CGRect(x: cx - btnSize / 2, y: cy - btnSize - 6, width: btnSize, height: btnSize)
+                oneHandedFlipButton.frame = CGRect(x: cx - btnSize / 2, y: cy + 6, width: btnSize, height: btnSize)
+                oneHandedRestoreButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+                oneHandedFlipButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+            } else {
+                oneHandedRail.isHidden = true
+            }
+        }
+
+        popupOverlay.frame = bounds
+
+        if abs(contentHeight - lastReportedHeight) > 0.5 && !isHidden {
+            lastReportedHeight = contentHeight
+            onMetricsChanged?(true, contentHeight)
+        }
+    }
+
+    private func emitEvent(_ payload: [String: Any]) {
+        onEvent?(payload)
+    }
+
+    private func emitPreedit(_ text: String) {
+        emitEvent(["action": "preedit", "text": text])
+    }
+
+    private func toggleExpandedCandidates() {
+        setExpandedCandidates(!expandedCandidates)
+    }
+
+    private func setExpandedCandidates(_ expanded: Bool) {
+        let allow = expanded && !session.displayCandidates.isEmpty && !secureField
+        guard expandedCandidates != allow else { return }
+        expandedCandidates = allow
+        keyboardGrid.isHidden = allow
+        candidateGrid.isHidden = !allow
+        if allow {
+            keyboardGrid.suspend()
+            englishSuggestions.cancel()
+            scheduleDecode(expanded: true)
+        } else {
+            candidateGrid.stopDeleting()
+        }
+        refreshCandidates()
+        syncStripVisibility()
+        setNeedsLayout()
+    }
+
+    private func handleSessionEvent(_ event: PinyinSession.Event) {
+        hitLimit = false
+        let actions = session.send(event)
+        let committed = session.lastCommit
+
+        for action in actions {
+            switch action {
+            case .insert(let text):
+                if text == "\n" {
+                    directEnglishBuffer = ""
+                    emitEvent(["action": "enter"])
+                } else if text == " " {
+                    directEnglishBuffer = ""
+                    emitEvent(["action": "space"])
+                } else {
+                    if !session.effectiveChinese {
+                        updateDirectEnglishBuffer(committed: text)
+                    } else {
+                        directEnglishBuffer = ""
+                    }
+                    emitEvent(["action": "commit", "text": text])
+                }
+            case .delete:
+                if !directEnglishBuffer.isEmpty {
+                    directEnglishBuffer.removeLast()
+                }
+                emitEvent(["action": "delete"])
+            case .limit:
+                hitLimit = true
+            }
+        }
+
+        if let committed, !secureField, let store = lexiconStore {
+            let secureFlag = secureField
+            lexiconQueue.async {
+                store.recordCommit(
+                    text: committed.text,
+                    pinyin: committed.keys,
+                    prevContext: committed.previous,
+                    secure: secureFlag
+                )
+            }
+        }
+
+        if !session.composing {
+            if expandedCandidates && session.candidates.isEmpty {
+                expandedCandidates = false
+                keyboardGrid.isHidden = false
+                candidateGrid.isHidden = true
+                setNeedsLayout()
+            }
+            emitPreedit("")
+        } else {
+            emitPreedit(session.preedit)
+        }
+
+        keyboardGrid.show(session)
+        refreshCandidates()
+
+        if session.enabled && (session.composing || !session.previous.isEmpty) {
+            englishSuggestions.cancel()
+            scheduleDecode(expanded: expandedCandidates)
+        } else {
+            decodeTask?.cancel()
+            decodeTask = nil
+            refreshEnglishSuggestions()
+        }
+        syncStripVisibility()
+    }
+
+    private func scheduleDecode(expanded: Bool) {
+        decodeTask?.cancel()
+        let snapshot = session
+        let generation = snapshot.generation
+        let raw = snapshot.raw
+        let previous = snapshot.previous
+        let composing = snapshot.composing
+        let secure = secureField
+        let limit = expanded ? 100 : 32
+        let store = lexiconStore
+
+        decodeTask = Task.detached(priority: .userInitiated) { [weak self, worker] in
+            do {
+                let extra = (!composing && !previous.isEmpty && !secure)
+                    ? (store?.associations(after: previous, limit: 6) ?? [])
+                    : []
+                var results = try await worker.query(snapshot, limit: limit, extraAssociations: extra)
+                if composing && !raw.isEmpty, let store, !secure {
+                    results = UserLexiconBridge.apply(
+                        store: store,
+                        raw: raw,
+                        candidates: results,
+                        generation: generation,
+                        secure: secure
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                let finalResults = results
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.session.receive(finalResults, generation: generation)
+                    self.refreshCandidates()
+                    self.syncStripVisibility()
+                }
+            } catch {
+                // Ignore cancellation or missing pack errors.
+            }
+        }
+    }
+
+    private func refreshCandidates() {
+        candidateBar.show(session, limit: hitLimit, expanded: expandedCandidates, showInlinePreedit: true)
+        if expandedCandidates {
+            candidateGrid.update(candidates: session.displayCandidates, composing: session.composing, preserveOffset: false)
+        }
+    }
+}
+
+final class EmbeddedKeyboardManager {
+    private var container: EmbeddedKeyboardHostView?
+    private weak var hostWindow: UIWindow?
+    private var heightConstraint: NSLayoutConstraint?
+    private var isVisible = false
+    private var dark = false
+    private var heightPreset = "standard"
+    private var secure = false
+    private var mirrorMode = false
+    private var contextBefore = ""
+    private var orientationObserver: NSObjectProtocol?
+
+    init() {
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateFrameIfVisible()
+        }
+    }
+
+    deinit {
+        if let orientationObserver {
+            NotificationCenter.default.removeObserver(orientationObserver)
+        }
+    }
+
+    func ownsTouch(_ touch: UITouch) -> Bool {
+        guard isVisible, let container, !container.isHidden else { return false }
+        if let view = touch.view, view.isDescendant(of: container) {
+            return true
+        }
+        let point = touch.location(in: container)
+        return container.bounds.contains(point)
+    }
+
+    func show(args: [String: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            self?.showOnMain(args: args)
+        }
+    }
+
+    func update(args: [String: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            self?.updateOnMain(args: args)
+        }
+    }
+
+    func hide() {
+        DispatchQueue.main.async { [weak self] in
+            self?.hideOnMain()
+        }
+    }
+
+    private func applyArgs(_ args: [String: Any]) {
+        if let v = args["dark"] as? Bool { dark = v }
+        if let v = args["heightPreset"] as? String { heightPreset = v }
+        if let v = args["secure"] as? Bool { secure = v }
+        if let v = args["mirrorMode"] as? Bool { mirrorMode = v }
+        if let v = args["contextBefore"] as? String { contextBefore = v }
+    }
+
+    private func ensureContainer(in window: UIWindow) -> EmbeddedKeyboardHostView {
+        if let existing = container, hostWindow === window, existing.superview === window {
+            return existing
+        }
+        container?.removeFromSuperview()
+        let view = EmbeddedKeyboardHostView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.onMetricsChanged = { visible, contentHeight in
+            PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
+                "visible": visible,
+                "height": Double(contentHeight)
+            ])
+        }
+        view.onEvent = { payload in
+            PluginHost.emit("remoteinput", "builtinKeyboardEvent", payload)
+        }
+        window.addSubview(view)
+        let hConstraint = view.heightAnchor.constraint(equalToConstant: 292 + window.safeAreaInsets.bottom)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: window.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: window.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: window.bottomAnchor),
+            hConstraint
+        ])
+        self.container = view
+        self.hostWindow = window
+        self.heightConstraint = hConstraint
+        return view
+    }
+
+    private func showOnMain(args: [String: Any]) {
+        applyArgs(args)
+        guard let window = PluginHost.window else { return }
+        let view = ensureContainer(in: window)
+        let wasVisible = isVisible
+        isVisible = true
+        window.bringSubviewToFront(view)
+        view.configure(dark: dark, heightPreset: heightPreset, secure: secure, mirrorMode: mirrorMode, contextBefore: contextBefore)
+        if !wasVisible {
+            view.resetForShow()
+        }
+        let contentH = view.preferredContentHeight(in: window.bounds.size)
+        let totalH = contentH + window.safeAreaInsets.bottom
+        heightConstraint?.constant = totalH
+        view.isHidden = false
+        if !wasVisible {
+            view.transform = CGAffineTransform(translationX: 0, y: 24)
+            view.alpha = 0
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                view.transform = .identity
+                view.alpha = 1
+            }
+        }
+        window.layoutIfNeeded()
+        PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
+            "visible": true,
+            "height": Double(contentH)
+        ])
+    }
+
+    private func updateOnMain(args: [String: Any]) {
+        applyArgs(args)
+        guard isVisible, PluginHost.window != nil, let view = container else { return }
+        view.configure(dark: dark, heightPreset: heightPreset, secure: secure, mirrorMode: mirrorMode, contextBefore: contextBefore)
+        updateFrameIfVisible()
+    }
+
+    private func updateFrameIfVisible() {
+        guard isVisible, let window = PluginHost.window, let view = container else { return }
+        let contentH = view.preferredContentHeight(in: window.bounds.size)
+        let totalH = contentH + window.safeAreaInsets.bottom
+        if abs((heightConstraint?.constant ?? 0) - totalH) > 0.5 {
+            heightConstraint?.constant = totalH
+            window.layoutIfNeeded()
+            PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
+                "visible": true,
+                "height": Double(contentH)
+            ])
+        }
+    }
+
+    private func hideOnMain() {
+        guard isVisible || container?.isHidden == false else { return }
+        isVisible = false
+        container?.suspendForHide()
+        container?.isHidden = true
+        PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
+            "visible": false,
+            "height": 0.0
+        ])
+    }
+}

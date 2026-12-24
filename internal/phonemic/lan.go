@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
 	"github.com/pion/mdns/v2"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
@@ -468,7 +469,15 @@ func lanPeerConnection() (*webrtc.PeerConnection, error) {
 			return nil, err
 		}
 	}
-	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(engine)).NewPeerConnection(webrtc.Configuration{})
+	registry := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(engine, registry); err != nil {
+		return nil, err
+	}
+	return webrtc.NewAPI(
+		webrtc.WithSettingEngine(settings),
+		webrtc.WithMediaEngine(engine),
+		webrtc.WithInterceptorRegistry(registry),
+	).NewPeerConnection(webrtc.Configuration{})
 }
 
 func candidateAddress(raw string) (string, bool) {

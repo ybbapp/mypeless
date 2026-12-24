@@ -709,6 +709,8 @@ type remoteCommand struct {
 	DX, DY                      float64
 	Zoom                        float64
 	Follow                      bool
+	MaxEdge                     int
+	DisplayID                   uint32
 	SwitchID                    uint32
 	SwitchSeq                   uint32
 	SwitchDelta                 int
@@ -717,6 +719,7 @@ type remoteCommand struct {
 	TouchBarKind                string
 	ClipPush                    clipboardPushCommand
 	ClipSyncMode                domain.ClipboardSyncMode
+	IMEDecode                   imeDecodeCommand
 }
 
 type fields map[string]jsontext.Value
@@ -745,8 +748,14 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			return msg, false
 		}
 		switch msg.Action {
-		case "stop", "keyframe":
+		case "stop", "keyframe", "restore-displays":
 			valid = true
+		case "select-display", "solo-display":
+			if _, exists := values["displayId"]; exists {
+				valid = values.take("displayId", &msg.DisplayID)
+			} else {
+				valid = msg.Action == "solo-display"
+			}
 		case "start", "zoom":
 			msg.Zoom = 1
 			if _, exists := values["zoom"]; exists || msg.Action == "zoom" {
@@ -757,6 +766,11 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			msg.Follow = msg.Zoom > 1
 			_, exists := values["follow"]
 			valid = !exists || values.take("follow", &msg.Follow)
+			if valid {
+				if _, hasEdge := values["maxEdge"]; hasEdge {
+					valid = values.take("maxEdge", &msg.MaxEdge) && msg.MaxEdge >= 720 && msg.MaxEdge <= 4096
+				}
+			}
 		}
 	case "screen-stats":
 		stats := &msg.Stats
@@ -935,6 +949,28 @@ func parseControl(data []byte) (remoteCommand, bool) {
 				valid = true
 			}
 		}
+	case "ime-decode":
+		if values.take("gen", &msg.IMEDecode.Gen) && msg.IMEDecode.Gen >= 0 &&
+			values.take("mode", &msg.IMEDecode.Mode) &&
+			(msg.IMEDecode.Mode == "zh" || msg.IMEDecode.Mode == "en" || msg.IMEDecode.Mode == "assoc") {
+			valid = true
+			if _, exists := values["raw"]; exists {
+				valid = valid && values.take("raw", &msg.IMEDecode.Raw) && validIMEDecodeRaw(msg.IMEDecode.Raw)
+			}
+			if valid {
+				if _, exists := values["prev"]; exists {
+					valid = valid && values.take("prev", &msg.IMEDecode.Prev) &&
+						utf8.ValidString(msg.IMEDecode.Prev) &&
+						!strings.ContainsRune(msg.IMEDecode.Prev, 0) &&
+						utf8.RuneCountInString(msg.IMEDecode.Prev) <= 16
+				}
+			}
+			if valid {
+				if _, exists := values["limit"]; exists {
+					valid = valid && values.take("limit", &msg.IMEDecode.Limit) && msg.IMEDecode.Limit >= 0 && msg.IMEDecode.Limit <= 64
+				}
+			}
+		}
 	}
 	return msg, valid && len(values) == 0
 }
@@ -1071,6 +1107,11 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		remote.mu.Unlock()
 		s.handleClipboardSetMode(sender, msg.ClipSyncMode)
 		remote.mu.Lock()
+		return
+	}
+	if msg.Type == "ime-decode" {
+		cmd := msg.IMEDecode
+		go s.handleIMEDecode(control, cmd)
 		return
 	}
 	if msg.Type != "dictation" && remote.appSwitch.isActive() {

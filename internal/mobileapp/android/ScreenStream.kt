@@ -39,6 +39,9 @@ object ScreenStream : NativeModule() {
 private class Decoder : AutoCloseable {
     private var codec: MediaCodec? = null
     private var configuration = byteArrayOf()
+    private var uRow = ByteArray(0)
+    private var vRow = ByteArray(0)
+    private var uvOut = ByteArray(0)
 
     override fun close() {
         codec?.release()
@@ -69,6 +72,8 @@ private class Decoder : AutoCloseable {
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val format = MediaFormat.createVideoFormat(mime, w, h)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+        runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
+        runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60) }
         if (hevc) format.setByteBuffer("csd-0", ByteBuffer.wrap(config))
         else sets.forEachIndexed { i, set -> format.setByteBuffer("csd-$i", ByteBuffer.wrap(set)) }
         val decoder = MediaCodec.createDecoderByType(mime)
@@ -109,21 +114,67 @@ private class Decoder : AutoCloseable {
         val w = crop.width()
         val h = crop.height()
         require(w % 2 == 0 && h % 2 == 0 && w * h * 3 / 2 <= output.capacity())
-        image.planes.forEachIndexed { i, plane ->
-            val scale = if (i == 0) 1 else 2
-            val src = plane.buffer
-            val base = src.position() + crop.top / scale * plane.rowStride + crop.left / scale * plane.pixelStride
-            for (row in 0 until h / scale) {
-                val pos = base + row * plane.rowStride
-                if (i == 0) {
-                    src.limit(pos + w)
-                    src.position(pos)
-                    output.put(src)
-                } else {
-                    val dest = w * h + row * w + i - 1
-                    for (x in 0 until w / 2) output.put(dest + 2 * x, src.get(pos + x * plane.pixelStride))
+        output.clear()
+
+        // 1. Bulk-copy Y luma plane (single shot when rowStride == w).
+        val yPlane = image.planes[0]
+        val ySrc = yPlane.buffer
+        val yBase = ySrc.position() + crop.top * yPlane.rowStride + crop.left * yPlane.pixelStride
+        if (yPlane.pixelStride == 1 && yPlane.rowStride == w) {
+            ySrc.limit(yBase + w * h)
+            ySrc.position(yBase)
+            output.put(ySrc)
+        } else {
+            for (row in 0 until h) {
+                val pos = yBase + row * yPlane.rowStride
+                ySrc.limit(pos + w)
+                ySrc.position(pos)
+                output.put(ySrc)
+            }
+        }
+
+        // 2. Fast bulk-read + primitive ByteArray UV interleave (avoids millions
+        // of per-byte ByteBuffer get/put calls on 2K/3K 60fps streams).
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val uSrc = uPlane.buffer
+        val vSrc = vPlane.buffer
+        val uPS = uPlane.pixelStride
+        val vPS = vPlane.pixelStride
+        val halfW = w / 2
+        val halfH = h / 2
+        val uSpan = (halfW - 1) * uPS + 1
+        val vSpan = (halfW - 1) * vPS + 1
+        if (uRow.size < uSpan) uRow = ByteArray(uSpan)
+        if (vRow.size < vSpan) vRow = ByteArray(vSpan)
+        if (uvOut.size < w) uvOut = ByteArray(w)
+        val uBase = uSrc.position() + (crop.top / 2) * uPlane.rowStride + (crop.left / 2) * uPS
+        val vBase = vSrc.position() + (crop.top / 2) * vPlane.rowStride + (crop.left / 2) * vPS
+        for (row in 0 until halfH) {
+            val uPos = uBase + row * uPlane.rowStride
+            val vPos = vBase + row * vPlane.rowStride
+            uSrc.limit(uPos + uSpan)
+            uSrc.position(uPos)
+            uSrc.get(uRow, 0, uSpan)
+            vSrc.limit(vPos + vSpan)
+            vSrc.position(vPos)
+            vSrc.get(vRow, 0, vSpan)
+            if (uPS == 2 && vPS == 2) {
+                var srcIdx = 0
+                var dstIdx = 0
+                while (dstIdx < w) {
+                    uvOut[dstIdx] = uRow[srcIdx]
+                    uvOut[dstIdx + 1] = vRow[srcIdx]
+                    srcIdx += 2
+                    dstIdx += 2
+                }
+            } else {
+                for (x in 0 until halfW) {
+                    uvOut[x * 2] = uRow[x * uPS]
+                    uvOut[x * 2 + 1] = vRow[x * vPS]
                 }
             }
+            output.put(uvOut, 0, w)
         }
         return (w.toLong() shl 32) or h.toLong()
     }

@@ -381,6 +381,87 @@ func (a *app) executeTouchBarItem(item domain.TouchBarItem) bool {
 	}
 }
 
+func (a *app) renderTouchBarDisplayPills(compact bool) {
+	displays := a.desktop.state.Displays
+	if len(displays) < 2 {
+		return
+	}
+	pillH := float32(32)
+	fontSize := float32(12)
+	padH := float32(9)
+	radius := float32(7)
+	divH := float32(20)
+	if compact {
+		pillH = 26
+		fontSize = 11
+		padH = 7
+		radius = 6
+		divH = 16
+	}
+	for _, raw := range displays {
+		d := raw
+		title := d.Name
+		if title == "" {
+			title = fmt.Sprintf("屏%d", d.ID)
+		}
+		bg := s.Hex("#262930")
+		border := s.Hex("#FFFFFF").Alpha(0.08)
+		fg := s.Hex("#CBD5E1")
+		if d.Active {
+			bg = s.Hex("#3B82F6").Alpha(0.26)
+			border = s.Hex("#60A5FA").Alpha(0.50)
+			fg = s.Hex("#93C5FD")
+		} else if !d.Enabled {
+			bg = s.Hex("#1A1D22")
+			border = s.Hex("#FFFFFF").Alpha(0.05)
+			fg = s.Hex("#64748B")
+			title += "·关"
+		}
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
+			a.selectDisplay(d.ID)
+		}).Style(
+			s.Height(pillH), s.Padding(0, padH), s.NoShrink(true),
+			s.Radius(radius), s.Background(bg),
+			s.BorderWidth(1), s.BorderColor(border),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.94)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Children(func() {
+			ui.Text(title).Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+		})
+	}
+	if a.hasDisabledDisplays() {
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label("恢复多屏").OnClick(func() {
+			a.restoreDisplays()
+		}).Style(
+			s.Height(pillH), s.Padding(0, padH), s.NoShrink(true),
+			s.Radius(radius),
+			s.Background(s.Hex("#D97706").Alpha(0.24)),
+			s.BorderWidth(1), s.BorderColor(s.Hex("#FBBF24").Alpha(0.48)),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.94)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Children(func() {
+			ui.Text("恢复多屏").Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FDE68A")), s.MaxLines(1))
+		})
+	} else {
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label("仅此屏").OnClick(func() {
+			a.soloDisplay(a.activeDisplayID())
+		}).Style(
+			s.Height(pillH), s.Padding(0, padH), s.NoShrink(true),
+			s.Radius(radius),
+			s.Background(s.Hex("#1E293B")),
+			s.BorderWidth(1), s.BorderColor(s.Hex("#94A3B8").Alpha(0.24)),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.94)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Children(func() {
+			ui.Text("仅此屏").Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#E2E8F0")), s.MaxLines(1))
+		})
+	}
+	ui.Box().Style(s.Width(1), s.Height(divH), s.Background(s.Hex("#FFFFFF").Alpha(0.12)), s.NoShrink(true))
+}
+
 func (a *app) unifiedTouchBarDeck() {
 	ctx := ui.Current()
 	type deckStateKey struct {
@@ -629,12 +710,13 @@ func (a *app) unifiedTouchBarDeck() {
 					return
 				}
 
-				// Left/Main Region: Foreground App Touch Bar Keycaps (horizontally scrollable).
+				// Left/Main Region: Multi-display quick switcher (when >=2 monitors) + Foreground App Touch Bar Keycaps.
 				items := a.touchBarItemsForDisplay()
 				ui.Row().KeepFocus().Style(
 					s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(38), s.Gap(5),
 					s.Align(s.Center), s.Overflow(s.ScrollX),
 				).Children(func() {
+					a.renderTouchBarDisplayPills(false)
 					for _, raw := range items {
 						item := raw
 						display := item.Label
@@ -696,6 +778,235 @@ func (a *app) unifiedTouchBarDeck() {
 					})
 				})
 			})
+		})
+	})
+}
+
+// fullscreenSingleRowOLEDDeck merges the App Switcher (left) and MacBook Pro
+// Touch Bar simulation (right) into a single slim 32pt OLED bar for landscape
+// viewports whose center vertical slack is 34-73pt (e.g. iPhone 17 landscape).
+func (a *app) fullscreenSingleRowOLEDDeck() {
+	ctx := ui.Current()
+	type deckStateKey struct {
+		apps     [8]application
+		tbTick   int
+		volMuted bool
+	}
+	ui.DynamicOn(func() deckStateKey {
+		a.revision.Get()
+		var apps [8]application
+		copy(apps[:], a.pad.apps)
+		tb := 0
+		if a.touchBarTick != nil {
+			tb = a.touchBarTick.Get()
+		}
+		if a.volumeHUDTick != nil {
+			a.volumeHUDTick.Get()
+		}
+		return deckStateKey{
+			apps:     apps,
+			tbTick:   tb,
+			volMuted: a.volumeHUD.hasLevel && a.volumeHUD.muted,
+		}
+	}, func(st deckStateKey) {
+		showApps := len(a.pad.apps) > 0
+		showTouchBar := a.touchBarVisible()
+		if !showApps && !showTouchBar {
+			return
+		}
+
+		oledBg := s.Hex("#0B0D10")
+		oledBorder := s.Hex("#FFFFFF").Alpha(0.09)
+		keycapBg := s.Hex("#262930")
+		keycapPressedBg := s.Hex("#363A43")
+		keycapBorder := s.Hex("#FFFFFF").Alpha(0.07)
+		keycapFg := s.Hex("#F5F6F8")
+		recessedBg := s.Hex("#1A1D22")
+
+		sendStripKey := func(key string, mods ...string) {
+			a.lastActivity = ctx.Now()
+			if a.canControl() {
+				a.pad.send(command{Type: "key", Key: key, Modifiers: mods})
+			}
+			if a.pad.haptic != nil {
+				a.pad.haptic.Light()
+			}
+		}
+
+		miniIconKey := func(label, icon string, width float32, bg, fg s.Color, action func()) {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				action()
+			}).Style(
+				s.Width(width), s.Basis(width), s.Height(26), s.Grow(0), s.NoShrink(true),
+				s.Radius(6), s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(keycapBorder),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.94), s.Background(keycapPressedBg)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawIcon(p, r, icon, fg)
+			})
+		}
+
+		miniTextKey := func(label, text, icon string, action func()) {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				action()
+			}).Style(
+				s.Height(26), s.Padding(0, 8), s.NoShrink(true),
+				s.Radius(6), s.Background(keycapBg),
+				s.BorderWidth(1), s.BorderColor(keycapBorder),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.95), s.Background(keycapPressedBg)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+					if icon != "" {
+						ui.Box().Style(s.Width(12), s.Height(12), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, icon, keycapFg)
+						})
+					}
+					ui.Text(text).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(keycapFg), s.MaxLines(1))
+				})
+			})
+		}
+
+		ui.Row().KeepFocus().Style(
+			s.Width(s.Fill), s.Height(32), s.Padding(3, 5), s.Gap(5),
+			s.Align(s.Center), s.NoShrink(true),
+			s.Background(oledBg), s.Radius(10),
+			s.BorderWidth(1), s.BorderColor(oledBorder),
+		).Children(func() {
+			if showApps {
+				limit := min(len(a.pad.apps), 8)
+				appGrow := float32(1)
+				if !showTouchBar {
+					appGrow = 2
+				}
+				ui.Row().KeepFocus().Style(
+					s.Grow(appGrow), s.Basis(0), s.MinWidth(0), s.Height(26), s.Gap(4),
+					s.Align(s.Center), s.Overflow(s.ScrollX),
+				).Children(func() {
+					for _, item := range a.pad.apps[:limit] {
+						appItem := item
+						tabBg := s.Transparent
+						tabBorder := s.Transparent
+						tabFg := s.Hex("#8E95A2")
+						borderW := float32(0)
+						if appItem.Active {
+							tabBg = s.Hex("#242830")
+							tabBorder = s.Hex("#FFFFFF").Alpha(0.12)
+							tabFg = s.Hex("#F8FAFC")
+							borderW = 1
+						}
+						ui.Box().KeepFocus().Role(ui.RoleButton).Label(appItem.Name).OnClick(func() {
+							a.lastActivity = ctx.Now()
+							a.pad.send(command{Type: "activate-app", PID: appItem.PID, BundleID: appItem.BundleID})
+							if a.pad.haptic != nil {
+								a.pad.haptic.Selection()
+							}
+						}).Style(
+							s.Height(24), s.Padding(0, 8),
+							s.Background(tabBg), s.BorderWidth(borderW), s.BorderColor(tabBorder),
+							s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Pressed(s.Scale(.96)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+								if appItem.Active {
+									ui.Box().Style(s.Width(4), s.Height(4), s.Radius(2), s.Background(s.Hex("#3B82F6")), s.NoShrink(true))
+								}
+								ui.Text(appItem.Name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(tabFg), s.MaxLines(1))
+							})
+						})
+					}
+				})
+				if showTouchBar {
+					ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Hex("#FFFFFF").Alpha(0.12)), s.NoShrink(true))
+				}
+			}
+
+			if showTouchBar {
+				tbGrow := float32(1.35)
+				if !showApps {
+					tbGrow = 2
+				}
+				if a.touchBar.stripExpanded {
+					miniIconKey("收起控制条", "close", 26, recessedBg, s.Hex("#CBD5E1"), func() {
+						a.touchBar.stripExpanded = false
+						if a.pad.haptic != nil {
+							a.pad.haptic.Selection()
+						}
+						a.bumpTouchBar()
+					})
+					ui.Row().KeepFocus().Style(
+						s.Grow(tbGrow), s.Basis(0), s.MinWidth(0), s.Height(26), s.Gap(4),
+						s.Align(s.Center), s.Overflow(s.ScrollX),
+					).Children(func() {
+						miniTextKey("调度", "调度", "spaces", func() { sendStripKey("up", "ctrl") })
+						miniTextKey("⌃←", "⌃←", "", func() { sendStripKey("left", "ctrl") })
+						miniTextKey("⌃→", "⌃→", "", func() { sendStripKey("right", "ctrl") })
+						miniIconKey("播放/暂停", "play-pause", 30, keycapBg, keycapFg, func() {
+							if a.canControl() {
+								a.pad.send(command{Type: "media", Action: "play-pause"})
+							}
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						miniIconKey("音量减", "vol-down", 30, keycapBg, keycapFg, func() {
+							a.triggerVolumeMedia("vol-down")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						miniIconKey("音量加", "vol-up", 30, keycapBg, keycapFg, func() {
+							a.triggerVolumeMedia("vol-up")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+						muteFg := keycapFg
+						if st.volMuted {
+							muteFg = s.Hex("#FB7185")
+						}
+						miniIconKey("系统静音", "vol-mute", 30, keycapBg, muteFg, func() {
+							a.triggerVolumeMedia("mute")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						})
+					})
+					return
+				}
+
+				items := a.touchBarItemsForDisplay()
+				ui.Row().KeepFocus().Style(
+					s.Grow(tbGrow), s.Basis(0), s.MinWidth(0), s.Height(26), s.Gap(4),
+					s.Align(s.Center), s.Overflow(s.ScrollX),
+				).Children(func() {
+					a.renderTouchBarDisplayPills(true)
+					for _, raw := range items {
+						item := raw
+						display := item.Label
+						if item.Short != "" && utf8.RuneCountInString(item.Label) > 5 {
+							display = item.Short
+						}
+						tbIcon := mapTouchBarIcon(item.Icon)
+						miniTextKey(item.Label, display, tbIcon, func() {
+							a.executeTouchBarItem(item)
+						})
+					}
+				})
+				miniIconKey("展开控制条", "chevron-left", 22, recessedBg, s.Hex("#CBD5E1"), func() {
+					a.touchBar.stripExpanded = true
+					if a.pad.haptic != nil {
+						a.pad.haptic.Selection()
+					}
+					a.bumpTouchBar()
+				})
+			}
 		})
 	})
 }
@@ -826,6 +1137,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 			a.restoreSavedDraftIfNeeded()
 		}
 		a.bumpMirror()
+		a.syncBuiltinKeyboardState()
 		return
 	}
 
@@ -842,6 +1154,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 		a.applyMirrorTextToEditor("", 0, 0)
 		a.mirror.hasSelection = false
 		a.bumpMirror()
+		a.syncBuiltinKeyboardState()
 		return
 	}
 
@@ -860,6 +1173,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 		a.mirror.state = snap
 		a.applyMirrorTextToEditor(snap.Text, snap.SelStart, snap.SelEnd)
 		a.bumpMirror()
+		a.syncBuiltinKeyboardState()
 		return
 	}
 
@@ -870,11 +1184,12 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 		a.mirror.state = snap
 		a.applyMirrorTextToEditor(snap.Text, snap.SelStart, snap.SelEnd)
 		a.bumpMirror()
+		a.syncBuiltinKeyboardState()
 		return
 	}
 
 	// Do not clobber active IME composition.
-	if a.editor != nil && a.editor.Composing() {
+	if a.isComposingInput() {
 		copied := snap
 		a.mirror.pendingRemote = &copied
 		a.bumpMirror()
@@ -913,6 +1228,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 	a.mirror.state = snap
 	a.applyMirrorTextToEditor(snap.Text, snap.SelStart, snap.SelEnd)
 	a.bumpMirror()
+	a.syncBuiltinKeyboardState()
 }
 
 func (a *app) onMirrorEditorChange(editor *ui.TextAreaElement) {
@@ -964,7 +1280,7 @@ func (a *app) flushInputMirrorEdit() bool {
 	if !a.isMirrorEditing() || !a.canControl() {
 		return false
 	}
-	if a.editor != nil && a.editor.Composing() {
+	if a.isComposingInput() {
 		return false
 	}
 	text := ""
@@ -979,6 +1295,8 @@ func (a *app) flushInputMirrorEdit() bool {
 	if a.editor != nil {
 		selStart, selEnd = a.editor.TextSelection()
 		selStart, selEnd = clampRuneSelection(text, selStart, selEnd)
+	} else if a.mirror.hasSelection {
+		selStart, selEnd = clampRuneSelection(text, a.mirror.state.SelStart, a.mirror.state.SelEnd)
 	}
 	baseRev := a.mirror.state.Revision
 	ok := a.pad.send(command{

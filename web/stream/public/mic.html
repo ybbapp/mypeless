@@ -799,6 +799,7 @@
               <span id="input-mirror-hint" class="input-mirror-hint"></span>
             </div>
             <label class="sr-only" for="kbd-input">输入文字或指令</label>
+            <div id="kbd-direct-status" class="kbd-direct-status" data-keep-kbd="true" hidden>内置键盘 · 按键直发电脑</div>
             <div class="kbd-input-wrap" id="kbd-input-wrap" data-replicated-value="">
               <textarea id="kbd-input" class="kbd-input" rows="1" data-keep-kbd="false" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字或指令"></textarea>
             </div>
@@ -834,6 +835,14 @@
                 <button id="kbd-attach-btn" type="button" class="composer-tool-btn composer-attach-btn" data-keep-kbd="false" data-busy="false" aria-label="传图或文件" title="传图或文件">
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                  </svg>
+                </button>
+                <button id="kbd-source-toggle" type="button" class="composer-tool-btn kbd-source-btn" data-keep-kbd="true" data-source="builtin" aria-label="切换到系统键盘" title="切换到系统键盘">
+                  <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/>
+                    <line x1="3" y1="12" x2="21" y2="12"/>
+                    <path d="M12 3a13 13 0 0 1 0 18"/>
+                    <path d="M12 3a13 13 0 0 0 0 18"/>
                   </svg>
                 </button>
               </div>
@@ -885,6 +894,7 @@
             </div>
             <input id="file-picker" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
           </section>
+          <section id="builtin-keyboard-panel" class="builtin-keyboard-panel" data-keep-kbd="true" aria-label="内置键盘" hidden></section>
         </section>
   </main>
 
@@ -946,6 +956,16 @@
               <span class="setting-desc">开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触</span>
             </span>
             <input id="cardinal-dpad" type="checkbox" role="switch" class="switch-input">
+          </label>
+
+          <hr class="divider">
+
+          <label class="switch-row" for="prefer-system-keyboard">
+            <span class="switch-copy">
+              <span class="setting-title">默认使用系统键盘</span>
+              <span class="setting-desc">关闭时优先弹出内置键盘（按键直发电脑、输入框镜像自动同步）；随时可在键盘栏一键切到系统键盘</span>
+            </span>
+            <input id="prefer-system-keyboard" type="checkbox" role="switch" class="switch-input">
           </label>
 
           <hr class="divider">

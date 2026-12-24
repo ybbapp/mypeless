@@ -191,8 +191,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var hiddenVolumeView: MPVolumeView?
     private var savedSystemVolume: Float = 0.5
     private var volumeBaseline: Float = 0.5
-    private var volumeTouchedByUser = false
-    private var volumeIgnoreUntil: TimeInterval = 0
+    private var lastObservedVolume: Float = 0.5
+    private var volumeNeedsRestore = false
+    private var volumeStartupIgnoreUntil: TimeInterval = 0
+    private var pendingVolumeResetTarget: Float?
+    private var pendingVolumeResetDeadline: TimeInterval = 0
+    private var volumeResetGeneration = 0
     private var volumeSessionActivatedByUs = false
     private let lanBrowser = LANBrowser()
     private let lexiconQueue = DispatchQueue(label: "mypeless.remote.lexicon", qos: .utility)
@@ -200,6 +204,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private let clipboardQueue = DispatchQueue(label: "mypeless.remote.clipboard", qos: .utility)
     private var syncedClipboard: SyncedClipboardStore?
     private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
+    private lazy var embeddedKeyboard = EmbeddedKeyboardManager()
+    private lazy var photoPicker = PhotoPickerManager()
 
     private func lexiconStore() -> UserLexiconStore {
         if let existing = userLexicon { return existing }
@@ -287,6 +293,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     @objc private func enteredBackground() {
         backgrounded = true
+        embeddedKeyboard.hide()
         stopVolumeControl()
         lanBrowser.stop()
         cancelBridge()
@@ -1145,6 +1152,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
             case "saveIMEPrefs": try saveIMEPrefs(args)
             case "loadIMEPrefs": return reply(.success(loadIMEPrefs()))
+            case "showBuiltinKeyboard": embeddedKeyboard.show(args: args)
+            case "updateBuiltinKeyboard": embeddedKeyboard.update(args: args)
+            case "hideBuiltinKeyboard": embeddedKeyboard.hide()
+            case "pickPhotos":
+                photoPicker.pick(args: args, reply: reply)
+                return
             case "syncWatchDevices": WatchSync.shared.update(args)
             case "startLANDiscovery": lanBrowser.start()
             case "stopLANDiscovery": lanBrowser.stop()
@@ -1190,7 +1203,41 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 DispatchQueue.main.async { [weak self] in
                     self?.setVolumeControl(enabled)
                 }
-            case "setSystemBarTheme": break
+            case "setSystemBarTheme":
+                let dark = args["dark"] as? Bool == true
+                let immersive = args["immersive"] as? Bool == true
+                DispatchQueue.main.async {
+                    guard let win = PluginHost.window else { return }
+                    if immersive {
+                        win.overrideUserInterfaceStyle = .dark
+                        win.backgroundColor = UIColor(red: 5.0 / 255.0, green: 8.0 / 255.0, blue: 16.0 / 255.0, alpha: 1)
+                    } else {
+                        win.overrideUserInterfaceStyle = dark ? .dark : .unspecified
+                        win.backgroundColor = dark
+                            ? UIColor(red: 9.0 / 255.0, green: 12.0 / 255.0, blue: 17.0 / 255.0, alpha: 1)
+                            : UIColor(red: 242.0 / 255.0, green: 245.0 / 255.0, blue: 249.0 / 255.0, alpha: 1)
+                    }
+                    win.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+                }
+            case "setOrientation":
+                let mode = (args["mode"] as? String ?? "auto").lowercased()
+                DispatchQueue.main.async {
+                    guard let win = PluginHost.window else { return }
+                    if #available(iOS 16.0, *), let scene = win.windowScene {
+                        let mask: UIInterfaceOrientationMask
+                        switch mode {
+                        case "landscape":
+                            mask = .landscapeRight
+                        case "portrait":
+                            mask = .portrait
+                        default:
+                            mask = .all
+                        }
+                        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+                        scene.requestGeometryUpdate(prefs) { _ in }
+                        win.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    }
+                }
             case "confirmDictation": confirmDictation()
             case "voiceArm":
                 clearKeyboardCaptureForVoiceArm()
@@ -1319,20 +1366,45 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
     }
 
-    private func volumeSlider(in view: MPVolumeView?) -> UISlider? {
+    private func volumeSlider(in view: UIView?) -> UISlider? {
         guard let view else { return nil }
         for subview in view.subviews {
             if let slider = subview as? UISlider {
                 return slider
             }
+            if let nested = volumeSlider(in: subview) {
+                return nested
+            }
         }
         return nil
     }
 
-    private func setSystemVolume(_ value: Float, in view: MPVolumeView?) {
-        guard let slider = volumeSlider(in: view) else { return }
-        slider.setValue(value, animated: false)
+    @discardableResult
+    private func setSystemVolume(_ value: Float, in view: MPVolumeView?) -> Bool {
+        guard let slider = volumeSlider(in: view) else { return false }
+        let clamped = min(max(value, 0.0), 1.0)
+        slider.setValue(clamped, animated: false)
+        slider.sendActions(for: .valueChanged)
         slider.sendActions(for: .touchUpInside)
+        return true
+    }
+
+    private func scheduleVolumeReset(delay: TimeInterval) {
+        volumeResetGeneration += 1
+        let gen = volumeResetGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.volumeControlActive, self.volumeResetGeneration == gen else { return }
+            let current = AVAudioSession.sharedInstance().outputVolume
+            if abs(current - self.volumeBaseline) <= 0.01 {
+                self.lastObservedVolume = current
+                return
+            }
+            self.pendingVolumeResetTarget = self.volumeBaseline
+            self.pendingVolumeResetDeadline = ProcessInfo.processInfo.systemUptime + 0.35
+            if !self.setSystemVolume(self.volumeBaseline, in: self.hiddenVolumeView) {
+                self.pendingVolumeResetTarget = nil
+            }
+        }
     }
 
     private func startVolumeControl() {
@@ -1352,63 +1424,112 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             volumeSessionActivatedByUs = false
         }
 
-        let volumeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 120, height: 40))
         volumeView.alpha = 0.01
         volumeView.clipsToBounds = true
         volumeView.isUserInteractionEnabled = false
         volumeView.isAccessibilityElement = false
         volumeView.accessibilityElementsHidden = true
         window.addSubview(volumeView)
+        volumeView.layoutIfNeeded()
         hiddenVolumeView = volumeView
 
         savedSystemVolume = session.outputVolume
-        volumeBaseline = savedSystemVolume
-        volumeTouchedByUser = false
+        // Keep the working baseline well away from 0.0 and 1.0 so hardware
+        // volume-down (when phone starts at 0%) and volume-up (at 100%) both
+        // always trigger AVAudioSession.outputVolume KVO events.
+        volumeBaseline = min(max(savedSystemVolume, 0.25), 0.75)
+        lastObservedVolume = savedSystemVolume
+        let needsInitialNudge = abs(savedSystemVolume - volumeBaseline) > 0.005
+        volumeNeedsRestore = needsInitialNudge
         volumeControlActive = true
-        volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.15
+        volumeResetGeneration += 1
+        pendingVolumeResetTarget = nil
+        pendingVolumeResetDeadline = 0
+        volumeStartupIgnoreUntil = ProcessInfo.processInfo.systemUptime + (needsInitialNudge ? 0.25 : 0.12)
 
-        volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+        volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
             guard let newValue = change.newValue else { return }
+            let oldValue = change.oldValue
             DispatchQueue.main.async { [weak self] in
-                self?.handleOutputVolumeChange(newValue)
+                self?.handleOutputVolumeChange(oldValue: oldValue, newValue: newValue)
+            }
+        }
+
+        if needsInitialNudge {
+            let startGen = volumeResetGeneration
+            scheduleVolumeReset(delay: 0.04)
+            // Retry once in case MPVolumeSlider finishes binding a tick later.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self, self.volumeControlActive, self.volumeResetGeneration == startGen + 1 else { return }
+                let current = AVAudioSession.sharedInstance().outputVolume
+                if abs(current - self.volumeBaseline) > 0.03 {
+                    self.pendingVolumeResetTarget = self.volumeBaseline
+                    self.pendingVolumeResetDeadline = ProcessInfo.processInfo.systemUptime + 0.35
+                    self.setSystemVolume(self.volumeBaseline, in: self.hiddenVolumeView)
+                }
             }
         }
     }
 
-    private func handleOutputVolumeChange(_ newValue: Float) {
+    private func handleOutputVolumeChange(oldValue: Float?, newValue: Float) {
         guard volumeControlActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now < volumeIgnoreUntil {
+        let previous = oldValue ?? lastObservedVolume
+        if now < volumeStartupIgnoreUntil {
+            lastObservedVolume = newValue
             return
         }
-        let delta = newValue - volumeBaseline
+        if let target = pendingVolumeResetTarget {
+            if now < pendingVolumeResetDeadline {
+                if abs(newValue - target) <= 0.02 {
+                    pendingVolumeResetTarget = nil
+                    lastObservedVolume = newValue
+                    return
+                }
+                let movingTowardTarget =
+                    (target > previous && newValue > previous && newValue < target) ||
+                    (target < previous && newValue < previous && newValue > target)
+                if movingTowardTarget {
+                    lastObservedVolume = newValue
+                    return
+                }
+            }
+            pendingVolumeResetTarget = nil
+        }
+
+        let delta = newValue - previous
+        lastObservedVolume = newValue
         guard abs(delta) > 0.001 else { return }
-        volumeTouchedByUser = true
+        volumeNeedsRestore = true
         let action = delta > 0 ? "volume-up" : "volume-down"
         PluginHost.emit("remoteinput", "volumeKey", ["action": action])
-        volumeIgnoreUntil = now + 0.22
-        setSystemVolume(volumeBaseline, in: hiddenVolumeView)
+        let resetDelay: TimeInterval = (newValue <= 0.125 || newValue >= 0.875) ? 0.04 : 0.08
+        scheduleVolumeReset(delay: resetDelay)
     }
 
     private func stopVolumeControl() {
         volumeObservation?.invalidate()
         volumeObservation = nil
+        volumeResetGeneration += 1
+        pendingVolumeResetTarget = nil
+        pendingVolumeResetDeadline = 0
         guard volumeControlActive else {
-            volumeTouchedByUser = false
+            volumeNeedsRestore = false
             hiddenVolumeView?.removeFromSuperview()
             hiddenVolumeView = nil
             return
         }
         volumeControlActive = false
-        let touched = volumeTouchedByUser
-        volumeTouchedByUser = false
+        let needsRestore = volumeNeedsRestore
+        volumeNeedsRestore = false
         let viewToRemove = hiddenVolumeView
         hiddenVolumeView = nil
         let current = AVAudioSession.sharedInstance().outputVolume
         let restore = savedSystemVolume
-        if touched && abs(current - restore) > 0.005, let viewToRemove {
+        if needsRestore && abs(current - restore) > 0.005, let viewToRemove {
             setSystemVolume(restore, in: viewToRemove)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
                 viewToRemove.removeFromSuperview()
             }
         } else {
@@ -1482,7 +1603,16 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func stageAndEmitDroppedURL(_ sourceURL: URL, suggestedName: String, fallbackExt: String?) {
         let fm = FileManager.default
-        let rawBase = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir) else { return }
+        let fileURL: URL
+        if isDir.boolValue {
+            guard let inner = PhotoPickerManager.extractImageFileFromDirectory(sourceURL) else { return }
+            fileURL = inner
+        } else {
+            fileURL = sourceURL
+        }
+        let rawBase = fileURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         var name = rawBase.isEmpty ? suggestedName.trimmingCharacters(in: .whitespacesAndNewlines) : rawBase
         if name.isEmpty {
             let ext = (fallbackExt?.isEmpty == false) ? ".\(fallbackExt!)" : ".bin"
@@ -1492,10 +1622,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         let dest = fm.temporaryDirectory.appendingPathComponent("mypeless-drop-\(UUID().uuidString)-\(name)")
         do {
-            try fm.copyItem(at: sourceURL, to: dest)
+            try fm.copyItem(at: fileURL, to: dest)
             PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
         } catch {
-            if let data = try? Data(contentsOf: sourceURL) {
+            if let data = try? Data(contentsOf: fileURL) {
                 try? data.write(to: dest, options: .atomic)
                 PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
             }
@@ -1524,6 +1654,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
             } catch {}
         }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !embeddedKeyboard.ownsTouch(touch)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {

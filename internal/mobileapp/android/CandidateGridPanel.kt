@@ -25,12 +25,12 @@ import kotlin.math.roundToInt
  */
 internal class CandidateGridPanel(
     private val keyboard: IMEKeyboard,
-    private val ime: MypelessIME
-) : LinearLayout(ime) {
+    private val ime: IMEKeyboardHost
+) : LinearLayout(ime.hostContext) {
     private val gridView = CandidateFlowGridView(keyboard) { candidate ->
         ime.onCandidatePicked(candidate)
     }
-    private val scrollView = ScrollView(ime).apply {
+    private val scrollView = ScrollView(context).apply {
         overScrollMode = OVER_SCROLL_ALWAYS
         isVerticalScrollBarEnabled = true
         addView(gridView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -42,13 +42,13 @@ internal class CandidateGridPanel(
         override fun run() {
             if (!deletePressed) return
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            ime.input.backspace()
+            ime.imeBackspace()
             deleteRepeatCount++
             postDelayed(this, if (deleteRepeatCount >= 8) 40L else 85L)
         }
     }
 
-    private val backspaceBtn = ImageView(ime).apply {
+    private val backspaceBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "退格"
         setImageDrawable(BackspaceDrawable(keyboard.ink, keyboard.dpf(1f)))
@@ -61,7 +61,7 @@ internal class CandidateGridPanel(
                     deleteRepeatCount = 0
                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     keyboard.playKeySound(AudioManager.FX_KEYPRESS_DELETE)
-                    ime.input.backspace()
+                    ime.imeBackspace()
                     removeCallbacks(repeatDeleteRunnable)
                     postDelayed(repeatDeleteRunnable, 380L)
                     true
@@ -76,7 +76,7 @@ internal class CandidateGridPanel(
         }
     }
 
-    private val collapseBtn = ImageView(ime).apply {
+    private val collapseBtn = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "返回键盘"
         setImageDrawable(KeyboardReturnDrawable(keyboard.ink, keyboard.dpf(1f)))
@@ -96,13 +96,13 @@ internal class CandidateGridPanel(
         visibility = GONE
 
         addView(scrollView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }, LayoutParams(1, LayoutParams.MATCH_PARENT))
+        addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LayoutParams(1, LayoutParams.MATCH_PARENT))
 
-        val rightColumn = LinearLayout(ime).apply {
+        val rightColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             setBackgroundColor(keyboard.deckBg)
             addView(backspaceBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }, LayoutParams(LayoutParams.MATCH_PARENT, 1))
+            addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LayoutParams(LayoutParams.MATCH_PARENT, 1))
             addView(collapseBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
         addView(rightColumn, LayoutParams(keyboard.dp(52), LayoutParams.MATCH_PARENT))
