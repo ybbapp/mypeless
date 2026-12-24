@@ -112,6 +112,22 @@ func TestHardwareEncoder(t *testing.T) {
 	}
 }
 
+func TestHEVCMain10EncoderFallback(t *testing.T) {
+	if !(&streamer{}).SupportsCodec(domain.ScreenCodecHEVC) {
+		t.Skip("hardware encoder unavailable")
+	}
+	policy := newAdaptive()
+	status := policy.status(domain.ScreenCodecHEVC, 640, 360)
+	enc, err := newEncoderWithFallback(status, func(domain.ScreenSample) {}, func(error) {}, HEVCMain10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.close()
+	if enc.profile != profileMain10 && enc.profile != profileMain8 && enc.codec != domain.ScreenCodecH264 {
+		t.Fatalf("unexpected fallback profile %v codec %s", enc.profile, enc.codec)
+	}
+}
+
 func TestCachedKeyframe(t *testing.T) {
 	if err := loadCapture(); err != nil {
 		t.Fatal(err)

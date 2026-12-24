@@ -91,6 +91,9 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 			if feed == nil {
 				continue
 			}
+			if feed.udpActive.Load() {
+				continue
+			}
 			// Only the track reader touches the builder. Dropping the feed also
 			// releases any partial access unit while the track is idle.
 			if feed.builder == nil {
@@ -134,6 +137,7 @@ type screenFeed struct {
 	texturePool    chan *native.Buffer
 	caps           mobileVideoCaps
 	udpStarted     atomic.Bool
+	udpActive      atomic.Bool
 }
 
 func (f *screenFeed) pushUDP(frame *screenudp.Frame) {
@@ -716,6 +720,8 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 			return
 		}
 		defer session.Close()
+		defer feed.udpActive.Store(false)
+		go func() { <-feed.done; _ = session.Close() }()
 		deadline := time.Now().Add(300 * time.Millisecond)
 		first := true
 		for time.Now().Before(deadline) || !first {
@@ -728,6 +734,7 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 				return
 			}
 			feed.pushUDP(frame)
+			feed.udpActive.Store(true)
 			first = false
 			deadline = time.Now().Add(24 * time.Hour)
 		}

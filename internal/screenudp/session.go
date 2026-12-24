@@ -19,10 +19,29 @@ const (
 type Session struct {
 	conn     *net.UDPConn
 	peer     *net.UDPAddr
+	peerMu   sync.RWMutex
 	sender   *Sender
 	receiver *Receiver
 	cacheMu  sync.Mutex
 	cache    map[uint32][][]byte
+}
+
+func (s *Session) HasPeer() bool {
+	if s == nil {
+		return false
+	}
+	s.peerMu.RLock()
+	defer s.peerMu.RUnlock()
+	return s.peer != nil
+}
+func (s *Session) peerAddr() *net.UDPAddr {
+	s.peerMu.RLock()
+	defer s.peerMu.RUnlock()
+	if s.peer == nil {
+		return nil
+	}
+	cp := *s.peer
+	return &cp
 }
 
 func Listen(cfg Config) (*Session, error) {
@@ -47,7 +66,9 @@ func Dial(addr *net.UDPAddr, cfg Config) (*Session, error) {
 		c.Close()
 		return nil, err
 	}
+	s.peerMu.Lock()
 	s.peer = addr
+	s.peerMu.Unlock()
 	if _, err = s.conn.WriteToUDP([]byte{controlHello}, addr); err != nil {
 		s.Close()
 		return nil, err
@@ -82,7 +103,8 @@ func (s *Session) Close() error {
 	return s.conn.Close()
 }
 func (s *Session) Send(frame Frame) error {
-	if s.peer == nil {
+	peer := s.peerAddr()
+	if peer == nil {
 		return errors.New("screenudp: no peer handshake")
 	}
 	packets, h, err := s.sender.Packetize(frame)
@@ -98,7 +120,7 @@ func (s *Session) Send(frame Frame) error {
 	}
 	s.cacheMu.Unlock()
 	for _, p := range packets {
-		if _, err = s.conn.WriteToUDP(p, s.peer); err != nil {
+		if _, err = s.conn.WriteToUDP(p, peer); err != nil {
 			return err
 		}
 	}
@@ -115,7 +137,9 @@ func (s *Session) Receive(timeout time.Duration) (*Frame, error) {
 			return nil, err
 		}
 		if len(buf[:n]) == 1 && buf[0] == controlHello {
+			s.peerMu.Lock()
 			s.peer = addr
+			s.peerMu.Unlock()
 			_, _ = s.conn.WriteToUDP([]byte{controlHello}, addr)
 			continue
 		}
@@ -123,8 +147,10 @@ func (s *Session) Receive(timeout time.Duration) (*Frame, error) {
 			s.retransmit(buf[:n])
 			continue
 		}
-		if s.peer == nil {
+		if s.peerAddr() == nil {
+			s.peerMu.Lock()
 			s.peer = addr
+			s.peerMu.Unlock()
 		}
 		got, nack, err := s.receiver.AddPacket(buf[:n])
 		if err != nil {
@@ -149,8 +175,8 @@ func (s *Session) sendNACK(n *NACK) {
 	for i, v := range n.Missing {
 		binary.BigEndian.PutUint16(b[7+i*2:], v)
 	}
-	if s.peer != nil {
-		_, _ = s.conn.WriteToUDP(b, s.peer)
+	if peer := s.peerAddr(); peer != nil {
+		_, _ = s.conn.WriteToUDP(b, peer)
 	}
 }
 func (s *Session) retransmit(b []byte) {
@@ -165,7 +191,9 @@ func (s *Session) retransmit(b []byte) {
 	for i := 0; i < count && 7+i*2 <= len(b); i++ {
 		idx := int(binary.BigEndian.Uint16(b[7+i*2:]))
 		if idx < len(packets) {
-			_, _ = s.conn.WriteToUDP(packets[idx], s.peer)
+			if peer := s.peerAddr(); peer != nil {
+				_, _ = s.conn.WriteToUDP(packets[idx], peer)
+			}
 		}
 	}
 }
@@ -199,7 +227,9 @@ func (s *Session) WaitForPeer(timeout time.Duration) error {
 			return ErrFallback
 		}
 		if n == 1 && buf[0] == controlHello {
+			s.peerMu.Lock()
 			s.peer = addr
+			s.peerMu.Unlock()
 			_, _ = s.conn.WriteToUDP([]byte{controlHello}, addr)
 			return nil
 		}
