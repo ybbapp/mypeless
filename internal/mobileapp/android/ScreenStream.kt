@@ -20,7 +20,7 @@ object ScreenStream : NativeModule() {
     fun capabilities(): org.json.JSONObject {
         val hz = PluginHost.activity?.display?.refreshRate ?: 60f
         val hevc = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { i -> !i.isEncoder && i.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } } }.getOrDefault(false)
-        return org.json.JSONObject().put("zeroCopy", directView != null).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
+        return org.json.JSONObject().put("zeroCopy", PluginHost.activity != null).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
     }
     fun attach(): Int {
         val activity = PluginHost.activity ?: return 0

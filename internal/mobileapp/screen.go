@@ -87,6 +87,8 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 				feed = newScreenFeed()
 				feed.nativeID = attachNativeScreenView()
 				peer.video.Store(feed)
+				caps := mobileVideoCapabilities()
+				_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: feed.nativeID > 0 && caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
 			}
 			if feed == nil {
 				continue
