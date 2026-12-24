@@ -415,9 +415,17 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 			streamer.RequestKeyframe()
 		}
 	})
+	for _, ext := range video.trackBindExtensions(p) {
+		if ext.URI == playoutDelayURI {
+			pacer.SetPlayoutDelayExtensionID(uint8(ext.ID))
+		}
+	}
 	context.AfterFunc(ctx, pacer.Close)
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
+			if bps := latestBWEBitrate.Load(); bps > 0 {
+				pacer.SetBitrate(int(bps))
+			}
 			pacer.Send(sample)
 		}
 	}
@@ -469,4 +477,13 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		screenError(p.control, "screen_unavailable")
 		s.clearScreenLocked()
 	}
+}
+
+func (t *screenTrack) trackBindExtensions(p *peer) []webrtc.RTPHeaderExtensionParameter {
+	for _, sender := range p.pc.GetSenders() {
+		if sender.Track() == t.track {
+			return sender.GetParameters().HeaderExtensions
+		}
+	}
+	return nil
 }

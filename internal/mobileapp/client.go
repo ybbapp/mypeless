@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/egoist/mygo"
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
@@ -148,15 +149,15 @@ type command struct {
 	MaxEdge   int     `json:"maxEdge,omitempty"`
 	DisplayID uint32  `json:"displayId,omitempty"`
 	*screenStats
-	Muted     *bool    `json:"muted,omitempty"`
-	Type      string   `json:"type"`
-	Button    string   `json:"button,omitempty"`
-	Count     int      `json:"count,omitempty"`
-	Key       string   `json:"key,omitempty"`
-	Modifiers []string `json:"modifiers,omitempty"`
-	Mode      string   `json:"mode,omitempty"`
-	Lease     bool     `json:"lease,omitempty"`
-	Text      string   `json:"text,omitempty"`
+	Muted          *bool    `json:"muted,omitempty"`
+	Type           string   `json:"type"`
+	Button         string   `json:"button,omitempty"`
+	Count          int      `json:"count,omitempty"`
+	Key            string   `json:"key,omitempty"`
+	Modifiers      []string `json:"modifiers,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	Lease          bool     `json:"lease,omitempty"`
+	Text           string   `json:"text,omitempty"`
 	Action         string   `json:"action,omitempty"`
 	Kind           string   `json:"kind,omitempty"`
 	SelStart       int      `json:"selStart,omitempty"`
@@ -166,13 +167,13 @@ type command struct {
 	OriginPlatform string   `json:"originPlatform,omitempty"`
 	Manual         bool     `json:"manual,omitempty"`
 	PID            int      `json:"pid,omitempty"`
-	BundleID  string   `json:"bundleId,omitempty"`
-	HostID    string   `json:"hostId,omitempty"`
-	Reason    string   `json:"reason,omitempty"`
-	ID        uint32   `json:"id,omitempty"`
-	Seq       uint32   `json:"seq,omitempty"`
-	Delta     int      `json:"delta,omitempty"`
-	DX, DY    float64  `json:"-"`
+	BundleID       string   `json:"bundleId,omitempty"`
+	HostID         string   `json:"hostId,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	ID             uint32   `json:"id,omitempty"`
+	Seq            uint32   `json:"seq,omitempty"`
+	Delta          int      `json:"delta,omitempty"`
+	DX, DY         float64  `json:"-"`
 }
 
 func (msg command) encode() (string, []byte) {
@@ -257,13 +258,13 @@ type event struct {
 	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
 	Hosts                                                           []host
 	Items                                                           []application
-	Modifiers        []string               `json:"modifiers,omitempty"`
-	VolumeLevel      *float64               `json:"level,omitempty"`
-	TouchBar         *domain.TouchBarState  `json:"-"`
-	InputMirror      *domain.InputMirrorSnapshot `json:"-"`
-	ClipboardSync    *clipboardSyncEvent    `json:"-"`
-	ClipboardHistory *clipboardHistoryEvent `json:"-"`
-	Cursor           *domain.ScreenCursorState `json:"-"`
+	Modifiers                                                       []string                    `json:"modifiers,omitempty"`
+	VolumeLevel                                                     *float64                    `json:"level,omitempty"`
+	TouchBar                                                        *domain.TouchBarState       `json:"-"`
+	InputMirror                                                     *domain.InputMirrorSnapshot `json:"-"`
+	ClipboardSync                                                   *clipboardSyncEvent         `json:"-"`
+	ClipboardHistory                                                *clipboardHistoryEvent      `json:"-"`
+	Cursor                                                          *domain.ScreenCursorState   `json:"-"`
 }
 
 type clipboardSyncEvent struct {
@@ -872,10 +873,17 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	if err := engine.RegisterDefaultCodecs(); err != nil {
 		return err
 	}
+	_ = engine.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: mobileTransportCCURI}, webrtc.RTPCodecTypeVideo)
+	_ = engine.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: mobilePlayoutDelayURI}, webrtc.RTPCodecTypeVideo)
 	registry := &interceptor.Registry{}
 	if err := webrtc.RegisterDefaultInterceptors(engine, registry); err != nil {
 		return err
 	}
+	twccFactory, err := twcc.NewHeaderExtensionInterceptor()
+	if err != nil {
+		return err
+	}
+	registry.Add(twccFactory)
 	connection, err := webrtc.NewAPI(
 		webrtc.WithSettingEngine(settings),
 		webrtc.WithMediaEngine(engine),

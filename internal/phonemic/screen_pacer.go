@@ -18,6 +18,7 @@ const (
 	screenPacerMaxChunks = 4  // at most 3 tiny sleeps (<= 3-4ms total) even on huge keyframes
 	screenPacerMaxSpread = 4 * time.Millisecond
 	screenPacerQueueCap  = 16
+	screenPacerSlabSlots = 1024
 )
 
 type pacedFrame struct {
@@ -36,6 +37,8 @@ type screenPacer struct {
 
 	mu        sync.Mutex
 	targetBps int64
+	playoutID uint8
+	slabUsed  int
 	closed    bool
 
 	queue chan pacedFrame
@@ -71,6 +74,15 @@ func (p *screenPacer) SetBitrate(bps int) {
 	p.mu.Unlock()
 }
 
+func (p *screenPacer) SetPlayoutDelayExtensionID(id uint8) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.playoutID = id
+	p.mu.Unlock()
+}
+
 func (p *screenPacer) Send(sample domain.ScreenSample) {
 	if p == nil || len(sample.Data) == 0 {
 		return
@@ -102,8 +114,16 @@ func (p *screenPacer) Send(sample domain.ScreenSample) {
 		keyframe: sample.Keyframe,
 		bytes:    len(sample.Data),
 	}
+	if p.slabUsed+len(packets) > screenPacerSlabSlots {
+		p.mu.Unlock()
+		if p.onOverflow != nil {
+			p.onOverflow()
+		}
+		return
+	}
 	select {
 	case p.queue <- frame:
+		p.slabUsed += len(packets)
 		p.mu.Unlock()
 		return
 	default:
@@ -114,7 +134,8 @@ func (p *screenPacer) Send(sample domain.ScreenSample) {
 	if frame.keyframe {
 		for {
 			select {
-			case <-p.queue:
+			case old := <-p.queue:
+				p.slabUsed -= len(old.packets)
 			default:
 				goto enqueueKey
 			}
@@ -122,6 +143,7 @@ func (p *screenPacer) Send(sample domain.ScreenSample) {
 	enqueueKey:
 		select {
 		case p.queue <- frame:
+			p.slabUsed += len(packets)
 		default:
 		}
 	}
@@ -150,8 +172,15 @@ func (p *screenPacer) writePaced(ctx context.Context, frame pacedFrame) {
 	n := len(frame.packets)
 	if n <= screenPacerDirectMax {
 		for _, pkt := range frame.packets {
+			p.mu.Lock()
+			id := p.playoutID
+			p.mu.Unlock()
+			_ = injectPlayoutDelayZero(pkt, id)
 			_ = p.track.WriteRTP(pkt)
 		}
+		p.mu.Lock()
+		p.slabUsed -= n
+		p.mu.Unlock()
 		return
 	}
 	// Never sleep more than screenPacerMaxChunks-1 times per frame, and track
@@ -176,6 +205,10 @@ func (p *screenPacer) writePaced(ctx context.Context, frame pacedFrame) {
 	for i := 0; i < n; i += chunkSize {
 		end := min(n, i+chunkSize)
 		for _, pkt := range frame.packets[i:end] {
+			p.mu.Lock()
+			id := p.playoutID
+			p.mu.Unlock()
+			_ = injectPlayoutDelayZero(pkt, id)
 			_ = p.track.WriteRTP(pkt)
 		}
 		chunkIdx++
@@ -199,6 +232,9 @@ func (p *screenPacer) writePaced(ctx context.Context, frame pacedFrame) {
 		case <-timer.C:
 		}
 	}
+	p.mu.Lock()
+	p.slabUsed -= n
+	p.mu.Unlock()
 	if timer != nil {
 		timer.Stop()
 	}
