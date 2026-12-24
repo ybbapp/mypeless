@@ -3,7 +3,6 @@ package mobileapp
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -84,13 +83,6 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 			}
 			feed := peer.video.Load()
 			if feed == nil {
-				feed = newScreenFeed()
-				feed.nativeID = attachNativeScreenView()
-				peer.video.Store(feed)
-				caps := mobileVideoCapabilities()
-				_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: feed.nativeID > 0 && caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
-			}
-			if feed == nil {
 				continue
 			}
 			// Only the track reader touches the builder. Dropping the feed also
@@ -122,16 +114,18 @@ type accessUnit struct {
 }
 
 type screenFeed struct {
-	builder    *samplebuilder.SampleBuilder
-	frames     chan accessUnit
-	keyReq     chan struct{}
-	done       chan struct{}
-	needKey    atomic.Bool
-	dropped    atomic.Int64
-	dimensions atomic.Pointer[screenState]
-	latest     atomic.Pointer[ui.YUVImage]
-	release    func(*ui.YUVImage)
-	nativeID   int
+	builder        *samplebuilder.SampleBuilder
+	frames         chan accessUnit
+	keyReq         chan struct{}
+	done           chan struct{}
+	needKey        atomic.Bool
+	dropped        atomic.Int64
+	dimensions     atomic.Pointer[screenState]
+	latest         atomic.Pointer[ui.YUVImage]
+	release        func(*ui.YUVImage)
+	texture        *native.Texture
+	textureDecoder ScreenTexture
+	texturePool    chan *native.Buffer
 }
 
 func newScreenFeed() *screenFeed {
@@ -270,7 +264,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			}
 			stats = screenStats{Width: stats.Width, Height: stats.Height}
 		case unit := <-f.frames:
-			if f.nativeID > 0 && pushNativeScreenFrame(f.nativeID, unit) {
+			if f.textureDecoder != nil && f.pushTexture(unit) {
 				stats.FPS++
 				continue
 			}
@@ -313,6 +307,7 @@ type desktopView struct {
 	zoom                      float64
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
+	texture                   *native.Texture
 	surface                   *ui.Element
 	blockUntil                time.Time
 	touching                  bool
@@ -590,6 +585,7 @@ func (a *app) stopFeed() {
 		v.feed = nil
 	}
 	v.bitmap = nil
+	v.texture = nil
 }
 
 func (a *app) closeScreen() {
@@ -730,6 +726,27 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 	if recycler, ok := decoder.(interface{ recycle(*ui.YUVImage) }); ok {
 		f.release = recycler.recycle
 	}
+	if runtime.GOOS == "ios" {
+		if td, e := NewScreenTexture(); e == nil {
+			f.textureDecoder = td
+			f.texture = native.NewTexture()
+			post(func() {
+				if a.desktop.feed == f {
+					a.desktop.texture = f.texture
+					if a.desktop.surface != nil {
+						a.desktop.surface.Repaint()
+					}
+				}
+			})
+			f.texturePool = make(chan *native.Buffer, 4)
+			for range 4 {
+				f.texturePool <- native.NewBuffer(maxScreenBytes)
+			}
+			caps := mobileVideoCapabilities()
+			caps.ZeroCopy = true
+			_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
+		}
+	}
 	send := func(c command) bool { return peer.video.Load() == f && peer.send(c) }
 	rtt := func() int {
 		stats, _ := peer.control.Transport().Transport().ICETransport().GetSelectedCandidatePairStats()
@@ -745,6 +762,17 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		})
 	}
 	f.run(decoder, send, rtt, wake, failed)
+}
+
+func (f *screenFeed) pushTexture(unit accessUnit) bool {
+	if f.textureDecoder == nil || f.texture == nil || f.texturePool == nil {
+		return false
+	}
+	buf := <-f.texturePool
+	copy(buf.Bytes(), unit.data)
+	result := f.textureDecoder.Decode(f.texture, buf, len(unit.data), unit.hevc, unit.width, unit.height)
+	f.texturePool <- buf
+	return result != 0
 }
 
 func (v *desktopView) present(frame *ui.YUVImage) {
@@ -773,28 +801,6 @@ func mobileVideoCapabilities() mobileVideoCaps {
 		return mobileVideoCaps{}
 	}
 	return caps
-}
-
-func attachNativeScreenView() int {
-	var reply struct {
-		ID int `json:"id"`
-	}
-	if err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoAttach", nil, &reply); err != nil {
-		return 0
-	}
-	return reply.ID
-}
-
-func pushNativeScreenFrame(id int, unit accessUnit) bool {
-	if id == 0 {
-		return false
-	}
-	encoded := base64.StdEncoding.EncodeToString(unit.data)
-	var reply struct {
-		OK bool `json:"ok"`
-	}
-	err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoPush", map[string]any{"id": id, "data": encoded, "hevc": unit.hevc}, &reply)
-	return err == nil && reply.OK
 }
 
 func canReceiveHEVC() bool {

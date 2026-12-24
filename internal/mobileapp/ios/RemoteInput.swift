@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 import CallKit
 import CoreMotion
 import MediaPlayer
@@ -259,7 +260,6 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     override init() {
         super.init()
-        _ = registerMypelessScreenView
         ReturnAppSourceCapture.installIfNeeded()
         for event in [IMEStore.captureBegin, IMEStore.captureEnd] {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -1006,13 +1006,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
-            case "screenVideoCapabilities": reply(.success(mypelessScreenCapabilities()))
-            case "screenVideoAttach": reply(.success(["id": mypelessScreenAttach()]))
-            case "screenVideoPush":
-                let id = (args["id"] as? NSNumber)?.intValue ?? 0
-                let encoded = args["data"] as? String ?? ""
-                let data = Data(base64Encoded: encoded) ?? Data()
-                reply(.success(["ok": mypelessScreenPush(id: id, data: data, hevc: args["hevc"] as? Bool ?? false)]))
+            case "screenVideoCapabilities":
+                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), "hevcMain444": false]))
             case "applyIMEPack", "imePackState":
                 IMEPackStore.writer.async {
                     do {

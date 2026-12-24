@@ -5,65 +5,14 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaCodecList
-import android.view.TextureView
-import android.view.ViewGroup
-import android.widget.FrameLayout
 import java.nio.ByteBuffer
-import android.view.Surface
 
 // MyGo's binary module ABI keeps decoded pixels out of JSON and the UI thread.
 object ScreenStream : NativeModule() {
-    private var directView: TextureView? = null
-    private var directSurface: Surface? = null
-    private var directCodec: MediaCodec? = null
-    private var directConfig = byteArrayOf()
     fun capabilities(): org.json.JSONObject {
         val hz = PluginHost.activity?.display?.refreshRate ?: 60f
         val hevc = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { i -> !i.isEncoder && i.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } } }.getOrDefault(false)
-        return org.json.JSONObject().put("zeroCopy", PluginHost.activity != null).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
-    }
-    fun attach(): Int {
-        val activity = PluginHost.activity ?: return 0
-        val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return 0
-        val view = directView ?: TextureView(activity).apply {
-            isClickable = false; isFocusable = false; isFocusableInTouchMode = false
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) { directSurface = Surface(t); resetDirectCodec() }
-                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean { directSurface?.release(); directSurface = null; resetDirectCodec(); return true }
-                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) = Unit
-                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) = Unit
-            }
-        }.also { directView = it; root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
-        view.visibility = android.view.View.VISIBLE
-        return 1
-    }
-    private fun resetDirectCodec() { runCatching { directCodec?.stop() }; runCatching { directCodec?.release() }; directCodec = null; directConfig = byteArrayOf() }
-    fun push(data: ByteArray, hevc: Boolean): Boolean {
-        val outSurface = directSurface ?: return false
-        if (data.isEmpty()) return false
-        val codec = directCodec ?: runCatching { MediaCodec.createDecoderByType(if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: return false
-        if (directCodec == null) {
-            val format = MediaFormat.createVideoFormat(if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080)
-            runCatching { codec.configure(format, outSurface, null, 0); codec.start(); directCodec = codec }.onFailure { codec.release(); return false }
-        }
-        return runCatching {
-            val slot = codec.dequeueInputBuffer(0)
-            if (slot < 0) return false
-            codec.getInputBuffer(slot)!!.apply { clear(); put(data) }
-            codec.queueInputBuffer(slot, 0, data.size, System.nanoTime() / 1000, 0)
-            var index = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0)
-            while (index >= 0) { codec.releaseOutputBuffer(index, true); index = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0) }
-            true
-        }.getOrElse { resetDirectCodec(); false }
-    }
-    init {
-        PluginHost.registerView("mypeless.screen") { context, _, _ ->
-            TextureView(context).apply {
-                isClickable = false
-                isFocusable = false
-                isFocusableInTouchMode = false
-            }
-        }
+        return org.json.JSONObject().put("zeroCopy", false).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
     }
     override fun direct(sym: String, h: Long, args: LongArray): Long {
         if (sym != "supportsHEVC") return 0
