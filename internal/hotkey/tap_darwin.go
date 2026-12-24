@@ -14,11 +14,14 @@ import (
 )
 
 const (
+	cgLeftMouseDown   = 1
+	cgMouseMoved      = 5
 	cgKeyDown         = 10
 	cgKeyUp           = 11
 	cgFlagsChanged    = 12
 	cgTapTimeout      = 0xfffffffe
 	cgTapUserInput    = 0xffffffff
+	cgMouseClickState = 1
 	cgAutoRepeat      = 8
 	cgKeyCode         = 9
 	cgSourcePID       = 41
@@ -30,13 +33,16 @@ const (
 	cgMaskSecondaryFn = 1 << 23
 )
 
+type cgPoint struct{ X, Y float64 }
+
 type tapAPI struct {
-	valid   func(uintptr) bool
-	create  func(uint32, uint32, uint32, uint64, uintptr, uintptr) uintptr
-	enable  func(uintptr, bool)
-	enabled func(uintptr) bool
-	flags   func(uintptr) uint64
-	field   func(uintptr, uint32) int64
+	valid    func(uintptr) bool
+	create   func(uint32, uint32, uint32, uint64, uintptr, uintptr) uintptr
+	enable   func(uintptr, bool)
+	enabled  func(uintptr) bool
+	flags    func(uintptr) uint64
+	field    func(uintptr, uint32) int64
+	location func(uintptr) cgPoint
 
 	source       func(uintptr, uintptr, int) uintptr
 	invalidate   func(uintptr)
@@ -70,6 +76,7 @@ var loadTap = sync.OnceValues(func() (*tapAPI, error) {
 	purego.RegisterLibFunc(&a.enabled, cg, "CGEventTapIsEnabled")
 	purego.RegisterLibFunc(&a.flags, cg, "CGEventGetFlags")
 	purego.RegisterLibFunc(&a.field, cg, "CGEventGetIntegerValueField")
+	purego.RegisterLibFunc(&a.location, cg, "CGEventGetLocation")
 	purego.RegisterLibFunc(&a.source, cf, "CFMachPortCreateRunLoopSource")
 	purego.RegisterLibFunc(&a.invalidate, cf, "CFMachPortInvalidate")
 	purego.RegisterLibFunc(&a.release, cf, "CFRelease")
@@ -130,7 +137,7 @@ func (t *macTap) run(ready chan<- error) {
 	taps.Store(id, t)
 	defer taps.Delete(id)
 
-	const eventMask = 1<<cgKeyDown | 1<<cgKeyUp | 1<<cgFlagsChanged
+	const eventMask = 1<<cgLeftMouseDown | 1<<cgMouseMoved | 1<<cgKeyDown | 1<<cgKeyUp | 1<<cgFlagsChanged
 	const session = 1
 	port := a.create(session, 0, 0, eventMask, tapHandler(), id)
 	if port == 0 {
@@ -233,6 +240,20 @@ func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 			t.api.enable(t.port, true)
 		}
 		t.mu.Unlock()
+		return event
+	case cgMouseMoved:
+		if MouseShakeActive() && t.api.location != nil {
+			pt := t.api.location(event)
+			ProcessMouseMove(pt.X, time.Now())
+		}
+		return event
+	case cgLeftMouseDown:
+		if MouseShakeActive() {
+			flags := t.api.flags(event)
+			if flags&cgMaskAlternate != 0 && t.api.field(event, cgMouseClickState) == 2 {
+				ProcessOptionDoubleClick(2, true)
+			}
+		}
 		return event
 	case cgKeyDown:
 		action = keyDown

@@ -174,6 +174,10 @@ type command struct {
 	ID             uint32   `json:"id,omitempty"`
 	Seq            uint32   `json:"seq,omitempty"`
 	Delta          int      `json:"delta,omitempty"`
+	X              *float64 `json:"x,omitempty"`
+	Y              *float64 `json:"y,omitempty"`
+	W              *float64 `json:"w,omitempty"`
+	H              *float64 `json:"h,omitempty"`
 	DX, DY         float64  `json:"-"`
 }
 
