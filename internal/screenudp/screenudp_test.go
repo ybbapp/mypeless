@@ -2,6 +2,7 @@ package screenudp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"testing"
 	"time"
@@ -85,6 +86,52 @@ func TestEncryptedFullShard(t *testing.T) {
 		}
 	}
 	t.Fatal("encrypted frame not recovered")
+}
+
+func TestLocalhostSessionHandshakeAndFrame(t *testing.T) {
+	server, err := Listen(Config{ParityRate: .25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := Dial(server.Addr(), Config{ParityRate: .25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ready := make(chan error, 1)
+	go func() {
+		_, err := server.Receive(time.Second)
+		if err == nil {
+			err = server.Send(Frame{ID: 42, Payload: bytes.Repeat([]byte{3}, 3000)})
+		}
+		ready <- err
+	}()
+	time.Sleep(5 * time.Millisecond)
+	if err := client.Send(Frame{ID: 41, Payload: bytes.Repeat([]byte{2}, 3000)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.Receive(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != 42 || len(got.Payload) != 3000 {
+		t.Fatal("localhost frame mismatch")
+	}
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUDPFallbackAfter300ms(t *testing.T) {
+	started := time.Now()
+	_, err := AwaitFirstFrame(context.Background(), make(chan *Frame), 300*time.Millisecond)
+	if err != ErrFallback {
+		t.Fatalf("expected fallback, got %v", err)
+	}
+	if time.Since(started) < 290*time.Millisecond {
+		t.Fatal("fallback fired too early")
+	}
 }
 
 func BenchmarkPacketize30Mbps(b *testing.B) {
