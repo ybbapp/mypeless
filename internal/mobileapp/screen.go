@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -42,6 +43,13 @@ type screenStats struct {
 	HEVCMain444  bool    `json:"hevcMain444,omitempty"`
 }
 
+type mobileVideoCaps struct {
+	ZeroCopy     bool `json:"zeroCopy"`
+	MaxRefreshHz int  `json:"maxRefreshHz"`
+	HEVCMain10   bool `json:"hevcMain10"`
+	HEVCMain444  bool `json:"hevcMain444"`
+}
+
 func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 	t, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
 	if err != nil {
@@ -49,6 +57,8 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 	}
 	var preferred []webrtc.RTPCodecParameters
 	hevcSupported := canReceiveHEVC()
+	caps := mobileVideoCapabilities()
+	_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
 	for _, mime := range []string{webrtc.MimeTypeH265, webrtc.MimeTypeH264} {
 		if mime == webrtc.MimeTypeH265 && !hevcSupported {
 			continue
@@ -73,6 +83,11 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 				return
 			}
 			feed := peer.video.Load()
+			if feed == nil {
+				feed = newScreenFeed()
+				feed.nativeID = attachNativeScreenView()
+				peer.video.Store(feed)
+			}
 			if feed == nil {
 				continue
 			}
@@ -114,6 +129,7 @@ type screenFeed struct {
 	dimensions atomic.Pointer[screenState]
 	latest     atomic.Pointer[ui.YUVImage]
 	release    func(*ui.YUVImage)
+	nativeID   int
 }
 
 func newScreenFeed() *screenFeed {
@@ -252,6 +268,10 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			}
 			stats = screenStats{Width: stats.Width, Height: stats.Height}
 		case unit := <-f.frames:
+			if f.nativeID > 0 && pushNativeScreenFrame(f.nativeID, unit) {
+				stats.FPS++
+				continue
+			}
 			frame, err := decoder.decode(unit)
 			if err != nil {
 				failures++
@@ -741,6 +761,39 @@ func (v *desktopView) present(frame *ui.YUVImage) {
 const maxScreenBytes = 3840 * 2400 * 3 / 2
 
 var androidScreen = native.Module{Name: "ScreenStream", Langs: []string{"kotlin"}, Kotlin: "dev.mygo.ScreenStream"}
+
+func mobileVideoCapabilities() mobileVideoCaps {
+	if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+		return mobileVideoCaps{}
+	}
+	var caps mobileVideoCaps
+	if err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoCapabilities", nil, &caps); err != nil {
+		return mobileVideoCaps{}
+	}
+	return caps
+}
+
+func attachNativeScreenView() int {
+	var reply struct {
+		ID int `json:"id"`
+	}
+	if err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoAttach", nil, &reply); err != nil {
+		return 0
+	}
+	return reply.ID
+}
+
+func pushNativeScreenFrame(id int, unit accessUnit) bool {
+	if id == 0 {
+		return false
+	}
+	encoded := base64.StdEncoding.EncodeToString(unit.data)
+	var reply struct {
+		OK bool `json:"ok"`
+	}
+	err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoPush", map[string]any{"id": id, "data": encoded, "hevc": unit.hevc}, &reply)
+	return err == nil && reply.OK
+}
 
 func canReceiveHEVC() bool {
 	if runtime.GOOS != "android" {

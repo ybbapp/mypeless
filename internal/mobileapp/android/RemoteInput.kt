@@ -389,6 +389,9 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
+                "screenVideoCapabilities" -> reply.success(ScreenStream.capabilities())
+                "screenVideoAttach" -> reply.success(JSONObject().put("id", ScreenStream.attach()))
+                "screenVideoPush" -> reply.success(JSONObject().put("ok", ScreenStream.push(Base64.decode(args.optString("data"), Base64.DEFAULT), args.optBoolean("hevc"))))
                 "applyIMEPack", "imePackState" -> return packQueue.execute {
                     try {
                         if (method == "applyIMEPack") applyIMEPack(args)

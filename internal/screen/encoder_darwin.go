@@ -36,6 +36,22 @@ var vt struct {
 	keys                map[string]objc.ID
 }
 
+type encoderProfile uint8
+
+const (
+	profileMain444 encoderProfile = iota
+	profileMain10
+	profileMain8
+	profileH264
+)
+
+func nextEncoderProfile(p encoderProfile) encoderProfile {
+	if p >= profileH264 {
+		return profileH264
+	}
+	return p + 1
+}
+
 func framework(name string) (uintptr, error) {
 	return purego.Dlopen("/System/Library/Frameworks/"+name+".framework/"+name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 }
@@ -87,13 +103,13 @@ var loadVideo = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&vt.h264, media, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex")
 	purego.RegisterLibFunc(&vt.hevc, media, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex")
 	vt.keys = make(map[string]objc.ID)
-	for _, key := range []string{"RealTime", "AllowFrameReordering", "ProfileLevel", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "AverageBitRate", "DataRateLimits", "ExpectedFrameRate", "Quality", "kVTProfileLevel_H264_High_AutoLevel", "kVTProfileLevel_HEVC_Main_AutoLevel", "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "kVTEncodeFrameOptionKey_ForceKeyFrame"} {
+	for _, key := range []string{"RealTime", "AllowFrameReordering", "ProfileLevel", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "AverageBitRate", "DataRateLimits", "ExpectedFrameRate", "Quality", "kVTProfileLevel_H264_High_AutoLevel", "kVTProfileLevel_HEVC_Main_AutoLevel", "kVTProfileLevel_HEVC_Main10_AutoLevel", "kVTProfileLevel_HEVC_Main444_AutoLevel", "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "kVTEncodeFrameOptionKey_ForceKeyFrame"} {
 		symbol := key
 		if key[0] != 'k' {
 			symbol = "kVTCompressionPropertyKey_" + key
 		}
 		vt.keys[key], err = constant(video, symbol)
-		if err != nil {
+		if err != nil && key != "kVTProfileLevel_HEVC_Main10_AutoLevel" && key != "kVTProfileLevel_HEVC_Main444_AutoLevel" {
 			return err
 		}
 	}

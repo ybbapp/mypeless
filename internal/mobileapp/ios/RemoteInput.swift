@@ -1006,6 +1006,13 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "screenVideoCapabilities": reply(.success(mypelessScreenCapabilities()))
+            case "screenVideoAttach": reply(.success(["id": mypelessScreenAttach()]))
+            case "screenVideoPush":
+                let id = (args["id"] as? NSNumber)?.intValue ?? 0
+                let encoded = args["data"] as? String ?? ""
+                let data = Data(base64Encoded: encoded) ?? Data()
+                reply(.success(["ok": mypelessScreenPush(id: id, data: data, hevc: args["hevc"] as? Bool ?? false)]))
             case "applyIMEPack", "imePackState":
                 IMEPackStore.writer.async {
                     do {
