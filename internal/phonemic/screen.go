@@ -34,6 +34,8 @@ type displayController interface {
 	RestoreAllDisplays() error
 }
 
+type videoCapabilityReceiver interface{ SetClientVideoCaps(bool, int) }
+
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
 	probe, _ := s.remote.screen.streamer.(interface{ SupportsCodec(domain.ScreenCodec) bool })
@@ -244,6 +246,9 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		return
 	case msg.Type == "screen-stats":
 		if screen.cancel != nil {
+			if caps, ok := screen.streamer.(videoCapabilityReceiver); ok {
+				caps.SetClientVideoCaps(msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz)
+			}
 			screen.streamer.UpdateStats(msg.Stats)
 		}
 	case msg.Action == "keyframe":

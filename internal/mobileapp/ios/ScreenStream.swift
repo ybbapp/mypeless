@@ -1,5 +1,33 @@
 import Foundation
 import VideoToolbox
+import AVFoundation
+import UIKit
+
+final class MypelessZeroCopyScreenView: UIView {
+    static var views: [Int: MypelessZeroCopyScreenView] = [:]
+    let display = AVSampleBufferDisplayLayer()
+    let id: Int
+
+    init(id: Int) {
+        self.id = id
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        display.videoGravity = .resizeAspect
+        display.needsDisplayOnBoundsChange = true
+        layer.addSublayer(display)
+        MypelessZeroCopyScreenView.views[id] = self
+    }
+
+    required init?(coder: NSCoder) { return nil }
+    override func layoutSubviews() { super.layoutSubviews(); display.frame = bounds }
+    deinit { MypelessZeroCopyScreenView.views[id] = nil }
+
+    func flush() { display.flush(); display.stopRequestingMediaData() }
+}
+
+private let registerMypelessScreenView: Void = {
+    PluginHost.registerView("mypeless.screen") { id, _ in MypelessZeroCopyScreenView(id: id) }
+}()
 
 // One instance per viewing session, called serially by the Go decoder worker.
 @objc(MypelessScreenStream)

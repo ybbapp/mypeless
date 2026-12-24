@@ -31,11 +31,15 @@ type screenState struct {
 }
 
 type screenStats struct {
-	FPS     float64 `json:"fps"`
-	Dropped int     `json:"dropped"`
-	RTT     int     `json:"rttMs"`
-	Width   int     `json:"width"`
-	Height  int     `json:"height"`
+	FPS          float64 `json:"fps"`
+	Dropped      int     `json:"dropped"`
+	RTT          int     `json:"rttMs"`
+	Width        int     `json:"width"`
+	Height       int     `json:"height"`
+	ZeroCopy     bool    `json:"zeroCopy,omitempty"`
+	MaxRefreshHz int     `json:"maxRefreshHz,omitempty"`
+	HEVCMain10   bool    `json:"hevcMain10,omitempty"`
+	HEVCMain444  bool    `json:"hevcMain444,omitempty"`
 }
 
 func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {

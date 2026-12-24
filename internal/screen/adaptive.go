@@ -23,6 +23,9 @@ type adaptive struct {
 	sent                               *frameWindow
 	changed, stable, lastReport, burst time.Time
 	losses                             int
+	clientZeroCopy                     bool
+	clientRefreshHz                    int
+	fpsCap                             int
 }
 
 type frameWindow struct {
@@ -57,7 +60,24 @@ func newAdaptive() adaptive {
 		h264Ceiling:  len(tiers) - 1,
 		bitrateScale: 1.0,
 		sent:         &frameWindow{},
+		fpsCap:       60,
 	}
+}
+
+func (policy *adaptive) setClientVideoCaps(zeroCopy bool, maxRefreshHz int) {
+	policy.clientZeroCopy = zeroCopy
+	policy.clientRefreshHz = maxRefreshHz
+	policy.fpsCap = 60
+	if zeroCopy && maxRefreshHz >= 90 {
+		policy.fpsCap = min(120, maxRefreshHz)
+	}
+}
+
+func (policy *adaptive) allowedFPS() int {
+	if policy.fpsCap < 60 {
+		return 60
+	}
+	return policy.fpsCap
 }
 
 func (policy *adaptive) setDisplayHz(hz int) {
@@ -144,6 +164,9 @@ func (policy *adaptive) status(codec domain.ScreenCodec, width, height int) doma
 		edge -= 2
 	}
 	fps := tier.fps
+	if policy.allowedFPS() < fps {
+		fps = policy.allowedFPS()
+	}
 	return domain.ScreenStreamStatus{Active: true, Codec: codec, Width: scale(width), Height: scale(height), FPS: fps, Tier: policy.tier}
 }
 

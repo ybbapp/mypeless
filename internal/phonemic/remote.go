@@ -779,6 +779,20 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			values.take("rttMs", &stats.RTTMs) && stats.RTTMs >= 0 && stats.RTTMs <= 60000 &&
 			values.take("width", &stats.Width) && stats.Width >= 0 && stats.Width <= 16384 &&
 			values.take("height", &stats.Height) && stats.Height >= 0 && stats.Height <= 16384
+		if valid {
+			if _, ok := values["zeroCopy"]; ok {
+				valid = values.take("zeroCopy", &stats.ZeroCopy)
+			}
+			if _, ok := values["maxRefreshHz"]; ok {
+				valid = valid && values.take("maxRefreshHz", &stats.MaxRefreshHz) && stats.MaxRefreshHz >= 0 && stats.MaxRefreshHz <= 240
+			}
+			if _, ok := values["hevcMain10"]; ok {
+				valid = valid && values.take("hevcMain10", &stats.HEVCMain10)
+			}
+			if _, ok := values["hevcMain444"]; ok {
+				valid = valid && values.take("hevcMain444", &stats.HEVCMain444)
+			}
+		}
 	case "mute-state":
 		valid = values.take("muted", &msg.Muted)
 	case "mouse-down", "mouse-up", "mouse-click":

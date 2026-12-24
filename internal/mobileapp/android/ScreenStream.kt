@@ -5,10 +5,20 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaCodecList
+import android.view.TextureView
 import java.nio.ByteBuffer
 
 // MyGo's binary module ABI keeps decoded pixels out of JSON and the UI thread.
 object ScreenStream : NativeModule() {
+    init {
+        PluginHost.registerView("mypeless.screen") { context, _, _ ->
+            TextureView(context).apply {
+                isClickable = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+            }
+        }
+    }
     override fun direct(sym: String, h: Long, args: LongArray): Long {
         if (sym != "supportsHEVC") return 0
         val supported = runCatching {

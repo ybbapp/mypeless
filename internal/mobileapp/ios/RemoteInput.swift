@@ -259,6 +259,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     override init() {
         super.init()
+        _ = registerMypelessScreenView
         ReturnAppSourceCapture.installIfNeeded()
         for event in [IMEStore.captureBegin, IMEStore.captureEnd] {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
