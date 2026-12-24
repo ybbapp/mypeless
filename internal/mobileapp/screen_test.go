@@ -3,10 +3,13 @@ package mobileapp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -278,5 +281,106 @@ func TestScreenFeedKeyframeGatingOnDrop(t *testing.T) {
 	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 6, Timestamp: 26000, Marker: true}, Payload: []byte{0x41, 5}}, false)
 	if f.needKey.Load() || len(f.frames) != 1 {
 		t.Fatalf("expected recovery on IDR: needKey=%v queued=%d", f.needKey.Load(), len(f.frames))
+	}
+}
+
+type failingScreenTexture struct {
+	calls atomic.Int32
+}
+
+func (t *failingScreenTexture) Decode(_ *native.Texture, _ *native.Buffer, _ int, _ bool, _, _ int) int64 {
+	t.calls.Add(1)
+	return -1
+}
+
+type scriptedDecoder struct {
+	closed chan struct{}
+	calls  atomic.Int32
+	failN  int32
+}
+
+func (d *scriptedDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
+	if d.calls.Add(1) <= d.failN {
+		return nil, errors.New("decode failed")
+	}
+	return &ui.YUVImage{Format: ui.NV12, Width: 2, Height: 2}, nil
+}
+
+func (d *scriptedDecoder) close() { close(d.closed) }
+
+func TestScreenTextureFailureDowngradesMain10AndFallsBackToNV12(t *testing.T) {
+	f := newScreenFeed()
+	f.caps = mobileVideoCaps{ZeroCopy: true, MaxRefreshHz: 120, HEVCMain10: true}
+	texDec := &failingScreenTexture{}
+	f.textureDecoder = texDec
+	f.texture = native.NewTexture()
+	f.texturePool = make(chan *native.Buffer, 2)
+	f.texturePool <- native.NewBuffer(64)
+	f.texturePool <- native.NewBuffer(64)
+
+	var texVisible atomic.Bool
+	texVisible.Store(true)
+	f.setTextureVisible = func(visible bool) { texVisible.Store(visible) }
+
+	dec := &scriptedDecoder{closed: make(chan struct{}), failN: 1}
+	sent := make(chan command, 16)
+	woke := make(chan struct{}, 4)
+	failed := make(chan struct{}, 1)
+	go f.run(dec, func(c command) bool {
+		sent <- c
+		return true
+	}, func() int { return 10 }, func() {
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	}, func() {
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
+	})
+	defer func() { close(f.done); <-dec.closed }()
+
+	hevcIDR := []byte{0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x26, 1, 2}
+	for range 4 {
+		f.frames <- accessUnit{data: hevcIDR, hevc: true, width: 1280, height: 720}
+	}
+
+	deadline := time.After(2 * time.Second)
+	gotWake := false
+	for !gotWake {
+		select {
+		case <-failed:
+			t.Fatal("expected fallback to NV12 decoder instead of hard failure")
+		case <-woke:
+			gotWake = true
+		case <-deadline:
+			t.Fatal("timed out waiting for NV12 fallback frame")
+		}
+	}
+
+	sawMain10Off := false
+	sawZeroCopyOff := false
+	for !sawMain10Off || !sawZeroCopyOff {
+		select {
+		case msg := <-sent:
+			if msg.Type == "screen-stats" && msg.screenStats != nil {
+				if !msg.HEVCMain10 {
+					sawMain10Off = true
+				}
+				if !msg.ZeroCopy {
+					sawZeroCopyOff = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for screen-stats updates: main10Off=%v zeroCopyOff=%v", sawMain10Off, sawZeroCopyOff)
+		}
+	}
+	if texVisible.Load() {
+		t.Fatal("expected texture overlay to be hidden after fallback to NV12 bitmap")
+	}
+	if texDec.calls.Load() != 3 {
+		t.Fatalf("expected zero-copy texture disabled after 3 hard failures, got %d calls", texDec.calls.Load())
 	}
 }

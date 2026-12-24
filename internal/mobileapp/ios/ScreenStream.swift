@@ -1,5 +1,8 @@
 import Foundation
 import VideoToolbox
+import os
+
+private let screenStreamLog = Logger(subsystem: "app.mypeless.mobile", category: "ScreenStream")
 
 // One instance per viewing session, called serially by the Go decoder worker.
 @objc(MypelessScreenStream)
@@ -10,6 +13,22 @@ final class ScreenStream: NSObject {
 
     deinit {
         if let session { VTDecompressionSessionInvalidate(session) }
+    }
+
+    private static func normalizeParameterSets(_ raw: [Data], hevc: Bool) -> [Data]? {
+        var byType = [Int: Data]()
+        for nal in raw where !nal.isEmpty {
+            let type = hevc ? Int((nal[nal.startIndex] >> 1) & 63) : Int(nal[nal.startIndex] & 31)
+            byType[type] = nal
+        }
+        let order = hevc ? [32, 33, 34] : [7, 8]
+        var ordered = [Data]()
+        ordered.reserveCapacity(order.count)
+        for type in order {
+            guard let nal = byType[type] else { return nil }
+            ordered.append(nal)
+        }
+        return ordered
     }
 
     private func configure(_ sets: [Data], hevc: Bool) -> Bool {
@@ -29,12 +48,19 @@ final class ScreenStream: NSObject {
                 parameterSetCount: sizes.count, parameterSetPointers: pointers,
                 parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &description)
         }
-        guard status == noErr, let description else { return false }
+        guard status == noErr, let description else {
+            screenStreamLog.error("format description failed hevc=\(hevc, privacy: .public) sets=\(sets.count, privacy: .public) status=\(status, privacy: .public)")
+            return false
+        }
         let attrs = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         var next: VTDecompressionSession?
-        guard VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
+        let createStatus = VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
             decoderSpecification: nil, imageBufferAttributes: attrs as CFDictionary,
-            outputCallback: nil, decompressionSessionOut: &next) == noErr else { return false }
+            outputCallback: nil, decompressionSessionOut: &next)
+        guard createStatus == noErr else {
+            screenStreamLog.error("session create failed hevc=\(hevc, privacy: .public) status=\(createStatus, privacy: .public)")
+            return false
+        }
         if let next {
             VTSessionSetProperty(next, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         }
@@ -45,12 +71,15 @@ final class ScreenStream: NSObject {
         return true
     }
 
-    private static func findStartCode(_ buf: UnsafeBufferPointer<UInt8>, from offset: Int) -> Int? {
-        let limit = buf.count - 3
+    private static func findStartCode(_ buf: UnsafeBufferPointer<UInt8>, from offset: Int) -> (pos: Int, prefix: Int)? {
+        let limit = buf.count - 2
         var i = offset
         while i < limit {
-            if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1 {
-                return i
+            if i + 3 < buf.count && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return (i, 4)
+            }
+            if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
+                return (i, 3)
             }
             i += 1
         }
@@ -63,13 +92,13 @@ final class ScreenStream: NSObject {
         autoreleasepool {
             let buf = UnsafeBufferPointer(start: input, count: length)
             guard let first = Self.findStartCode(buf, from: 0) else { return 0 }
-            var start = first + 4
+            var start = first.pos + first.prefix
             var sets = [Data]()
             var payload = Data()
             payload.reserveCapacity(length)
             while start < length {
                 let next = Self.findStartCode(buf, from: start)
-                let end = next ?? length
+                let end = next?.pos ?? length
                 if end <= start { return -1 }
                 let type = hevc ? (buf[start] >> 1) & 63 : buf[start] & 31
                 if hevc ? (32...34).contains(type) : (7...8).contains(type) {
@@ -79,10 +108,16 @@ final class ScreenStream: NSObject {
                     withUnsafeBytes(of: &size) { payload.append(contentsOf: $0) }
                     payload.append(input + start, count: end - start)
                 }
-                guard let nextPos = next else { break }
-                start = nextPos + 4
+                guard let nextCode = next else { break }
+                start = nextCode.pos + nextCode.prefix
             }
-            if !sets.isEmpty && !configure(sets, hevc: hevc) { return -1 }
+            if !sets.isEmpty {
+                guard let normalized = Self.normalizeParameterSets(sets, hevc: hevc) else {
+                    screenStreamLog.error("incomplete parameter sets hevc=\(hevc, privacy: .public) count=\(sets.count, privacy: .public)")
+                    return 0
+                }
+                if !configure(normalized, hevc: hevc) { return -1 }
+            }
             guard let session, let format, !payload.isEmpty else { return 0 }
             var block: CMBlockBuffer?
             var sample: CMSampleBuffer?
@@ -98,8 +133,10 @@ final class ScreenStream: NSObject {
                 let sample else { return -1 }
             // No async or temporal processing flags: the callback finishes before return.
             var picture: CVPixelBuffer?
+            var callbackStatus: OSStatus = noErr
             var status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
                 flags: [], infoFlagsOut: nil) { code, _, image, _, _ in
+                    callbackStatus = code
                     if code == noErr { picture = image }
                 }
             if status == kVTInvalidSessionErr && !parameters.isEmpty {
@@ -109,13 +146,19 @@ final class ScreenStream: NSObject {
                 let cached = parameters
                 parameters = []
                 if configure(cached, hevc: hevc), let rebuilt = self.session {
+                    callbackStatus = noErr
+                    picture = nil
                     status = VTDecompressionSessionDecodeFrame(rebuilt, sampleBuffer: sample,
                         flags: [], infoFlagsOut: nil) { code, _, image, _, _ in
+                            callbackStatus = code
                             if code == noErr { picture = image }
                         }
                 }
             }
-            guard status == noErr, let picture else { return -1 }
+            guard status == noErr, callbackStatus == noErr, let picture else {
+                screenStreamLog.error("decode failed hevc=\(hevc, privacy: .public) status=\(status, privacy: .public) cbStatus=\(callbackStatus, privacy: .public)")
+                return -1
+            }
             let w = CVPixelBufferGetWidth(picture), h = CVPixelBufferGetHeight(picture)
             guard w * h * 3 / 2 <= capacity, CVPixelBufferGetPlaneCount(picture) == 2,
                 CVPixelBufferLockBaseAddress(picture, .readOnly) == kCVReturnSuccess else { return -1 }

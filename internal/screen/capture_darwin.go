@@ -347,6 +347,8 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	if err != nil {
 		return err
 	}
+	run.videoProfile = run.encoder.profileToHEVC()
+	log.Printf("screen: start display=%d codec=%s profile=%s size=%dx%d fps=%d tier=%d cap=%dx%d", activeID, run.status.Codec, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS, run.status.Tier, run.capW, run.capH)
 	run.encoder.idle = run.encoderIdle
 	defer func() {
 		if service.current != run {
@@ -619,7 +621,6 @@ func (service *streamer) SetCursorSeparation(enabled bool) {
 		return
 	}
 	run.frames.Lock()
-	run.frames.Lock()
 	if run.closed {
 		run.frames.Unlock()
 		return
@@ -884,7 +885,10 @@ func (run *capture) close() error {
 	return err
 }
 
-func (run *capture) fail(error)       { go run.owner.stop(run) }
+func (run *capture) fail(err error) {
+	log.Printf("screen: capture/encoder failed: %v", err)
+	go run.owner.stop(run)
+}
 func (service *streamer) Stop() error { return service.stop(nil) }
 func (service *streamer) stop(expected *capture) error {
 	service.mu.Lock()
@@ -951,10 +955,16 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 			if !run.closed {
 				if replacement, err := newEncoderWithFallback(run.status, run.onSample, run.fail, want); err == nil {
 					old := run.encoder
+					prevProfile := run.videoProfile
 					run.encoder = replacement
 					run.videoProfile = replacement.profileToHEVC()
 					replacement.idle = run.encoderIdle
 					old.close()
+					if run.videoProfile != prevProfile {
+						log.Printf("screen: switched HEVC profile %s -> %s (size=%dx%d fps=%d)", prevProfile, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS)
+					}
+					run.pending.Store(true)
+					run.submit()
 				} else {
 					log.Printf("screen: HEVC profile %s unavailable, retaining previous encoder: %v", want, err)
 				}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -116,6 +117,7 @@ func (s *Service) reserveScreen(p *peer) error {
 					video.codec = domain.ScreenCodecH264
 					video.level = h264Level(codec.SDPFmtpLine)
 				}
+				log.Printf("phonemic: screen track negotiated codec=%s mime=%s level=%d fmtp=%q", video.codec, codec.MimeType, video.level, codec.SDPFmtpLine)
 				s.remote.mu.Lock()
 				p.video = video
 				s.remote.mu.Unlock()
@@ -148,15 +150,17 @@ func (s *Service) readScreenFeedback(p *peer, sender *webrtc.RTPSender) {
 }
 
 type screenSession struct {
-	streamer   domain.ScreenStreamer
-	peer       *peer
-	permission bool
-	cancel     context.CancelFunc
-	started    chan struct{}
-	transport  string
-	udp        *screenudp.Session
-	udpKey     []byte
-	onSelect   func(x, y, w, h float64)
+	streamer     domain.ScreenStreamer
+	peer         *peer
+	permission   bool
+	cancel       context.CancelFunc
+	started      chan struct{}
+	transport    string
+	udp          *screenudp.Session
+	udpKey       []byte
+	onSelect     func(x, y, w, h float64)
+	lastCaps     domain.ScreenClientStats
+	lastStatsLog string
 }
 
 func validNormalizedRect(x, y, w, h float64) bool {
@@ -406,6 +410,11 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 				caps.SetClientVideoCaps(msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz)
 			}
 			screen.streamer.UpdateStats(msg.Stats)
+		}
+		if screen.lastStatsLog == "" || msg.Stats.ZeroCopy != screen.lastCaps.ZeroCopy || msg.Stats.HEVCMain10 != screen.lastCaps.HEVCMain10 || msg.Stats.HEVCMain444 != screen.lastCaps.HEVCMain444 || msg.Stats.MaxRefreshHz != screen.lastCaps.MaxRefreshHz {
+			screen.lastCaps = msg.Stats
+			screen.lastStatsLog = "logged"
+			log.Printf("phonemic: screen client caps zeroCopy=%v maxRefreshHz=%d hevcMain10=%v hevcMain444=%v (active=%v fps=%.1f)", msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz, msg.Stats.HEVCMain10, msg.Stats.HEVCMain444, screen.cancel != nil, msg.Stats.FPS)
 		}
 	case msg.Action == "keyframe":
 		if screen.cancel != nil {

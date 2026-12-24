@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"log"
 	"math"
 	"net"
 	"runtime"
@@ -133,12 +134,16 @@ type screenFeed struct {
 	dimensions     atomic.Pointer[screenState]
 	latest         atomic.Pointer[ui.YUVImage]
 	release        func(*ui.YUVImage)
-	texture        *native.Texture
-	textureDecoder ScreenTexture
-	texturePool    chan *native.Buffer
-	caps           mobileVideoCaps
-	udpStarted     atomic.Bool
-	udpActive      atomic.Bool
+	texture            *native.Texture
+	textureDecoder     ScreenTexture
+	texturePool        chan *native.Buffer
+	textureDisabled    bool
+	textureFailures    int
+	hevcMain10Disabled bool
+	setTextureVisible  func(bool)
+	caps               mobileVideoCaps
+	udpStarted         atomic.Bool
+	udpActive          atomic.Bool
 }
 
 func (f *screenFeed) pushUDP(frame *screenudp.Frame) {
@@ -274,6 +279,10 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			keyAt = time.Now()
 		}
 	}
+	sendCaps := func() {
+		report := screenStats{Width: stats.Width, Height: stats.Height, ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
+		send(command{Type: "screen-stats", screenStats: &report})
+	}
 	for {
 		select {
 		case <-f.done:
@@ -293,6 +302,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			report := stats
 			send(command{Type: "screen-stats", screenStats: &report})
 			if stalls >= 6 {
+				log.Printf("screen: decode stalled after %ds (zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d)", stalls, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures)
 				failed()
 				return
 			}
@@ -301,17 +311,57 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			}
 			stats = screenStats{Width: stats.Width, Height: stats.Height, ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 		case unit := <-f.frames:
-			if w, h, ok := f.pushTexture(unit); ok {
-				stats.Width, stats.Height = w, h
-				stats.FPS++
-				continue
+			if !f.textureDisabled {
+				w, h, ok, hardErr := f.pushTexture(unit)
+				if ok {
+					failures = 0
+					f.textureFailures = 0
+					if f.setTextureVisible != nil {
+						f.setTextureVisible(true)
+					}
+					stats.Width, stats.Height = w, h
+					stats.FPS++
+					continue
+				}
+				if hardErr {
+					f.textureFailures++
+					log.Printf("screen: zero-copy texture decode failed (hevc=%v len=%d key=%v count=%d main10=%v)", unit.hevc, len(unit.data), isKeyframeAccessUnit(unit.data, unit.hevc), f.textureFailures, f.caps.HEVCMain10)
+					if unit.hevc && f.caps.HEVCMain10 && !f.hevcMain10Disabled {
+						f.caps.HEVCMain10 = false
+						f.hevcMain10Disabled = true
+						log.Printf("screen: downgrading HEVC Main10 -> Main8 after texture decode failure")
+						sendCaps()
+						requestKey()
+					}
+					if f.textureFailures >= 3 {
+						f.textureDisabled = true
+						f.caps.ZeroCopy = false
+						if f.setTextureVisible != nil {
+							f.setTextureVisible(false)
+						}
+						log.Printf("screen: disabling zero-copy texture, falling back to NV12 decoder")
+						sendCaps()
+						requestKey()
+					}
+				}
 			}
 			frame, err := decoder.decode(unit)
 			if err != nil {
 				failures++
 				f.dropped.Add(1)
 				f.needKey.Store(true)
+				log.Printf("screen: decoder failed (hevc=%v len=%d key=%v failures=%d main10=%v): %v", unit.hevc, len(unit.data), isKeyframeAccessUnit(unit.data, unit.hevc), failures, f.caps.HEVCMain10, err)
+				if unit.hevc && f.caps.HEVCMain10 && !f.hevcMain10Disabled {
+					f.caps.HEVCMain10 = false
+					f.hevcMain10Disabled = true
+					failures = 0
+					log.Printf("screen: downgrading HEVC Main10 -> Main8 after decoder failure")
+					sendCaps()
+					requestKey()
+					continue
+				}
 				if failures >= 10 {
+					log.Printf("screen: giving up after %d consecutive decode failures (hevc=%v)", failures, unit.hevc)
 					failed()
 					return
 				}
@@ -320,6 +370,9 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			}
 			if frame == nil {
 				continue
+			}
+			if f.setTextureVisible != nil {
+				f.setTextureVisible(false)
 			}
 			failures = 0
 			stats.Width, stats.Height = frame.Width, frame.Height
@@ -834,6 +887,26 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		if td, e := NewScreenTexture(); e == nil {
 			f.textureDecoder = td
 			f.texture = native.NewTexture()
+			var shown atomic.Bool
+			shown.Store(true)
+			f.setTextureVisible = func(visible bool) {
+				if shown.Swap(visible) == visible {
+					return
+				}
+				post(func() {
+					if a.desktop.feed != f {
+						return
+					}
+					if visible {
+						a.desktop.texture = f.texture
+					} else {
+						a.desktop.texture = nil
+					}
+					if a.desktop.surface != nil {
+						a.desktop.surface.Repaint()
+					}
+				})
+			}
 			post(func() {
 				if a.desktop.feed == f {
 					a.desktop.texture = f.texture
@@ -850,6 +923,8 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 			caps.ZeroCopy = true
 			f.caps = caps
 			_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
+		} else {
+			log.Printf("screen: zero-copy texture unavailable, using NV12 decoder: %v", e)
 		}
 	}
 	send := func(c command) bool { return peer.video.Load() == f && peer.send(c) }
@@ -869,9 +944,9 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 	f.run(decoder, send, rtt, wake, failed)
 }
 
-func (f *screenFeed) pushTexture(unit accessUnit) (int, int, bool) {
+func (f *screenFeed) pushTexture(unit accessUnit) (w, h int, ok, hardErr bool) {
 	if f.textureDecoder == nil || f.texture == nil || f.texturePool == nil {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	buf := <-f.texturePool
 	pooled := true
@@ -884,10 +959,13 @@ func (f *screenFeed) pushTexture(unit accessUnit) (int, int, bool) {
 	if pooled {
 		f.texturePool <- buf
 	}
-	if result == 0 {
-		return 0, 0, false
+	if result < 0 {
+		return 0, 0, false, true
 	}
-	return int(result >> 32), int(uint32(result)), true
+	if result == 0 {
+		return 0, 0, false, false
+	}
+	return int(result >> 32), int(uint32(result)), true, false
 }
 
 func (v *desktopView) present(frame *ui.YUVImage) {
