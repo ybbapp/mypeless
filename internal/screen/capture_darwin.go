@@ -130,6 +130,10 @@ type streamer struct {
 	initial          zoomCamera
 	initialMaxEdge   int
 	disabledDisplays map[uint32]domain.ScreenDisplay
+	wakeLimiter      wakeRateLimiter
+	stopWake         func()
+	cursorSep        atomic.Bool
+	onCursor         atomic.Pointer[func(domain.ScreenCursorState)]
 }
 
 type capture struct {
@@ -241,13 +245,13 @@ func shareableDisplay(ctx context.Context, targetID uint32) (objc.ID, error) {
 	}
 }
 
-func configureStream(status domain.ScreenStreamStatus, capW, capH int) objc.ID {
+func configureStream(status domain.ScreenStreamStatus, capW, capH int, showsCursor bool) objc.ID {
 	config := send[objc.ID](class("SCStreamConfiguration"), "new")
 	send[objc.ID](config, "setWidth:", capW)
 	send[objc.ID](config, "setHeight:", capH)
 	send[objc.ID](config, "setScalesToFit:", true)
 	send[objc.ID](config, "setPixelFormat:", uint32(0x34323076))
-	send[objc.ID](config, "setShowsCursor:", true)
+	send[objc.ID](config, "setShowsCursor:", showsCursor)
 	send[objc.ID](config, "setQueueDepth:", 3)
 	send[objc.ID](config, "setMinimumFrameInterval:", cmTime{Value: 1, Scale: int32(status.FPS), Flags: 1})
 	return config
@@ -335,6 +339,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	run.camera = camera
 	run.status.Zoom, run.status.FollowCursor = camera.zoom, camera.follow
+	run.status.CursorSep = service.cursorSep.Load()
 	run.status.Displays = service.listDisplaysLocked(activeID)
 	run.capW, run.capH = captureSize(run.width, run.height, run.status.Width, run.status.Height, camera.cropped())
 	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
@@ -349,7 +354,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}()
 	filter := send[objc.ID](send[objc.ID](class("SCContentFilter"), "alloc"), "initWithDisplay:excludingWindows:", display, send[objc.ID](class("NSArray"), "array"))
 	defer release(filter)
-	config := configureStream(run.status, run.capW, run.capH)
+	config := configureStream(run.status, run.capW, run.capH, !run.status.CursorSep)
 	defer release(config)
 	run.delegate = send[objc.ID](captureAPI.delegate, "new")
 	run.queue = captureAPI.queue("app.mypeless.screen", 0)
@@ -363,8 +368,10 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	service.current = run
+	service.ensureWakeObserverLocked()
 	run.done = make(chan struct{})
 	go run.watchDisplay()
+	go run.watchCursor()
 	go run.settleZoom()
 	run.cancel = context.AfterFunc(ctx, func() { service.stop(run) })
 	onStatus(run.status)
@@ -446,6 +453,64 @@ func (run *capture) watchDisplay() {
 				continue
 			}
 			run.switchDisplay(target.ID)
+		}
+	}
+}
+
+func (run *capture) watchCursor() {
+	ticker := time.NewTicker(defaultCursorEmitInterval)
+	defer ticker.Stop()
+	var emitter cursorEmitter
+	var lastDisplayID uint32
+	for {
+		select {
+		case <-run.done:
+			return
+		case now := <-ticker.C:
+			if !run.owner.cursorSep.Load() {
+				emitter.reset()
+				continue
+			}
+			cbPtr := run.owner.onCursor.Load()
+			if cbPtr == nil || *cbPtr == nil {
+				continue
+			}
+			pos, ok := globalCursorPosition()
+			if !ok {
+				continue
+			}
+			if !run.frames.TryLock() {
+				continue
+			}
+			if run.closed {
+				run.frames.Unlock()
+				return
+			}
+			dispID := run.displayID
+			bounds := rect{X: run.origin.X, Y: run.origin.Y, Width: run.camera.width, Height: run.camera.height}
+			var lens *domain.ScreenCursorLens
+			if run.camera.cropped() {
+				layout := run.camera.ComputeLens(pos.X-run.origin.X, pos.Y-run.origin.Y, run.capW, run.capH, run.status.Width, run.status.Height, 0)
+				lens = normalizedLens(layout, run.capW, run.capH, run.status.Width, run.status.Height)
+			}
+			run.frames.Unlock()
+
+			if dispID != lastDisplayID {
+				lastDisplayID = dispID
+				emitter.reset()
+			}
+			nx, ny, visible := normalizeCursorPos(pos.X, pos.Y, bounds)
+			state := domain.ScreenCursorState{
+				DisplayID: dispID,
+				X:         nx,
+				Y:         ny,
+				Visible:   visible,
+				Shape:     currentCursorShape(),
+				Lens:      lens,
+			}
+			if emitter.shouldEmit(state, now) {
+				(*cbPtr)(state)
+			}
 		}
 	}
 }
@@ -536,9 +601,44 @@ func (run *capture) cursorPosition() cgPoint {
 
 func (run *capture) reconfigure(status domain.ScreenStreamStatus, capW, capH int) error {
 	defer autoreleasePool()()
-	config := configureStream(status, capW, capH)
+	config := configureStream(status, capW, capH, !run.owner.cursorSep.Load())
 	defer release(config)
 	return run.command(context.Background(), "updateConfiguration:completionHandler:", config)
+}
+
+func (service *streamer) SetCursorSeparation(enabled bool) {
+	prev := service.cursorSep.Swap(enabled)
+	if prev == enabled {
+		return
+	}
+	service.mu.Lock()
+	run := service.current
+	service.mu.Unlock()
+	if run == nil {
+		return
+	}
+	run.frames.Lock()
+	if run.closed {
+		run.frames.Unlock()
+		return
+	}
+	run.status.CursorSep = enabled
+	status := run.status
+	capW, capH := run.capW, run.capH
+	run.frames.Unlock()
+	if err := run.reconfigure(status, capW, capH); err != nil {
+		log.Printf("screen: toggle cursor separation (%v): %v", enabled, err)
+		return
+	}
+	run.onStatus(status)
+}
+
+func (service *streamer) SetCursorCallback(fn func(domain.ScreenCursorState)) {
+	if fn == nil {
+		service.onCursor.Store(nil)
+		return
+	}
+	service.onCursor.Store(&fn)
 }
 
 func (service *streamer) SetQuality(maxEdge int) {
@@ -801,6 +901,9 @@ func (service *streamer) stop(expected *capture) error {
 	if hasDisabled {
 		_ = service.RestoreAllDisplays()
 	}
+	service.mu.Lock()
+	service.stopWakeObserverLocked()
+	service.mu.Unlock()
 	run.onStatus(domain.ScreenStreamStatus{})
 	return err
 }

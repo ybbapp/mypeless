@@ -1,0 +1,110 @@
+package mobileapp
+
+import (
+	"encoding/json"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func TestCursorEventUnmarshalAndStartCommand(t *testing.T) {
+	var ev event
+	raw := `{"type":"screen-cursor","displayId":2,"x":0.42,"y":0.68,"visible":true,"shape":"ibeam","lens":{"srcX":0.2,"srcY":0.3,"srcW":0.4,"srcH":0.4,"dstX":0.1,"dstY":0.15,"dstW":0.6,"dstH":0.6}}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Type != "screen-cursor" || ev.Cursor == nil || ev.Cursor.DisplayID != 2 || ev.Cursor.Shape != domain.ScreenCursorIBeam || ev.Cursor.Lens == nil {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+	if math.Abs(ev.Cursor.X-0.42) > 1e-6 || math.Abs(ev.Cursor.Lens.DstW-0.6) > 1e-6 {
+		t.Fatalf("unexpected cursor coords: %+v %+v", ev.Cursor, ev.Cursor.Lens)
+	}
+
+	yes := true
+	ch, data := command{Type: "screen", Action: "start", Zoom: 1, CursorSep: &yes}.encode()
+	if ch != "control" || string(data) != `{"zoom":1,"cursorSep":true,"type":"screen","action":"start"}` {
+		t.Fatalf("unexpected encoded command: ch=%s data=%s", ch, data)
+	}
+}
+
+func TestCursorProjectionNormalAndZoom(t *testing.T) {
+	// 16:10 image (1600x1000) letterboxed vertically inside a 400x400 container.
+	// Fitted rect should be X=0, Y=75, W=400, H=250.
+	container := ui.Rect{X: 0, Y: 0, W: 400, H: 400}
+	imgRect := containImageRect(container, 1600, 1000)
+	if imgRect.X != 0 || imgRect.Y != 75 || imgRect.W != 400 || imgRect.H != 250 {
+		t.Fatalf("unexpected containImageRect: %+v", imgRect)
+	}
+
+	// Normal 1x mode: center (0.5, 0.5) maps to (200, 200).
+	sx, sy := cursorScreenPoint(container, 1600, 1000, 0.5, 0.5, nil)
+	if math.Abs(float64(sx-200)) > 0.1 || math.Abs(float64(sy-200)) > 0.1 {
+		t.Fatalf("normal mode center got (%.2f, %.2f), want (200, 200)", sx, sy)
+	}
+	// Normal 1x mode: top-left (0, 0) maps to fitted image top-left (0, 75), NOT (0, 0).
+	sx, sy = cursorScreenPoint(container, 1600, 1000, 0, 0, nil)
+	if math.Abs(float64(sx-0)) > 0.1 || math.Abs(float64(sy-75)) > 0.1 {
+		t.Fatalf("normal mode origin got (%.2f, %.2f), want (0, 75)", sx, sy)
+	}
+
+	// Zoom/magnifier mode:
+	// Lens crops [0.25, 0.75] x [0.2, 0.7] and renders into [0.2, 0.8] x [0.1, 0.9].
+	lens := &domain.ScreenCursorLens{
+		SrcX: 0.25, SrcY: 0.2, SrcW: 0.5, SrcH: 0.5,
+		DstX: 0.2, DstY: 0.1, DstW: 0.6, DstH: 0.8,
+	}
+	// Cursor at source center (0.5, 0.45) -> frame (0.5, 0.5) -> screen (200, 200).
+	sx, sy = cursorScreenPoint(container, 1600, 1000, 0.5, 0.45, lens)
+	if math.Abs(float64(sx-200)) > 0.1 || math.Abs(float64(sy-200)) > 0.1 {
+		t.Fatalf("zoom mode center got (%.2f, %.2f), want (200, 200)", sx, sy)
+	}
+	// Cursor at source top-left (0.25, 0.2) -> frame (0.2, 0.1) -> screen (80, 75 + 25 = 100).
+	sx, sy = cursorScreenPoint(container, 1600, 1000, 0.25, 0.2, lens)
+	if math.Abs(float64(sx-80)) > 0.1 || math.Abs(float64(sy-100)) > 0.1 {
+		t.Fatalf("zoom mode top-left got (%.2f, %.2f), want (80, 100)", sx, sy)
+	}
+	// Cursor outside lens source rect clamps safely inside destination lens rect.
+	fx, fy := projectCursorToFrame(0.95, 0.01, lens)
+	if math.Abs(fx-0.8) > 1e-6 || math.Abs(fy-0.1) > 1e-6 {
+		t.Fatalf("zoom mode clamp got (%.3f, %.3f), want (0.8, 0.1)", fx, fy)
+	}
+}
+
+func TestCursorMultiDisplayAndLocalPrediction(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	var cur remoteCursorState
+
+	// Initial authoritative cursor on display 1.
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.5, Y: 0.5, Visible: true, Shape: domain.ScreenCursorArrow}, t0)
+	x, y, vis := cur.displayPos()
+	if !vis || x != 0.5 || y != 0.5 {
+		t.Fatalf("initial got (%.3f, %.3f, %v)", x, y, vis)
+	}
+
+	// Local trackpad delta predicts immediately on 1000x1000 display.
+	cur.applyLocalDelta(50, -30, 1000, 1000, t0.Add(5*time.Millisecond))
+	x, y, vis = cur.displayPos()
+	if !vis || math.Abs(x-0.55) > 1e-6 || math.Abs(y-0.47) > 1e-6 {
+		t.Fatalf("after local delta got (%.3f, %.3f), want (0.55, 0.47)", x, y)
+	}
+
+	// Authoritative Mac coordinate slightly behind blends smoothly instead of jumping harshly.
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.51, Y: 0.49, Visible: true, Shape: domain.ScreenCursorPointer}, t0.Add(12*time.Millisecond))
+	x, y, _ = cur.displayPos()
+	if !(x > 0.51 && x < 0.55) || !(y > 0.47 && y < 0.49) {
+		t.Fatalf("expected smooth blend between predicted and remote, got (%.4f, %.4f)", x, y)
+	}
+	if cur.Shape != domain.ScreenCursorPointer {
+		t.Fatalf("expected shape pointer, got %q", cur.Shape)
+	}
+
+	// Switching display snaps immediately (no cross-monitor interpolation).
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 2, X: 0.1, Y: 0.9, Visible: true, Shape: domain.ScreenCursorArrow}, t0.Add(18*time.Millisecond))
+	x, y, vis = cur.displayPos()
+	if !vis || x != 0.1 || y != 0.9 || cur.DisplayID != 2 {
+		t.Fatalf("display switch should snap immediately, got disp=%d (%.3f, %.3f)", cur.DisplayID, x, y)
+	}
+}

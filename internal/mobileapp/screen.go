@@ -23,11 +23,11 @@ import (
 )
 
 type screenState struct {
-	Available, Permission, Active, Follow bool
-	Codec                                 string
-	Width, Height, FPS, Tier              int
-	Zoom                                  float64
-	Displays                              []domain.ScreenDisplay
+	Available, Permission, Active, Follow, CursorSep bool
+	Codec                                            string
+	Width, Height, FPS, Tier                         int
+	Zoom                                             float64
+	Displays                                         []domain.ScreenDisplay
 }
 
 type screenStats struct {
@@ -288,6 +288,7 @@ type desktopView struct {
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
 	surface                   *ui.Element
+	cursor                    remoteCursorState
 	blockUntil                time.Time
 	touching                  bool
 }
@@ -653,6 +654,8 @@ func (a *app) screenZoom(action string, zoom float64) {
 	}
 	cmd := command{Type: "screen", Action: action, Zoom: v.zoom, Follow: &follow}
 	if action == "start" {
+		cursorSep := true
+		cmd.CursorSep = &cursorSep
 		cmd.MaxEdge = a.preferredMaxEdge()
 	}
 	if !a.pad.send(cmd) {

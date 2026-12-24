@@ -144,6 +144,7 @@ func (room pairing) endpoint() string {
 type command struct {
 	Zoom      float64 `json:"zoom,omitempty"`
 	Follow    *bool   `json:"follow,omitempty"`
+	CursorSep *bool   `json:"cursorSep,omitempty"`
 	MaxEdge   int     `json:"maxEdge,omitempty"`
 	DisplayID uint32  `json:"displayId,omitempty"`
 	*screenStats
@@ -262,6 +263,7 @@ type event struct {
 	InputMirror      *domain.InputMirrorSnapshot `json:"-"`
 	ClipboardSync    *clipboardSyncEvent    `json:"-"`
 	ClipboardHistory *clipboardHistoryEvent `json:"-"`
+	Cursor           *domain.ScreenCursorState `json:"-"`
 }
 
 type clipboardSyncEvent struct {
@@ -283,6 +285,20 @@ func (e *event) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch peek.Type {
+	case "screen-cursor":
+		var msg struct {
+			Type string `json:"type"`
+			domain.ScreenCursorState
+		}
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		cur := msg.ScreenCursorState
+		*e = event{
+			Type:   "screen-cursor",
+			Cursor: &cur,
+		}
+		return nil
 	case "app-switch-state":
 		var msg struct {
 			Type   string `json:"type"`

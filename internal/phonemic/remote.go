@@ -709,6 +709,8 @@ type remoteCommand struct {
 	DX, DY                      float64
 	Zoom                        float64
 	Follow                      bool
+	CursorSep                   bool
+	HasCursorSep                bool
 	MaxEdge                     int
 	DisplayID                   uint32
 	SwitchID                    uint32
@@ -769,6 +771,12 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			if valid {
 				if _, hasEdge := values["maxEdge"]; hasEdge {
 					valid = values.take("maxEdge", &msg.MaxEdge) && msg.MaxEdge >= 720 && msg.MaxEdge <= 4096
+				}
+			}
+			if valid {
+				if _, hasCursorSep := values["cursorSep"]; hasCursorSep {
+					msg.HasCursorSep = true
+					valid = values.take("cursorSep", &msg.CursorSep)
 				}
 			}
 		}
@@ -1164,6 +1172,12 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 			remote.renewModifierActivityLocked()
 		}
 	}
+	switch msg.Type {
+	case "m", "s", "mouse-down", "mouse-click", "key", "text", "activate-app":
+		if w, ok := remote.screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
+	}
 	err := remote.execute(sender.ctx, msg)
 	if err != nil && msg.Type == "dictation" {
 		s.replayCaption(dc, msg.Action)
@@ -1178,6 +1192,19 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		remote.releaseModifiersLocked(false, true)
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
 	} else if err == nil && msg.Type == "activate-app" {
+		pid := msg.PID
+		go func() {
+			if sender.ctx.Err() != nil {
+				return
+			}
+			if !s.focusScreenForApp(pid) {
+				time.AfterFunc(180*time.Millisecond, func() {
+					if sender.ctx.Err() == nil {
+						s.focusScreenForApp(pid)
+					}
+				})
+			}
+		}()
 		for _, delay := range []time.Duration{180 * time.Millisecond, 500 * time.Millisecond} {
 			time.AfterFunc(delay, func() {
 				if sender.ctx.Err() == nil {

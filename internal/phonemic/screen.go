@@ -34,6 +34,47 @@ type displayController interface {
 	RestoreAllDisplays() error
 }
 
+type appDisplayFollower interface {
+	FocusAppDisplay(pid int) (switched bool, targetDisplayID uint32, err error)
+}
+
+type cursorStreamer interface {
+	SetCursorSeparation(enabled bool)
+	SetCursorCallback(fn func(domain.ScreenCursorState))
+}
+
+type wakeRecoverer interface {
+	WakeDisplay() error
+}
+
+func (s *Service) wakeScreenIfAvailable() {
+	s.remote.mu.Lock()
+	w, ok := s.remote.screen.streamer.(wakeRecoverer)
+	s.remote.mu.Unlock()
+	if ok && w != nil {
+		go func() { _ = w.WakeDisplay() }()
+	}
+}
+
+func (s *Service) focusScreenForApp(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	s.remote.mu.Lock()
+	screen := &s.remote.screen
+	if screen.cancel == nil || screen.streamer == nil {
+		s.remote.mu.Unlock()
+		return false
+	}
+	follower, ok := screen.streamer.(appDisplayFollower)
+	s.remote.mu.Unlock()
+	if !ok || follower == nil {
+		return false
+	}
+	switched, _, err := follower.FocusAppDisplay(pid)
+	return err == nil && switched
+}
+
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
 	probe, _ := s.remote.screen.streamer.(interface{ SupportsCodec(domain.ScreenCodec) bool })
@@ -163,13 +204,32 @@ func sendScreenState(p *peer, available, permission bool, status domain.ScreenSt
 	payload := map[string]any{
 		"type": "screen-state", "active": status.Active, "available": available, "permission": permission,
 		"codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier,
-		"zoom": status.Zoom, "follow": status.FollowCursor,
+		"zoom": status.Zoom, "follow": status.FollowCursor, "cursorSep": status.CursorSep,
 	}
 	if len(status.Displays) > 0 {
 		payload["displays"] = status.Displays
 	}
 	data, _ := json.Marshal(payload)
 	_ = p.control.SendText(string(data))
+}
+
+type screenCursorMessage struct {
+	Type string `json:"type"`
+	domain.ScreenCursorState
+}
+
+func sendScreenCursor(p *peer, state domain.ScreenCursorState) {
+	if p == nil || p.control == nil || p.control.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	state.Shape = domain.NormalizeScreenCursorShape(state.Shape)
+	data, err := json.Marshal(screenCursorMessage{
+		Type:              "screen-cursor",
+		ScreenCursorState: state,
+	})
+	if err == nil {
+		_ = p.control.SendText(string(data))
+	}
 }
 
 func (screen *screenSession) sendState() {
@@ -217,6 +277,10 @@ func (s *Service) clearScreenLocked() bool {
 	s.updateScreen(context.Background(), domain.ScreenStreamStatus{})
 	<-screen.started
 	screen.started = nil
+	if cs, ok := screen.streamer.(cursorStreamer); ok {
+		cs.SetCursorCallback(nil)
+		cs.SetCursorSeparation(false)
+	}
 	_ = screen.streamer.Stop()
 	return true
 }
@@ -263,24 +327,41 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 			screen.sendState()
 		}
 	case msg.Action == "select-display":
+		if w, ok := screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
 		if dcCtrl, ok := screen.streamer.(displayController); ok {
 			_ = dcCtrl.SelectDisplay(msg.DisplayID)
 		} else {
 			screen.sendState()
 		}
 	case msg.Action == "solo-display":
+		if w, ok := screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
 		if dcCtrl, ok := screen.streamer.(displayController); ok {
 			_ = dcCtrl.SoloDisplay(msg.DisplayID)
 		} else {
 			screen.sendState()
 		}
 	case msg.Action == "restore-displays":
+		if w, ok := screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
 		if dcCtrl, ok := screen.streamer.(displayController); ok {
 			_ = dcCtrl.RestoreAllDisplays()
 		} else {
 			screen.sendState()
 		}
 	case msg.Action == "zoom" && screen.cancel != nil:
+		if w, ok := screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
+		if msg.HasCursorSep {
+			if cs, ok := screen.streamer.(cursorStreamer); ok {
+				cs.SetCursorSeparation(msg.CursorSep)
+			}
+		}
 		if msg.MaxEdge > 0 {
 			if q, ok := screen.streamer.(qualityStreamer); ok {
 				q.SetQuality(msg.MaxEdge)
@@ -294,6 +375,12 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 	case screen.cancel != nil || msg.Action == "zoom":
 		screen.sendState()
 	default:
+		if w, ok := screen.streamer.(wakeRecoverer); ok {
+			go func() { _ = w.WakeDisplay() }()
+		}
+		if cs, ok := screen.streamer.(cursorStreamer); ok {
+			cs.SetCursorSeparation(msg.CursorSep)
+		}
 		if msg.MaxEdge > 0 {
 			if q, ok := screen.streamer.(qualityStreamer); ok {
 				q.SetQuality(msg.MaxEdge)
@@ -315,6 +402,13 @@ func (s *Service) startScreenLocked(p *peer) {
 }
 
 func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
+	if cs, ok := streamer.(cursorStreamer); ok {
+		cs.SetCursorCallback(func(state domain.ScreenCursorState) {
+			if ctx.Err() == nil {
+				sendScreenCursor(p, state)
+			}
+		})
+	}
 	video := p.video
 	pacer := newScreenPacer(ctx, video.track, video.codec, func() {
 		if ctx.Err() == nil {

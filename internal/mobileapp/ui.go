@@ -2498,6 +2498,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 				img.W *= z
 				img.H *= z
 				p.Image(v.bitmap, img, ui.Contain)
+				a.drawLocalCursor(p, img)
 			}
 			if full {
 				a.drawPadAppSwitcherOverlay(p, ctx, r)

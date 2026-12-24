@@ -222,6 +222,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 	}
 	a.pad.onMouseAction = a.consumeOnceModifiers
 	a.pad.onInputActivity = a.noteModifierActivity
+	a.pad.onCursorDelta = a.predictCursorDelta
 	return a
 }
 
@@ -963,6 +964,10 @@ func (remote *app) dial() {
 						remote.packJob(job)
 					}
 				})
+			case "screen-cursor":
+				post(func() {
+					remote.receive(message)
+				})
 			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result", "touchbar-state", "input-mirror-state", "clipboard-sync", "clipboard-history":
 				post(func() {
 					remote.receive(message)
@@ -993,6 +998,13 @@ func (remote *app) dial() {
 
 func (remote *app) receive(message event) {
 	switch message.Type {
+	case "screen-cursor":
+		if message.Cursor != nil {
+			remote.desktop.cursor.applyRemote(*message.Cursor, remote.now())
+			if remote.desktop.surface != nil {
+				remote.desktop.surface.Repaint()
+			}
+		}
 	case "screen-state":
 		remote.updateScreen(message.screenState)
 	case "control-state":

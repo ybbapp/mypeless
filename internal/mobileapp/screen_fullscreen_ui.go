@@ -162,6 +162,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
 			if v.bitmap != nil {
 				p.Image(v.bitmap, r, ui.Contain)
+				a.drawLocalCursor(p, r)
 			}
 			a.drawPadAppSwitcherOverlay(p, ctx, r)
 		})

@@ -401,6 +401,7 @@ type pad struct {
 	send                                                    func(command) bool
 	onMouseAction                                           func()
 	onInputActivity                                         func()
+	onCursorDelta                                           func(dx, dy float64)
 	haptic                                                  HapticDriver
 
 	SystemSwitcherSupported bool
@@ -513,6 +514,9 @@ func (pad *pad) movePixels(delta point) {
 	if whole != (point{}) {
 		if pad.send(command{Type: "m", DX: whole.x, DY: whole.y}) {
 			pad.notifyInputActivity()
+			if pad.onCursorDelta != nil {
+				pad.onCursorDelta(whole.x, whole.y)
+			}
 		}
 	}
 }

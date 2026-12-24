@@ -40,7 +40,53 @@ type ScreenStreamStatus struct {
 	Width, Height, FPS, Tier int
 	Zoom                     float64
 	FollowCursor             bool
+	CursorSep                bool
 	Displays                 []ScreenDisplay
+}
+
+type ScreenCursorShape string
+
+const (
+	ScreenCursorArrow      ScreenCursorShape = "arrow"
+	ScreenCursorIBeam      ScreenCursorShape = "ibeam"
+	ScreenCursorPointer    ScreenCursorShape = "pointer"
+	ScreenCursorCrosshair  ScreenCursorShape = "crosshair"
+	ScreenCursorOpenHand   ScreenCursorShape = "openhand"
+	ScreenCursorClosedHand ScreenCursorShape = "closedhand"
+)
+
+// NormalizeScreenCursorShape returns a supported cursor shape, falling back to arrow.
+func NormalizeScreenCursorShape(raw ScreenCursorShape) ScreenCursorShape {
+	switch raw {
+	case ScreenCursorArrow, ScreenCursorIBeam, ScreenCursorPointer, ScreenCursorCrosshair, ScreenCursorOpenHand, ScreenCursorClosedHand:
+		return raw
+	default:
+		return ScreenCursorArrow
+	}
+}
+
+// ScreenCursorLens describes the active floating magnifier mapping in
+// normalized coordinates so clients align local cursors with the exact
+// magnified video frame.
+type ScreenCursorLens struct {
+	SrcX float64 `json:"srcX"`
+	SrcY float64 `json:"srcY"`
+	SrcW float64 `json:"srcW"`
+	SrcH float64 `json:"srcH"`
+	DstX float64 `json:"dstX"`
+	DstY float64 `json:"dstY"`
+	DstW float64 `json:"dstW"`
+	DstH float64 `json:"dstH"`
+}
+
+// ScreenCursorState describes the normalized pointer state on the active display.
+type ScreenCursorState struct {
+	DisplayID uint32            `json:"displayId"`
+	X         float64           `json:"x"`
+	Y         float64           `json:"y"`
+	Visible   bool              `json:"visible"`
+	Shape     ScreenCursorShape `json:"shape"`
+	Lens      *ScreenCursorLens `json:"lens,omitempty"`
 }
 
 type ScreenStreamer interface {

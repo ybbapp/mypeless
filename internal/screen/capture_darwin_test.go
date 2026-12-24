@@ -15,11 +15,16 @@ func TestStreamConfiguration(t *testing.T) {
 	defer autoreleasePool()()
 	policy := newAdaptive()
 	status := policy.status("hevc", 1920, 1080)
-	config := configureStream(status, status.Width, status.Height)
-	defer release(config)
-	interval := send[cmTime](config, "minimumFrameInterval")
-	if interval.Value != 1 || interval.Scale != 45 || interval.Flags != 1 || interval.Epoch != 0 || send[int](config, "width") != 1600 || send[int](config, "height") != 900 {
-		t.Fatal(interval)
+	for _, showsCursor := range []bool{true, false} {
+		config := configureStream(status, status.Width, status.Height, showsCursor)
+		interval := send[cmTime](config, "minimumFrameInterval")
+		gotW := send[int](config, "width")
+		gotH := send[int](config, "height")
+		gotCursor := send[bool](config, "showsCursor")
+		release(config)
+		if interval.Value != 1 || interval.Scale != 45 || interval.Flags != 1 || interval.Epoch != 0 || gotW != 1600 || gotH != 900 || gotCursor != showsCursor {
+			t.Fatalf("showsCursor=%v: interval=%+v size=%dx%d gotCursor=%v", showsCursor, interval, gotW, gotH, gotCursor)
+		}
 	}
 }
 

@@ -229,6 +229,7 @@ func (service *streamer) SoloDisplay(keepID uint32) error {
 		info.Active = false
 		service.disabledDisplays[id] = info
 	}
+	service.ensureWakeObserverLocked()
 	service.mu.Unlock()
 
 	if run != nil {
@@ -257,6 +258,7 @@ func (service *streamer) RestoreAllDisplays() error {
 	err := applyDisplayEnabledTransaction(changes)
 	if err == nil {
 		clear(service.disabledDisplays)
+		service.stopWakeObserverLocked()
 	}
 	run := service.current
 	service.mu.Unlock()
