@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"net"
 	"runtime"
 	"strings"
@@ -1054,4 +1055,24 @@ func (d *phoneDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 	}
 	pixels := buf.Bytes()[:w*h*3/2]
 	return &ui.YUVImage{Format: ui.NV12, Width: w, Height: h, Matrix: ui.BT709, Strides: [3]int{w, w}, Planes: [3][]byte{pixels[:w*h], pixels[w*h:]}}, nil
+}
+
+// sendScreenSelect sends a normalized selection rectangle [0,1] to the Mac host
+// so the host crops locally with zero image upload bandwidth.
+func (a *app) sendScreenSelect(x, y, w, h float64) bool {
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsNaN(w) || math.IsNaN(h) ||
+		math.IsInf(x, 0) || math.IsInf(y, 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return false
+	}
+	if x < 0 || y < 0 || w <= 0 || h <= 0 || x+w > 1.0001 || y+h > 1.0001 {
+		return false
+	}
+	sx, sy, sw, sh := x, y, w, h
+	return a.pad.send(command{
+		Type: "screen-select",
+		X:    &sx,
+		Y:    &sy,
+		W:    &sw,
+		H:    &sh,
+	})
 }

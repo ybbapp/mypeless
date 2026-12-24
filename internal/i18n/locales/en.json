@@ -1966,5 +1966,7 @@
   "history.harness.rotation.interrupt": "Interrupted",
   "screen.transport": "Screen transport",
   "screen.transport.webrtc": "WebRTC",
-  "screen.transport.udpFec": "UDP·FEC"
+  "screen.transport.udpFec": "UDP·FEC",
+  "screen.select.hint": "Draw a circle or box to send this area to AI · Esc cancels",
+  "screen.select.visualCount": "📷 %[1]v"
 }

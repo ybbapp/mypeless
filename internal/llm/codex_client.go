@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -264,6 +266,15 @@ func (c *CodexClient) PolishStream(ctx context.Context, cfg domain.LLMConfig, re
 
 func (c *CodexClient) polish(ctx context.Context, cfg domain.LLMConfig, request domain.PolishRequest, onDelta func(string)) (string, error) {
 	sysPrompt, userPrompt := scenes.BuildPolishPrompt(request)
+	if strings.TrimSpace(request.ScreenContext) != "" {
+		userPrompt += "\nScreen context:\n" + request.ScreenContext
+	}
+	if len(request.Images) > 0 {
+		if dir, paths, err := writeVisualTempImages(request.Images); err == nil {
+			defer os.RemoveAll(dir)
+			userPrompt += "\nAttached screen captures:\n" + strings.Join(paths, "\n")
+		}
+	}
 	if emit := onDelta; emit != nil && !strings.ContainsAny(request.Text, "【】") {
 		onDelta = func(chunk string) {
 			if clean := domain.StripPolishMarkers("", chunk); clean != "" {
@@ -273,6 +284,37 @@ func (c *CodexClient) polish(ctx context.Context, cfg domain.LLMConfig, request 
 	}
 	text, err := c.runText(ctx, cfg, sysPrompt, userPrompt, onDelta, true)
 	return domain.StripPolishMarkers(request.Text, text), err
+}
+
+func writeVisualTempImages(images []domain.ImageAttachment) (string, []string, error) {
+	dir, err := os.MkdirTemp("", "mypeless-visual-*")
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	paths := make([]string, 0, len(images))
+	for i, img := range images {
+		if len(img.Data) == 0 {
+			continue
+		}
+		ext := ".jpg"
+		if strings.Contains(strings.ToLower(img.MIME), "png") {
+			ext = ".png"
+		}
+		name := filepath.Join(dir, fmt.Sprintf("image-%d%s", i+1, ext))
+		if err := os.WriteFile(name, img.Data, 0o600); err != nil {
+			continue
+		}
+		paths = append(paths, name)
+	}
+	if len(paths) == 0 {
+		_ = os.RemoveAll(dir)
+		return "", nil, os.ErrInvalid
+	}
+	return dir, paths, nil
 }
 
 // Translate translates text into request.TargetLanguage.

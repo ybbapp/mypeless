@@ -227,6 +227,12 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 		SaveHistoryAudio: historyAudio.Save,
 		LoadHistoryAudio: historyAudio.Load,
+		ScreenOCR: func(ocrCtx context.Context, focusedRole string) (string, error) {
+			return screen.RecognizeScreenContext(ocrCtx, focusedRole, 500)
+		},
+		OnRecordingActive: func(active bool) {
+			hotkey.SetMouseShakeActive(active)
+		},
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},
@@ -302,6 +308,66 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
 	capsule.Start(ctx)
+
+	visualSelect := overlay.NewVisualSelectOverlay(app, tr, func() domain.Language {
+		lang := ctrl.Snapshot().Settings.Language
+		if lang == "" {
+			return i18n.DetectUILanguage()
+		}
+		return lang
+	}, func(rect screen.Rect) {
+		if !ctrl.HasActiveRecording() {
+			return
+		}
+		data, w, h, err := screen.CaptureRect(rect)
+		if err != nil {
+			log.Printf("visual capture failed: %v", err)
+			return
+		}
+		ctrl.AddVisualCapture(data, "image/jpeg", w, h)
+	})
+	hotkey.SetMouseShakeHandler(func() {
+		if ctrl.HasActiveRecording() {
+			visualSelect.Show()
+		}
+	})
+	hotkey.SetQuickCaptureHandler(func() {
+		if !ctrl.HasActiveRecording() {
+			return
+		}
+		data, w, h, err := screen.CaptureAroundCursor(screen.Rect{Width: 800, Height: 500})
+		if err != nil {
+			log.Printf("quick visual capture failed: %v", err)
+			return
+		}
+		ctrl.AddVisualCapture(data, "image/jpeg", w, h)
+	})
+	phoneMic.SetScreenSelectHandler(func(x, y, w, h float64) {
+		if !ctrl.HasActiveRecording() {
+			return
+		}
+		cur, _ := screen.CursorLocation()
+		bounds := screen.DisplayBoundsAt(cur)
+		if bounds.Width <= 0 || bounds.Height <= 0 {
+			return
+		}
+		rect := screen.ClampRect(screen.Rect{
+			X:      bounds.X + x*bounds.Width,
+			Y:      bounds.Y + y*bounds.Height,
+			Width:  w * bounds.Width,
+			Height: h * bounds.Height,
+		}, bounds)
+		data, iw, ih, err := screen.CaptureRect(rect)
+		if err != nil {
+			log.Printf("remote visual capture failed: %v", err)
+			return
+		}
+		ctrl.AddVisualCapture(data, "image/jpeg", iw, ih)
+	})
+	app.OnBeforeQuit(func(*mygo.QuitEvent) {
+		hotkey.SetMouseShakeActive(false)
+		visualSelect.Close()
+	})
 
 	bufferWindow, err := overlay.NewBufferWindow(app, ctrl, tr)
 	if err != nil {

@@ -64,7 +64,10 @@ type Deps struct {
 	BufferSelfPID           int
 	LoadHistoryAudio        func(context.Context, string) (domain.AudioBuffer, error)
 	SaveHistoryAudio        func(ctx context.Context, audio domain.AudioBuffer) (string, error)
-	OnOpenAtLoginChanged func(bool) error
+	ScreenOCR               func(ctx context.Context, focusedRole string) (string, error)
+	OnRecordingActive       func(active bool)
+	OnVisualCaptureResult   func(images []domain.ImageAttachment)
+	OnOpenAtLoginChanged    func(bool) error
 	Clock                  func() time.Time
 	SuccessResetDelay      time.Duration
 	ErrorResetDelay        time.Duration
@@ -115,6 +118,7 @@ type Controller struct {
 	trial              *trialSession
 	trialID            uint64
 	rec                *recordingSession
+	lastVisual         []domain.ImageAttachment
 	trialPage          bool
 	recStarting        *recordingStart
 	procActive         bool

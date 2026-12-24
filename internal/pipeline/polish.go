@@ -329,20 +329,29 @@ func (c *Controller) polishDictationWithSuppress(ctx context.Context, procGen ui
 	if !req.StructuredPrompt {
 		req.Instructions = c.withGlossary(req.Instructions)
 	}
-	return c.runDictationAI(ctx, procGen, config, true, suppressReplayToken, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
-		if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
-			if suppressReplayToken {
-				filter := &replayTokenFilter{forward: onDelta}
-				out, err := streaming.PolishStream(ctx, config, req, filter.Push)
-				if err == nil {
-					filter.Finish(out)
+	call := func(r domain.PolishRequest) (string, bool, error) {
+		return c.runDictationAI(ctx, procGen, config, true, suppressReplayToken, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
+			if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
+				if suppressReplayToken {
+					filter := &replayTokenFilter{forward: onDelta}
+					out, err := streaming.PolishStream(ctx, config, r, filter.Push)
+					if err == nil {
+						filter.Finish(out)
+					}
+					return out, err
 				}
-				return out, err
+				return streaming.PolishStream(ctx, config, r, onDelta)
 			}
-			return streaming.PolishStream(ctx, config, req, onDelta)
-		}
-		return c.deps.LLM.Polish(ctx, config, req)
-	})
+			return c.deps.LLM.Polish(ctx, config, r)
+		})
+	}
+	out, skipped, err := call(req)
+	if len(req.Images) > 0 && !skipped && err != nil && IsImageUnsupportedError(err) {
+		textOnly := req
+		textOnly.Images = nil
+		return call(textOnly)
+	}
+	return out, skipped, err
 }
 
 func (c *Controller) hasRunnableLLM(config domain.LLMConfig) bool {

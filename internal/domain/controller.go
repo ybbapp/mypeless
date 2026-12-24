@@ -62,22 +62,22 @@ type LiveRevision struct {
 }
 
 type CapsuleState struct {
-	LiveRevision    *LiveRevision   `json:"liveRevision,omitempty"`
-	Canvas          *SubtitleCanvas `json:"canvas,omitempty"`
-	Phase           CapsulePhase
-	Stage           CapsuleStage `json:"stage,omitempty"`
-	StageStartedAt  time.Time    `json:"stageStartedAt,omitempty"`
-	StageDetail     string       `json:"stageDetail,omitempty"`
-	Mode            HotkeyMode
-	Levels          []float32 // chronological normalized energies, oldest first
-	Message         Message
-	Duration        time.Duration
-	PartialText     string // live transcript, when supported by STT
-	ResultText      string
-	PolishedText    string
-	AIModel         string
-	AIProvider      string
-	STTModel        string
+	LiveRevision      *LiveRevision   `json:"liveRevision,omitempty"`
+	Canvas            *SubtitleCanvas `json:"canvas,omitempty"`
+	Phase             CapsulePhase
+	Stage             CapsuleStage `json:"stage,omitempty"`
+	StageStartedAt    time.Time    `json:"stageStartedAt,omitempty"`
+	StageDetail       string       `json:"stageDetail,omitempty"`
+	Mode              HotkeyMode
+	Levels            []float32 // chronological normalized energies, oldest first
+	Message           Message
+	Duration          time.Duration
+	PartialText       string // live transcript, when supported by STT
+	ResultText        string
+	PolishedText      string
+	AIModel           string
+	AIProvider        string
+	STTModel          string
 	NeedsManualCopy   bool
 	CopiedToClipboard bool
 	FocusDrifted      bool
@@ -86,6 +86,8 @@ type CapsuleState struct {
 	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
 	AudioSource       string // "local" or "lan"
 	STTRoute          string // "local" or "cloud"
+	VisualCount       int    `json:"visualCount,omitempty"`
+	OCRContextReady   bool   `json:"ocrContextReady,omitempty"`
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.

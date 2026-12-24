@@ -723,6 +723,8 @@ type remoteCommand struct {
 	ClipPush                    clipboardPushCommand
 	ClipSyncMode                domain.ClipboardSyncMode
 	IMEDecode                   imeDecodeCommand
+	SelectX, SelectY            float64
+	SelectW, SelectH            float64
 }
 
 type fields map[string]jsontext.Value
@@ -781,6 +783,12 @@ func parseControl(data []byte) (remoteCommand, bool) {
 				}
 			}
 		}
+	case "screen-select":
+		valid = values.take("x", &msg.SelectX) &&
+			values.take("y", &msg.SelectY) &&
+			values.take("w", &msg.SelectW) &&
+			values.take("h", &msg.SelectH) &&
+			validNormalizedRect(msg.SelectX, msg.SelectY, msg.SelectW, msg.SelectH)
 	case "screen-stats":
 		stats := &msg.Stats
 		valid = values.take("fps", &stats.FPS) && (stats.FPS == -1 || stats.FPS >= 0 && stats.FPS <= 240) &&

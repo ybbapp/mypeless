@@ -1043,7 +1043,7 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 			}
 			return
 		}
-		if msg.Type == "screen" || msg.Type == "screen-stats" {
+		if msg.Type == "screen" || msg.Type == "screen-stats" || msg.Type == "screen-select" {
 			s.dispatchScreen(room, p, dc, msg)
 			return
 		}

@@ -481,6 +481,7 @@ func renderCapsuleListening(
 			style.Gap(6),
 			style.NoShrink(true),
 		).Children(func() {
+			capsuleVisualBadge(tr, snapSig, lang)
 			ui.Show(func() bool { return !isWatchListening() }, func() {
 				capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
 			})
@@ -660,6 +661,7 @@ func renderCapsuleTranscribing(
 			style.Gap(6),
 			style.NoShrink(true),
 		).Children(func() {
+			capsuleVisualBadge(tr, snapSig, lang)
 			capsuleRoutePill(tr, snapSig, lang)
 			if onPinToBuffer != nil {
 				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
@@ -2334,6 +2336,39 @@ func capsuleLanguageButton(
 					style.MaxLines(1),
 				)
 		})
+}
+
+func capsuleVisualBadge(
+	tr *i18n.Translator,
+	snapSig *ui.Signal[domain.AppSnapshot],
+	lang func() domain.Language,
+) {
+	ui.Show(func() bool {
+		return snapSig.Get().Capsule.VisualCount > 0
+	}, func() {
+		ui.Row().
+			Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Padding(3, 8),
+				style.Radius(999),
+				style.Background(colorLiveTagBg),
+				style.BorderWidth(1),
+				style.BorderColor(colorChipBorder),
+				style.NoShrink(true),
+			).
+			Children(func() {
+				ui.Text(func() string {
+					return tr.T(lang(), "screen.select.visualCount", snapSig.Get().Capsule.VisualCount)
+				}).Style(
+					style.FontSize(10.5),
+					style.FontWeight(style.Medium),
+					style.TextColor(colorLiveTagText),
+					style.NoWrap(true),
+					style.MaxLines(1),
+				)
+			})
+	})
 }
 
 func capsuleRoutePill(

@@ -1966,5 +1966,7 @@
   "history.harness.rotation.interrupt": "中断轮换",
   "screen.transport": "屏幕传输",
   "screen.transport.webrtc": "WebRTC",
-  "screen.transport.udpFec": "UDP·FEC"
+  "screen.transport.udpFec": "UDP·FEC",
+  "screen.select.hint": "画圈或框选要发给 AI 的区域 · Esc 取消",
+  "screen.select.visualCount": "📷 %[1]v"
 }

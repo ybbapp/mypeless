@@ -125,6 +125,9 @@ type recordingSession struct {
 	mode              domain.HotkeyMode
 	target            domain.ActiveAppContext
 	startedAt         time.Time
+	visual            *VisualCaptureCollector
+	ocrMu             sync.Mutex
+	ocrText           string
 	stopping          bool
 	cancelled         bool
 	cancelResetGen    uint64
@@ -248,6 +251,9 @@ func (c *Controller) setRecordingCancelEnabled(enabled bool) {
 	if rc, ok := c.deps.Hotkeys.(hotkeyRecordingCanceller); ok {
 		rc.SetRecordingCancelEnabled(enabled)
 	}
+	if c.deps.OnRecordingActive != nil {
+		c.deps.OnRecordingActive(enabled)
+	}
 }
 
 func shouldAutoStopOnSilence(settings domain.Settings, mode domain.HotkeyMode) bool {
@@ -355,6 +361,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		mode:              mode,
 		target:            target,
 		startedAt:         c.now(),
+		visual:            NewVisualCaptureCollector(c.now()),
 		levelsStop:        levelsCancel,
 		levelsDone:        make(chan struct{}),
 		settings:          settings,
@@ -466,6 +473,29 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		preparedCanvas.startTickLoop(levelsCtx)
 	}
 	c.refreshModels(settings.LLM)
+
+	if c.deps.ScreenOCR != nil {
+		ocrFn := c.deps.ScreenOCR
+		c.workersWg.Add(1)
+		go func() {
+			defer c.workersWg.Done()
+			ocrCtx, cancelOCR := context.WithTimeout(levelsCtx, 450*time.Millisecond)
+			defer cancelOCR()
+			text, ocrErr := ocrFn(ocrCtx, "")
+			if ocrErr != nil || strings.TrimSpace(text) == "" || levelsCtx.Err() != nil {
+				return
+			}
+			rec.ocrMu.Lock()
+			rec.ocrText = text
+			rec.ocrMu.Unlock()
+			c.mu.Lock()
+			if c.rec == rec && !rec.stopping && !rec.cancelled {
+				c.snapshot.Capsule.OCRContextReady = true
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+		}()
+	}
 
 	c.workersWg.Add(1)
 	go func() {
@@ -1072,6 +1102,13 @@ func (c *Controller) runDictationPipeline(
 		finalRaw = inputText
 		buildReq := func(text string, canReplay bool) domain.PolishRequest {
 			req := resolved.polishRequest(text, trans.Language, target)
+			if rec.visual != nil {
+				req.Images = rec.visual.Images()
+			}
+			rec.ocrMu.Lock()
+			ocrText := rec.ocrText
+			rec.ocrMu.Unlock()
+			req.ScreenContext = CombineScreenContext(VisualMarkers(req.Images), ocrText)
 			req.CanRequestFullASR = canReplay
 			if settings.ContextAdaptation {
 				if resolved.scene.Kind == domain.SceneSocialReply {
@@ -1498,6 +1535,22 @@ func (c *Controller) runDictationPipeline(
 			return
 		}
 		c.mu.Unlock()
+	}
+
+	// Retain captured visual attachments from this dictation round.
+	var retainedVisual []domain.ImageAttachment
+	if rec.visual != nil {
+		retainedVisual = rec.visual.Images()
+	}
+	c.mu.Lock()
+	if len(retainedVisual) > 0 {
+		c.lastVisual = cloneImageAttachments(retainedVisual)
+	} else {
+		c.lastVisual = nil
+	}
+	c.mu.Unlock()
+	if len(retainedVisual) > 0 && c.deps.OnVisualCaptureResult != nil {
+		c.deps.OnVisualCaptureResult(cloneImageAttachments(retainedVisual))
 	}
 
 	// 3. Text injection.

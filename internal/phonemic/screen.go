@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"strings"
 	"time"
 
@@ -155,6 +156,39 @@ type screenSession struct {
 	transport  string
 	udp        *screenudp.Session
 	udpKey     []byte
+	onSelect   func(x, y, w, h float64)
+}
+
+func validNormalizedRect(x, y, w, h float64) bool {
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsNaN(w) || math.IsNaN(h) ||
+		math.IsInf(x, 0) || math.IsInf(y, 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return false
+	}
+	return x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= 1.0001 && y+h <= 1.0001
+}
+
+// SetScreenSelectHandler registers a callback invoked when the paired phone
+// sends a normalized screen-select rectangle during remote control.
+func (s *Service) SetScreenSelectHandler(fn func(x, y, w, h float64)) {
+	s.remote.mu.Lock()
+	s.remote.screen.onSelect = fn
+	s.remote.mu.Unlock()
+}
+
+// HandleScreenSelect validates normalized coordinates and invokes the
+// registered screen-select callback asynchronously.
+func (s *Service) HandleScreenSelect(x, y, w, h float64) bool {
+	if !validNormalizedRect(x, y, w, h) {
+		return false
+	}
+	s.remote.mu.Lock()
+	fn := s.remote.screen.onSelect
+	s.remote.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	go fn(x, y, w, h)
+	return true
 }
 
 func (screen *screenSession) running() bool {
@@ -360,6 +394,12 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		s.stopScreenLocked()
 	case screen.cancel != nil && !screen.running():
 		return
+	case msg.Type == "screen-select":
+		if validNormalizedRect(msg.SelectX, msg.SelectY, msg.SelectW, msg.SelectH) && screen.onSelect != nil {
+			fn := screen.onSelect
+			x, y, w, h := msg.SelectX, msg.SelectY, msg.SelectW, msg.SelectH
+			go fn(x, y, w, h)
+		}
 	case msg.Type == "screen-stats":
 		if screen.cancel != nil {
 			if caps, ok := screen.streamer.(videoCapabilityReceiver); ok {
