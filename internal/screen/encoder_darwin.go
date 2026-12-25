@@ -175,6 +175,11 @@ func (enc *encoder) startOutputWorker() {
 				if enc.closed.Load() {
 					return
 				}
+				select {
+				case <-enc.stopOut:
+					return
+				default:
+				}
 				if ev.err != nil {
 					if enc.failed != nil {
 						enc.failed(ev.err)
@@ -187,6 +192,11 @@ func (enc *encoder) startOutputWorker() {
 			case <-enc.idleCh:
 				if enc.closed.Load() {
 					return
+				}
+				select {
+				case <-enc.stopOut:
+					return
+				default:
 				}
 				if idlePtr := enc.idleFn.Load(); idlePtr != nil && *idlePtr != nil {
 					(*idlePtr)()
@@ -398,8 +408,10 @@ func (enc *encoder) close() {
 		vt.release(session)
 	}
 	if enc.stopOut != nil {
+		// Do not wait for <-enc.outDone here: close() can be called while
+		// holding caller locks (e.g. Service.remote.mu / streamer.mu) that an
+		// in-flight enc.output callback may also attempt to acquire.
 		close(enc.stopOut)
-		<-enc.outDone
 	}
 }
 

@@ -346,3 +346,53 @@ func TestStressVTEncoderReconfigureAndBWE(t *testing.T) {
 		t.Fatal("expected at least one encoded frame during stress test")
 	}
 }
+
+// Regression test for the live deadlock where caller locks (Service.remote.mu /
+// streamer.mu) are held across enc.close() while the output worker is already
+// inside enc.output() waiting on the same caller lock.
+func TestEncoderCloseDoesNotDeadlockWhenOutputHoldsCallerLock(t *testing.T) {
+	var callerMu sync.Mutex
+	inOutput := make(chan struct{})
+	outputDone := make(chan struct{})
+
+	enc := &encoder{
+		output: func(domain.ScreenSample) {
+			close(inOutput)
+			callerMu.Lock()
+			callerMu.Unlock()
+			close(outputDone)
+		},
+	}
+	enc.startOutputWorker()
+	enc.enqueueEvent(encodedEvent{sample: domain.ScreenSample{Data: []byte{1, 2, 3}}, hasSample: true})
+
+	// Hold callerMu before output callback runs, reproducing the exact cycle
+	// from crash.log goroutines 4076 <-> 7710.
+	callerMu.Lock()
+	<-inOutput
+
+	closed := make(chan struct{})
+	go func() {
+		enc.close()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		callerMu.Unlock()
+		t.Fatal("enc.close() deadlocked waiting for output worker blocked on callerMu")
+	}
+	callerMu.Unlock()
+
+	select {
+	case <-outputDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("output callback did not resume after callerMu unlocked")
+	}
+	select {
+	case <-enc.outDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("output worker did not exit after close()")
+	}
+}

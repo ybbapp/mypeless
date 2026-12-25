@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -325,5 +326,78 @@ func TestScreenValidation(t *testing.T) {
 	clean, candidates, err := filterOffer(offer.SDP + video + "a=candidate:" + candidateLine("8.8.8.8", "host") + "\r\na=candidate:" + candidateLine("10.0.0.2", "host") + "\r\n")
 	if err != nil || len(candidates) != 1 || strings.Contains(clean, "candidate:") || !strings.Contains(candidates[0].Candidate, "10.0.0.2") {
 		t.Fatal(err, candidates)
+	}
+}
+
+type blockingStatsScreen struct {
+	fakeScreen
+	started  chan struct{}
+	sampleMu sync.Mutex
+	onSample func(domain.ScreenSample)
+}
+
+func (f *blockingStatsScreen) Start(_ context.Context, _ domain.ScreenCodec, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
+	f.sampleMu.Lock()
+	f.onSample = onSample
+	f.sampleMu.Unlock()
+	onStatus(domain.ScreenStreamStatus{Active: true, Codec: domain.ScreenCodecH264, Width: 640, Height: 360, FPS: 30, Tier: 1})
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *blockingStatsScreen) UpdateStats(domain.ScreenClientStats) {
+	f.sampleMu.Lock()
+	fn := f.onSample
+	f.sampleMu.Unlock()
+	if fn != nil {
+		// Mimic crash.log goroutine 4076 <-> 7710: UpdateStats runs under
+		// Service.remote.mu while waiting for an in-flight onSample call.
+		done := make(chan struct{})
+		go func() {
+			fn(domain.ScreenSample{Data: []byte{0, 0, 0, 1, 0x65}, Duration: 33 * time.Millisecond})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			panic("deadlock: onSample blocked on Service.remote.mu during UpdateStats")
+		}
+	}
+}
+
+func TestScreenOnSampleDoesNotBlockOnRemoteMu(t *testing.T) {
+	loop := newLoopback(t)
+	fake := &blockingStatsScreen{started: make(chan struct{}, 1)}
+	fake.permission.Store(true)
+	loop.svc.SetScreenStreamer(fake)
+	loop.svc.SetRemoteState(true, true)
+
+	phone := newSender(t)
+	if _, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, loop.svc, func(state domain.PhoneMicState) bool { return state.Control })
+
+	if err := phone.control.SendText(`{"type":"screen","action":"start"}`); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, loop.ctx, fake.started)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		loop.svc.remote.mu.Lock()
+		fake.UpdateStats(domain.ScreenClientStats{FPS: 30, Width: 640, Height: 360})
+		loop.svc.remote.mu.Unlock()
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateStats holding remote.mu deadlocked with onSample")
 	}
 }

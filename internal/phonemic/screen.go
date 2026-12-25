@@ -158,6 +158,7 @@ type screenSession struct {
 	started      chan struct{}
 	transport    string
 	udp          *screenudp.Session
+	udpPtr       *atomic.Pointer[screenudp.Session]
 	udpKey       []byte
 	onSelect     func(x, y, w, h float64)
 	lastCaps     domain.ScreenClientStats
@@ -362,6 +363,9 @@ func (s *Service) clearScreenLocked() bool {
 	if screen.udp != nil {
 		_ = screen.udp.Close()
 		screen.udp = nil
+		if screen.udpPtr != nil {
+			screen.udpPtr.Store(nil)
+		}
 		screen.udpKey = nil
 	}
 	screen.transport = "webrtc"
@@ -390,6 +394,9 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 			if screen.udp != nil {
 				_ = screen.udp.Close()
 				screen.udp = nil
+				if screen.udpPtr != nil {
+					screen.udpPtr.Store(nil)
+				}
 				screen.udpKey = nil
 			}
 			screen.transport = "webrtc"
@@ -515,6 +522,9 @@ func (s *Service) startScreenLocked(p *peer) {
 		if _, err := rand.Read(key); err == nil {
 			if udp, err := screenudp.Listen(screenudp.Config{Key: key}); err == nil {
 				screen.udp, screen.udpKey = udp, key
+				if screen.udpPtr != nil {
+					screen.udpPtr.Store(udp)
+				}
 				go func() { _ = udp.WaitForPeer(5 * time.Second) }()
 			} else {
 				screen.transport = "webrtc"
@@ -523,13 +533,18 @@ func (s *Service) startScreenLocked(p *peer) {
 			screen.transport = "webrtc"
 		}
 	}
+	if screen.udpPtr == nil {
+		screen.udpPtr = &atomic.Pointer[screenudp.Session]{}
+	}
+	screen.udpPtr.Store(screen.udp)
+	udpPtr := screen.udpPtr
 	ctx, cancel := context.WithCancel(p.ctx)
 	screen.cancel, screen.permission = cancel, true
 	screen.started = make(chan struct{})
-	go s.startScreen(ctx, p, screen.streamer, screen.started)
+	go s.startScreen(ctx, p, screen.streamer, screen.started, udpPtr)
 }
 
-func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
+func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}, udpPtr *atomic.Pointer[screenudp.Session]) {
 	if cs, ok := streamer.(cursorStreamer); ok {
 		cs.SetCursorCallback(func(state domain.ScreenCursorState) {
 			if ctx.Err() == nil {
@@ -556,9 +571,10 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 	var lastAppliedBWE atomic.Int64
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
-			s.remote.mu.Lock()
-			udp := s.remote.screen.udp
-			s.remote.mu.Unlock()
+			var udp *screenudp.Session
+			if udpPtr != nil {
+				udp = udpPtr.Load()
+			}
 			if udp != nil && udp.HasPeer() {
 				_ = udp.Send(screenudp.Frame{Codec: udpCodec, Keyframe: sample.Keyframe, Timestamp: time.Now(), Payload: sample.Data})
 			} else {
