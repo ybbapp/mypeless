@@ -18,6 +18,7 @@ type cursorWakeFakeScreen struct {
 	cursorSep      bool
 	cursorSepCalls []bool
 	cursorCb       func(domain.ScreenCursorState)
+	notifyFn       func(domain.ScreenStreamStatus)
 	wakeCount      atomic.Int32
 	focusPIDs      []int
 	focusSwitched  bool
@@ -26,11 +27,13 @@ type cursorWakeFakeScreen struct {
 func (f *cursorWakeFakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
 	f.mu.Lock()
 	sep := f.cursorSep
-	f.mu.Unlock()
-	return f.fakeScreen.Start(ctx, codec, sample, func(st domain.ScreenStreamStatus) {
+	wrapped := func(st domain.ScreenStreamStatus) {
 		st.CursorSep = sep
 		notify(st)
-	})
+	}
+	f.notifyFn = notify
+	f.mu.Unlock()
+	return f.fakeScreen.Start(ctx, codec, sample, wrapped)
 }
 
 func (f *cursorWakeFakeScreen) SetCursorSeparation(enabled bool) {
@@ -133,6 +136,26 @@ func TestCursorSeparationCompatAndProtocol(t *testing.T) {
 			}
 			if fake.wakeCount.Load() == 0 {
 				t.Fatal("expected WakeDisplay to be triggered on screen start")
+			}
+
+			// Simulate a mid-stream tier change notification keeping cursorSep consistent.
+			fake.mu.Lock()
+			notifyFn := fake.notifyFn
+			fake.mu.Unlock()
+			if notifyFn != nil {
+				notifyFn(domain.ScreenStreamStatus{
+					Active:    true,
+					Codec:     domain.ScreenCodecHEVC,
+					Width:     1280,
+					Height:    720,
+					FPS:       30,
+					Tier:      1,
+					CursorSep: tc.wantSep,
+				})
+				mid := receive(t, loop.ctx, states)
+				if !mid.Active || mid.CursorSep != tc.wantSep {
+					t.Fatalf("after tier change got screen-state %+v, want active=true cursorSep=%v", mid, tc.wantSep)
+				}
 			}
 
 			fake.emitCursor(domain.ScreenCursorState{

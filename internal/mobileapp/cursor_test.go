@@ -266,3 +266,28 @@ func TestCursorProjectionAsymmetricDynamicIslandLandscape(t *testing.T) {
 		t.Fatalf("expected stage X shift of %.1fpt between left/right flip, got %.1f (L=%+v R=%+v)", 59-fullscreenNonIslandEdgePad, shift, leftStage, rightStage)
 	}
 }
+
+func TestLocalCursorFallbackAgainstStaleScreenState(t *testing.T) {
+	now := time.Unix(4000, 0)
+	a := newApp(nil, func(command) bool { return true })
+	a.now = func() time.Time { return now }
+	a.desktop.open = true
+	a.desktop.texture = &native.Texture{}
+
+	// Legacy host: cursorSep=false and no screen-cursor received -> must NOT draw.
+	a.desktop.state = screenState{Available: true, Permission: true, Active: true, CursorSep: false, Width: 1280, Height: 720}
+	if a.desktop.canDrawLocalCursor() {
+		t.Fatal("expected legacy host without screen-cursor to disable local cursor")
+	}
+
+	// Host emitting screen-cursor (meaning SCStream hides system cursor):
+	// even if a stale screen-state arrives with cursorSep=false after a tier switch,
+	// local cursor MUST keep rendering so the user never hits a double-blind blackout.
+	a.desktop.cursor.applyRemote(domain.ScreenCursorState{
+		DisplayID: 1, X: 0.5, Y: 0.5, Visible: true, Shape: domain.ScreenCursorArrow,
+	}, now)
+	a.updateScreen(screenState{Available: true, Permission: true, Active: true, CursorSep: false, Width: 1280, Height: 720})
+	if !a.desktop.canDrawLocalCursor() {
+		t.Fatal("expected local cursor to stay enabled when host actively emits screen-cursor despite stale cursorSep=false")
+	}
+}

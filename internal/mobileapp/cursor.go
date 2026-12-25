@@ -170,7 +170,11 @@ func (a *app) noteLocalCursorClick(button string) {
 }
 
 func (v *desktopView) canDrawLocalCursor() bool {
-	return v.state.CursorSep && (v.bitmap != nil || v.texture != nil) && v.notice == ""
+	// The host only emits screen-cursor frames while SCStream hides the system
+	// cursor (showsCursor=false). Allowing HasRemote prevents a double-blind
+	// blackout if a stale screen-state omits cursorSep during a tier switch,
+	// while legacy hosts that never emit screen-cursor stay disabled.
+	return (v.state.CursorSep || v.cursor.HasRemote) && (v.bitmap != nil || v.texture != nil) && v.notice == ""
 }
 
 func (a *app) drawLocalCursor(p *ui.Painter, container ui.Rect) bool {

@@ -110,3 +110,16 @@ func (e *cursorEmitter) shouldEmit(next domain.ScreenCursorState, now time.Time)
 	e.lastAt = now
 	return true
 }
+
+// preserveStreamStatus copies session-scoped stream flags onto a freshly
+// computed adaptive status so tier switches and display changes never clear
+// CursorSep while SCStream still hides the hardware cursor.
+func preserveStreamStatus(next, prev domain.ScreenStreamStatus, cursorSep bool) domain.ScreenStreamStatus {
+	next.Zoom = prev.Zoom
+	next.FollowCursor = prev.FollowCursor
+	next.CursorSep = cursorSep
+	if len(next.Displays) == 0 && len(prev.Displays) > 0 {
+		next.Displays = prev.Displays
+	}
+	return next
+}

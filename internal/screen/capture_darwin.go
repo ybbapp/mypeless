@@ -550,8 +550,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 
 	run.frames.Lock()
 	run.policy.setDisplayHz(displayRefreshHz(resolvedID))
-	next := run.policy.status(run.status.Codec, dispW, dispH)
-	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
+	next := preserveStreamStatus(run.policy.status(run.status.Codec, dispW, dispH), run.status, run.owner.cursorSep.Load())
 	nextCapW, nextCapH := captureSize(dispW, dispH, next.Width, next.Height, run.camera.cropped())
 	run.frames.Unlock()
 
@@ -1063,9 +1062,7 @@ func (service *streamer) SetClientVideoCaps(zeroCopy bool, maxRefreshHz int) {
 func (run *capture) adjust() {
 	defer autoreleasePool()()
 	run.frames.Lock()
-	next := run.policy.status(run.status.Codec, run.width, run.height)
-	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
-	next.Displays = run.status.Displays
+	next := preserveStreamStatus(run.policy.status(run.status.Codec, run.width, run.height), run.status, run.owner.cursorSep.Load())
 	nextCapW, nextCapH := captureSize(run.width, run.height, next.Width, next.Height, run.camera.cropped())
 	run.frames.Unlock()
 
