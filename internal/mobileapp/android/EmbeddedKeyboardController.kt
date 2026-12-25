@@ -375,15 +375,14 @@ internal class EmbeddedKeyboardController(
 
     private fun drainEnglishLoop() {
         while (true) {
-            val job: EnglishJob?
-            synchronized(decodeLock) {
-                job = nextEnglishJob
+            val job = synchronized(decodeLock) {
+                val next = nextEnglishJob
                 nextEnglishJob = null
-                if (job == null) {
+                if (next == null) {
                     englishRunning = false
-                    return
                 }
-            }
+                next
+            } ?: return
             val results = runCatching { engine.decoder().decodeEnglish(job.word, job.ticket, limit = 8) }.getOrDefault(emptyList())
             val superseded = synchronized(decodeLock) { nextEnglishJob != null }
             if (superseded) continue
@@ -420,15 +419,14 @@ internal class EmbeddedKeyboardController(
 
     private fun drainDecodeLoop() {
         while (true) {
-            val job: DecodeJob?
-            synchronized(decodeLock) {
-                job = nextDecodeJob
+            val job = synchronized(decodeLock) {
+                val next = nextDecodeJob
                 nextDecodeJob = null
-                if (job == null) {
+                if (next == null) {
                     decodeRunning = false
-                    return
                 }
-            }
+                next
+            } ?: return
             val limit = if (job.expanded) PinyinInput.EXPANDED_LIMIT else PinyinInput.NORMAL_LIMIT
             val results = runCatching {
                 val decoder = engine.decoder()
