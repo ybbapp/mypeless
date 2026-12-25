@@ -88,6 +88,7 @@ class RemoteInput : MyGoPlugin {
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
     private val lexiconQueue = Executors.newSingleThreadExecutor()
     private val clipboardQueue = Executors.newSingleThreadExecutor()
+    private val updateQueue = Executors.newSingleThreadExecutor()
 
     private val micLifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -95,6 +96,7 @@ class RemoteInput : MyGoPlugin {
         override fun onActivityResumed(activity: Activity) {
             startOrientationMonitoring()
             maybeRecoverMicOnForeground("activityResumed")
+            appUpdater.onActivityResumed()
         }
         override fun onActivityPaused(activity: Activity) {
             stopOrientationMonitoring()
@@ -127,6 +129,7 @@ class RemoteInput : MyGoPlugin {
     private val syncedClipboard by lazy { SyncedClipboardStore(PluginHost.context.noBackupFilesDir) }
     private val lanBrowser by lazy { LANBrowser(PluginHost.context) }
     private val embeddedKeyboard by lazy { EmbeddedKeyboardController(PluginHost.context, packs, userLexicon) }
+    private val appUpdater by lazy { AppUpdater(PluginHost.context) }
 
     private fun readSystemClipboardText(): String = runCatching {
         val cm = PluginHost.context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching ""
@@ -449,6 +452,54 @@ class RemoteInput : MyGoPlugin {
                     }
                 }
                 "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
+                "updateCacheInfo" -> return updateQueue.execute {
+                    try {
+                        reply.success(appUpdater.cacheInfo(args.optString("keepPath", "")))
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "canInstallPackages" -> return reply.success(
+                    JSONObject().put("allowed", appUpdater.canRequestPackageInstalls())
+                )
+                "openInstallPermissionSettings" -> {
+                    val pending = args.optString("path", "")
+                    runOnMain {
+                        val opened = appUpdater.openInstallPermissionSettings(pending)
+                        reply.success(JSONObject().put("opened", opened))
+                    }
+                    return
+                }
+                "installApk" -> {
+                    val path = args.optString("path", "")
+                    val (file, needsPermission) = appUpdater.prepareInstall(path)
+                    if (file == null) {
+                        return reply.failure(PluginFailure(method))
+                    }
+                    if (needsPermission) {
+                        return reply.success(JSONObject().put("started", false).put("needsPermission", true))
+                    }
+                    runOnMain {
+                        try {
+                            appUpdater.launchInstaller(file)
+                            reply.success(JSONObject().put("started", true).put("needsPermission", false))
+                        } catch (_: Exception) {
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
+                    return
+                }
+                "cleanupUpdateApks" -> return updateQueue.execute {
+                    try {
+                        val removed = appUpdater.cleanup(
+                            keepPath = args.optString("keepPath", ""),
+                            maxAgeMs = args.optLong("maxAgeMs", 0L)
+                        )
+                        reply.success(JSONObject().put("removed", removed))
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
                 "setSyncedClipboard" -> {
                     val text = args.optString("text", "")
                     if (!SyncedClipboardStore.isValidText(text)) {

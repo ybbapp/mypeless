@@ -462,6 +462,7 @@ func (remote *app) content() {
 					ui.Text(message).Style(s.Width(s.Fill), s.FontSize(14), s.Padding(9), s.Background(s.Hex("#ffdf96")), s.TextColor(s.Hex("#573400")), s.Radius(radiusControl))
 				}
 			})
+			remote.androidUpdateBanner()
 			if remote.dropHover {
 				title := "松手发送到电脑输入框"
 				sub := "支持 iOS 截图悬浮窗、相册图片与文件（单文件最大 25 MB，单次最多 9 个）"
@@ -1059,6 +1060,7 @@ func (remote *app) preferences() {
 	remote.themePicker()
 	if !remote.connected {
 		remote.imeSettings()
+		remote.androidUpdateSettings()
 		ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
 		return
 	}
@@ -1240,6 +1242,7 @@ func (remote *app) preferences() {
 			}
 		})
 	}
+	remote.androidUpdateSettings()
 	ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
 }
 

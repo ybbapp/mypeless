@@ -20,7 +20,16 @@ tag="v${version}"
 ALLOW_ADHOC_SIGN=0 ./scripts/package-macos.sh
 REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
 
+if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+    updater_key_file="${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/update-keys/mygo-update.key"
+    if [[ -f "$updater_key_file" ]]; then
+        MYGO_UPDATER_PRIVATE_KEY=$(tr -d '[:space:]' < "$updater_key_file")
+        export MYGO_UPDATER_PRIVATE_KEY
+    fi
+fi
+
 android_apk=""
+android_manifest=""
 if [[ -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}" ]]; then
     ./scripts/build-android.sh
     android_apk="build/android/mypeless-remote-${version}.apk"
@@ -45,6 +54,40 @@ for required in "$zip" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_
         exit 1
     fi
 done
+
+notes_file=$(mktemp)
+changelog_notes=$(mktemp)
+trap 'rm -f "$notes_file" "$changelog_notes"' EXIT
+awk -v ver="$version" '
+    $0 ~ "^## (\\[)?v?" ver "(\\]|$| )" { in_sec = 1; next }
+    /^## / && in_sec { exit }
+    in_sec { print }
+' CHANGELOG.md > "$changelog_notes"
+
+if [[ -n "$android_apk" && -f "$android_apk" ]]; then
+    if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+        echo "Error: MYGO_UPDATER_PRIVATE_KEY is required to sign Android update manifest." >&2
+        exit 1
+    fi
+    repo=$(plutil -extract updates.github raw mygo.json)
+    apk_name=$(basename "$android_apk")
+    android_manifest="build/android/update-android-arm64.json"
+    android_url="https://github.com/${repo}/releases/download/${tag}/${apk_name}"
+    sign_args=(
+        -android
+        -manifest "$android_manifest"
+        -apk "$android_apk"
+        -config mygo.json
+        -mobile-config cmd/mobile/mygo.json
+        -url "$android_url"
+        -target android-arm64
+        -attach-manifest "$manifest"
+    )
+    if [[ -s "$changelog_notes" ]]; then
+        sign_args+=(-notes-file "$changelog_notes")
+    fi
+    go run scripts/sign-update-manifest.go "${sign_args[@]}"
+fi
 
 # Verify speech-helper is present inside the update archive when built on macOS 26+ SDK.
 if [[ -f "$package_dir/Mypeless.app/Contents/Helpers/mypeless-speech-helper" ]]; then
@@ -95,15 +138,10 @@ manifest_assets=(
     "$manifest"
     "$win_manifest"
 )
+if [[ -n "$android_manifest" && -f "$android_manifest" ]]; then
+    manifest_assets+=("$android_manifest")
+fi
 
-notes_file=$(mktemp)
-changelog_notes=$(mktemp)
-trap 'rm -f "$notes_file" "$changelog_notes"' EXIT
-awk -v ver="$version" '
-    $0 ~ "^## (\\[)?v?" ver "(\\]|$| )" { in_sec = 1; next }
-    /^## / && in_sec { exit }
-    in_sec { print }
-' CHANGELOG.md > "$changelog_notes"
 {
     printf '### macOS 安装\n\n'
     printf '下载 `%s` 后解压，将 `Mypeless.app` 拖入「应用程序」。\n\n' "$(basename "$zip")"
