@@ -421,10 +421,13 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 			screen.streamer.RequestKeyframe()
 		}
 	case !s.remote.enabled:
+		log.Printf("phonemic: screen %s rejected: remote disabled", msg.Action)
 		screenError(dc, "disabled")
 	case screen.streamer == nil || p.video.track == nil:
+		log.Printf("phonemic: screen %s rejected: streamer=%v track=%v", msg.Action, screen.streamer != nil, p.video.track != nil)
 		screenError(dc, "screen_unavailable")
 	case !screen.streamer.HasPermission():
+		log.Printf("phonemic: screen %s rejected: permission required", msg.Action)
 		screen.permission = false
 		screenError(dc, "screen_permission_required")
 		if screen.cancel != nil {
@@ -576,6 +579,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 				s.remote.mu.Lock()
 				defer s.remote.mu.Unlock()
 				if ctx.Err() == nil {
+					log.Printf("phonemic: screen became inactive (codec=%s size=%dx%d), sending screen_unavailable", status.Codec, status.Width, status.Height)
 					screenError(p.control, "screen_unavailable")
 					s.clearScreenLocked()
 				}
@@ -617,6 +621,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		if ctx.Err() != nil {
 			return
 		}
+		log.Printf("phonemic: screen start failed (codec=%s level=%d): %v", video.codec, video.level, err)
 		screenError(p.control, "screen_unavailable")
 		s.clearScreenLocked()
 	}

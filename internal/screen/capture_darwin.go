@@ -300,6 +300,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return domain.ErrPermissionRequired
 	}
 	if err := loadCapture(); err != nil {
+		log.Printf("screen: loadCapture failed: %v", err)
 		return err
 	}
 	defer autoreleasePool()()
@@ -313,6 +314,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	display, err := shareableDisplay(timeout, initialDisplayID)
 	if err != nil {
+		log.Printf("screen: shareableDisplay(id=%d) failed: %v", initialDisplayID, err)
 		return err
 	}
 	defer release(display)
@@ -345,6 +347,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	run.capW, run.capH = captureSize(run.width, run.height, run.status.Width, run.status.Height, camera.cropped())
 	run.encoder, err = newEncoderWithFallback(run.status, run.onSample, run.fail, run.videoProfile)
 	if err != nil {
+		log.Printf("screen: newEncoderWithFallback(codec=%s profile=%s size=%dx%d fps=%d tier=%d) failed: %v", run.status.Codec, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS, run.status.Tier, err)
 		return err
 	}
 	run.videoProfile = run.encoder.profileToHEVC()
@@ -363,11 +366,13 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	run.queue = captureAPI.queue("app.mypeless.screen", 0)
 	run.stream = send[objc.ID](send[objc.ID](class("SCStream"), "alloc"), "initWithFilter:configuration:delegate:", filter, config, run.delegate)
 	if run.stream == 0 || run.queue == 0 || !send[bool](run.stream, "addStreamOutput:type:sampleHandlerQueue:error:", run.delegate, 0, run.queue, uintptr(0)) {
+		log.Printf("screen: SCStream setup failed (stream=%v queue=%v)", run.stream != 0, run.queue != 0)
 		return errCapture
 	}
 	outputs.Store(run.delegate, run)
 	run.started = true
 	if err := run.command(timeout, "startCaptureWithCompletionHandler:"); err != nil {
+		log.Printf("screen: startCaptureWithCompletionHandler failed (display=%d): %v", activeID, err)
 		return err
 	}
 	service.current = run

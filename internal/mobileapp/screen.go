@@ -825,6 +825,7 @@ func (a *app) retryScreenSmooth() {
 }
 
 func (a *app) screenFailure(code string) {
+	log.Printf("mobileapp: screen failure code=%s", code)
 	a.stopFeed()
 	if a.desktop.surface != nil {
 		a.desktop.surface.Repaint()
