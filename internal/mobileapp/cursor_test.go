@@ -189,3 +189,80 @@ func TestZeroCopyTextureLocalCursorRendersAndAligns(t *testing.T) {
 		t.Fatalf("expected screenZoom(1) to immediately clear cursor.Lens, got %+v", a.desktop.cursor.Lens)
 	}
 }
+
+func TestCursorProjectionAsymmetricDynamicIslandLandscape(t *testing.T) {
+	now := time.Unix(3000, 0)
+	v := render(t, func(a *app) {
+		a.now = func() time.Time { return now }
+	})
+	v.Resize(874, 402)
+	v.SetInsets(0, 0, 21, 59) // Left-flip Dynamic Island
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":1,"follow":false}`)
+	// Zero-copy iOS mode (v.texture != nil, v.bitmap == nil).
+	v.remote.desktop.texture = &native.Texture{}
+	v.remote.desktop.bitmap = nil
+	v.Frame()
+
+	lens := &domain.ScreenCursorLens{
+		SrcX: 0.25, SrcY: 0.20, SrcW: 0.50, SrcH: 0.50,
+		DstX: 0.20, DstY: 0.10, DstW: 0.60, DstH: 0.80,
+	}
+
+	verifyOrientation := func(name string, safeL, safeR float32) ui.Rect {
+		t.Helper()
+		v.SetInsets(0, safeR, 21, safeL)
+		v.Frame()
+		stage := v.bounds("桌面画面")
+		imgRect := containImageRect(stage, 1280, 800)
+
+		// 1. Center cursor (0.5, 0.5) in 1x mode must align with exact stage center.
+		cx, cy := cursorScreenPoint(stage, 1280, 800, 0.5, 0.5, nil)
+		wantCX, wantCY := stage.X+stage.W/2, stage.Y+stage.H/2
+		if math.Abs(float64(cx-wantCX)) > 0.1 || math.Abs(float64(cy-wantCY)) > 0.1 {
+			t.Fatalf("%s: 1x center cursor=(%.2f, %.2f), want stage center=(%.2f, %.2f) stage=%+v", name, cx, cy, wantCX, wantCY, stage)
+		}
+
+		// 2. Origin (0,0) and far corner (1,1) map exactly to containImageRect bounds.
+		ox, oy := cursorScreenPoint(stage, 1280, 800, 0, 0, nil)
+		fx, fy := cursorScreenPoint(stage, 1280, 800, 1, 1, nil)
+		if math.Abs(float64(ox-imgRect.X)) > 0.1 || math.Abs(float64(oy-imgRect.Y)) > 0.1 ||
+			math.Abs(float64(fx-(imgRect.X+imgRect.W))) > 0.1 || math.Abs(float64(fy-(imgRect.Y+imgRect.H))) > 0.1 {
+			t.Fatalf("%s: 1x corners=(%.2f,%.2f)-(%.2f,%.2f), want imgRect=%+v", name, ox, oy, fx, fy, imgRect)
+		}
+
+		// 3. Magnifier lens mode: source center (0.5, 0.45) maps to frame center (0.5, 0.5) -> stage center;
+		// source top-left (0.25, 0.20) maps to dst top-left (0.20, 0.10) inside imgRect.
+		lcx, lcy := cursorScreenPoint(stage, 1280, 800, 0.5, 0.45, lens)
+		if math.Abs(float64(lcx-wantCX)) > 0.1 || math.Abs(float64(lcy-wantCY)) > 0.1 {
+			t.Fatalf("%s: lens center cursor=(%.2f, %.2f), want (%.2f, %.2f)", name, lcx, lcy, wantCX, wantCY)
+		}
+		lox, loy := cursorScreenPoint(stage, 1280, 800, 0.25, 0.20, lens)
+		wantLOX := imgRect.X + 0.20*imgRect.W
+		wantLOY := imgRect.Y + 0.10*imgRect.H
+		if math.Abs(float64(lox-wantLOX)) > 0.1 || math.Abs(float64(loy-wantLOY)) > 0.1 {
+			t.Fatalf("%s: lens origin cursor=(%.2f, %.2f), want (%.2f, %.2f)", name, lox, loy, wantLOX, wantLOY)
+		}
+
+		// 4. Zero-copy local cursor actively draws in this orientation with lens active.
+		v.remote.desktop.cursor.applyRemote(domain.ScreenCursorState{
+			DisplayID: 1, X: 0.5, Y: 0.45, Visible: true, Shape: domain.ScreenCursorArrow, Lens: lens,
+		}, now)
+		if !v.remote.desktop.canDrawLocalCursor() {
+			t.Fatalf("%s: expected canDrawLocalCursor=true in zero-copy texture mode", name)
+		}
+		return stage
+	}
+
+	leftStage := verifyOrientation("left-flip", 59, 0)
+	rightStage := verifyOrientation("right-flip", 0, 59)
+
+	// Stage must shift cleanly by 49pt (59 - 10) between left-flip and right-flip with identical width.
+	if math.Abs(float64(leftStage.W-rightStage.W)) > 0.5 {
+		t.Fatalf("expected identical stage width across flips: left=%+v right=%+v", leftStage, rightStage)
+	}
+	if shift := leftStage.X - rightStage.X; math.Abs(float64(shift-(59-fullscreenNonIslandEdgePad))) > 0.5 {
+		t.Fatalf("expected stage X shift of %.1fpt between left/right flip, got %.1f (L=%+v R=%+v)", 59-fullscreenNonIslandEdgePad, shift, leftStage, rightStage)
+	}
+}

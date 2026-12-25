@@ -1576,3 +1576,136 @@ func TestAutoBlackoutProtectedWhileKeyboardOpen(t *testing.T) {
 		t.Fatal("expected autoBlackout to trigger in idle voice mode after 31s")
 	}
 }
+
+func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
+	// 1. iPhone 17 portrait (402x874, SafeArea Top:59, Bottom:34, Left:0, Right:0).
+	v := render(t, func(a *app) {
+		a.info.HostName = "Studio Mac"
+		a.remoteEnabled = true
+		a.remoteAccessibility = true
+		a.recent = []string{"https://example.org/m#" + code}
+		a.hostsMeta = map[string]recentHost{
+			"https://example.org/m#" + code: {HostName: "Studio Mac", OS: "macos", ConnectedIP: "192.168.1.10"},
+		}
+	})
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.Frame()
+
+	// Top header controls must clear 59pt Dynamic Island with comfortable breathing room.
+	for _, label := range []string{"已连接 · Studio Mac", "看桌面", "跨端剪贴板", "静音", "设置"} {
+		r := v.bounds(label)
+		if r.Y < 59 {
+			t.Fatalf("iPhone 17 portrait top control %q collided with 59pt Dynamic Island: %+v", label, r)
+		}
+		if r.Y > 82 {
+			t.Fatalf("iPhone 17 portrait top control %q pushed too far down: %+v", label, r)
+		}
+	}
+	headerBottom := v.bounds("设置").Y + v.bounds("设置").H
+
+	// Bottom composer controls must clear 34pt Home Indicator.
+	for _, label := range []string{"轻点说话", "回车"} {
+		r := v.bounds(label)
+		if r.Y+r.H > 874-34+0.5 {
+			t.Fatalf("iPhone 17 portrait bottom control %q collided with 34pt Home Indicator: %+v", label, r)
+		}
+	}
+
+	// Host switcher dropdown sits below header (and Dynamic Island) and above Home Indicator.
+	v.click("已连接 · Studio Mac")
+	dropdown := v.bounds("设备切换弹窗")
+	if dropdown.Y < headerBottom-0.5 || dropdown.Y+dropdown.H > 874-34+0.5 {
+		t.Fatalf("iPhone 17 portrait host dropdown violated safe area: headerBottom=%.1f dropdown=%+v", headerBottom, dropdown)
+	}
+	v.click("收起设备列表")
+
+	// Clipboard banner must sit below 59pt Dynamic Island AND below header (not hardcoded Top:54).
+	receiveJSON(t, v.remote, `{"type":"clipboard-sync","mode":"smart","autoWrite":false,"id":"di-port","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","text":"portrait clip","preview":"portrait clip","originName":"Studio Mac","originPlatform":"macos","createdAtMs":1700000002,"byteLen":13}`)
+	v.Frame()
+	banner := v.bounds("剪贴板横幅")
+	if banner.Y < 59 || banner.Y < headerBottom-0.5 {
+		t.Fatalf("iPhone 17 portrait clipboard banner collided with Dynamic Island or header: headerBottom=%.1f banner=%+v", headerBottom, banner)
+	}
+	v.click("关闭剪贴板横幅")
+
+	// Clipboard sheet must clear both 59pt top and 34pt Home Indicator.
+	v.click("跨端剪贴板")
+	sheet := v.bounds("剪贴板面板")
+	if sheet.Y < 59 || sheet.Y+sheet.H > 874-34+0.5 {
+		t.Fatalf("iPhone 17 portrait clipboard sheet violated safe area: %+v", sheet)
+	}
+	v.click("关闭剪贴板面板")
+
+	// Volume HUD must clear 59pt Dynamic Island.
+	if !v.remote.handleVolumeKey("volume-up") {
+		t.Fatal("expected volume-up handled")
+	}
+	v.Frame()
+	hud := v.bounds("电脑音量")
+	if hud.Y < 59 {
+		t.Fatalf("iPhone 17 portrait volume HUD collided with Dynamic Island: %+v", hud)
+	}
+
+	// Portrait desktop preview and portrait fullscreen both clear Dynamic Island + Home Indicator.
+	v.click("看桌面")
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+	previewStage := v.bounds("桌面画面")
+	previewZoom := v.bounds("缩放")
+	previewRatio := v.bounds("2.2×")
+	if previewStage.Y < headerBottom || previewZoom.Y < 59 || previewRatio.Y < 59 {
+		t.Fatalf("iPhone 17 portrait preview violated top safe area: stage=%+v zoom=%+v ratio=%+v", previewStage, previewZoom, previewRatio)
+	}
+
+	v.click("全屏")
+	fsTop := v.bounds("全屏顶栏")
+	fsStage := v.bounds("桌面画面")
+	fsDeck := v.bounds("全屏下控区")
+	if fsTop.Y < 59 || fsStage.Y < fsTop.Y+fsTop.H-0.5 || fsDeck.Y+fsDeck.H > 874-34+0.5 {
+		t.Fatalf("iPhone 17 portrait fullscreen violated safe area: top=%+v stage=%+v deck=%+v", fsTop, fsStage, fsDeck)
+	}
+	v.click("退出全屏")
+	v.click("关闭桌面")
+
+	// Settings page & IME section clear Dynamic Island.
+	v.click("设置")
+	backBtn := v.bounds("返回")
+	if backBtn.Y < 59 {
+		t.Fatalf("iPhone 17 settings back button collided with Dynamic Island: %+v", backBtn)
+	}
+	if !v.HasText("系统语音输入法") || !v.HasText("输入法算力主机") {
+		t.Fatalf("expected IME settings visible on iPhone 17, got %v", v.Texts())
+	}
+	v.click("返回")
+
+	// 2. iPhone SE portrait (375x667, SafeArea Top:20, Bottom:0): no wasted Dynamic Island whitespace.
+	v.Resize(375, 667)
+	v.SetInsets(20, 0, 0, 0)
+	v.Frame()
+	seSettings := v.bounds("设置")
+	if seSettings.Y < 20 || seSettings.Y > 36 {
+		t.Fatalf("iPhone SE header should sit compactly below 20pt status bar (not 59pt), got %+v", seSettings)
+	}
+	seVoice := v.bounds("轻点说话")
+	if seVoice.Y+seVoice.H > 667.5 || seVoice.Y+seVoice.H < 640 {
+		t.Fatalf("iPhone SE bottom voice button should use full height without excess bottom inset, got %+v", seVoice)
+	}
+
+	// 3. iPad portrait (744x1133, SafeArea Top:24, Bottom:20): clean header, centered bounded sheet.
+	v.Resize(744, 1133)
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	ipadSettings := v.bounds("设置")
+	if ipadSettings.Y < 24 || ipadSettings.Y > 44 {
+		t.Fatalf("iPad portrait header placement regressed: %+v", ipadSettings)
+	}
+	v.click("跨端剪贴板")
+	ipadSheet := v.bounds("剪贴板面板")
+	if ipadSheet.Y < 24 || ipadSheet.Y+ipadSheet.H > 1133-20+0.5 || ipadSheet.W > 561 {
+		t.Fatalf("iPad portrait clipboard sheet layout wrong: %+v", ipadSheet)
+	}
+	v.click("关闭剪贴板面板")
+}

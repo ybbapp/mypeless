@@ -45,6 +45,10 @@ type fullscreenLayout struct {
 	Mode          fullscreenDockMode
 	MirrorHand    bool
 	FoldCrease    bool
+	PadTop        float32 // effective outer top inset (safe area)
+	PadRight      float32 // effective outer right inset (safe area / asymmetric bezel cushion)
+	PadBottom     float32 // effective outer bottom inset (safe area / home indicator)
+	PadLeft       float32 // effective outer left inset (safe area / asymmetric bezel cushion)
 	TopBarHeight  float32
 	StageHeight   float32 // explicit top-stage height (>0 in top-stage mode)
 	LeftWingW     float32 // >0 in dual-wing or mirrored side-rail
@@ -55,25 +59,57 @@ type fullscreenLayout struct {
 	CreaseGap     float32 // safe clearance across horizontal fold crease
 	ShowTrackpad  bool    // dedicated bottom trackpad surface in top-stage mode
 	CompactChrome bool    // compact spacing for short landscape phones (e.g. iPhone SE 375pt)
+	TightWing     bool    // tighter 1-col wing button spacing when usable height < 350pt
 }
 
 const (
-	defaultStreamAspect    float32 = 16.0 / 10.0
-	fullscreenTopBarH      float32 = 40
-	fullscreenCreaseGap    float32 = 12
-	fullscreenMinTrackpadH float32 = 72
+	defaultStreamAspect        float32 = 16.0 / 10.0
+	fullscreenTopBarH          float32 = 40
+	fullscreenCreaseGap        float32 = 12
+	fullscreenMinTrackpadH     float32 = 72
+	fullscreenNonIslandEdgePad float32 = 10
 )
+
+// fullscreenOuterInsets resolves the effective outer padding for the fullscreen
+// viewport from raw window safe-area insets.
+//   - All non-zero safe-area insets (Dynamic Island, notch, status bar, and
+//     21pt/34pt Home Indicator) are strictly preserved without clamping.
+//   - On landscape phones with an asymmetric cutout (e.g. iPhone 17 left-flip
+//     Left=59, Right=0 or right-flip Left=0, Right=59), the non-island side gets
+//     a compact 10pt edge cushion instead of either hugging the curved corner at
+//     0pt or mirroring a wasteful 59pt black bar.
+//   - On zero-side-inset phones (iPhone SE) and tablets (iPad), zero side insets
+//     remain 0 for zero regression.
+func fullscreenOuterInsets(winW, winH, safeTop, safeRight, safeBottom, safeLeft float32) (top, right, bottom, left float32) {
+	top = max(float32(0), safeTop)
+	right = max(float32(0), safeRight)
+	bottom = max(float32(0), safeBottom)
+	left = max(float32(0), safeLeft)
+	if winW > winH && min(winW, winH) < 560 {
+		if left > 0 && right < fullscreenNonIslandEdgePad {
+			right = fullscreenNonIslandEdgePad
+		} else if right > 0 && left < fullscreenNonIslandEdgePad {
+			left = fullscreenNonIslandEdgePad
+		}
+	}
+	return top, right, bottom, left
+}
 
 func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 	winW := max(float32(1), in.ViewportW)
 	winH := max(float32(1), in.ViewportH)
-	vw := max(float32(1), winW-max(float32(0), in.SafeLeft)-max(float32(0), in.SafeRight))
-	vh := max(float32(1), winH-max(float32(0), in.SafeTop)-max(float32(0), in.SafeBottom))
+	padTop, padRight, padBottom, padLeft := fullscreenOuterInsets(winW, winH, in.SafeTop, in.SafeRight, in.SafeBottom, in.SafeLeft)
+	vw := max(float32(1), winW-padLeft-padRight)
+	vh := max(float32(1), winH-padTop-padBottom)
 
 	if in.Collapsed && !in.KeyboardOpen {
 		return fullscreenLayout{
 			Mode:       fullscreenDockCollapsed,
 			MirrorHand: in.MirrorHand,
+			PadTop:     padTop,
+			PadRight:   padRight,
+			PadBottom:  padBottom,
+			PadLeft:    padLeft,
 		}
 	}
 
@@ -99,6 +135,10 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 			Mode:          fullscreenDockTopStage,
 			MirrorHand:    in.MirrorHand,
 			FoldCrease:    isNearSquareFold,
+			PadTop:        padTop,
+			PadRight:      padRight,
+			PadBottom:     padBottom,
+			PadLeft:       padLeft,
 			TopBarHeight:  fullscreenTopBarH,
 			CompactChrome: vh < 520,
 		}
@@ -175,6 +215,10 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 		out := fullscreenLayout{
 			Mode:        fullscreenDockSideRail,
 			MirrorHand:  in.MirrorHand,
+			PadTop:      padTop,
+			PadRight:    padRight,
+			PadBottom:   padBottom,
+			PadLeft:     padLeft,
 			WingCols:    2,
 			BottomStrip: resolveBottomStrip(vw-railW, true),
 		}
@@ -198,11 +242,16 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 		return fullscreenLayout{
 			Mode:          fullscreenDockDualWing,
 			MirrorHand:    in.MirrorHand,
+			PadTop:        padTop,
+			PadRight:      padRight,
+			PadBottom:     padBottom,
+			PadLeft:       padLeft,
 			LeftWingW:     wingW,
 			RightWingW:    wingW,
 			WingCols:      2,
-			BottomStrip:   resolveBottomStrip(vw-2*wingW, vh >= 340),
+			BottomStrip:   resolveBottomStrip(vw-2*wingW, vh >= 310),
 			CompactChrome: vh < 430,
+			TightWing:     vh < 350,
 		}
 	}
 
@@ -213,10 +262,15 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 	return fullscreenLayout{
 		Mode:          fullscreenDockDualWing,
 		MirrorHand:    in.MirrorHand,
+		PadTop:        padTop,
+		PadRight:      padRight,
+		PadBottom:     padBottom,
+		PadLeft:       padLeft,
 		LeftWingW:     wingW,
 		RightWingW:    wingW,
 		WingCols:      1,
 		BottomStrip:   resolveBottomStrip(vw-2*wingW, false),
 		CompactChrome: vh < 430,
+		TightWing:     vh < 350,
 	}
 }

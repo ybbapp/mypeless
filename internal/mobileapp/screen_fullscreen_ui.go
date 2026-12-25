@@ -62,15 +62,11 @@ func (a *app) fullscreenDesktop() {
 		if a.builtinKbdHeight != nil && a.isBuiltinKeyboardActive() {
 			kbdH = a.builtinKbdHeight.Get()
 		}
-		bottom := in.Bottom
-		if sz.Width > sz.Height && min(sz.Width, sz.Height) < 560 && bottom > 12 {
-			bottom = 12
-		}
 		return resolveFullscreenLayout(fullscreenLayoutInput{
 			ViewportW:        sz.Width,
 			ViewportH:        sz.Height,
 			SafeTop:          in.Top,
-			SafeBottom:       bottom,
+			SafeBottom:       in.Bottom,
 			SafeLeft:         in.Left,
 			SafeRight:        in.Right,
 			StreamW:          v.state.Width,
@@ -88,6 +84,7 @@ func (a *app) fullscreenDesktop() {
 		mirrorHand  bool
 		wingCols    int
 		bottomStrip fullscreenBottomStripMode
+		tightWing   bool
 	}
 
 	ui.OnCleanup(func() {
@@ -100,12 +97,10 @@ func (a *app) fullscreenDesktop() {
 		s.Background(s.Hex("#050810")),
 		s.Overflow(s.Clip),
 		s.Dynamic(func() s.Attr {
+			sz := size.Get()
 			in := safeArea.Get()
-			bottom := in.Bottom
-			if sz := size.Get(); sz.Width > sz.Height && min(sz.Width, sz.Height) < 560 && bottom > 12 {
-				bottom = 12
-			}
-			return s.Padding(in.Top, in.Right, bottom, in.Left)
+			top, right, bottom, left := fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
+			return s.Padding(top, right, bottom, left)
 		}),
 	).Children(func() {
 		ui.DynamicOn(func() shellKey {
@@ -115,6 +110,7 @@ func (a *app) fullscreenDesktop() {
 				mirrorHand:  l.MirrorHand,
 				wingCols:    l.WingCols,
 				bottomStrip: l.BottomStrip,
+				tightWing:   l.TightWing,
 			}
 		}, func(key shellKey) {
 			switch key.mode {
@@ -125,7 +121,7 @@ func (a *app) fullscreenDesktop() {
 			case fullscreenDockSideRail:
 				a.renderFullscreenSideRail(computeLayout, key.mirrorHand, key.bottomStrip, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
 			default:
-				a.renderFullscreenDualWing(computeLayout, key.mirrorHand, key.wingCols, key.bottomStrip, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
+				a.renderFullscreenDualWing(computeLayout, key.mirrorHand, key.wingCols, key.bottomStrip, key.tightWing, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
 			}
 		})
 	})
@@ -248,11 +244,13 @@ func (a *app) renderFullscreenCollapsed(exitFullscreen, toggleCollapse func()) {
 		s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.14)),
 		s.Radius(20),
 		s.Dynamic(func() s.Attr {
+			sz := size.Get()
 			in := safeArea.Get()
+			top, right, _, leftSide := fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
 			if left.Get() {
-				return s.Of(s.Top(in.Top+8), s.Left(in.Left+8))
+				return s.Of(s.Top(top+8), s.Left(leftSide+8))
 			}
-			return s.Of(s.Top(in.Top+8), s.Right(in.Right+8))
+			return s.Of(s.Top(top+8), s.Right(right+8))
 		}),
 	).Children(func() {
 		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(toggleCollapse).OnPointer(func(e ui.PointerEvent) {
@@ -443,6 +441,7 @@ func (a *app) renderFullscreenDualWing(
 	mirrorHand bool,
 	wingCols int,
 	bottomStrip fullscreenBottomStripMode,
+	tightWing bool,
 	cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand func(),
 ) {
 	twoCol := wingCols >= 2
@@ -454,6 +453,8 @@ func (a *app) renderFullscreenDualWing(
 		padV, padH, gap := float32(6), float32(5), float32(5)
 		if twoCol {
 			padV, padH, gap = 6, 6, 4
+		} else if tightWing {
+			padV, padH, gap = 4, 5, 3
 		}
 		leftAttrs := []s.Attr{
 			s.Height(s.Fill), s.NoShrink(true),
@@ -478,13 +479,13 @@ func (a *app) renderFullscreenDualWing(
 				if twoCol {
 					a.renderFullscreenPrimaryWingTwoCol()
 				} else {
-					a.renderFullscreenPrimaryWingItems(false)
+					a.renderFullscreenPrimaryWingItems(false, tightWing)
 				}
 			} else {
 				if twoCol {
 					a.renderFullscreenUtilityWingTwoCol(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
 				} else {
-					a.renderFullscreenUtilityWingItems(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingItems(tightWing, cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
 				}
 			}
 		})
@@ -498,13 +499,13 @@ func (a *app) renderFullscreenDualWing(
 				if twoCol {
 					a.renderFullscreenUtilityWingTwoCol(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
 				} else {
-					a.renderFullscreenUtilityWingItems(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingItems(tightWing, cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
 				}
 			} else {
 				if twoCol {
 					a.renderFullscreenPrimaryWingTwoCol()
 				} else {
-					a.renderFullscreenPrimaryWingItems(false)
+					a.renderFullscreenPrimaryWingItems(false, tightWing)
 				}
 			}
 		})
@@ -564,19 +565,27 @@ func (a *app) fullscreenSendKey(name string, fixedMods ...string) {
 	}
 }
 
-func (a *app) renderFullscreenUtilityWingItems(toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
-	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 38)
-	a.fullscreenZoomToggleBtn(toggleZoom, 0, 36)
-	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 36)
-	a.fullscreenQualityBtn(false, 0, 36)
-	a.fullscreenModifierPill("cmd", "⌘", 36)
-	a.fullscreenClipboardBtn(0, 36)
-	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, 36)
-	a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, 36)
+func (a *app) renderFullscreenUtilityWingItems(tight bool, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
+	btnH, leadH := float32(36), float32(38)
+	if tight {
+		btnH, leadH = 32, 32
+	}
+	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, leadH)
+	a.fullscreenZoomToggleBtn(toggleZoom, 0, btnH)
+	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, btnH)
+	a.fullscreenQualityBtn(false, 0, btnH)
+	a.fullscreenModifierPill("cmd", "⌘", btnH)
+	a.fullscreenClipboardBtn(0, btnH)
+	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, btnH)
+	a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, btnH)
 }
 
-func (a *app) renderFullscreenPrimaryWingItems(tallVoice bool) {
+func (a *app) renderFullscreenPrimaryWingItems(tallVoice, tight bool) {
 	ctx := ui.Current()
+	btnH, leadH := float32(36), float32(38)
+	if tight {
+		btnH, leadH = 32, 32
+	}
 	// Contextual cancel button while recording / starting / cancellable.
 	watch(a, func() bool {
 		st := a.voiceControls()
@@ -594,7 +603,7 @@ func (a *app) renderFullscreenPrimaryWingItems(tallVoice bool) {
 				a.pad.send(command{Type: "dictation", Action: "cancel"})
 			}
 			a.pad.haptic.Light()
-		}, 34)
+		}, min(float32(34), btnH))
 	})
 
 	a.fullscreenVerticalVoiceButton(tallVoice)
@@ -603,18 +612,18 @@ func (a *app) renderFullscreenPrimaryWingItems(tallVoice bool) {
 		a.lastActivity = ctx.Now()
 		a.pad.haptic.Selection()
 		a.setComposerMode("keyboard", true)
-	}, 0, 38)
+	}, 0, leadH)
 
-	a.fullscreenDarkIconBtn("回车", "enter", func() { a.fullscreenSendKey("enter") }, 0, 36)
+	a.fullscreenDarkIconBtn("回车", "enter", func() { a.fullscreenSendKey("enter") }, 0, btnH)
 
-	a.fullscreenDarkBackspaceBtn(36)
+	a.fullscreenDarkBackspaceBtn(btnH)
 
-	a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, 36, false)
+	a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, btnH, false)
 
 	a.fullscreenDarkIconBtn("传图", "photo", func() {
 		a.lastActivity = ctx.Now()
 		a.transfer(true)
-	}, 0, 36)
+	}, 0, btnH)
 }
 
 func (a *app) renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {

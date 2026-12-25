@@ -1304,7 +1304,7 @@ func (remote *app) sessionAlerts() {
 	ui.Show(func() bool {
 		return remote.window != nil && blocked() != "" && (!remote.keyboardOpen.Get() || (!remote.muted && remote.micReason == "denied"))
 	}, func() {
-		ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Radius(radiusControl), s.Background(s.Hex("#b45309")), remote.statusPosition(48)).Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Radius(radiusControl), s.Background(s.Hex("#b45309")), remote.statusPosition(52)).Children(func() {
 			ui.Text(blocked).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.MaxLines(2))
 		})
 	})
@@ -1434,7 +1434,11 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 				}).KeepFocus().Style(s.MaxLines(2), s.FontSize(14), s.LineHeight(1.3), s.Padding(7, 10), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
 				label.Style(s.Dynamic(func() s.Attr {
 					if stage == nil {
-						return s.Of(s.Position(s.Absolute), s.Top(48), s.Left(12), s.Right(12))
+						top := float32(10)
+						if remote.desktop.collapsed {
+							top = 54
+						}
+						return s.Of(s.Position(s.Absolute), s.Top(top), s.Left(12), s.Right(12))
 					}
 					if remote.desktop.open {
 						return s.Of(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12))
@@ -1588,6 +1592,7 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 
 func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 	ctx := ui.Current()
+	safeArea := ctx.SafeArea()
 	watch(remote, func() bool {
 		return remote.hostMenuOpen && !remote.settings && !remote.blackout
 	}, func() {
@@ -1603,15 +1608,16 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 		)
 		enter := ui.NewAnimated(0, ui.Animation{Duration: 140 * time.Millisecond})
 		enter.Set(1)
-		ui.Column().KeepFocus().Style(
+		ui.Column().KeepFocus().Label("设备切换弹窗").Style(
 			s.Position(s.Absolute), s.Top(56), s.Left(12), s.Right(12),
 			s.ZIndex(40), s.Padding(6), s.Radius(radiusSubrow), s.BorderWidth(1), s.Gap(2),
 			s.Dynamic(func() s.Attr {
 				th := remotePalette(ctx.Theme().Dark)
 				v := enter.Get()
+				in := safeArea.Get()
 				maxH := float32(340)
-				if h := size.Get().Height; h > 0 {
-					maxH = max(140, min(maxH, h-90))
+				if h := size.Get().Height - in.Top - in.Bottom; h > 0 {
+					maxH = max(120, min(maxH, h-68))
 				}
 				return s.Of(s.Background(th.FloatingBg), s.BorderColor(th.BorderStrong), s.Shadow(th.ShadowFloat), s.MaxHeight(maxH), s.Opacity(v), s.Translate(0, -6*(1-v)))
 			}),
@@ -1997,11 +2003,15 @@ func (remote *app) volumeHUDOverlay() {
 		iconKind := remote.volumeHUD.iconKind()
 
 		ui.Box().PassThrough(true).Style(
-			s.Position(s.Absolute), s.Left(16), s.Right(16),
+			s.Position(s.Absolute),
 			s.Align(s.Center), s.Justify(s.Center), s.ZIndex(60),
 			s.Dynamic(func() s.Attr {
 				in := safeArea.Get()
-				return s.Top(in.Top + topOffset)
+				return s.Of(
+					s.Top(max(float32(0), in.Top)+topOffset),
+					s.Left(max(float32(0), in.Left)+16),
+					s.Right(max(float32(0), in.Right)+16),
+				)
 			}),
 		).Children(func() {
 			ui.Row().PassThrough(true).Label("电脑音量").Style(
