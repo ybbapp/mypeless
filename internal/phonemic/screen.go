@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -552,6 +553,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		}
 	}
 	context.AfterFunc(ctx, pacer.Close)
+	var lastAppliedBWE atomic.Int64
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
 			s.remote.mu.Lock()
@@ -562,7 +564,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 			} else {
 				pacer.Send(sample)
 			}
-			if bps := latestBWEBitrate.Load(); bps > 0 {
+			if bps := latestBWEBitrate.Load(); bps > 0 && lastAppliedBWE.Swap(bps) != bps {
 				if bwe, ok := streamer.(bweReceiver); ok {
 					bwe.ApplyBWE(int(bps))
 				}

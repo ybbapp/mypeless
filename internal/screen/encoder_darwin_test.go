@@ -144,7 +144,7 @@ func TestCachedKeyframe(t *testing.T) {
 	run := &capture{encoder: enc, policy: policy, status: status, onStatus: func(domain.ScreenStreamStatus) {}}
 	service := &streamer{current: run}
 	defer service.Stop()
-	enc.idle = run.encoderIdle
+	enc.setIdle(run.encoderIdle)
 	var pixel uintptr
 	if code := captureAPI.createPixel(0, 1280, 720, 0x34323076, 0, &pixel); code != 0 {
 		t.Fatal(code)
@@ -173,4 +173,78 @@ func TestCachedKeyframe(t *testing.T) {
 		t.Fatal("cache survived stop", err)
 	}
 	service.RequestKeyframe()
+}
+
+func TestEncoderCloseAndPostCloseCallsAreSafe(t *testing.T) {
+	if !(&streamer{}).SupportsCodec(domain.ScreenCodecH264) {
+		t.Skip("hardware encoder unavailable")
+	}
+	policy := newAdaptive()
+	status := policy.status(domain.ScreenCodecH264, 640, 360)
+	enc, err := newEncoder(status, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing twice and calling mutators after close must be safe no-ops.
+	enc.close()
+	enc.close()
+	if err := enc.updateBitrate(2_000_000); err != nil {
+		t.Fatalf("updateBitrate after close: %v", err)
+	}
+	if err := enc.configureRate(status, 2_000_000, false); err != nil {
+		t.Fatalf("configureRate after close: %v", err)
+	}
+	enc.submit(0, time.Now(), status.FPS)
+	// Invoking encodedFrame with nil callbacks must not panic.
+	encoders.Store(enc.id, enc)
+	defer encoders.Delete(enc.id)
+	encodedFrame(enc.id, uintptr(time.Second/30), 0, 2, 0)
+	encodedFrame(enc.id, uintptr(time.Second/30), -12903, 0, 0)
+}
+
+func TestApplyBWEFromEncoderCallbackDoesNotDeadlock(t *testing.T) {
+	if err := loadCapture(); err != nil {
+		t.Fatal(err)
+	}
+	defer autoreleasePool()()
+	policy := newAdaptive()
+	status := policy.status(domain.ScreenCodecHEVC, 640, 360)
+	if !(&streamer{}).SupportsCodec(domain.ScreenCodecHEVC) {
+		status = policy.status(domain.ScreenCodecH264, 640, 360)
+	}
+	service := &streamer{}
+	gotSample := make(chan struct{}, 8)
+	enc, err := newEncoder(status, func(domain.ScreenSample) {
+		// Simulate internal/phonemic/screen.go calling ApplyBWE inline from
+		// vtencoder-callback-queue while Stop() may concurrently close the encoder.
+		service.ApplyBWE(3_000_000)
+		service.ApplyBWE(2_000_000)
+		select {
+		case gotSample <- struct{}{}:
+		default:
+		}
+	}, func(err error) {
+		t.Errorf("encoder failed: %v", err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &capture{owner: service, encoder: enc, policy: policy, status: status, onStatus: func(domain.ScreenStreamStatus) {}}
+	service.current = run
+	enc.setIdle(run.encoderIdle)
+	var pixel uintptr
+	if code := captureAPI.createPixel(0, status.Width, status.Height, 0x34323076, 0, &pixel); code != 0 {
+		t.Fatal(code)
+	}
+	run.cache(pixel)
+	vt.release(pixel)
+	run.submit()
+	select {
+	case <-gotSample:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing encoded frame")
+	}
+	if err := service.Stop(); err != nil {
+		t.Fatal(err)
+	}
 }

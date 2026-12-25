@@ -134,6 +134,8 @@ type streamer struct {
 	stopWake         func()
 	cursorSep        atomic.Bool
 	onCursor         atomic.Pointer[func(domain.ScreenCursorState)]
+	pendingBWE       atomic.Int64
+	bweQueued        atomic.Bool
 }
 
 type capture struct {
@@ -352,7 +354,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}
 	run.videoProfile = run.encoder.profileToHEVC()
 	log.Printf("screen: start display=%d codec=%s profile=%s size=%dx%d fps=%d tier=%d cap=%dx%d", activeID, run.status.Codec, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS, run.status.Tier, run.capW, run.capH)
-	run.encoder.idle = run.encoderIdle
+	run.encoder.setIdle(run.encoderIdle)
 	defer func() {
 		if service.current != run {
 			_ = run.close()
@@ -575,6 +577,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 	run.camera.width, run.camera.height = bounds.Width, bounds.Height
 	run.camera.initialized = false
 	run.cacheRaw(0)
+	var oldEnc *encoder
 	if next.Width != run.status.Width || next.Height != run.status.Height {
 		replacement, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
 		if err != nil {
@@ -582,9 +585,9 @@ func (run *capture) switchDisplay(targetID uint32) {
 			run.fail(err)
 			return
 		}
-		run.encoder.close()
+		oldEnc = run.encoder
+		replacement.setIdle(run.encoderIdle)
 		run.encoder = replacement
-		run.encoder.idle = run.encoderIdle
 		run.cache(0)
 	} else if err := run.encoder.configure(next); err != nil {
 		run.frames.Unlock()
@@ -595,6 +598,9 @@ func (run *capture) switchDisplay(targetID uint32) {
 	run.status = next
 	run.pending.Store(true)
 	run.frames.Unlock()
+	if oldEnc != nil {
+		oldEnc.close()
+	}
 	run.onStatus(next)
 }
 
@@ -719,7 +725,13 @@ func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind 
 	}
 	defer autoreleasePool()()
 	attachments := captureAPI.attachments(buffer, false)
+	if attachments == 0 {
+		return
+	}
 	info := send[objc.ID](attachments, "firstObject")
+	if info == 0 {
+		return
+	}
 	status := send[objc.ID](info, "objectForKey:", captureAPI.frameStatus)
 	if status == 0 || send[int](status, "integerValue") != 0 {
 		return
@@ -834,7 +846,7 @@ func (run *capture) resizeCache(next domain.ScreenStreamStatus) {
 }
 
 func (run *capture) submit() {
-	if run.pixel == 0 || run.encoder.saturated() {
+	if run.pixel == 0 || run.encoder == nil || run.encoder.saturated() {
 		return
 	}
 	if run.pending.Swap(false) {
@@ -886,7 +898,9 @@ func (run *capture) close() error {
 	if run.queue != 0 {
 		captureAPI.release(run.queue)
 	}
-	run.encoder.close()
+	if run.encoder != nil {
+		run.encoder.close()
+	}
 	return err
 }
 
@@ -956,15 +970,15 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 			want = HEVCMain8
 		}
 		if want != run.videoProfile {
+			var oldEnc *encoder
 			run.frames.Lock()
 			if !run.closed {
 				if replacement, err := newEncoderWithFallback(run.status, run.onSample, run.fail, want); err == nil {
-					old := run.encoder
+					oldEnc = run.encoder
 					prevProfile := run.videoProfile
+					replacement.setIdle(run.encoderIdle)
 					run.encoder = replacement
 					run.videoProfile = replacement.profileToHEVC()
-					replacement.idle = run.encoderIdle
-					old.close()
 					if run.videoProfile != prevProfile {
 						log.Printf("screen: switched HEVC profile %s -> %s (size=%dx%d fps=%d)", prevProfile, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS)
 					}
@@ -975,6 +989,9 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 				}
 			}
 			run.frames.Unlock()
+			if oldEnc != nil {
+				oldEnc.close()
+			}
 		}
 	}
 	switch run.policy.step(time.Now(), stats) {
@@ -989,7 +1006,35 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	}
 }
 
+// ApplyBWE coalesces bitrate estimates and applies them asynchronously so
+// VideoToolbox callbacks (vtencoder-callback-queue) never re-enter
+// VTSessionSetProperty or acquire service/frame locks inline.
 func (service *streamer) ApplyBWE(bps int) {
+	if bps <= 0 {
+		return
+	}
+	service.pendingBWE.Store(int64(bps))
+	if service.bweQueued.CompareAndSwap(false, true) {
+		go service.drainBWE()
+	}
+}
+
+func (service *streamer) drainBWE() {
+	for {
+		bps := int(service.pendingBWE.Swap(0))
+		if bps > 0 {
+			service.applyBWESync(bps)
+		}
+		if service.pendingBWE.Load() == 0 {
+			service.bweQueued.Store(false)
+			if service.pendingBWE.Load() == 0 || !service.bweQueued.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}
+}
+
+func (service *streamer) applyBWESync(bps int) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	run := service.current
@@ -1028,29 +1073,36 @@ func (run *capture) adjust() {
 		run.fail(err)
 		return
 	}
+	var oldEnc *encoder
 	run.frames.Lock()
-	defer run.frames.Unlock()
 	if run.closed {
+		run.frames.Unlock()
 		return
 	}
 	run.capW, run.capH = nextCapW, nextCapH
 	if next.Width != run.status.Width || next.Height != run.status.Height {
 		replacement, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
 		if err != nil {
+			run.frames.Unlock()
 			run.fail(err)
 			return
 		}
-		run.encoder.close()
+		oldEnc = run.encoder
+		replacement.setIdle(run.encoderIdle)
 		run.encoder = replacement
-		run.encoder.idle = run.encoderIdle
 		_ = run.encoder.configureRate(next, run.policy.targetBitrate(next), false)
 		run.resizeCache(next)
 	} else if err := run.encoder.configureRate(next, run.policy.targetBitrate(next), false); err != nil {
+		run.frames.Unlock()
 		run.fail(err)
 		return
 	}
 	run.status = next
 	run.pending.Store(true)
 	run.submit()
+	run.frames.Unlock()
+	if oldEnc != nil {
+		oldEnc.close()
+	}
 	run.onStatus(next)
 }

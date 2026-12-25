@@ -142,10 +142,20 @@ type encoder struct {
 	profile       encoderProfile
 	inFlight      atomic.Int32
 	busy, force   atomic.Bool
+	closed        atomic.Bool
+	idleFn        atomic.Pointer[func()]
 	started, last time.Time
 	output        func(domain.ScreenSample)
 	failed        func(error)
-	idle          func()
+	mu            sync.Mutex
+}
+
+func (enc *encoder) setIdle(fn func()) {
+	if fn == nil {
+		enc.idleFn.Store(nil)
+		return
+	}
+	enc.idleFn.Store(&fn)
 }
 
 func (enc *encoder) profileToHEVC() HEVCProfile {
@@ -232,8 +242,13 @@ func newEncoderWithFallback(status domain.ScreenStreamStatus, output func(domain
 // updateBitrate adjusts AverageBitRate and DataRateLimits in-place without
 // touching Quality/MaxKeyFrameInterval so VideoToolbox never stalls mid-scroll.
 func (enc *encoder) updateBitrate(targetBps int) error {
+	if enc == nil || enc.closed.Load() || targetBps <= 0 {
+		return nil
+	}
 	defer autoreleasePool()()
-	if targetBps <= 0 {
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.closed.Load() || enc.session == 0 {
 		return nil
 	}
 	number := send[objc.ID](class("NSNumber"), "numberWithInt:", int32(targetBps))
@@ -254,7 +269,15 @@ func (enc *encoder) configure(status domain.ScreenStreamStatus) error {
 }
 
 func (enc *encoder) configureRate(status domain.ScreenStreamStatus, targetBps int, settle bool) error {
+	if enc == nil || enc.closed.Load() {
+		return nil
+	}
 	defer autoreleasePool()()
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.closed.Load() || enc.session == 0 {
+		return nil
+	}
 	if targetBps <= 0 {
 		targetBps = bitrate(status)
 	}
@@ -289,13 +312,30 @@ func (enc *encoder) configureRate(status domain.ScreenStreamStatus, targetBps in
 }
 
 func (enc *encoder) close() {
+	if enc == nil || !enc.closed.CompareAndSwap(false, true) {
+		return
+	}
 	encoders.Delete(enc.id)
-	vt.invalidate(enc.session)
-	vt.release(enc.session)
+	// Clear session under enc.mu so in-flight submit/set calls finish before
+	// VTCompressionSessionInvalidate/CFRelease, without holding enc.mu across
+	// invalidate (which waits for vtencoder-callback-queue).
+	enc.mu.Lock()
+	session := enc.session
+	enc.session = 0
+	enc.mu.Unlock()
+	if session != 0 {
+		vt.invalidate(session)
+		vt.release(session)
+	}
 }
 
 func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
-	if enc.saturated() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
+	if enc == nil || enc.closed.Load() || fps <= 0 {
+		return
+	}
+	enc.mu.Lock()
+	if enc.closed.Load() || enc.session == 0 || enc.saturated() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
+		enc.mu.Unlock()
 		return
 	}
 	enc.inFlight.Add(1)
@@ -309,12 +349,16 @@ func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
 	pts := cmTime{Value: now.Sub(enc.started).Nanoseconds(), Scale: 1000000000, Flags: 1}
 	duration := cmTime{Value: 1, Scale: int32(fps), Flags: 1}
 	var flags uint32
-	if code := vt.encode(enc.session, pixel, pts, duration, options, uintptr(elapsed), &flags); code != 0 {
+	code := vt.encode(enc.session, pixel, pts, duration, options, uintptr(elapsed), &flags)
+	enc.mu.Unlock()
+	if code != 0 {
 		if enc.inFlight.Add(-1) <= 0 {
 			enc.inFlight.Store(0)
 			enc.busy.Store(false)
 		}
-		enc.failed(fmt.Errorf("VT encode: %d", code))
+		if enc.failed != nil {
+			enc.failed(fmt.Errorf("VT encode: %d", code))
+		}
 	} else if flags&2 != 0 {
 		enc.force.Store(true)
 		if enc.inFlight.Add(-1) <= 0 {
@@ -330,17 +374,22 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 		return
 	}
 	enc := value.(*encoder)
+	if enc.closed.Load() {
+		return
+	}
 	defer func() {
 		if enc.inFlight.Add(-1) <= 0 {
 			enc.inFlight.Store(0)
 			enc.busy.Store(false)
 		}
-		if enc.idle != nil {
-			enc.idle()
+		if idlePtr := enc.idleFn.Load(); idlePtr != nil && *idlePtr != nil {
+			(*idlePtr)()
 		}
 	}()
 	if code != 0 {
-		enc.failed(fmt.Errorf("VT output: %d", code))
+		if enc.failed != nil {
+			enc.failed(fmt.Errorf("VT output: %d", code))
+		}
 		return
 	}
 	if flags&2 != 0 || buffer == 0 {
@@ -349,11 +398,15 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 	}
 	sample, err := enc.unpack(buffer)
 	if err != nil {
-		enc.failed(err)
+		if enc.failed != nil {
+			enc.failed(err)
+		}
 		return
 	}
 	sample.Duration = time.Duration(elapsed)
-	enc.output(sample)
+	if enc.output != nil {
+		enc.output(sample)
+	}
 }
 
 func (enc *encoder) unpack(buffer uintptr) (domain.ScreenSample, error) {
