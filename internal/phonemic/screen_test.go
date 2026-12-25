@@ -291,7 +291,22 @@ func TestScreenValidation(t *testing.T) {
 	if msg, ok := parseControl([]byte(`{"type":"screen-stats","fps":-1,"dropped":0,"width":1,"height":1,"rttMs":0}`)); !ok || msg.Stats.FPS != -1 {
 		t.Fatal("unknown FPS")
 	}
-	for _, data := range []string{`{"type":"screen","action":"open"}`, `{"type":"screen","action":"start","x":0}`, `{"type":"screen-stats","fps":-2,"dropped":0,"width":1,"height":1,"rttMs":0}`, `{"type":"screen-stats","fps":1,"dropped":0,"width":1,"height":1,"rttMs":999999}`} {
+	for _, tc := range []struct {
+		raw       string
+		wantAct   string
+		wantTrans string
+	}{
+		{`{"type":"screen","action":"start","zoom":1,"follow":false,"cursorSep":true,"maxEdge":1920,"transport":"webrtc"}`, "start", "webrtc"},
+		{`{"type":"screen","action":"start","zoom":1,"follow":false,"cursorSep":true,"maxEdge":1920,"transport":"udp_fec"}`, "start", "udp_fec"},
+		{`{"type":"screen","action":"transport","transport":"webrtc"}`, "transport", "webrtc"},
+		{`{"type":"screen","action":"transport","transport":"udp_fec"}`, "transport", "udp_fec"},
+	} {
+		msg, ok := parseControl([]byte(tc.raw))
+		if !ok || msg.Type != "screen" || msg.Action != tc.wantAct || msg.Transport != tc.wantTrans {
+			t.Fatalf("parseControl(%s) = (%+v, %v), want action=%q transport=%q", tc.raw, msg, ok, tc.wantAct, tc.wantTrans)
+		}
+	}
+	for _, data := range []string{`{"type":"screen","action":"open"}`, `{"type":"screen","action":"start","x":0}`, `{"type":"screen","action":"start","transport":"bogus"}`, `{"type":"screen","action":"transport"}`, `{"type":"screen","action":"transport","transport":"bogus"}`, `{"type":"screen-stats","fps":-2,"dropped":0,"width":1,"height":1,"rttMs":0}`, `{"type":"screen-stats","fps":1,"dropped":0,"width":1,"height":1,"rttMs":999999}`} {
 		if _, ok := parseControl([]byte(data)); ok {
 			t.Fatal(data)
 		}

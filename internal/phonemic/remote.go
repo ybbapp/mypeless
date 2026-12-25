@@ -755,6 +755,8 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		switch msg.Action {
 		case "stop", "keyframe", "restore-displays":
 			valid = true
+		case "transport":
+			valid = values.take("transport", &msg.Transport) && (msg.Transport == "webrtc" || msg.Transport == "udp_fec")
 		case "select-display", "solo-display":
 			if _, exists := values["displayId"]; exists {
 				valid = values.take("displayId", &msg.DisplayID)
@@ -780,6 +782,11 @@ func parseControl(data []byte) (remoteCommand, bool) {
 				if _, hasCursorSep := values["cursorSep"]; hasCursorSep {
 					msg.HasCursorSep = true
 					valid = values.take("cursorSep", &msg.CursorSep)
+				}
+			}
+			if valid {
+				if _, hasTransport := values["transport"]; hasTransport {
+					valid = values.take("transport", &msg.Transport) && (msg.Transport == "webrtc" || msg.Transport == "udp_fec")
 				}
 			}
 		}
