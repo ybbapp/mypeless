@@ -343,6 +343,15 @@ func Open() {
 			}
 		}
 	})
+	offDeviceOrientation := plugin.On("deviceOrientation", func(raw []byte) {
+		var payload struct {
+			Orientation string `json:"orientation"`
+			IsTablet    bool   `json:"isTablet"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			remote.handleDeviceOrientation(payload.Orientation, payload.IsTablet)
+		}
+	})
 	go plugin.Call(context.Background(), "observe", nil, nil)
 	remote.refreshNativeStatus()
 	offMic := plugin.On("micState", func(raw []byte) {
@@ -462,6 +471,7 @@ func Open() {
 		offDroppedFile()
 		offAudioProfile()
 		offFoldMetrics()
+		offDeviceOrientation()
 		remote.stopLANDiscovery()
 		remote.handset.close()
 		remote.disconnect()
@@ -536,7 +546,7 @@ func (remote *app) openDesktopFromLiveActivity() {
 	}
 	remote.pendingLiveOpenDesktop = false
 	if remote.connected && remote.hasControl() && remote.desktop.state.Available && !remote.desktop.open {
-		remote.startScreen()
+		remote.openScreen()
 		return
 	}
 	remote.refresh()

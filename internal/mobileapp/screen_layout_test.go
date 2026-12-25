@@ -482,8 +482,8 @@ func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
 		t.Fatalf("expected phone 看桌面 to request landscape orientation, got %v", orientations)
 	}
 	v.click("关闭桌面")
-	if len(orientations) != 2 || (orientations[1] != "auto" && orientations[1] != "portrait") {
-		t.Fatalf("expected closing desktop to restore orientation, got %v", orientations)
+	if len(orientations) != 2 || orientations[1] != "portrait" {
+		t.Fatalf("expected closing desktop to restore portrait orientation, got %v", orientations)
 	}
 
 	// 2. Multi-display Touch Bar pills appear when >=2 displays are reported
@@ -759,5 +759,137 @@ func TestDynamicIslandLandscapeFullscreenLayout(t *testing.T) {
 	}
 	if ipadRail.X < ipadStage.X+ipadStage.W-0.5 || ipadRail.X+ipadRail.W < 1132 {
 		t.Fatalf("iPad landscape side rail placement regressed: stage=%+v rail=%+v", ipadStage, ipadRail)
+	}
+}
+
+func TestPhonePortraitLockAndPhysicalTiltAutoOpen(t *testing.T) {
+	// 1. Disconnected phone locks portrait on startup and ignores physical landscape tilt.
+	var orientations []string
+	v := render(t, func(a *app) {
+		a.connected = false
+		a.setOrientationFn = func(mode string) { orientations = append(orientations, mode) }
+	})
+	v.remote.handleDeviceOrientation("portrait", false)
+	if len(orientations) != 1 || orientations[0] != "portrait" {
+		t.Fatalf("expected phone startup to lock portrait, got %v", orientations)
+	}
+	v.remote.handleDeviceOrientation("landscape", false)
+	if v.remote.desktop.open {
+		t.Fatal("disconnected phone must not auto-open desktop on landscape tilt")
+	}
+	if len(orientations) != 1 || orientations[0] != "portrait" {
+		t.Fatalf("disconnected phone must stay locked portrait on landscape tilt, got %v", orientations)
+	}
+
+	// 2. Settings page stays locked portrait even when connected & physically tilted landscape.
+	v.remote.connected = true
+	v.remote.settings = true
+	v.message(availableScreen)
+	v.remote.handleDeviceOrientation("portrait", false)
+	v.remote.handleDeviceOrientation("landscape", false)
+	if v.remote.desktop.open {
+		t.Fatal("settings page must not auto-open desktop on landscape tilt")
+	}
+	if orientations[len(orientations)-1] != "portrait" {
+		t.Fatalf("settings page must remain portrait, got %v", orientations)
+	}
+
+	// 3. Connected phone on main page: physical landscape tilt auto-opens fullscreen desktop & switches to landscape.
+	v.remote.settings = false
+	v.remote.handleDeviceOrientation("portrait", false)
+	orientations = nil
+	v.remote.handleDeviceOrientation("landscape", false)
+	if !v.remote.desktop.open || !v.remote.desktop.full {
+		t.Fatalf("expected physical landscape tilt while connected to auto-open fullscreen desktop: open=%v full=%v", v.remote.desktop.open, v.remote.desktop.full)
+	}
+	if len(orientations) != 1 || orientations[0] != "landscape" {
+		t.Fatalf("expected landscape orientation request on auto-open, got %v", orientations)
+	}
+
+	// 4. Exiting fullscreen while STILL physically held sideways immediately restores portrait
+	// and blocks bounce-back even after viewport resizes back to portrait or sensor repeats landscape.
+	v.Resize(874, 402)
+	v.Frame()
+	v.click("退出全屏")
+	if len(orientations) != 2 || orientations[1] != "portrait" {
+		t.Fatalf("expected 退出全屏 to immediately lock portrait, got %v", orientations)
+	}
+	if !v.remote.desktop.exitLandscape {
+		t.Fatal("expected anti-bounce exitLandscape armed when closing in physical landscape")
+	}
+	v.click("关闭桌面")
+	if v.remote.desktop.open {
+		t.Fatal("expected desktop closed")
+	}
+	// Simulated OS rotation finishing back to portrait (402x874) must NOT clear anti-bounce while still tilted sideways.
+	v.Resize(402, 874)
+	v.Frame()
+	if !v.remote.desktop.exitLandscape {
+		t.Fatal("forced portrait resize must not clear exitLandscape while device is physically landscape")
+	}
+	v.remote.handleDeviceOrientation("landscape", false)
+	if v.remote.desktop.open {
+		t.Fatal("anti-bounce must prevent reopening while device has not returned upright")
+	}
+	// Returning physically upright clears anti-bounce; next sideways tilt opens desktop again.
+	v.remote.handleDeviceOrientation("portrait", false)
+	if v.remote.desktop.exitLandscape {
+		t.Fatal("expected physical portrait return to clear anti-bounce lock")
+	}
+	v.remote.handleDeviceOrientation("landscape", false)
+	if !v.remote.desktop.open || orientations[len(orientations)-1] != "landscape" {
+		t.Fatalf("expected sideways tilt after returning upright to reopen desktop in landscape: open=%v orientations=%v", v.remote.desktop.open, orientations)
+	}
+
+	// 5. Disconnect while desktop is open immediately restores portrait (never auto).
+	v.remote.disconnect()
+	if v.remote.desktop.open {
+		t.Fatal("expected disconnect to close desktop")
+	}
+	if orientations[len(orientations)-1] != "portrait" {
+		t.Fatalf("expected disconnect to restore portrait, got %v", orientations)
+	}
+
+	// 6. Manual open/close while physically upright does NOT leave anti-bounce stuck true.
+	v.remote.handleDeviceOrientation("portrait", false)
+	v.remote.connected = true
+	v.remote.control = event{Type: "control-state", IsController: true}
+	v.message(availableScreen)
+	orientations = nil
+	v.remote.openScreen()
+	v.Resize(874, 402)
+	v.Frame()
+	v.remote.closeScreen()
+	v.Resize(402, 874)
+	v.Frame()
+	if len(orientations) != 2 || orientations[0] != "landscape" || orientations[1] != "portrait" {
+		t.Fatalf("expected manual open->close to request [landscape portrait], got %v", orientations)
+	}
+	if v.remote.desktop.exitLandscape {
+		t.Fatal("closing desktop while physically upright must not leave exitLandscape stuck true")
+	}
+	v.remote.handleDeviceOrientation("landscape", false)
+	if !v.remote.desktop.open {
+		t.Fatal("expected physical tilt after upright manual close to auto-open desktop")
+	}
+
+	// 7. iPad (isTablet=true) keeps free auto orientation even in narrow split-view viewport width.
+	var ipadOrientations []string
+	ipad := render(t, func(a *app) {
+		a.setOrientationFn = func(mode string) { ipadOrientations = append(ipadOrientations, mode) }
+	})
+	ipad.Resize(390, 844)
+	ipad.Frame()
+	ipad.remote.handleDeviceOrientation("portrait", true)
+	if len(ipadOrientations) != 1 || ipadOrientations[0] != "auto" {
+		t.Fatalf("expected iPad to always stay auto even at narrow width, got %v", ipadOrientations)
+	}
+	ipad.message(availableScreen)
+	ipad.remote.openScreen()
+	ipad.remote.closeScreen()
+	for _, m := range ipadOrientations {
+		if m != "auto" {
+			t.Fatalf("iPad orientation must never be locked away from auto, got %v", ipadOrientations)
+		}
 	}
 }

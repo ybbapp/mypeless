@@ -30,12 +30,7 @@ func (a *app) fullscreenDesktop() {
 	}
 	exitFullscreen := func() {
 		a.lastActivity = ctx.Now()
-		a.dismissKeyboard()
-		v.full = false
-		v.collapsed = false
-		v.exitLandscape = size.Get().Width > size.Get().Height
-		a.restoreOrientationIfForced()
-		a.refresh()
+		a.exitFullscreenDesktop(size.Get().Width > size.Get().Height)
 	}
 	toggleCollapse := func() {
 		a.lastActivity = ctx.Now()
