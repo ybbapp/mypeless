@@ -503,6 +503,35 @@ func renderCapsuleListening(
 		})
 	})
 
+	// Transient visual-capture feedback banner (e.g., 3-capture limit or permission error).
+	ui.Show(func() bool {
+		return snapSig.Get().Capsule.VisualNotice.Key != ""
+	}, func() {
+		ui.Row().
+			Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(6),
+				style.Padding(5, 13, 8, 13),
+				style.BorderWidth(1, 0, 0, 0),
+				style.BorderColor(colorDivider),
+			).
+			Children(func() {
+				drawIcon(iconAlert, 12, colorStageAmberFg)
+				ui.Text(func() string {
+					cs := snapSig.Get().Capsule
+					return translateMessage(tr, lang(), cs.VisualNotice, "")
+				}).Style(
+					style.FontSize(11.5),
+					style.FontWeight(style.Medium),
+					style.TextColor(colorStageAmberFg),
+					style.SingleLine(true),
+					style.MaxLines(1),
+					style.Ellipsis("…"),
+				)
+			})
+	})
+
 	// Typewriter paper + 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
 		ui.DynamicOn(func() bool {
@@ -822,13 +851,14 @@ func renderCapsulePolishing(
 			capsuleStageElapsedBadge(tr, stageElapsed, lang)
 		})
 
-		// Right: optional return-to-app pill + Space skip-polish chip + cancel button.
+		// Right: visual badge + optional return-to-app pill + Space skip-polish chip + cancel button.
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Gap(6),
 			style.NoShrink(true),
 		).Children(func() {
+			capsuleVisualBadge(tr, snapSig, lang)
 			ui.Show(showReturnApp, func() {
 				capsuleReturnAppButton(tr, snapSig, lang, onReturnToApp)
 			})
@@ -2347,9 +2377,13 @@ func capsuleVisualBadge(
 		return snapSig.Get().Capsule.VisualCount > 0
 	}, func() {
 		ui.Row().
+			Label(func() string {
+				return tr.T(lang(), "screen.select.visualCount", snapSig.Get().Capsule.VisualCount)
+			}).
 			Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
+				style.Gap(4),
 				style.Padding(3, 8),
 				style.Radius(999),
 				style.Background(colorLiveTagBg),
@@ -2358,11 +2392,13 @@ func capsuleVisualBadge(
 				style.NoShrink(true),
 			).
 			Children(func() {
+				drawIcon(iconImage, 11, colorLiveTagText)
 				ui.Text(func() string {
-					return tr.T(lang(), "screen.select.visualCount", snapSig.Get().Capsule.VisualCount)
+					return fmt.Sprintf("%d", snapSig.Get().Capsule.VisualCount)
 				}).Style(
 					style.FontSize(10.5),
-					style.FontWeight(style.Medium),
+					style.FontWeight(style.Semibold),
+					style.FontFeatures("tnum"),
 					style.TextColor(colorLiveTagText),
 					style.NoWrap(true),
 					style.MaxLines(1),

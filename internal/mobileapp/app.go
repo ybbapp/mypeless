@@ -224,6 +224,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 	a.pad.onMouseAction = a.consumeOnceModifiers
 	a.pad.onInputActivity = a.noteModifierActivity
 	a.pad.onCursorDelta = a.predictCursorDelta
+	a.pad.onClick = a.noteLocalCursorClick
 	return a
 }
 
@@ -1379,11 +1380,12 @@ func (remote *app) startVoice() {
 		remote.refresh()
 		return
 	}
+	wasStarting := remote.starting
 	remote.starting = false
 	remote.voiceTapAt = time.Time{}
 	remote.pendingStart = remote.pad.send(command{Type: "dictation", Action: "start"})
 	remote.localVoice = remote.pendingStart
-	if remote.pendingStart {
+	if remote.pendingStart && !wasStarting {
 		remote.pad.haptic.Light()
 	}
 	remote.refresh()

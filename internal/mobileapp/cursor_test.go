@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -106,5 +107,85 @@ func TestCursorMultiDisplayAndLocalPrediction(t *testing.T) {
 	x, y, vis = cur.displayPos()
 	if !vis || x != 0.1 || y != 0.9 || cur.DisplayID != 2 {
 		t.Fatalf("display switch should snap immediately, got disp=%d (%.3f, %.3f)", cur.DisplayID, x, y)
+	}
+}
+
+func TestZeroCopyTextureLocalCursorRendersAndAligns(t *testing.T) {
+	now := time.Unix(2000, 0)
+	a := newApp(nil, func(command) bool { return true })
+	a.now = func() time.Time { return now }
+	a.desktop.open = true
+	a.desktop.state = screenState{
+		Available:  true,
+		Permission: true,
+		Active:     true,
+		CursorSep:  true,
+		Width:      1600,
+		Height:     1000,
+	}
+	a.desktop.cursor.applyRemote(domain.ScreenCursorState{
+		DisplayID: 1,
+		X:         0.5,
+		Y:         0.5,
+		Visible:   true,
+		Shape:     domain.ScreenCursorPointer,
+		Lens: &domain.ScreenCursorLens{
+			SrcX: 0.25, SrcY: 0.25, SrcW: 0.5, SrcH: 0.5,
+			DstX: 0.2, DstY: 0.1, DstW: 0.6, DstH: 0.8,
+		},
+	}, now)
+
+	// Neither bitmap nor texture -> must not draw.
+	if a.desktop.canDrawLocalCursor() {
+		t.Fatal("expected canDrawLocalCursor=false when both bitmap and texture are nil")
+	}
+
+	// Zero-copy iOS mode: v.texture != nil && v.bitmap == nil -> MUST draw cursor!
+	a.desktop.texture = &native.Texture{}
+	a.desktop.bitmap = nil
+	if !a.desktop.canDrawLocalCursor() {
+		t.Fatal("expected canDrawLocalCursor=true when v.texture != nil && v.bitmap == nil")
+	}
+
+	drawn := false
+	var box ui.Element
+	tester := ui.NewTester(func() {
+		box = ui.Box().Style().Draw(func(p *ui.Painter, r ui.Rect) {
+			drawn = a.drawLocalCursor(p, ui.Rect{X: 0, Y: 0, W: 400, H: 400})
+		})
+	}, 400, 400)
+	tester.Frame()
+	if !drawn {
+		t.Fatal("expected drawLocalCursor to render in zero-copy texture mode (v.texture != nil && v.bitmap == nil)")
+	}
+
+	// All distinct cursor shapes + click halo render cleanly in zero-copy mode.
+	a.noteLocalCursorClick("left")
+	if a.desktop.cursor.ClickAt.IsZero() || a.desktop.cursor.ClickButton != "left" {
+		t.Fatalf("expected click halo state recorded, got %+v", a.desktop.cursor)
+	}
+	for _, shape := range []domain.ScreenCursorShape{
+		domain.ScreenCursorArrow,
+		domain.ScreenCursorPointer,
+		domain.ScreenCursorIBeam,
+		domain.ScreenCursorCrosshair,
+		domain.ScreenCursorOpenHand,
+		domain.ScreenCursorClosedHand,
+	} {
+		a.desktop.cursor.Shape = shape
+		a.desktop.cursor.recordClick("right", now)
+		drawn = false
+		box.Repaint()
+		tester.Frame()
+		if !drawn {
+			t.Fatalf("expected shape %q to render in zero-copy mode", shape)
+		}
+	}
+
+	// Zooming back to 1x immediately clears stale Lens to prevent cursor jump during RTT.
+	a.desktop.zoom = 2.2
+	a.screenZoom("zoom", 1)
+	if a.desktop.cursor.Lens != nil {
+		t.Fatalf("expected screenZoom(1) to immediately clear cursor.Lens, got %+v", a.desktop.cursor.Lens)
 	}
 }

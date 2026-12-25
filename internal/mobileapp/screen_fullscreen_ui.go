@@ -162,6 +162,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
 			if v.texture != nil {
 				p.Image(v.texture, r, ui.Contain)
+				a.drawLocalCursor(p, r)
 			} else if v.bitmap != nil {
 				p.Image(v.bitmap, r, ui.Contain)
 				a.drawLocalCursor(p, r)
@@ -178,16 +179,60 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			a.screenZoom("zoom", base*float64(p.Scale))
 		})
 		a.fullscreenPad(area)
-		watch(a, func() string { return v.notice }, func() {
-			if v.notice == "" {
-				return
-			}
-			ui.Column().KeepFocus().Style(s.Gap(8), s.Padding(18), s.Align(s.Center)).Children(func() {
-				ui.Text(v.notice).Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(14), s.TextAlign(s.Center))
-				button("重试", a.startScreen).Style(s.Grow(0), s.Basis(36), s.Width(88))
+		a.renderScreenNotice()
+		a.renderScreenToast()
+		a.captionSlot(nil)
+	})
+}
+
+func (a *app) renderScreenNotice() {
+	v := &a.desktop
+	type noticeKey struct {
+		text string
+		code string
+	}
+	watch(a, func() noticeKey { return noticeKey{text: v.notice, code: v.noticeCode} }, func() {
+		if v.notice == "" {
+			return
+		}
+		ui.Column().KeepFocus().Style(s.Gap(10), s.Padding(18), s.Align(s.Center)).Children(func() {
+			ui.Text(v.notice).Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(14), s.LineHeight(1.4), s.TextAlign(s.Center))
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				switch v.noticeCode {
+				case "decoder":
+					button("重试", a.startScreen).Style(s.Grow(0), s.Basis(84), s.Height(36))
+					button("切流畅模式重试", a.retryScreenSmooth).Style(s.Grow(0), s.Basis(136), s.Height(36), s.Background(accent), s.TextColor(s.Hex("#ffffff")), s.BorderWidth(0))
+				case "screen_permission_required":
+					button("我已开启，重试", a.startScreen).Style(s.Grow(0), s.Basis(140), s.Height(36), s.Background(accent), s.TextColor(s.Hex("#ffffff")), s.BorderWidth(0))
+				default:
+					button("重试", a.startScreen).Style(s.Grow(0), s.Basis(88), s.Height(36))
+				}
 			})
 		})
-		a.captionSlot(nil)
+	})
+}
+
+func (a *app) renderScreenToast() {
+	v := &a.desktop
+	watch(a, func() string { return v.toast }, func() {
+		if v.toast == "" {
+			return
+		}
+		ui.Box().PassThrough(true).Label("桌面轻提示").Style(
+			s.Position(s.Absolute), s.Top(10), s.Left(12), s.Right(12),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			ui.Box().PassThrough(true).Style(
+				s.Padding(6, 12), s.Radius(999),
+				s.Background(s.Hex("#0F172A").Alpha(0.90)),
+				s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.36)),
+			).Children(func() {
+				ui.Text(v.toast).PassThrough(true).Style(
+					s.FontSize(12), s.FontWeight(s.Medium),
+					s.TextColor(s.Hex("#F8FAFC")), s.TextAlign(s.Center), s.MaxLines(2),
+				)
+			})
+		})
 	})
 }
 
@@ -249,18 +294,6 @@ func (a *app) fullscreenQualityBtn(detailed bool, width, height float32) {
 			a.lastActivity = ctx.Now()
 			a.cycleScreenQuality()
 		}, width, height, active).Label("画质档位")
-	})
-}
-
-func (a *app) fullscreenTransportBtn(width, height float32) {
-	ctx := ui.Current()
-	watch(a, func() string { return normalizeScreenTransport(a.prefs.ScreenTransport) }, func() {
-		transport := normalizeScreenTransport(a.prefs.ScreenTransport)
-		title := "WebRTC"
-		if transport == screenTransportUDPFEC {
-			title = "UDP·FEC"
-		}
-		a.fullscreenDarkTextBtn(title, func() { a.lastActivity = ctx.Now(); a.cycleScreenTransport() }, width, height, transport == screenTransportUDPFEC).Label("屏幕传输")
 	})
 }
 
@@ -532,15 +565,14 @@ func (a *app) fullscreenSendKey(name string, fixedMods ...string) {
 }
 
 func (a *app) renderFullscreenUtilityWingItems(toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
-	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 36)
-	a.fullscreenZoomToggleBtn(toggleZoom, 0, 34)
-	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 34)
-	a.fullscreenQualityBtn(false, 0, 34)
-	a.fullscreenTransportBtn(0, 34)
-	a.fullscreenModifierPill("cmd", "⌘", 34)
-	a.fullscreenClipboardBtn(0, 34)
-	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, 34)
-	a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, 34)
+	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 38)
+	a.fullscreenZoomToggleBtn(toggleZoom, 0, 36)
+	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 36)
+	a.fullscreenQualityBtn(false, 0, 36)
+	a.fullscreenModifierPill("cmd", "⌘", 36)
+	a.fullscreenClipboardBtn(0, 36)
+	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, 36)
+	a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, 36)
 }
 
 func (a *app) renderFullscreenPrimaryWingItems(tallVoice bool) {
@@ -951,8 +983,10 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 		}
 		st := a.voiceControls()
 		switch {
-		case st.recording || st.starting:
+		case st.recording:
 			return t("stop")
+		case st.starting:
+			return t("starting")
 		case st.skip:
 			return t("skip")
 		case st.busy:
@@ -974,8 +1008,10 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 		}
 		st := a.voiceControls()
 		switch {
-		case st.recording || st.starting:
+		case st.recording:
 			return "停止"
+		case st.starting:
+			return "开启中"
 		case st.skip:
 			return "跳过"
 		case st.busy:
@@ -1023,7 +1059,6 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 					}
 					a.startVoice()
 					pressStarted = true
-					a.pad.haptic.Medium()
 				})
 			}
 		case ui.PointerMove:
@@ -1077,7 +1112,6 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 				a.setMuted(false)
 			}
 			a.startVoice()
-			a.pad.haptic.Light()
 		case ui.PointerCancel:
 			stopHold()
 			wasStarted := pressStarted
@@ -1097,15 +1131,16 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 		switch {
 		case st.recording || st.starting:
 			a.stopVoice("stop")
+			a.pad.haptic.Light()
 		case st.skip:
 			a.pad.send(command{Type: "dictation", Action: "skip"})
+			a.pad.haptic.Light()
 		case !st.busy:
 			if a.muted {
 				a.setMuted(false)
 			}
 			a.startVoice()
 		}
-		a.pad.haptic.Light()
 	}).Style(
 		s.Width(s.Fill), s.Height(pillH), s.NoShrink(true),
 		s.Radius(14), s.Align(s.Center), s.Justify(s.Center),
@@ -1120,8 +1155,13 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 				return s.Of(s.Background(s.Hex("#DC2626")), s.BorderWidth(0))
 			case m == voiceModeHold:
 				return s.Of(s.Background(s.Hex("#059669")), s.BorderWidth(0))
-			case st.recording || st.starting:
+			case st.recording:
 				return s.Of(s.Background(s.Hex("#0D9488")), s.BorderWidth(0))
+			case st.starting:
+				return s.Of(
+					s.Background(s.Hex("#0284C7").Alpha(0.32)),
+					s.BorderWidth(1), s.BorderColor(s.Hex("#38BDF8").Alpha(0.55)),
+				)
 			case st.skip:
 				return s.Of(s.Background(s.Hex("#D97706")), s.BorderWidth(0))
 			default:
@@ -1136,8 +1176,10 @@ func (a *app) fullscreenVerticalVoiceButton(tall bool) {
 			ui.Box().Style(s.Width(22), s.Height(22), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 				st := a.voiceControls()
 				icon := "mic"
-				if st.recording || st.starting {
+				if st.recording {
 					icon = "stop"
+				} else if st.starting {
+					icon = "loading"
 				} else if st.skip {
 					icon = "skip"
 				} else if a.muted {

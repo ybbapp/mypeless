@@ -86,8 +86,9 @@ type CapsuleState struct {
 	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
 	AudioSource       string // "local" or "lan"
 	STTRoute          string // "local" or "cloud"
-	VisualCount       int    `json:"visualCount,omitempty"`
-	OCRContextReady   bool   `json:"ocrContextReady,omitempty"`
+	VisualCount       int     `json:"visualCount,omitempty"`
+	VisualNotice      Message `json:"visualNotice,omitempty"`
+	OCRContextReady   bool    `json:"ocrContextReady,omitempty"`
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
@@ -111,6 +112,9 @@ func (s AppSnapshot) Clone() AppSnapshot {
 	}
 	if s.Capsule.Message.Args != nil {
 		s.Capsule.Message.Args = slices.Clone(s.Capsule.Message.Args)
+	}
+	if s.Capsule.VisualNotice.Args != nil {
+		s.Capsule.VisualNotice.Args = slices.Clone(s.Capsule.VisualNotice.Args)
 	}
 	if s.Capsule.LiveRevision != nil {
 		rev := *s.Capsule.LiveRevision

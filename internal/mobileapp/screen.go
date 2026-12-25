@@ -24,6 +24,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/screenudp"
 )
 
@@ -395,6 +396,11 @@ type desktopView struct {
 	foldSplitY                float32
 	viewportW, viewportH      float32
 	notice                    string
+	noticeCode                string
+	toast                     string
+	toastCancel               func()
+	soloConfirmArmed          bool
+	soloConfirmCancel         func()
 	zoom                      float64
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
@@ -429,11 +435,7 @@ func (a *app) restoreOrientationIfForced() {
 		return
 	}
 	a.desktop.forcedLandscape = false
-	if runtime.GOOS == "ios" {
-		a.requestOrientation("portrait")
-	} else {
-		a.requestOrientation("auto")
-	}
+	a.requestOrientation("auto")
 }
 
 func (a *app) canAutoOpenScreen() bool {
@@ -490,10 +492,84 @@ func (a *app) hasDisabledDisplays() bool {
 	return false
 }
 
+func (a *app) activeDisplayName(id uint32) string {
+	for _, d := range a.desktop.state.Displays {
+		if d.ID == id {
+			if strings.TrimSpace(d.Name) != "" {
+				return d.Name
+			}
+			return fmt.Sprintf("屏%d", d.ID)
+		}
+	}
+	return "当前屏幕"
+}
+
+func (a *app) clearScreenToast() {
+	if a.desktop.toastCancel != nil {
+		a.desktop.toastCancel()
+		a.desktop.toastCancel = nil
+	}
+	a.desktop.toast = ""
+}
+
+func (a *app) showScreenToast(msg string) {
+	msg = strings.TrimSpace(msg)
+	if a.desktop.toastCancel != nil {
+		a.desktop.toastCancel()
+		a.desktop.toastCancel = nil
+	}
+	a.desktop.toast = msg
+	if msg != "" {
+		if schedule := a.blurAfterFn(nil); schedule != nil {
+			a.desktop.toastCancel = schedule(2500*time.Millisecond, func() {
+				if a.desktop.toast == msg {
+					a.desktop.toast = ""
+					a.desktop.toastCancel = nil
+					a.refresh()
+				}
+			})
+		}
+	}
+	a.refresh()
+}
+
+func (a *app) cancelSoloDisplayConfirm() {
+	if a.desktop.soloConfirmCancel != nil {
+		a.desktop.soloConfirmCancel()
+		a.desktop.soloConfirmCancel = nil
+	}
+	if a.desktop.soloConfirmArmed {
+		a.desktop.soloConfirmArmed = false
+		a.bumpTouchBar()
+	}
+}
+
+func (a *app) armSoloDisplayConfirm() {
+	if a.desktop.soloConfirmCancel != nil {
+		a.desktop.soloConfirmCancel()
+		a.desktop.soloConfirmCancel = nil
+	}
+	a.desktop.soloConfirmArmed = true
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
+	if schedule := a.blurAfterFn(nil); schedule != nil {
+		a.desktop.soloConfirmCancel = schedule(4*time.Second, func() {
+			if a.desktop.soloConfirmArmed {
+				a.desktop.soloConfirmArmed = false
+				a.desktop.soloConfirmCancel = nil
+				a.bumpTouchBar()
+			}
+		})
+	}
+	a.bumpTouchBar()
+}
+
 func (a *app) selectDisplay(id uint32) {
 	if id == 0 {
 		return
 	}
+	a.cancelSoloDisplayConfirm()
 	a.pad.send(command{Type: "screen", Action: "select-display", DisplayID: id})
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
@@ -504,20 +580,30 @@ func (a *app) soloDisplay(id uint32) {
 	if id == 0 {
 		id = a.activeDisplayID()
 	}
+	a.cancelSoloDisplayConfirm()
 	a.pad.send(command{Type: "screen", Action: "solo-display", DisplayID: id})
 	if a.pad.haptic != nil {
 		a.pad.haptic.Medium()
 	}
+	a.showScreenToast(fmt.Sprintf("已仅保留「%s」，点「恢复多屏」即可还原", a.activeDisplayName(id)))
 }
 
 func (a *app) restoreDisplays() {
+	a.cancelSoloDisplayConfirm()
 	a.pad.send(command{Type: "screen", Action: "restore-displays"})
 	if a.pad.haptic != nil {
 		a.pad.haptic.Medium()
 	}
+	a.showScreenToast("已恢复多屏显示")
 }
 
 func (v *desktopView) resetSession() {
+	if v.toastCancel != nil {
+		v.toastCancel()
+	}
+	if v.soloConfirmCancel != nil {
+		v.soloConfirmCancel()
+	}
 	*v = desktopView{
 		foldSplitY: v.foldSplitY,
 		viewportW:  v.viewportW,
@@ -607,9 +693,24 @@ func (a *app) cycleScreenTransport() {
 		a.prefs.ScreenTransport = screenTransportUDPFEC
 	}
 	a.savePreferences()
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
 	if a.desktop.open && a.desktop.state.Active {
 		a.screenZoom("start", max(1, a.desktop.zoom))
+		return
 	}
+	a.refresh()
+}
+
+func (a *app) handleUDPTransportFallback(feed *screenFeed) {
+	if feed != nil && a.desktop.feed != feed {
+		return
+	}
+	a.prefs.ScreenTransport = screenTransportWebRTC
+	a.desktop.state.Transport = screenTransportWebRTC
+	a.savePreferences()
+	a.showScreenToast(i18n.T(domain.LanguageChinese, "screen.transport.fallback"))
 }
 
 var screenZoomPresets = [...]float64{1.6, 2.2, 3, 4}
@@ -697,6 +798,8 @@ func (a *app) closeScreen() {
 		return
 	}
 	a.stopFeed()
+	a.clearScreenToast()
+	a.cancelSoloDisplayConfirm()
 	a.restoreOrientationIfForced()
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
@@ -712,17 +815,27 @@ func (a *app) closeScreen() {
 	a.refresh()
 }
 
+func (a *app) retryScreenSmooth() {
+	a.prefs.ScreenQuality = screenQualitySmooth
+	a.savePreferences()
+	if a.pad.haptic != nil {
+		a.pad.haptic.Selection()
+	}
+	a.startScreen()
+}
+
 func (a *app) screenFailure(code string) {
 	a.stopFeed()
 	if a.desktop.surface != nil {
 		a.desktop.surface.Repaint()
 	}
-	a.desktop.notice = "桌面直播暂不可用，请检查电脑的屏幕录制权限。"
+	a.desktop.noticeCode = code
+	a.desktop.notice = "暂时无法获取桌面画面，请确认电脑未锁屏且网络畅通。"
 	if code == "decoder" {
-		a.desktop.notice = "无法解码桌面画面，请重试。"
+		a.desktop.notice = "画面加载失败，可能是当前画质过高或网络波动。"
 	}
 	if code == "screen_permission_required" {
-		a.desktop.notice = "请在电脑系统设置的「屏幕录制」中允许 Mypeless。"
+		a.desktop.notice = "电脑未开启屏幕录制权限\n请在 Mac「系统设置 → 隐私与安全性 → 屏幕录制」中允许 Mypeless。"
 	}
 	a.refresh()
 }
@@ -730,6 +843,7 @@ func (a *app) screenFailure(code string) {
 func (a *app) updateScreen(state screenState) {
 	v := &a.desktop
 	wasActive := v.state.Active
+	prevW, prevH := v.state.Width, v.state.Height
 	v.state = state
 	a.bumpTouchBar()
 	if v.feed != nil && state.Active {
@@ -751,9 +865,17 @@ func (a *app) updateScreen(state screenState) {
 		a.closeScreen()
 	case state.Active && state.Zoom >= 1 && state.Zoom <= 4:
 		v.zoom = state.Zoom
-		a.bumpTouchBar()
+		if state.Active != wasActive || state.Width != prevW || state.Height != prevH {
+			a.refresh()
+		} else {
+			a.bumpTouchBar()
+		}
 	default:
-		a.bumpTouchBar()
+		if state.Active != wasActive || state.Width != prevW || state.Height != prevH {
+			a.refresh()
+		} else {
+			a.bumpTouchBar()
+		}
 	}
 }
 
@@ -761,16 +883,30 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 	if feed == nil || state.Transport != screenTransportUDPFEC || state.UDPPort <= 0 || state.UDPKey == "" || feed.udpStarted.Swap(true) {
 		return
 	}
+	triggerFallback := func() {
+		select {
+		case <-feed.done:
+			return
+		default:
+		}
+		feed.udpStarted.Store(false)
+		_ = a.pad.send(command{Type: "screen", Action: "transport", Transport: screenTransportWebRTC})
+		if a.window != nil {
+			a.window.Update(func() { a.handleUDPTransportFallback(feed) })
+		} else {
+			a.handleUDPTransportFallback(feed)
+		}
+	}
 	key, err := base64.StdEncoding.DecodeString(state.UDPKey)
 	ip := net.ParseIP(strings.TrimSpace(a.info.ConnectedIP))
 	if err != nil || len(key) != 32 || ip == nil {
-		feed.udpStarted.Store(false)
+		triggerFallback()
 		return
 	}
 	go func() {
 		session, err := screenudp.Dial(&net.UDPAddr{IP: ip, Port: state.UDPPort}, screenudp.Config{Key: key})
 		if err != nil {
-			feed.udpStarted.Store(false)
+			triggerFallback()
 			return
 		}
 		defer session.Close()
@@ -782,8 +918,7 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 			frame, err := session.Receive(time.Until(deadline))
 			if err != nil {
 				if first {
-					feed.udpStarted.Store(false)
-					_ = a.pad.send(command{Type: "screen", Action: "transport", Transport: screenTransportWebRTC})
+					triggerFallback()
 				}
 				return
 			}
@@ -798,6 +933,9 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 func (a *app) screenZoom(action string, zoom float64) {
 	v := &a.desktop
 	v.zoom = min(4, max(1, zoom))
+	if v.zoom <= 1.01 {
+		v.cursor.Lens = nil
+	}
 	follow := v.zoom > 1
 	if action == "zoom" {
 		changed := false
@@ -835,7 +973,7 @@ func (a *app) startScreen() {
 		return
 	}
 	a.stopFeed()
-	v.open, v.notice = true, ""
+	v.open, v.notice, v.noticeCode = true, "", ""
 	v.state.Active = false
 	a.syncPower()
 	a.handset.sync()

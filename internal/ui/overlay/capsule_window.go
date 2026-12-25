@@ -88,7 +88,11 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 		}
 		return capsuleWindowWidth, capsuleManualCopyHeight
 	}
-	return capsuleWindowWidth, desiredTypewriterCapsuleHeight(capsuleSubtitleLineCount(cs))
+	h := desiredTypewriterCapsuleHeight(capsuleSubtitleLineCount(cs))
+	if cs.Phase == domain.CapsuleListening && cs.VisualNotice.Key != "" {
+		h += 30
+	}
+	return capsuleWindowWidth, h
 }
 
 // CapsuleWindowOptions returns the MyGo window configuration for the floating

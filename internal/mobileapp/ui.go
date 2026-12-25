@@ -11,6 +11,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 var accent = s.Hex("#3B82F6")
@@ -1191,6 +1193,32 @@ func (remote *app) preferences() {
 	}
 
 	remote.imeSettings()
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(func() {
+		lang := domain.Language(ui.Current().Locale())
+		if lang == "" {
+			lang = domain.LanguageChinese
+		}
+		isDirectFast := normalizeScreenTransport(remote.prefs.ScreenTransport) == screenTransportUDPFEC
+		modeKey := "screen.transport.webrtc"
+		if isDirectFast {
+			modeKey = "screen.transport.udpFec"
+		}
+		transportTitle := i18n.T(lang, "screen.transport") + " · " + i18n.T(lang, modeKey)
+		row(func() {
+			btn := button(transportTitle, remote.cycleScreenTransport).Label(i18n.T(lang, "screen.transport")).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if isDirectFast {
+				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+		})
+		ui.Text(i18n.T(lang, "screen.transport.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+	})
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 
 	if len(remote.control.Devices) > 0 {
@@ -2498,6 +2526,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 				img.W *= z
 				img.H *= z
 				p.Image(v.texture, img, ui.Contain)
+				a.drawLocalCursor(p, img)
 			} else if v.bitmap != nil {
 				z := float32(localZoom.Peek())
 				img := r
@@ -2542,6 +2571,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 					// the whole desktop until the user restores follow mode.
 					if localZoom.Peek() == 1 && v.zoom > 1 {
 						localZoom.Set(v.zoom)
+						v.cursor.Lens = nil
 						a.screenZoom("zoom", 1)
 					}
 					limit := (localZoom.Peek() - 1) / 2
@@ -2563,15 +2593,8 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 				}
 			})
 		}
-		watch(a, func() string { return v.notice }, func() {
-			if v.notice == "" {
-				return
-			}
-			ui.Column().KeepFocus().Style(s.Gap(8), s.Padding(18), s.Align(s.Center)).Children(func() {
-				ui.Text(v.notice).Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(14), s.TextAlign(s.Center))
-				button("重试", a.startScreen).Style(s.Grow(0), s.Basis(36), s.Width(88))
-			})
-		})
+		a.renderScreenNotice()
+		a.renderScreenToast()
 		a.captionSlot(stage)
 		if full {
 			a.screenCapsule()

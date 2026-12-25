@@ -233,7 +233,11 @@ func (s *SQLiteStore) GetAppStyleRule(ctx context.Context, id int64) (domain.App
 func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyleRule) (domain.AppStyleRule, error) {
 	rule.BundleID = strings.TrimSpace(rule.BundleID)
 	rule.AppName = strings.TrimSpace(rule.AppName)
-	rule.Host = scenes.NormalizeHost(rule.Host)
+	rawHost := strings.TrimSpace(rule.Host)
+	rule.Host = scenes.NormalizeHost(rawHost)
+	if rawHost != "" && rule.Host == "" {
+		return domain.AppStyleRule{}, fmt.Errorf("%w: invalid host %q", domain.ErrInvalidConfig, rawHost)
+	}
 	rule.SceneID = strings.TrimSpace(rule.SceneID)
 	rule.Instructions = strings.TrimSpace(rule.Instructions)
 	if rule.BundleID == "" && rule.AppName == "" && rule.Host == "" {

@@ -2542,10 +2542,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         )
 
         let guideIconName = needsVoiceArm ? "waveform.circle.fill" : (fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill")
-        let guideTitle = needsVoiceArm ? "激活后台语音" : "打开主 App"
+        let guideTitle = needsVoiceArm ? "开启麦克风" : "打开主 App"
         let guideA11y = !hasFullAccess ? "打开主 App，键盘需完全访问"
             : hosts.isEmpty ? "打开主 App 配对电脑"
-            : needsVoiceArm ? "前往主 App 激活后台语音通道"
+            : needsVoiceArm ? "前往 Mypeless 开启麦克风"
             : "打开主 App 录音"
 
         let deckState = VoiceDeckView.State(
@@ -2585,15 +2585,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func statusTitle(recording: Bool, needsGuide: Bool) -> String {
-        if needsVoiceArm && phase == .idle { return "需激活后台语音" }
+        if needsVoiceArm && phase == .idle { return "需开启麦克风" }
         if needsGuide { return "需要设置" }
         if recording {
             let elapsed = max(0, Int(Date().timeIntervalSince(started)))
             let clock = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
-            let prefix = sharedID != nil ? "共享 · " : hostBridgeSessionID != nil ? "后台麦 · " : (host == nil ? "缓存中 · " : "录音中 · ")
+            let prefix = host == nil ? "离线录音 · " : "正在听 · "
             return prefix + clock
         }
-        if phase == .opening { return "正在连接" }
+        if phase == .opening { return "开启中…" }
         if phase == .processing {
             if buffered != nil { return "等待连接" }
             if voicePopQueue.stage == .transcribing { return "语音转写中…" }
@@ -2649,8 +2649,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 : hosts.isEmpty
                     ? "请先打开主 App 并配对一台电脑，再返回键盘开始语音输入。"
                     : needsVoiceArm
-                        ? "点下方按钮将短暂拉起 Mypeless Remote 激活后台麦并自动返回，之后秒开语音免等待。"
-                        : "当前麦克风暂不可用，可轻点下方按钮前往主 App 激活后台语音。"
+                        ? "点下方按钮将打开 Mypeless 开启麦克风并自动返回，之后即可直接语音输入。"
+                        : "当前麦克风暂不可用，可轻点下方按钮前往 Mypeless 开启麦克风。"
             return DeckStageContent(
                 stageMode: .recovery,
                 recoveryHeader: nil,
@@ -2712,11 +2712,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
             let st: String
             if host == nil {
-                st = "离线缓存中 · 恢复连接后自动转写"
+                st = "离线录音中 · 恢复连接后自动转写"
             } else if resolvedMode == .liveCaption {
                 st = inlineTracker.inlineEligible ? "实时出字 · 同步写入输入框" : "实时转写中"
-            } else if sharedID != nil {
-                st = "共享麦聆听中 · 文字实时写入输入框"
             } else {
                 st = "正在聆听 · 文字实时写入输入框"
             }
@@ -2730,7 +2728,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return DeckStageContent(
                 stageMode: .spectrum, recoveryHeader: nil,
                 transcriptText: "", transcriptTone: .placeholder,
-                stageStatus: message ?? "正在连接语音通道…", stageWarning: false, stageSpark: false
+                stageStatus: message ?? "正在开启麦克风…", stageWarning: false, stageSpark: false
             )
         }
         if phase == .processing {
@@ -2759,9 +2757,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 stageStatus: telemetry.capsuleStageDetail, stageWarning: false, stageSpark: false
             )
         }
-        let idleStatus = hostVoiceArmed
-            ? "就绪 · 后台麦已待命，轻点下方开始说话"
-            : (sharedID != nil || telemetry.sharedMicActive ? "就绪 · 共享麦在线，轻点下方开始说话" : "就绪 · 轻点下方开始说话")
+        let idleStatus = "就绪 · 轻点下方开始说话"
         return DeckStageContent(
             stageMode: .spectrum, recoveryHeader: nil,
             transcriptText: "", transcriptTone: .placeholder,
@@ -2770,7 +2766,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private static func isClock(_ message: String) -> Bool {
-        ["共享音频", "缓存中 · ", "录音中 · ", "共享 · ", "后台麦 · "].contains(where: message.hasPrefix) || (message.count == 5 && message.dropFirst(2).first == ":")
+        ["正在听 · ", "离线录音 · ", "缓存中 · ", "录音中 · "].contains(where: message.hasPrefix) || (message.count == 5 && message.dropFirst(2).first == ":")
     }
 
     private var accent: UIColor {
@@ -2828,7 +2824,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func triggerSoftVoiceHaptic() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.30)
     }
 
     private func currentInlineSyncText() -> String {
@@ -3372,7 +3368,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             guard let self, self.visible else { return }
             if !opened {
                 self.needsVoiceArm = true
-                self.feedbackMessage = "请轻点下方按钮，或手动切换到「Mypeless Remote」激活后台语音"
+                self.feedbackMessage = "请轻点下方按钮，或切换到 Mypeless 开启麦克风"
                 self.render()
             }
         }
@@ -3482,7 +3478,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         feedbackMessage = nil
         fallback = false
         needsVoiceArm = false
-        render("正在开启…")
+        render("正在开启麦克风…")
         if host == nil, discovery != nil { render("正在寻找电脑…"); return }
         beginCapture()
     }
@@ -3497,7 +3493,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             beginHostVoiceOrProbe()
             return
         }
-        render("正在连接语音通道…")
         let current = generation
         IMECompute().shared(host, "start", done: { [weak self] result in
             let id = result?["sessionId"] as? String
@@ -3516,8 +3511,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.lastChunk = self.started
             self.phase = .recording
             self.clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
-            self.triggerSoftVoiceHaptic()
-            self.render("共享 · 00:00")
+            self.render("正在听 · 00:00")
         })
     }
 
@@ -3542,7 +3536,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func probeBackgroundHostApp(generation current: Int) {
         awaitingHostPing = true
         hostPingTimer?.invalidate()
-        render("正在探测后台通道…")
         let pingNotif = HostVoiceBridgeSpec.pingNotification(isBeta: Self.isBetaChannel) as CFString
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -3575,7 +3568,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         lastHostBridgeSeq = -1
         started = Date()
         lastChunk = started
-        render("正在启动后台麦…")
 
         let startNotif = HostVoiceBridgeSpec.startNotification(isBeta: Self.isBetaChannel) as CFString
         storeQueue.async {
@@ -3596,7 +3588,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if !self.triedLocalCaptureInAttempt {
                 self.beginLocalCapture()
             } else {
-                self.promptVoiceArm(autoOpen: true, reason: "后台语音通道已休眠，正在前往主 App 重新激活…")
+                self.promptVoiceArm(autoOpen: true, reason: "正在打开 Mypeless 开启麦克风，马上返回…")
             }
         }
     }
@@ -3609,7 +3601,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         localCaptureWatchdog?.invalidate(); localCaptureWatchdog = nil
         audio = Data()
         previewBytes = 0
-        render("正在打开麦克风…")
         IMEStore.notifyCapture(true)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -3631,7 +3622,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let current = generation
         localCaptureWatchdog = Timer.scheduledTimer(withTimeInterval: HostVoiceBridgeSpec.localCaptureWatchdogSeconds, repeats: false) { [weak self] _ in
             guard let self, self.visible, self.generation == current, self.phase == .opening, self.web === page else { return }
-            self.fallbackToPriority3VoiceArm(reason: "键盘麦克风受限，正在跳转主 App 激活后自动返回…")
+            self.fallbackToPriority3VoiceArm(reason: "正在打开 Mypeless 开启麦克风，马上返回…")
         }
     }
 
@@ -3642,7 +3633,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func degrade(_ reason: String = "键盘录音不可用") {
         if phase == .idle { closeCapture(); return }
         if phase == .opening {
-            fallbackToPriority3VoiceArm(reason: "键盘麦克风暂不可用，正在跳转主 App 激活后自动返回…")
+            fallbackToPriority3VoiceArm(reason: "正在打开 Mypeless 开启麦克风，马上返回…")
             return
         }
         if phase == .recording, !audio.isEmpty, hasFullAccess {
@@ -3674,9 +3665,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard hasFullAccess, let chunk = message.body as? [String: Any] else { degrade(); return }
         if let err = chunk["error"] as? String {
             if phase == .opening {
-                fallbackToPriority3VoiceArm(reason: "键盘无法直采麦克风，正在跳转主 App 激活后自动返回…")
+                fallbackToPriority3VoiceArm(reason: "正在打开 Mypeless 开启麦克风，马上返回…")
             } else {
-                degrade(err.contains("NotAllowed") ? "麦克风权限被拒，请在设置中允许" : "键盘录音不可用 (\(err))")
+                degrade(err.contains("NotAllowed") ? "麦克风权限被拒，请在设置中允许" : "麦克风暂不可用，请重试")
             }
             return
         }
@@ -3695,8 +3686,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             started = lastChunk
             lastPreview = lastChunk
             IMEStore.notifyCapture(true)
-            triggerSoftVoiceHaptic()
-            render(host == nil ? "缓存中 · 00:00" : "录音中 · 00:00")
+            render(host == nil ? "离线录音 · 00:00" : "正在听 · 00:00")
         }
         audio.append(bytes.prefix(60 * 32000 - audio.count))
         updateWave(rms)
@@ -3813,7 +3803,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 beginLocalCapture()
                 return
             }
-            promptVoiceArm(autoOpen: false, reason: "后台语音通道已停止，轻点重新激活")
+            promptVoiceArm(autoOpen: false, reason: "语音服务已休眠，点一下重新开启")
             return
         }
         guard stateSid == sid else { return }
@@ -3848,8 +3838,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 started = lastChunk
                 clock?.invalidate()
                 clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
-                triggerSoftVoiceHaptic()
-                render("后台麦 · 00:00")
+                render("正在听 · 00:00")
             }
             if phase == .recording {
                 updateWave(rms)
@@ -3904,7 +3893,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     beginLocalCapture()
                     return
                 }
-                promptVoiceArm(autoOpen: false, reason: "后台语音通道已休眠，轻点激活后即可免跳转使用")
+                promptVoiceArm(autoOpen: false, reason: "语音服务已休眠，点一下重新开启")
             } else {
                 fail(err.isEmpty ? "语音处理失败，请重试" : err)
             }
@@ -3928,22 +3917,22 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard phase == .recording || phase == .opening else { return }
         if phase == .opening {
             if web == nil && elapsed >= 10 {
-                promptVoiceArm(autoOpen: false, reason: "连接语音通道超时，请重新激活后台语音")
+                promptVoiceArm(autoOpen: false, reason: "开启超时，点一下重新开启")
             }
         } else if sharedID != nil && Date().timeIntervalSince(lastChunk) > 9 {
             dictate()
         } else if hostBridgeSessionID != nil && Date().timeIntervalSince(lastChunk) > 10 {
             hostVoiceArmed = false
             topStrip.setVoiceArmed(false)
-            promptVoiceArm(autoOpen: false, reason: "后台语音流已中断，轻点重新激活")
+            promptVoiceArm(autoOpen: false, reason: "语音服务已中断，点一下重新开启")
         } else if web != nil && Date().timeIntervalSince(lastChunk) > 6 {
-            degrade("录音流中断")
+            degrade("录音已中断")
         } else if elapsed >= 60 { stopAtLimit() }
         else {
             if sharedID != nil || web != nil {
                 requestPreview()
             }
-            let prefix = sharedID != nil ? "共享 · " : hostBridgeSessionID != nil ? "后台麦 · " : (host == nil ? "缓存中 · " : "录音中 · ")
+            let prefix = host == nil ? "离线录音 · " : "正在听 · "
             let clockText = prefix + String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
             let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
             topStrip.updateVoiceBar(

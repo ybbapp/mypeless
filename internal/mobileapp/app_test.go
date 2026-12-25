@@ -238,6 +238,9 @@ func TestStartVoiceOptimisticAndRollback(t *testing.T) {
 	if len(view.messages) != 1 || view.last().Action != "start" {
 		t.Fatalf("expected dictation start message, got %v", view.messages)
 	}
+	if haptics.lights != 1 {
+		t.Fatalf("expected exactly 1 light haptic across optimistic start + micLive resume (no double haptic), got %d", haptics.lights)
+	}
 	data, err := os.ReadFile(filepath.Join(dir, connLogFileName))
 	if err != nil {
 		t.Fatal(err)

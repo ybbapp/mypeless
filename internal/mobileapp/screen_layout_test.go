@@ -1,6 +1,7 @@
 package mobileapp
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -423,7 +424,7 @@ func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
 	// with live apps + Touch Bar items, ensuring zero overlap with stage and clickable shortcuts.
 	v := render(t, nil)
 	v.message(`{"type":"apps","items":[{"pid":10,"bundleId":"com.apple.Safari","name":"Safari","active":true},{"pid":11,"bundleId":"com.microsoft.VSCode","name":"Code"}]}`)
-	v.Resize(1133, 744)
+	v.Resize(1133, 820)
 	v.Frame()
 	v.message(availableScreen)
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
@@ -443,7 +444,7 @@ func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
 		t.Fatalf("expected Touch Bar shortcut (Cmd+F) from fullscreen bottom deck, got %+v", msg)
 	}
 
-	// Switch to iPhone 17 landscape with 16:9 stream (~45pt slack -> single-row merged bar).
+	// Switch to iPhone 17 landscape with 16:9 stream (~45pt slack -> single-row OLED bar).
 	v.Resize(874, 402)
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1080,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 	v.Frame()
@@ -456,6 +457,16 @@ func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
 	if msg := v.last(); msg.Type != "activate-app" || msg.PID != 10 {
 		t.Fatalf("expected activate-app PID 10 from single-row fullscreen bar, got %+v", msg)
 	}
+	// Single-row OLED bar uses a dedicated mode toggle so app switcher and Touch Bar never compete for horizontal scroll.
+	v.click("切快捷栏")
+	v.Frame()
+	v.click("查找")
+	if msg := v.last(); msg.Type != "key" || msg.Key != "f" {
+		t.Fatalf("expected Touch Bar shortcut after switching single-row OLED bar mode, got %+v", msg)
+	}
+	v.click("切应用栏")
+	v.Frame()
+	v.bounds("Safari")
 }
 
 func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
@@ -485,9 +496,24 @@ func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
 	if msg := v.last(); msg.Type != "screen" || msg.Action != "select-display" || msg.DisplayID != 2 {
 		t.Fatalf("expected select-display 2, got %+v", msg)
 	}
+	// First click on 仅此屏 arms inline confirmation instead of immediately disabling other displays.
 	v.click("仅此屏")
+	if msg := v.last(); msg.Action == "solo-display" {
+		t.Fatalf("single tap on 仅此屏 must arm confirmation instead of firing solo-display immediately, got %+v", msg)
+	}
+	v.bounds("确认仅此屏")
+	v.click("取消仅此屏")
+	if v.remote.desktop.soloConfirmArmed {
+		t.Fatal("expected cancel to disarm solo-display confirmation")
+	}
+	// Confirming sends solo-display and displays a non-technical feedback toast.
+	v.click("仅此屏")
+	v.click("确认仅此屏")
 	if msg := v.last(); msg.Type != "screen" || msg.Action != "solo-display" || msg.DisplayID != 1 {
-		t.Fatalf("expected solo-display 1, got %+v", msg)
+		t.Fatalf("expected solo-display 1 after confirmation, got %+v", msg)
+	}
+	if !strings.Contains(v.remote.desktop.toast, "内屏") || !strings.Contains(v.remote.desktop.toast, "恢复多屏") {
+		t.Fatalf("expected solo-display feedback toast, got %q", v.remote.desktop.toast)
 	}
 	// Simulate Mac response with display 2 temporarily disabled -> shows 恢复多屏.
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","main":true,"builtin":true,"enabled":true,"active":true},{"id":2,"name":"屏1","enabled":false,"active":false}]}`)
@@ -496,6 +522,9 @@ func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
 	v.click("恢复多屏")
 	if msg := v.last(); msg.Type != "screen" || msg.Action != "restore-displays" {
 		t.Fatalf("expected restore-displays, got %+v", msg)
+	}
+	if !strings.Contains(v.remote.desktop.toast, "已恢复多屏") {
+		t.Fatalf("expected restore-displays toast, got %q", v.remote.desktop.toast)
 	}
 
 	// 3. Proactive landscape check: if screen-state arrives BEFORE control-state
@@ -513,5 +542,44 @@ func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
 	v2.Frame()
 	if !v2.remote.desktop.open {
 		t.Fatal("expected gaining control while already in landscape to proactively open desktop")
+	}
+}
+
+func TestFullscreenVoiceSingleHapticAndStartingDistinction(t *testing.T) {
+	v := render(t, nil)
+	haptics := &countingHaptics{}
+	v.remote.pad.haptic = haptics
+	v.Resize(1133, 744)
+	v.Frame()
+	v.message(availableScreen)
+	v.Frame()
+
+	// Starting state (mic opening) shows "开启中" (NOT "停止") so user isn't misled to speak early.
+	v.remote.starting = true
+	v.remote.refresh()
+	v.Frame()
+	if !v.HasText("开启中") {
+		t.Fatalf("expected fullscreen voice button to show 开启中 while starting, got %v", v.Texts())
+	}
+	if _, ok := v.Find("停止听写"); ok {
+		t.Fatal("starting state must not claim 停止听写 before mic is actually live")
+	}
+
+	// Recording state switches to bright recording "停止" / "停止听写".
+	v.remote.starting = false
+	v.message(`{"type":"caption","phase":"listening"}`)
+	v.Frame()
+	if !v.HasText("停止") {
+		t.Fatalf("expected fullscreen voice button to show 停止 once listening, got %v", v.Texts())
+	}
+	v.click("停止听写")
+	v.message(`{"type":"caption","phase":"idle"}`)
+	v.Frame()
+
+	// Clicking fullscreen voice button to start dictation fires EXACTLY 1 haptic (no button+startVoice double haptic).
+	haptics.lights = 0
+	v.click("轻点说话")
+	if haptics.lights != 1 {
+		t.Fatalf("expected exactly 1 light haptic when tapping fullscreen voice button, got %d", haptics.lights)
 	}
 }

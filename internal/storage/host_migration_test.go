@@ -81,6 +81,24 @@ func TestAppStyleRuleHostMigrationAndCRUD(t *testing.T) {
 		t.Fatalf("expected ErrInvalidConfig for empty target rule, got %v", err)
 	}
 
+	// Reject non-empty invalid Host even when AppName is provided (never silently wipe Host).
+	if _, err := store.SaveAppStyleRule(ctx, domain.AppStyleRule{
+		AppName: "Google Chrome",
+		Host:    "file:///etc/passwd",
+		SceneID: "polish",
+		Enabled: true,
+	}); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for invalid host with appName, got %v", err)
+	}
+	if _, err := store.SaveAppStyleRule(ctx, domain.AppStyleRule{
+		AppName: "Google Chrome",
+		Host:    "bad host!!",
+		SceneID: "polish",
+		Enabled: true,
+	}); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for malformed host with appName, got %v", err)
+	}
+
 	// Create pure-host rule (normalized from full URL).
 	hostOnly, err := store.SaveAppStyleRule(ctx, domain.AppStyleRule{
 		Host:         "https://GitHub.com/org/repo",

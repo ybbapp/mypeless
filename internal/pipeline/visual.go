@@ -131,9 +131,55 @@ func (c *Controller) AddVisualCapture(data []byte, mime string, width, height in
 		return false
 	}
 	c.snapshot.Capsule.VisualCount = rec.visual.Count()
+	c.snapshot.Capsule.VisualNotice = domain.Message{}
 	c.publishLocked()
 	c.mu.Unlock()
 	return true
+}
+
+// VisualCaptureCount returns the number of screenshots attached to the active
+// recording session.
+func (c *Controller) VisualCaptureCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rec == nil || c.rec.stopping || c.rec.cancelled || c.rec.visual == nil {
+		return 0
+	}
+	return c.rec.visual.Count()
+}
+
+// VisualCaptureFull reports whether the active recording session has already
+// reached the per-dictation screenshot limit (3 captures).
+func (c *Controller) VisualCaptureFull() bool {
+	return c.VisualCaptureCount() >= 3
+}
+
+// NotifyVisualNotice displays a transient visual-capture notice (such as limit
+// reached or Screen Recording permission failure) on the Capsule during an
+// active recording session without interrupting audio capture.
+func (c *Controller) NotifyVisualNotice(msg domain.Message) {
+	c.mu.Lock()
+	if c.rec == nil || c.rec.stopping || c.rec.cancelled {
+		c.mu.Unlock()
+		return
+	}
+	rec := c.rec
+	c.snapshot.Capsule.VisualNotice = msg
+	c.publishLocked()
+	c.mu.Unlock()
+
+	if msg.Key == "" {
+		return
+	}
+	time.AfterFunc(3*time.Second, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.rec != rec || c.snapshot.Capsule.VisualNotice.Key != msg.Key {
+			return
+		}
+		c.snapshot.Capsule.VisualNotice = domain.Message{}
+		c.publishLocked()
+	})
 }
 
 // HasActiveRecording reports whether a dictation recording session is currently

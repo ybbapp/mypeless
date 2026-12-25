@@ -102,3 +102,31 @@ func TestPolishDictationSilentImageFallback(t *testing.T) {
 		t.Fatalf("expected first call to include images and OCR context")
 	}
 }
+
+func TestControllerVisualCaptureFullAndNotice(t *testing.T) {
+	c := NewController(Deps{})
+	c.mu.Lock()
+	c.rec = &recordingSession{visual: NewVisualCaptureCollector(time.Now())}
+	c.snapshot.Capsule.Phase = domain.CapsuleListening
+	c.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		if c.VisualCaptureFull() {
+			t.Fatalf("should not be full at %d captures", i)
+		}
+		if !c.AddVisualCapture([]byte{1, 2, 3}, "image/jpeg", 100, 100) {
+			t.Fatalf("expected capture %d to succeed", i+1)
+		}
+	}
+	if !c.VisualCaptureFull() || c.VisualCaptureCount() != 3 {
+		t.Fatalf("expected full at 3 captures, got count=%d full=%v", c.VisualCaptureCount(), c.VisualCaptureFull())
+	}
+	if c.AddVisualCapture([]byte{4, 5}, "image/jpeg", 100, 100) {
+		t.Fatal("expected 4th capture to be rejected")
+	}
+
+	c.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+	if snap := c.Snapshot(); snap.Capsule.VisualNotice.Key != "screen.select.limitReached" {
+		t.Fatalf("expected limitReached visual notice in snapshot, got %+v", snap.Capsule.VisualNotice)
+	}
+}

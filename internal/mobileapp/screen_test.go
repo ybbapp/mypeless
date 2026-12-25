@@ -119,15 +119,90 @@ func TestScreenErrorRetry(t *testing.T) {
 	v := render(t, nil)
 	v.message(availableScreen)
 	v.click("看桌面")
-	for _, code := range []string{"screen_permission_required", "screen_unavailable"} {
-		v.message(`{"type":"remote-error","code":"` + code + `"}`)
-		if !strings.Contains(v.remote.desktop.notice, "录制") || v.remote.status != "" {
-			t.Fatal(v.Texts())
+
+	// 1. Permission error gives full Mac Settings path and explicit action button.
+	v.message(`{"type":"remote-error","code":"screen_permission_required"}`)
+	if !strings.Contains(v.remote.desktop.notice, "系统设置 → 隐私与安全性 → 屏幕录制") || v.remote.status != "" {
+		t.Fatalf("expected full Mac screen recording settings path, got %q", v.remote.desktop.notice)
+	}
+	v.click("我已开启，重试")
+	if v.last().Action != "start" || v.remote.desktop.notice != "" {
+		t.Fatal(v.last())
+	}
+
+	// 2. General unavailable error uses unified "桌面画面" terminology (no "桌面直播").
+	v.message(`{"type":"remote-error","code":"screen_unavailable"}`)
+	if !strings.Contains(v.remote.desktop.notice, "桌面画面") || strings.Contains(v.remote.desktop.notice, "桌面直播") {
+		t.Fatalf("expected unified 桌面画面 copy, got %q", v.remote.desktop.notice)
+	}
+	v.click("重试")
+	if v.last().Action != "start" || v.remote.desktop.notice != "" {
+		t.Fatal(v.last())
+	}
+
+	// 3. Decoder failure avoids "解码" jargon and offers "切流畅模式重试".
+	v.remote.prefs.ScreenQuality = screenQualityUltra
+	v.remote.screenFailure("decoder")
+	v.Frame()
+	if strings.Contains(v.remote.desktop.notice, "解码") {
+		t.Fatalf("decoder error must avoid engineering jargon, got %q", v.remote.desktop.notice)
+	}
+	v.click("切流畅模式重试")
+	if v.remote.prefs.ScreenQuality != screenQualitySmooth {
+		t.Fatalf("expected smooth quality preset, got %q", v.remote.prefs.ScreenQuality)
+	}
+	if v.last().Action != "start" || v.last().MaxEdge != 1600 || v.remote.desktop.notice != "" {
+		t.Fatalf("expected smooth retry start command (maxEdge=1600), got %+v", v.last())
+	}
+}
+
+func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
+	v := render(t, nil)
+	v.message(availableScreen)
+	v.click("看桌面")
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
+
+	// 1. Enter narrow landscape fullscreen (1-col wing): NO engineering transport toggle in HUD,
+	// while BOTH zoom buttons ("缩放" + "2.2×") remain preserved.
+	v.click("全屏")
+	v.Resize(667, 375)
+	v.Frame()
+	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输"} {
+		if _, ok := v.Find(forbidden); ok {
+			t.Fatalf("fullscreen HUD must not expose engineering transport button %q", forbidden)
 		}
-		v.click("重试")
-		if v.last().Action != "start" || v.remote.desktop.notice != "" {
-			t.Fatal(v.last())
-		}
+	}
+	v.bounds("缩放")
+	v.bounds("2.2×")
+
+	// 2. Exit fullscreen, return to portrait, and open Settings -> toggle "画面传输" between 标准模式 and 极速直连.
+	v.click("退出全屏")
+	v.Resize(390, 1500)
+	v.Frame()
+	v.click("关闭桌面")
+	v.click("设置")
+	if !v.HasText("画面传输 · 标准模式") {
+		t.Fatalf("expected settings to show 画面传输 · 标准模式, got %v", v.Texts())
+	}
+	v.click("画面传输")
+	if v.remote.prefs.ScreenTransport != screenTransportUDPFEC {
+		t.Fatalf("expected ScreenTransport=udp_fec after toggle, got %q", v.remote.prefs.ScreenTransport)
+	}
+	if !v.HasText("画面传输 · 极速直连") {
+		t.Fatalf("expected settings to show 画面传输 · 极速直连, got %v", v.Texts())
+	}
+
+	// 3. Reopen desktop and simulate 300ms UDP timeout fallback -> state syncs to webrtc + toast shown.
+	v.click("返回")
+	v.click("看桌面")
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true,"transport":"udp_fec"}`)
+	v.remote.handleUDPTransportFallback(nil)
+	v.Frame()
+	if v.remote.prefs.ScreenTransport != screenTransportWebRTC || v.remote.desktop.state.Transport != screenTransportWebRTC {
+		t.Fatalf("expected fallback to sync pref and active transport to webrtc, got pref=%q state=%q", v.remote.prefs.ScreenTransport, v.remote.desktop.state.Transport)
+	}
+	if !strings.Contains(v.remote.desktop.toast, "已自动切回标准模式") || !v.HasText("当前网络不支持极速直连，已自动切回标准模式") {
+		t.Fatalf("expected non-technical fallback toast, got toast=%q texts=%v", v.remote.desktop.toast, v.Texts())
 	}
 }
 

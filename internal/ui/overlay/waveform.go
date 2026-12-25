@@ -332,6 +332,7 @@ const (
 	iconInsert
 	iconReturn
 	iconReset
+	iconImage
 )
 
 func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
@@ -478,6 +479,18 @@ func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
 				LineTo(x+w*0.22, y+h*0.41).
 				LineTo(x+w*0.43, y+h*0.36)
 			p.StrokePath(&path, strokeW*0.95, col)
+
+		case iconImage:
+			// Crisp monochrome image-frame icon matching iconGlobe / iconCopy line weight.
+			p.Border(ui.Rect{X: x + w*0.10, Y: y + h*0.16, W: w * 0.80, H: h * 0.68}, col, strokeW*0.90, w*0.14)
+			dotR := max(strokeW*0.60, 0.9)
+			p.Fill(ui.Rect{X: x + w*0.33 - dotR, Y: y + h*0.37 - dotR, W: dotR * 2, H: dotR * 2}, col, dotR)
+			path.MoveTo(x+w*0.16, y+h*0.76).
+				LineTo(x+w*0.42, y+h*0.52).
+				LineTo(x+w*0.58, y+h*0.64).
+				LineTo(x+w*0.72, y+h*0.48).
+				LineTo(x+w*0.86, y+h*0.76)
+			p.StrokePath(&path, strokeW*0.85, col)
 		}
 	})
 

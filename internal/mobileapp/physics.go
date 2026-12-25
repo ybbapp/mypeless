@@ -402,6 +402,7 @@ type pad struct {
 	onMouseAction                                           func()
 	onInputActivity                                         func()
 	onCursorDelta                                           func(dx, dy float64)
+	onClick                                                 func(button string)
 	haptic                                                  HapticDriver
 
 	SystemSwitcherSupported bool
@@ -433,6 +434,12 @@ func (pad *pad) notifyMouseAction() {
 func (pad *pad) notifyInputActivity() {
 	if pad.onInputActivity != nil {
 		pad.onInputActivity()
+	}
+}
+
+func (pad *pad) notifyClick(button string) {
+	if pad.onClick != nil {
+		pad.onClick(button)
 	}
 }
 
@@ -550,6 +557,7 @@ func (pad *pad) startDrag() {
 	pad.dragging = true
 	if pad.send(command{Type: "mouse-down", Button: "left"}) {
 		pad.notifyInputActivity()
+		pad.notifyClick("left")
 	}
 	pad.haptic.Medium()
 }
@@ -815,6 +823,7 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		if !alreadyDown {
 			if pad.send(command{Type: "mouse-down", Button: "left"}) {
 				pad.notifyInputActivity()
+				pad.notifyClick("left")
 			}
 			pad.haptic.Medium()
 		}
@@ -986,6 +995,7 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		} else if pad.second {
 			if pad.send(command{Type: "mouse-click", Button: "left", Count: 2}) {
 				pad.notifyMouseAction()
+				pad.notifyClick("left")
 			}
 			pad.haptic.Medium()
 		} else {
@@ -1007,6 +1017,7 @@ func (pad *pad) twoFingers(delta point, tap bool) {
 	if tap {
 		if pad.send(command{Type: "mouse-click", Button: "right", Count: 1}) {
 			pad.notifyMouseAction()
+			pad.notifyClick("right")
 		}
 		pad.haptic.Medium()
 	} else {
@@ -1021,6 +1032,7 @@ func (pad *pad) flushTap() {
 	if !pad.released.IsZero() {
 		if pad.send(command{Type: "mouse-click", Button: "left", Count: 1}) {
 			pad.notifyMouseAction()
+			pad.notifyClick("left")
 		}
 		pad.released = time.Time{}
 	}

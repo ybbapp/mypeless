@@ -1372,10 +1372,6 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun triggerVoice() {
-        // Optimistic haptic feedback immediately on tap before route/mic setup.
-        if (::keyboard.isInitialized) {
-            keyboard.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-        }
         voiceTapElapsedMs = android.os.SystemClock.elapsedRealtime()
         voiceLiveLogged = false
         dismissVoiceRevertOffer(refresh = false)

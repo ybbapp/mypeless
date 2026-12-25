@@ -184,6 +184,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	codexPool := codexrpc.NewCodexPool(codexrpc.CodexConfig{FindBinary: agentcli.FindBinary})
 	codexClient := llm.NewCodexClient(codexPool)
 	llmClient := llm.NewRouterClient(openaiClient, codexClient)
+	var visualSelect *overlay.VisualSelectOverlay
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Usage:          store,
 		Pricing:        agentRunner.PricingCatalog(),
@@ -232,6 +233,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 		OnRecordingActive: func(active bool) {
 			hotkey.SetMouseShakeActive(active)
+			if !active && visualSelect != nil {
+				visualSelect.Close()
+			}
 		},
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
@@ -309,7 +313,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
 	capsule.Start(ctx)
 
-	visualSelect := overlay.NewVisualSelectOverlay(app, tr, func() domain.Language {
+	visualSelect = overlay.NewVisualSelectOverlay(app, tr, func() domain.Language {
 		lang := ctrl.Snapshot().Settings.Language
 		if lang == "" {
 			return i18n.DetectUILanguage()
@@ -319,31 +323,54 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		if !ctrl.HasActiveRecording() {
 			return
 		}
+		if ctrl.VisualCaptureFull() {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+			return
+		}
 		data, w, h, err := screen.CaptureRect(rect)
 		if err != nil {
 			log.Printf("visual capture failed: %v", err)
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.captureFailed"})
 			return
 		}
-		ctrl.AddVisualCapture(data, "image/jpeg", w, h)
+		if !ctrl.AddVisualCapture(data, "image/jpeg", w, h) {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+		}
 	})
 	hotkey.SetMouseShakeHandler(func() {
-		if ctrl.HasActiveRecording() {
-			visualSelect.Show()
+		if !ctrl.HasActiveRecording() {
+			return
 		}
+		if ctrl.VisualCaptureFull() {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+			return
+		}
+		visualSelect.Show()
 	})
 	hotkey.SetQuickCaptureHandler(func() {
 		if !ctrl.HasActiveRecording() {
 			return
 		}
+		if ctrl.VisualCaptureFull() {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+			return
+		}
 		data, w, h, err := screen.CaptureAroundCursor(screen.Rect{Width: 800, Height: 500})
 		if err != nil {
 			log.Printf("quick visual capture failed: %v", err)
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.captureFailed"})
 			return
 		}
-		ctrl.AddVisualCapture(data, "image/jpeg", w, h)
+		if !ctrl.AddVisualCapture(data, "image/jpeg", w, h) {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+		}
 	})
 	phoneMic.SetScreenSelectHandler(func(x, y, w, h float64) {
 		if !ctrl.HasActiveRecording() {
+			return
+		}
+		if ctrl.VisualCaptureFull() {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
 			return
 		}
 		cur, _ := screen.CursorLocation()
@@ -360,9 +387,12 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		data, iw, ih, err := screen.CaptureRect(rect)
 		if err != nil {
 			log.Printf("remote visual capture failed: %v", err)
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.captureFailed"})
 			return
 		}
-		ctrl.AddVisualCapture(data, "image/jpeg", iw, ih)
+		if !ctrl.AddVisualCapture(data, "image/jpeg", iw, ih) {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+		}
 	})
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		hotkey.SetMouseShakeActive(false)

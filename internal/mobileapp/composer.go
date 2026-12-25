@@ -508,8 +508,10 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		}
 		state := a.voiceControls()
 		switch {
-		case state.recording || state.starting:
+		case state.recording:
 			return t("stop")
+		case state.starting:
+			return t("starting")
 		case state.skip:
 			return t("skip")
 		case state.busy:
@@ -722,7 +724,17 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 				drawBorder = false
 				iconKind = "close"
 				text = t("releaseCancel")
-			case state.recording || state.starting:
+			case state.starting:
+				btnBg = composerColor(dark, "#0284C7", "#0369A1")
+				btnFg = white
+				drawBorder = false
+				iconKind = "loading"
+				text = t("starting")
+				nowSec := float64(p.Now().UnixMilli()%60000) / 1000.0
+				pulse := float32(0.14 + 0.14*(0.5+0.5*math.Sin(nowSec*5.0)))
+				p.Fill(ui.Rect{X: r.X - 3, Y: r.Y - 3, W: r.W + 6, H: r.H + 6}, btnBg.Alpha(pulse), radius+3)
+				p.RepaintNext()
+			case state.recording:
 				btnBg = composerColor(dark, "#10B981", "#059669")
 				btnFg = white
 				drawBorder = false
