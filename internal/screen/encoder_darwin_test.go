@@ -2,6 +2,8 @@ package screen
 
 import (
 	"bytes"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -246,5 +248,101 @@ func TestApplyBWEFromEncoderCallbackDoesNotDeadlock(t *testing.T) {
 	}
 	if err := service.Stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStressVTEncoderReconfigureAndBWE(t *testing.T) {
+	if err := loadCapture(); err != nil {
+		t.Fatal(err)
+	}
+	if !(&streamer{}).SupportsCodec(domain.ScreenCodecHEVC) && !(&streamer{}).SupportsCodec(domain.ScreenCodecH264) {
+		t.Skip("hardware encoder unavailable")
+	}
+	codec := domain.ScreenCodecHEVC
+	if !(&streamer{}).SupportsCodec(codec) {
+		codec = domain.ScreenCodecH264
+	}
+	defer autoreleasePool()()
+
+	var mu sync.Mutex
+	var samples atomic.Int64
+	service := &streamer{}
+	policy := newAdaptive()
+	status := policy.status(codec, 1600, 900)
+	onSample := func(s domain.ScreenSample) {
+		samples.Add(1)
+		// Simulate internal/phonemic/screen.go work on vtencoder-callback-queue.
+		mu.Lock()
+		_ = len(s.Data)
+		mu.Unlock()
+		service.ApplyBWE(2_500_000 + int(samples.Load()%5)*500_000)
+	}
+	onFail := func(err error) {
+		t.Logf("stress encoder callback error: %v", err)
+	}
+	enc, err := newEncoder(status, onSample, onFail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &capture{owner: service, encoder: enc, policy: policy, status: status, width: 1600, height: 900, onSample: onSample, onStatus: func(domain.ScreenStreamStatus) {}}
+	service.current = run
+	enc.setIdle(run.encoderIdle)
+
+	var pixel uintptr
+	if code := captureAPI.createPixel(0, status.Width, status.Height, 0x34323076, 0, &pixel); code != 0 {
+		t.Fatal(code)
+	}
+	run.cache(pixel)
+	vt.release(pixel)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 50 {
+			service.ApplyBWE(1_500_000 + (i%6)*800_000)
+			if i%5 == 0 {
+				next := status
+				if i%10 == 0 {
+					next.Width, next.Height, next.Tier = 1280, 720, 1
+				} else {
+					next.Width, next.Height, next.Tier = 1600, 900, 2
+				}
+				var nextPixel uintptr
+				if code := captureAPI.createPixel(0, next.Width, next.Height, 0x34323076, 0, &nextPixel); code == 0 {
+					rep, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
+					if err == nil {
+						run.frames.Lock()
+						old := run.encoder
+						rep.setIdle(run.encoderIdle)
+						run.encoder = rep
+						run.status = next
+						run.cache(nextPixel)
+						vt.release(nextPixel)
+						run.submit()
+						run.frames.Unlock()
+						old.close()
+					} else {
+						vt.release(nextPixel)
+					}
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	for range 120 {
+		run.frames.Lock()
+		if !run.closed && run.encoder != nil {
+			run.submit()
+		}
+		run.frames.Unlock()
+		time.Sleep(2 * time.Millisecond)
+	}
+	<-done
+	if err := service.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if samples.Load() == 0 {
+		t.Fatal("expected at least one encoded frame during stress test")
 	}
 }

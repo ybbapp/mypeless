@@ -3,17 +3,54 @@ package dev.mygo
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
-import android.media.MediaFormat
 import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.util.Log
 import java.nio.ByteBuffer
 
 // MyGo's binary module ABI keeps decoded pixels out of JSON and the UI thread.
 object ScreenStream : NativeModule() {
-    fun capabilities(): org.json.JSONObject {
-        val hz = PluginHost.activity?.display?.refreshRate ?: 60f
-        val hevc = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { i -> !i.isEncoder && i.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } } }.getOrDefault(false)
-        return org.json.JSONObject().put("zeroCopy", false).put("maxRefreshHz", hz.toInt()).put("hevcMain10", hevc).put("hevcMain444", false)
+    private const val TAG = "Mypeless"
+
+    @Suppress("DEPRECATION")
+    private fun displayRefreshRate(): Float {
+        val activity = PluginHost.activity ?: return 60f
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.display?.refreshRate ?: 60f
+            } else {
+                activity.windowManager?.defaultDisplay?.refreshRate ?: 60f
+            }
+        }.getOrDefault(60f)
     }
+
+    private fun supportsHevcMain10(): Boolean = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            if (info.isEncoder) return@any false
+            val supported = info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
+            if (!supported) return@any false
+            val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC) }.getOrNull()
+                ?: return@any false
+            caps.profileLevels.any { pl ->
+                pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+            }
+        }
+    }.getOrDefault(false)
+
+    fun capabilities(): org.json.JSONObject {
+        val hz = displayRefreshRate().coerceAtLeast(30f)
+        val hevcMain10 = supportsHevcMain10()
+        return org.json.JSONObject()
+            .put("zeroCopy", false)
+            .put("maxRefreshHz", hz.toInt())
+            .put("hevcMain10", hevcMain10)
+            .put("hevcMain444", false)
+    }
+
     override fun direct(sym: String, h: Long, args: LongArray): Long {
         if (sym != "supportsHEVC") return 0
         val supported = runCatching {
@@ -42,73 +79,232 @@ object ScreenStream : NativeModule() {
 }
 
 private class Decoder : AutoCloseable {
+    companion object {
+        private const val TAG = "Mypeless"
+        private const val MAX_DIM = 4096
+        private const val INPUT_TIMEOUT_US = 12_000L
+        private const val OUTPUT_TIMEOUT_US = 12_000L
+        private const val MAX_OUTPUT_POLLS = 8
+    }
+
     private var codec: MediaCodec? = null
+    private var codecName: String = ""
     private var configuration = byteArrayOf()
+    private var configuredWidth = 0
+    private var configuredHeight = 0
+    private var configuredHEVC = false
     private var uRow = ByteArray(0)
     private var vRow = ByteArray(0)
     private var uvOut = ByteArray(0)
+    private var loggedInvalidDims = false
 
     override fun close() {
-        codec?.release()
+        val current = codec
         codec = null
+        codecName = ""
+        configuration = byteArrayOf()
+        configuredWidth = 0
+        configuredHeight = 0
+        configuredHEVC = false
+        if (current != null) {
+            runCatching { current.stop() }
+            runCatching { current.release() }
+        }
     }
 
-    // Pion emits one Annex-B access unit. Keep the parameter sets as codec
-    // configuration so a new keyframe can change the encoder's resolution.
-    private fun configure(w: Int, h: Int, hevc: Boolean, data: ByteArray): Int {
-        val sets = mutableListOf<ByteArray>()
-        var offset = 0
-        while (offset + 4 < data.size) {
-            val header = data[offset + 4].toInt()
-            val parameter = if (hevc) ((header shr 1) and 63) in 32..34 else (header and 31) in 7..8
-            if (!parameter) break
-            var end = offset + 5
-            while (end + 3 < data.size && !(data[end].toInt() == 0 && data[end + 1].toInt() == 0 &&
-                data[end + 2].toInt() == 0 && data[end + 3].toInt() == 1)) end++
-            if (end + 3 >= data.size) end = data.size
-            sets.add(data.copyOfRange(offset, end))
-            offset = end
+    // Locate the next Annex-B start code (00 00 01 or 00 00 00 01).
+    private fun findStartCode(data: ByteArray, from: Int): Pair<Int, Int>? {
+        var i = from.coerceAtLeast(0)
+        while (i + 3 <= data.size) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                if (i + 4 <= data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                    return i to 4
+                }
+                if (data[i + 2].toInt() == 1) {
+                    return i to 3
+                }
+            }
+            i++
         }
-        if (sets.isEmpty()) return 0
-        require(sets.size == if (hevc) 3 else 2)
-        val config = data.copyOf(offset)
-        if (codec != null && configuration.contentEquals(config)) return offset
+        return null
+    }
+
+    private fun isParameterSet(nalHeader: Int, hevc: Boolean): Boolean =
+        if (hevc) ((nalHeader shr 1) and 63) in 32..34 else (nalHeader and 31) in 7..8
+
+    private fun isVCLSlice(nalHeader: Int, hevc: Boolean): Boolean =
+        if (hevc) ((nalHeader shr 1) and 63) <= 31 else (nalHeader and 31) in 1..5
+
+    private fun normalizeStartCode4(nalPayload: ByteArray, start: Int, end: Int): ByteArray {
+        val len = end - start
+        val out = ByteArray(4 + len)
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 1
+        System.arraycopy(nalPayload, start, out, 4, len)
+        return out
+    }
+
+    private data class ParsedConfig(
+        val configBytes: ByteArray,
+        val sets: List<ByteArray>,
+        val vclOffset: Int
+    )
+
+    // Parse parameter sets (HEVC VPS/SPS/PPS or H.264 SPS/PPS) even when
+    // preceded by AUD/SEI NALs or formatted with 3-byte start codes.
+    private fun parseParameterSets(hevc: Boolean, data: ByteArray): ParsedConfig? {
+        val sets = mutableListOf<ByteArray>()
+        var vclOffset = -1
+        var cursor = 0
+        while (cursor < data.size) {
+            val sc = findStartCode(data, cursor) ?: break
+            val nalStart = sc.first + sc.second
+            if (nalStart >= data.size) break
+            val next = findStartCode(data, nalStart)
+            val nalEnd = next?.first ?: data.size
+            val header = data[nalStart].toInt() and 0xFF
+            if (isParameterSet(header, hevc)) {
+                sets.add(normalizeStartCode4(data, nalStart, nalEnd))
+            } else if (isVCLSlice(header, hevc)) {
+                vclOffset = sc.first
+                break
+            }
+            cursor = nalEnd
+        }
+        val minSets = if (hevc) 3 else 2
+        if (sets.size < minSets) return null
+        val kept = if (sets.size == minSets) sets else sets.take(minSets)
+        val total = kept.sumOf { it.size }
+        val config = ByteArray(total)
+        var pos = 0
+        for (s in kept) {
+            System.arraycopy(s, 0, config, pos, s.size)
+            pos += s.size
+        }
+        val startOffset = if (vclOffset >= 0) vclOffset else data.size
+        return ParsedConfig(config, kept, startOffset)
+    }
+
+    // Configure or reconfigure MediaCodec when parameter sets or codec change.
+    private fun configure(w: Int, h: Int, hevc: Boolean, data: ByteArray): Int {
+        val parsed = parseParameterSets(hevc, data) ?: return 0
+        val sameCodec = codec != null &&
+            configuredHEVC == hevc &&
+            configuration.contentEquals(parsed.configBytes)
+        if (sameCodec) return parsed.vclOffset
+
+        val initW = if (w in 1..MAX_DIM) w else configuredWidth.takeIf { it in 1..MAX_DIM } ?: return 0
+        val initH = if (h in 1..MAX_DIM) h else configuredHeight.takeIf { it in 1..MAX_DIM } ?: return 0
+
+        if (codec != null) {
+            Log.i(TAG, "ScreenStream: reconfiguring codec=$codecName hevc=$hevc ${configuredWidth}x${configuredHeight}->${initW}x${initH} cfgBytes=${parsed.configBytes.size}")
+        }
         close()
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, w, h)
+        val format = MediaFormat.createVideoFormat(mime, initW, initH)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
         runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
         runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60) }
-        if (hevc) format.setByteBuffer("csd-0", ByteBuffer.wrap(config))
-        else sets.forEachIndexed { i, set -> format.setByteBuffer("csd-$i", ByteBuffer.wrap(set)) }
+        if (hevc) {
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(parsed.configBytes))
+        } else {
+            parsed.sets.forEachIndexed { i, set ->
+                format.setByteBuffer("csd-$i", ByteBuffer.wrap(set))
+            }
+        }
         val decoder = MediaCodec.createDecoderByType(mime)
         codec = decoder
-        decoder.configure(format, null, null, 0)
-        decoder.start()
-        configuration = config
-        return offset
+        codecName = runCatching { decoder.name }.getOrDefault(mime)
+        try {
+            decoder.configure(format, null, null, 0)
+            decoder.start()
+        } catch (e: Throwable) {
+            Log.e(TAG, "ScreenStream: configure/start failed codec=$codecName mime=$mime size=${initW}x${initH} cfgBytes=${parsed.configBytes.size}: ${formatError(e)}", e)
+            close()
+            throw e
+        }
+        configuration = parsed.configBytes
+        configuredWidth = initW
+        configuredHeight = initH
+        configuredHEVC = hevc
+        loggedInvalidDims = false
+        Log.i(TAG, "ScreenStream: started codec=$codecName mime=$mime size=${initW}x${initH} cfgBytes=${parsed.configBytes.size}")
+        return parsed.vclOffset
     }
 
+    private fun formatError(e: Throwable): String {
+        if (e is MediaCodec.CodecException) {
+            return "${e.javaClass.simpleName}(code=${e.errorCode}, recoverable=${e.isRecoverable}, transient=${e.isTransient}, info=${e.diagnosticInfo}): ${e.message}"
+        }
+        return "${e.javaClass.simpleName}: ${e.message}"
+    }
+
+    @Suppress("DEPRECATION")
     fun decode(w: Int, h: Int, hevc: Boolean, data: ByteArray, output: ByteBuffer): Long {
-        if (w !in 1..4096 || h !in 1..4096) return 0
+        if (data.isEmpty()) return 0
+        if (codec == null && (w !in 1..MAX_DIM || h !in 1..MAX_DIM)) {
+            if (!loggedInvalidDims) {
+                loggedInvalidDims = true
+                Log.w(TAG, "ScreenStream: waiting for valid dimensions (got ${w}x${h}, hevc=$hevc, len=${data.size})")
+            }
+            return 0
+        }
         try {
             val start = configure(w, h, hevc, data)
             val decoder = codec ?: return 0
-            if (data.size == start) return 0
-            val slot = decoder.dequeueInputBuffer(12000)
-            check(slot >= 0)
-            decoder.getInputBuffer(slot)!!.put(data, start, data.size - start)
-            decoder.queueInputBuffer(slot, 0, data.size - start, System.nanoTime() / 1000, 0)
+            if (start >= data.size) return 0
+            val payloadLen = data.size - start
+            val slot = decoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (slot < 0) {
+                Log.w(TAG, "ScreenStream: dequeueInputBuffer timeout (codec=$codecName, size=${configuredWidth}x${configuredHeight}, payload=$payloadLen)")
+                return 0
+            }
+            val inBuf = decoder.getInputBuffer(slot)
+                ?: throw IllegalStateException("MediaCodec input buffer null for slot=$slot")
+            if (inBuf.capacity() < payloadLen) {
+                decoder.queueInputBuffer(slot, 0, 0, 0, 0)
+                throw IllegalStateException("MediaCodec input buffer too small: cap=${inBuf.capacity()} need=$payloadLen")
+            }
+            inBuf.clear()
+            inBuf.put(data, start, payloadLen)
+            decoder.queueInputBuffer(slot, 0, payloadLen, System.nanoTime() / 1000, 0)
+
             val info = MediaCodec.BufferInfo()
-            var index = decoder.dequeueOutputBuffer(info, 8000)
-            while (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) index = decoder.dequeueOutputBuffer(info, 8000)
+            var index = MediaCodec.INFO_TRY_AGAIN_LATER
+            var polls = 0
+            while (polls < MAX_OUTPUT_POLLS) {
+                index = decoder.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
+                polls++
+                when (index) {
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = runCatching { decoder.outputFormat }.getOrNull()
+                        Log.i(TAG, "ScreenStream: output format changed codec=$codecName fmt=$fmt")
+                    }
+                    MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                        // Legacy status; retry dequeue immediately.
+                    }
+                    else -> break
+                }
+            }
             if (index < 0) return 0
             try {
-                return decoder.getOutputImage(index)!!.use { copyNV12(it, output) }
+                val image = decoder.getOutputImage(index)
+                if (image == null) {
+                    Log.w(TAG, "ScreenStream: getOutputImage returned null (codec=$codecName, index=$index, flags=${info.flags})")
+                    return 0
+                }
+                return image.use { copyNV12(it, output) }
             } finally {
                 decoder.releaseOutputBuffer(index, false)
             }
         } catch (e: Exception) {
+            Log.e(
+                TAG,
+                "ScreenStream: decode error codec=$codecName hevc=$hevc dims=${w}x${h} configured=${configuredWidth}x${configuredHeight} dataLen=${data.size} cfgLen=${configuration.size}: ${formatError(e)}",
+                e
+            )
             close()
             throw e
         }
@@ -118,7 +314,10 @@ private class Decoder : AutoCloseable {
         val crop = image.cropRect
         val w = crop.width()
         val h = crop.height()
-        require(w % 2 == 0 && h % 2 == 0 && w * h * 3 / 2 <= output.capacity())
+        val required = w * h * 3 / 2
+        require(w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0 && required <= output.capacity()) {
+            "invalid NV12 frame crop=${w}x${h} required=$required capacity=${output.capacity()}"
+        }
         output.clear()
 
         // 1. Bulk-copy Y luma plane (single shot when rowStride == w).

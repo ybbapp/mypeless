@@ -136,6 +136,12 @@ func (*streamer) SupportsCodec(codec domain.ScreenCodec) bool {
 
 const maxEncoderInFlight = 2
 
+type encodedEvent struct {
+	sample    domain.ScreenSample
+	err       error
+	hasSample bool
+}
+
 type encoder struct {
 	session, id   uintptr
 	codec         domain.ScreenCodec
@@ -147,7 +153,70 @@ type encoder struct {
 	started, last time.Time
 	output        func(domain.ScreenSample)
 	failed        func(error)
+	outCh         chan encodedEvent
+	idleCh        chan struct{}
+	stopOut       chan struct{}
+	outDone       chan struct{}
 	mu            sync.Mutex
+}
+
+func (enc *encoder) startOutputWorker() {
+	enc.outCh = make(chan encodedEvent, 16)
+	enc.idleCh = make(chan struct{}, 1)
+	enc.stopOut = make(chan struct{})
+	enc.outDone = make(chan struct{})
+	go func() {
+		defer close(enc.outDone)
+		for {
+			select {
+			case <-enc.stopOut:
+				return
+			case ev := <-enc.outCh:
+				if enc.closed.Load() {
+					return
+				}
+				if ev.err != nil {
+					if enc.failed != nil {
+						enc.failed(ev.err)
+					}
+					continue
+				}
+				if ev.hasSample && enc.output != nil {
+					enc.output(ev.sample)
+				}
+			case <-enc.idleCh:
+				if enc.closed.Load() {
+					return
+				}
+				if idlePtr := enc.idleFn.Load(); idlePtr != nil && *idlePtr != nil {
+					(*idlePtr)()
+				}
+			}
+		}
+	}()
+}
+
+func (enc *encoder) enqueueEvent(ev encodedEvent) {
+	if enc.outCh == nil {
+		return
+	}
+	select {
+	case enc.outCh <- ev:
+	default:
+		if ev.hasSample {
+			enc.force.Store(true)
+		}
+	}
+}
+
+func (enc *encoder) signalIdle() {
+	if enc.idleCh == nil {
+		return
+	}
+	select {
+	case enc.idleCh <- struct{}{}:
+	default:
+	}
 }
 
 func (enc *encoder) setIdle(fn func()) {
@@ -212,6 +281,7 @@ func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSampl
 		return nil, err
 	}
 	enc.force.Store(true)
+	enc.startOutputWorker()
 	encoders.Store(enc.id, enc)
 	return enc, nil
 }
@@ -327,12 +397,17 @@ func (enc *encoder) close() {
 		vt.invalidate(session)
 		vt.release(session)
 	}
+	if enc.stopOut != nil {
+		close(enc.stopOut)
+		<-enc.outDone
+	}
 }
 
 func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
 	if enc == nil || enc.closed.Load() || fps <= 0 {
 		return
 	}
+	defer autoreleasePool()()
 	enc.mu.Lock()
 	if enc.closed.Load() || enc.session == 0 || enc.saturated() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
 		enc.mu.Unlock()
@@ -382,14 +457,10 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 			enc.inFlight.Store(0)
 			enc.busy.Store(false)
 		}
-		if idlePtr := enc.idleFn.Load(); idlePtr != nil && *idlePtr != nil {
-			(*idlePtr)()
-		}
+		enc.signalIdle()
 	}()
 	if code != 0 {
-		if enc.failed != nil {
-			enc.failed(fmt.Errorf("VT output: %d", code))
-		}
+		enc.enqueueEvent(encodedEvent{err: fmt.Errorf("VT output: %d", code)})
 		return
 	}
 	if flags&2 != 0 || buffer == 0 {
@@ -398,15 +469,11 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 	}
 	sample, err := enc.unpack(buffer)
 	if err != nil {
-		if enc.failed != nil {
-			enc.failed(err)
-		}
+		enc.enqueueEvent(encodedEvent{err: err})
 		return
 	}
 	sample.Duration = time.Duration(elapsed)
-	if enc.output != nil {
-		enc.output(sample)
-	}
+	enc.enqueueEvent(encodedEvent{sample: sample, hasSample: true})
 }
 
 func (enc *encoder) unpack(buffer uintptr) (domain.ScreenSample, error) {

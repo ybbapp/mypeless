@@ -1080,6 +1080,8 @@ func (run *capture) adjust() {
 		return
 	}
 	run.capW, run.capH = nextCapW, nextCapH
+	prev := run.status
+	targetBps := run.policy.targetBitrate(next)
 	if next.Width != run.status.Width || next.Height != run.status.Height {
 		replacement, err := newEncoderWithFallback(next, run.onSample, run.fail, run.videoProfile)
 		if err != nil {
@@ -1090,9 +1092,10 @@ func (run *capture) adjust() {
 		oldEnc = run.encoder
 		replacement.setIdle(run.encoderIdle)
 		run.encoder = replacement
-		_ = run.encoder.configureRate(next, run.policy.targetBitrate(next), false)
+		run.videoProfile = replacement.profileToHEVC()
+		_ = run.encoder.configureRate(next, targetBps, false)
 		run.resizeCache(next)
-	} else if err := run.encoder.configureRate(next, run.policy.targetBitrate(next), false); err != nil {
+	} else if err := run.encoder.configureRate(next, targetBps, false); err != nil {
 		run.frames.Unlock()
 		run.fail(err)
 		return
@@ -1104,5 +1107,6 @@ func (run *capture) adjust() {
 	if oldEnc != nil {
 		oldEnc.close()
 	}
+	log.Printf("screen: switched tier=%d->%d size=%dx%d->%dx%d fps=%d codec=%s profile=%s bitrate=%d", prev.Tier, next.Tier, prev.Width, prev.Height, next.Width, next.Height, next.FPS, next.Codec, run.videoProfile, targetBps)
 	run.onStatus(next)
 }

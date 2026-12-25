@@ -272,6 +272,9 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 	defer ticker.Stop()
 	stats := screenStats{ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 	var failures, stalls int
+	var unitsReceived, keyframesReceived int
+	var lastUnitW, lastUnitH, lastUnitLen int
+	var lastUnitHEVC bool
 	last := time.Now()
 	var keyAt time.Time
 	requestKey := func() {
@@ -303,7 +306,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			report := stats
 			send(command{Type: "screen-stats", screenStats: &report})
 			if stalls >= 6 {
-				log.Printf("screen: decode stalled after %ds (zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d)", stalls, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures)
+				log.Printf("screen: decode stalled after %ds (zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d last=%dx%d hevc=%v len=%d)", stalls, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures, unitsReceived, keyframesReceived, lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen)
 				failed()
 				return
 			}
@@ -312,6 +315,11 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			}
 			stats = screenStats{Width: stats.Width, Height: stats.Height, ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 		case unit := <-f.frames:
+			unitsReceived++
+			if isKeyframeAccessUnit(unit.data, unit.hevc) {
+				keyframesReceived++
+			}
+			lastUnitW, lastUnitH, lastUnitLen, lastUnitHEVC = unit.width, unit.height, len(unit.data), unit.hevc
 			if !f.textureDisabled {
 				w, h, ok, hardErr := f.pushTexture(unit)
 				if ok {
@@ -968,6 +976,13 @@ func (a *app) screenZoom(action string, zoom float64) {
 	a.refresh()
 }
 
+func (f *screenFeed) seedDimensions(state screenState) {
+	if state.Width > 0 && state.Height > 0 {
+		seed := state
+		f.dimensions.Store(&seed)
+	}
+}
+
 func (a *app) startScreen() {
 	v := &a.desktop
 	if a.backgrounded || !a.hasControl() || !v.state.Available {
@@ -981,6 +996,7 @@ func (a *app) startScreen() {
 	peer := a.peer
 	if peer != nil && a.window != nil {
 		f := newScreenFeed()
+		f.seedDimensions(v.state)
 		v.feed = f
 		peer.video.Store(f)
 		go a.decodeScreen(peer, f)

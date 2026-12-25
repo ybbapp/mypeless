@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -457,5 +458,43 @@ func TestScreenTextureFailureDowngradesMain10AndFallsBackToNV12(t *testing.T) {
 	}
 	if texDec.calls.Load() != 3 {
 		t.Fatalf("expected zero-copy texture disabled after 3 hard failures, got %d calls", texDec.calls.Load())
+	}
+}
+
+func TestStartScreenSeedsFeedDimensions(t *testing.T) {
+	f := newScreenFeed()
+	f.seedDimensions(screenState{Width: 1600, Height: 900, Active: false})
+	got := f.dimensions.Load()
+	if got == nil || got.Width != 1600 || got.Height != 900 {
+		t.Fatalf("expected seeded dimensions 1600x900, got %+v", got)
+	}
+	empty := newScreenFeed()
+	empty.seedDimensions(screenState{Width: 0, Height: 0})
+	if empty.dimensions.Load() != nil {
+		t.Fatalf("expected zero dimensions not to seed feed, got %+v", empty.dimensions.Load())
+	}
+}
+
+func TestScreenStreamKotlinHardeningInvariants(t *testing.T) {
+	srcBytes, err := os.ReadFile("android/ScreenStream.kt")
+	if err != nil {
+		t.Fatalf("read ScreenStream.kt: %v", err)
+	}
+	src := string(srcBytes)
+	required := []string{
+		"HEVCProfileMain10",
+		"Build.VERSION_CODES.R",
+		"configuration = byteArrayOf()",
+		"configuredWidth = 0",
+		"configuredHeight = 0",
+		"INFO_OUTPUT_BUFFERS_CHANGED",
+		"MediaCodec.CodecException",
+		"diagnosticInfo",
+		"codec == null && (w !in 1..MAX_DIM || h !in 1..MAX_DIM)",
+	}
+	for _, needle := range required {
+		if !strings.Contains(src, needle) {
+			t.Errorf("ScreenStream.kt missing required hardening guard %q", needle)
+		}
 	}
 }
