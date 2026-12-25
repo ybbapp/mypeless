@@ -17,6 +17,228 @@ case "$include_watch" in
     0|1) ;;
     *) echo "Error: invalid INCLUDE_WATCH=$include_watch (expected 0 or 1)" >&2; exit 2 ;;
 esac
+include_live_activity="${INCLUDE_LIVE_ACTIVITY:-1}"
+case "$include_live_activity" in
+    0|1) ;;
+    *) echo "Error: invalid INCLUDE_LIVE_ACTIVITY=$include_live_activity (expected 0 or 1)" >&2; exit 2 ;;
+esac
+allow_prov_updates="${ALLOW_PROVISIONING_UPDATES:-0}"
+case "$allow_prov_updates" in
+    0|1) ;;
+    *) echo "Error: invalid ALLOW_PROVISIONING_UPDATES=$allow_prov_updates (expected 0 or 1)" >&2; exit 2 ;;
+esac
+require_unlocked_console() {
+    if ! python3 - <<'PY'
+import plistlib, subprocess, sys
+try:
+    raw = subprocess.check_output(["ioreg", "-n", "Root", "-d1", "-a"], stderr=subprocess.DEVNULL)
+    data = plistlib.loads(raw)
+except Exception:
+    sys.exit(0)
+if data.get("IOConsoleLocked", False):
+    sys.exit(1)
+for user in data.get("IOConsoleUsers", []):
+    if user.get("CGSSessionScreenIsLocked", False):
+        sys.exit(1)
+sys.exit(0)
+PY
+    then
+        echo "Error: Mac console is locked. Refusing to run xcodebuild -allowProvisioningUpdates while locked." >&2
+        exit 1
+    fi
+}
+find_live_activity_profile() {
+    local want_id="$1"
+    local host_profile_path="$2"
+    python3 - "$want_id" "$host_profile_path" <<'PY'
+import datetime, glob, hashlib, os, plistlib, subprocess, sys
+want_id, host_profile_path = sys.argv[1], sys.argv[2]
+now = datetime.datetime.now(datetime.timezone.utc)
+host_xml = subprocess.check_output(["security", "cms", "-D", "-i", host_profile_path], stderr=subprocess.DEVNULL)
+host_prof = plistlib.loads(host_xml)
+host_certs = {hashlib.sha1(c).hexdigest().lower() for c in host_prof.get("DeveloperCertificates", [])}
+host_devs = set(host_prof.get("ProvisionedDevices", []))
+dirs = [
+    os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+]
+candidates = []
+for d in dirs:
+    for path in glob.glob(os.path.join(d, "*.mobileprovision")):
+        try:
+            xml = subprocess.check_output(["security", "cms", "-D", "-i", path], stderr=subprocess.DEVNULL)
+            data = plistlib.loads(xml)
+        except Exception:
+            continue
+        exp = data.get("ExpirationDate")
+        if not exp:
+            continue
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
+        if exp <= now:
+            continue
+        ent = data.get("Entitlements", {})
+        app_id = ent.get("application-identifier", "")
+        if "." not in app_id:
+            continue
+        _, suffix = app_id.split(".", 1)
+        if suffix != want_id:
+            continue
+        if not ent.get("get-task-allow", False):
+            continue
+        certs = {hashlib.sha1(c).hexdigest().lower() for c in data.get("DeveloperCertificates", [])}
+        if host_certs and not (host_certs & certs):
+            continue
+        devs = set(data.get("ProvisionedDevices", []))
+        if host_devs and not host_devs.issubset(devs):
+            continue
+        created = data.get("CreationDate") or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=datetime.timezone.utc)
+        candidates.append((exp, created, path))
+if not candidates:
+    sys.exit(1)
+candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+print(candidates[0][2])
+PY
+}
+resolve_team_id() {
+    if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
+        printf '%s' "$APPLE_TEAM_ID"
+        return 0
+    fi
+    python3 - <<'PY'
+import plistlib, subprocess, sys
+try:
+    raw = subprocess.check_output(["defaults", "export", "com.apple.dt.Xcode", "-"], stderr=subprocess.DEVNULL)
+    data = plistlib.loads(raw)
+    teams = data.get("IDEProvisioningTeamByIdentifier", {})
+    for _, entries in teams.items():
+        if isinstance(entries, list):
+            for e in entries:
+                tid = e.get("teamID")
+                if tid:
+                    print(tid)
+                    sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+}
+refresh_live_activity_profile() {
+    local want_id="$1"
+    require_unlocked_console
+    local team_id
+    if ! team_id=$(resolve_team_id); then
+        echo "Error: cannot resolve Apple Team ID from APPLE_TEAM_ID or Xcode accounts." >&2
+        return 1
+    fi
+    echo "Refreshing iOS development provisioning profile for $want_id (team $team_id)..."
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+    mkdir -p "$tmpdir/App.xcodeproj/xcshareddata/xcschemes" "$tmpdir/Sources"
+    cat > "$tmpdir/App.xcodeproj/xcshareddata/xcschemes/ProvisionBootstrap.xcscheme" <<'SCHEME'
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion = "1600" version = "1.7">
+   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting = "NO" buildForRunning = "YES" buildForProfiling = "NO" buildForArchiving = "NO" buildForAnalyzing = "NO">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "1010" BuildableName = "ProvisionBootstrap.app" BlueprintName = "ProvisionBootstrap" ReferencedContainer = "container:App.xcodeproj"/>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+</Scheme>
+SCHEME
+    cat > "$tmpdir/Sources/App.swift" <<'SWIFT'
+import UIKit
+@main
+class AppDelegate: UIResponder, UIApplicationDelegate {}
+SWIFT
+    cat > "$tmpdir/Sources/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>${want_id}</string>
+<key>CFBundleName</key><string>ProvisionBootstrap</string>
+<key>CFBundleExecutable</key><string>ProvisionBootstrap</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+PLIST
+    cat > "$tmpdir/App.xcodeproj/project.pbxproj" <<'PBX'
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		1001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/App.swift; sourceTree = "<group>"; };
+		1002 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ProvisionBootstrap.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1003 = { isa = PBXBuildFile; fileRef = 1001; };
+		1004 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (1003,); runOnlyForDeploymentPostprocessing = 0; };
+		1005 = { isa = PBXGroup; children = (1001, 1002,); sourceTree = "<group>"; };
+		1006 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = __TEAM_ID__;
+				INFOPLIST_FILE = Sources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.2;
+				PRODUCT_BUNDLE_IDENTIFIER = "__BUNDLE_ID__";
+				PRODUCT_NAME = ProvisionBootstrap;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1007 = { isa = XCConfigurationList; buildConfigurations = (1006,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		1008 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; }; name = Debug; };
+		1009 = { isa = XCConfigurationList; buildConfigurations = (1008,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		1010 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1007;
+			buildPhases = (1004,);
+			buildRules = ();
+			dependencies = ();
+			name = ProvisionBootstrap;
+			productName = ProvisionBootstrap;
+			productReference = 1002;
+			productType = "com.apple.product-type.application";
+		};
+		1011 = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1600;
+				TargetAttributes = { 1010 = { DevelopmentTeam = __TEAM_ID__; ProvisioningStyle = Automatic; }; };
+			};
+			buildConfigurationList = 1009;
+			compatibilityVersion = "Xcode 14.0";
+			mainGroup = 1005;
+			productRefGroup = 1005;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (1010,);
+		};
+	};
+	rootObject = 1011;
+}
+PBX
+    sed -i '' -e "s|__TEAM_ID__|${team_id}|g" -e "s|__BUNDLE_ID__|${want_id}|g" "$tmpdir/App.xcodeproj/project.pbxproj"
+    xcodebuild \
+        -project "$tmpdir/App.xcodeproj" \
+        -scheme ProvisionBootstrap \
+        -configuration Debug \
+        -destination "generic/platform=iOS" \
+        -allowProvisioningUpdates \
+        -allowProvisioningDeviceRegistration \
+        CODE_SIGN_STYLE=Automatic \
+        DEVELOPMENT_TEAM="$team_id" \
+        PRODUCT_BUNDLE_IDENTIFIER="$want_id" \
+        build
+}
 if [[ $# == 0 ]]; then
     exec bash scripts/install-ios.sh --build-only
 fi
@@ -51,10 +273,37 @@ src=internal/mobileapp/ios
 appex="$work/MypelessKeyboard.appex"
 mkdir -p "$appex"
 ln -s "$PWD/cmd/mobile/main.go" "$work/entry.go"
-meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" <<'PY'
+live_activity_profile="${LIVE_ACTIVITY_PROFILE:-}"
+host_id_preview=$(python3 - "$channel" <<'PY'
+import json, pathlib, sys
+cfg = json.loads(pathlib.Path('cmd/mobile/mygo.json').read_text())
+print('com.ybbapp.mypeless.remote.beta' if sys.argv[1] == 'beta' else cfg['identifier'])
+PY
+)
+live_activity_bundle_id="${host_id_preview}.liveactivity"
+if [[ "$include_live_activity" == "1" ]]; then
+    if [[ -n "$live_activity_profile" ]]; then
+        [[ -f "$live_activity_profile" ]] || { echo "Invalid LIVE_ACTIVITY_PROFILE=$live_activity_profile" >&2; exit 1; }
+    elif live_activity_profile=$(find_live_activity_profile "$live_activity_bundle_id" "$host_profile"); then
+        echo "Using Live Activity profile: $live_activity_profile"
+    elif [[ "$allow_prov_updates" == "1" ]]; then
+        refresh_live_activity_profile "$live_activity_bundle_id"
+        if ! live_activity_profile=$(find_live_activity_profile "$live_activity_bundle_id" "$host_profile"); then
+            echo "Error: provisioning profile for $live_activity_bundle_id was not created/refreshed." >&2
+            exit 1
+        fi
+        echo "Created Live Activity profile: $live_activity_profile"
+    else
+        echo "Missing valid development profile for $live_activity_bundle_id. Unlock Mac and re-run with ALLOW_PROVISIONING_UPDATES=1, pass LIVE_ACTIVITY_PROFILE=<path>, or set INCLUDE_LIVE_ACTIVITY=0." >&2
+        exit 1
+    fi
+fi
+meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" <<'PY'
 import json, pathlib, plistlib, sys
 work = pathlib.Path(sys.argv[1])
 channel = sys.argv[4]
+include_live = sys.argv[5] == '1'
+live_profile = sys.argv[6]
 root = work.parent
 config = json.loads((root / 'mygo.json').read_text())
 config['version'] = json.loads(pathlib.Path('mygo.json').read_text())['version']
@@ -65,8 +314,15 @@ if channel == 'beta':
     config['slug'] = 'mypeless-remote-beta'
     config['identifier'] = 'com.ybbapp.mypeless.remote.beta'
     config['urlSchemes'] = ['mypeless-remote-beta']
+info_plist = dict(config['ios'].get('infoPlist') or {})
+info_plist['NSSupportsLiveActivities'] = True
+info_plist['NSSupportsLiveActivitiesFrequentUpdates'] = False
+config['ios']['infoPlist'] = info_plist
 config['ios']['provisioningProfile'] = sys.argv[2]
-config['ios']['extensions'] = [{'path': 'MypelessKeyboard.appex', 'provisioningProfile': sys.argv[3]}]
+extensions = [{'path': 'MypelessKeyboard.appex', 'provisioningProfile': sys.argv[3]}]
+if include_live:
+    extensions.append({'path': 'MypelessLiveActivity.appex', 'provisioningProfile': live_profile})
+config['ios']['extensions'] = extensions
 (work / 'mygo.json').write_text(json.dumps(config, ensure_ascii=False))
 info = plistlib.loads(pathlib.Path('internal/mobileapp/ios/MypelessKeyboard/Info.plist').read_bytes())
 if channel == 'beta':
@@ -74,6 +330,16 @@ if channel == 'beta':
 info.update(CFBundleShortVersionString=config['version'], CFBundleVersion=config['ios']['buildNumber'],
             CFBundleIdentifier=config['identifier'] + '.keyboard')
 (work / 'MypelessKeyboard.appex/Info.plist').write_bytes(plistlib.dumps(info))
+if include_live:
+    live_dir = work / 'MypelessLiveActivity.appex'
+    live_dir.mkdir(parents=True, exist_ok=True)
+    live_info = plistlib.loads(pathlib.Path('internal/mobileapp/ios/MypelessLiveActivity/Info.plist').read_bytes())
+    if channel == 'beta':
+        live_info['CFBundleDisplayName'] = 'Mypeless Beta'
+    live_info.update(CFBundleShortVersionString=config['version'], CFBundleVersion=config['ios']['buildNumber'],
+                     CFBundleIdentifier=config['identifier'] + '.liveactivity',
+                     MinimumOSVersion='16.2')
+    (live_dir / 'Info.plist').write_bytes(plistlib.dumps(live_info))
 print(f"{config['identifier']}\t{config['version']}\t{config['ios']['buildNumber']}")
 PY
 )
@@ -84,6 +350,14 @@ xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-ve
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
     "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" "$src/UserLexiconStore.swift" "$src/SyncedClipboardStore.swift" \
     "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
+if [[ "$include_live_activity" == "1" ]]; then
+    echo "Building MypelessLiveActivity.appex ($live_activity_bundle_id)..."
+    live_appex="$work/MypelessLiveActivity.appex"
+    xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.2 -O -swift-version 5 \
+        -application-extension -parse-as-library -module-name MypelessLiveActivity \
+        -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
+        "$src/MypelessLiveActivity/"*.swift -o "$live_appex/MypelessLiveActivity"
+fi
 
 dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v2}"
 if [[ -z "${IME_DIST:-}" && ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v2/base-zh.pack" ]]; then
@@ -309,6 +583,39 @@ PY
     codesign --force --sign "$identity" --entitlements "$work/watch-entitlements.plist" --generate-entitlement-der "$watch_app"
     codesign --verify --strict --deep "$watch_app"
 fi
+if [[ "$include_live_activity" == "1" ]]; then
+    live_bundle="${app[0]}/PlugIns/MypelessLiveActivity.appex"
+    [[ -x "$live_bundle/MypelessLiveActivity" ]] || { echo "Missing embedded MypelessLiveActivity.appex" >&2; exit 1; }
+    security cms -D -i "$live_bundle/embedded.mobileprovision" > "$work/live-profile.plist"
+    python3 - "$work/live-profile.plist" "$work/live-entitlements.plist" "$live_activity_bundle_id" "$identity" "$live_bundle/Info.plist" <<'PY'
+import hashlib, pathlib, plistlib, sys
+profile_path, ent_path, want_id, want_sha1, info_path = sys.argv[1:6]
+profile = plistlib.loads(pathlib.Path(profile_path).read_bytes())
+ent = dict(profile.get('Entitlements', {}))
+app_id = ent.get('application-identifier', '')
+if '.' not in app_id or app_id.split('.', 1)[1] != want_id:
+    sys.exit(f'Live Activity profile application-identifier ({app_id}) does not match {want_id}')
+info = plistlib.loads(pathlib.Path(info_path).read_bytes())
+if info.get('CFBundleIdentifier') != want_id:
+    sys.exit(f'Live Activity Info.plist CFBundleIdentifier mismatch: {info.get("CFBundleIdentifier")} != {want_id}')
+certs = {hashlib.sha1(c).hexdigest().lower() for c in profile.get('DeveloperCertificates', [])}
+if want_sha1.lower() not in certs:
+    sys.exit(f'Live Activity profile does not include host signing certificate {want_sha1}')
+allowed = ent.get('keychain-access-groups', [])
+minimal = {
+    'application-identifier': app_id,
+    'get-task-allow': bool(ent.get('get-task-allow', False)),
+}
+if 'com.apple.developer.team-identifier' in ent:
+    minimal['com.apple.developer.team-identifier'] = ent['com.apple.developer.team-identifier']
+if allowed and any(g == app_id or (g.endswith('*') and app_id.startswith(g[:-1])) for g in allowed):
+    minimal['keychain-access-groups'] = [app_id]
+pathlib.Path(ent_path).write_bytes(plistlib.dumps(minimal))
+PY
+    codesign --remove-signature "$live_bundle"
+    codesign --force --sign "$identity" --entitlements "$work/live-entitlements.plist" --generate-entitlement-der "$live_bundle"
+    codesign --verify --strict --deep "$live_bundle"
+fi
 keyboard="${app[0]}/PlugIns/MypelessKeyboard.appex"
 for bundled_pack in base-zh.pack base-en.pack assoc-zh.pack; do
     if [[ -f "$appex/$bundled_pack" ]]; then cmp "$appex/$bundled_pack" "$keyboard/$bundled_pack"; fi
@@ -382,6 +689,9 @@ for key in ('application-identifier', 'keychain-access-groups', 'com.apple.secur
 PY
 done
 codesign --verify --strict --deep "${app[0]}"
+if [[ "$include_live_activity" == "1" ]]; then
+    codesign --verify --strict --deep "${app[0]}/PlugIns/MypelessLiveActivity.appex"
+fi
 if [[ "$include_watch" == "1" ]]; then
     codesign --verify --strict --deep "${app[0]}/Watch/MypelessWatch.app"
 fi

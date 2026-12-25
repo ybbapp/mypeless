@@ -284,8 +284,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             name: .AVAudioEngineConfigurationChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(proximityChanged),
             name: UIDevice.proximityStateDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(willTerminate),
+            name: UIApplication.willTerminateNotification, object: nil)
+        LiveActivityManager.shared.cleanupOrphans()
         hostVoiceBridge.startObserving()
         WatchSync.shared.activate()
+    }
+
+    @objc private func willTerminate() {
+        LiveActivityManager.shared.endImmediately()
     }
 
     @objc private func becameActive() {
@@ -1315,6 +1322,17 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 hostVoiceBridge.disarm(reason: "user")
             case "voiceBridgeStatus":
                 return reply(.success(hostVoiceBridge.statusPayload()))
+            case "syncLiveActivity":
+                let connected = args["connected"] as? Bool == true
+                let desktopActive = args["desktopActive"] as? Bool == true
+                let hostName = args["hostName"] as? String ?? ""
+                let voicePhase = args["voicePhase"] as? String ?? ""
+                LiveActivityManager.shared.updateHost(
+                    connected: connected,
+                    desktopActive: desktopActive,
+                    hostName: hostName,
+                    voicePhaseRaw: voicePhase
+                )
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
                 keepAlive = args["enabled"] as? Bool == true
@@ -2053,6 +2071,19 @@ private final class HostVoiceBridge {
         ProcessInfo.processInfo.systemUptime * 1000.0
     }
 
+    private func syncLiveActivity(phase: LiveActivityManager.VoicePhase?) {
+        let hostName =
+            (activeConfig?["hostName"] as? String) ??
+            (defaultConfig?["hostName"] as? String) ??
+            (owner?.resolveHostConfig(preferredToken: nil)?["hostName"] as? String)
+        LiveActivityManager.shared.updateVoiceBridge(
+            armed: isArmed,
+            phase: phase,
+            armedUntil: armedUntil,
+            hostName: hostName
+        )
+    }
+
     func shutdown() {
         if observing {
             observing = false
@@ -2062,6 +2093,7 @@ private final class HostVoiceBridge {
             )
         }
         disarm(reason: "shutdown", notifyKeyboard: false)
+        LiveActivityManager.shared.endImmediately()
     }
 
     func handleDidBecomeActive() {
@@ -2101,6 +2133,7 @@ private final class HostVoiceBridge {
         armedUntil = now + Self.idleTimeoutSeconds
         startHeartbeatTimer()
         persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+        syncLiveActivity(phase: .armed)
     }
 
     private func handleVoicePing() {
@@ -2115,6 +2148,7 @@ private final class HostVoiceBridge {
             }
             armedUntil = max(armedUntil, now + Self.idleTimeoutSeconds)
             persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: true)
+            syncLiveActivity(phase: isRecording ? .listening : (submitTask != nil ? .transcribing : .armed))
             return
         }
         // Host app is alive (foreground or kept alive in background): try arming silently on demand
@@ -2132,6 +2166,7 @@ private final class HostVoiceBridge {
         armedUntil = now + Self.idleTimeoutSeconds
         startHeartbeatTimer()
         persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+        syncLiveActivity(phase: .armed)
     }
 
     private func attemptReturnToPreviousApp(completion: @escaping (Bool) -> Void) {
@@ -2188,6 +2223,7 @@ private final class HostVoiceBridge {
                 self.armedUntil = now + Self.idleTimeoutSeconds
                 self.persistArmedState(armed: true, armedAt: now, armedUntil: self.armedUntil, notify: true)
                 self.startHeartbeatTimer()
+                self.syncLiveActivity(phase: .armed)
                 if autoStart {
                     self.pendingAutoReturnWork?.cancel()
                     self.pendingAutoReturnWork = nil
@@ -2253,6 +2289,7 @@ private final class HostVoiceBridge {
         stopArmedEngine()
         preprepareEngine()
         dismissStatusCard()
+        syncLiveActivity(phase: nil)
         if wasArmed || notifyKeyboard {
             persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
             if notifyKeyboard {
@@ -2572,6 +2609,7 @@ private final class HostVoiceBridge {
         // Optimistically notify UI/IME immediately so the user gets instant feedback while audio starts asynchronously.
         publishVoiceState(sessionID: sessionID, phase: "recording", rms: 0, text: "", final: false,
                           error: "", context: context)
+        syncLiveActivity(phase: .listening)
         refreshCardUI()
 
         let alreadyLive = (owner?.hasLiveRemoteInputTap == true) || (engine?.isRunning == true && tapped)
@@ -2673,6 +2711,7 @@ private final class HostVoiceBridge {
             currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "cancelled", rms: 0, text: "", final: false,
                               error: "", context: context)
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI()
             return
         }
@@ -2686,6 +2725,7 @@ private final class HostVoiceBridge {
             currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                               error: "未收到声音，请重试", context: context)
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI()
             return
         }
@@ -2698,6 +2738,7 @@ private final class HostVoiceBridge {
             currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                               error: "未连接电脑，请检查配对状态", context: context)
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI()
             return
         }
@@ -2708,6 +2749,7 @@ private final class HostVoiceBridge {
         currentTelemetry = IMEStreamTelemetry()
         publishVoiceState(sessionID: sid, phase: "transcribing", rms: 0, text: liveText, final: false,
                           error: "", context: context, rawText: liveText, aiModel: "", polished: false)
+        syncLiveActivity(phase: .transcribing)
         refreshCardUI(overrideSubtitle: "电脑正在转写与润色…")
 
         var lastDeltaPublish = Date.distantPast
@@ -2726,12 +2768,14 @@ private final class HostVoiceBridge {
                     self.publishVoiceState(sessionID: sid, phase: "transcribing", rms: 0, text: display,
                                            final: false, error: "", context: context,
                                            rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
+                    self.syncLiveActivity(phase: .transcribing)
                     self.refreshCardUI(overrideSubtitle: "语音转写完成，准备润色…")
                 } else if name == "polishing" {
                     let display = self.currentPolishedDraft.isEmpty ? self.currentRawText : self.currentPolishedDraft
                     self.publishVoiceState(sessionID: sid, phase: "polishing", rms: 0, text: display,
                                            final: false, error: "", context: context,
                                            rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
+                    self.syncLiveActivity(phase: .polishing)
                     let modelTip = self.currentAIModel.isEmpty ? "AI 正在润色…" : "✦ \(self.currentAIModel) 正在润色…"
                     self.refreshCardUI(overrideSubtitle: modelTip)
                 }
@@ -2770,6 +2814,7 @@ private final class HostVoiceBridge {
             guard let result, !result.text.isEmpty else {
                 self.publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                                        error: "请检查电脑连接", context: context)
+                self.syncLiveActivity(phase: self.isArmed ? .armed : nil)
                 self.refreshCardUI(overrideSubtitle: "转写失败，请检查电脑连接后重试")
                 return
             }
@@ -2791,12 +2836,14 @@ private final class HostVoiceBridge {
                         nil, nil, true
                     )
                 }
+                self.syncLiveActivity(phase: self.isArmed ? .armed : nil)
                 self.refreshCardUI(overrideSubtitle: "已写回 · 轻点左上角返回原应用，之后 15 分钟内免跳转秒开语音")
             } else {
                 self.currentTelemetry = finalTelemetry
                 self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result.text, final: true,
                                        error: "", context: context, rawText: rawText, aiModel: aiModel, polished: result.polished)
                 self.currentTelemetry = IMEStreamTelemetry()
+                self.syncLiveActivity(phase: self.isArmed ? .armed : nil)
                 self.refreshCardUI()
             }
         })
@@ -2822,6 +2869,7 @@ private final class HostVoiceBridge {
         guard !raw.isEmpty else {
             publishVoiceState(sessionID: sid, phase: "cancelled", rms: 0, text: "", final: false,
                               error: "", context: context)
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI()
             return
         }
@@ -2841,10 +2889,12 @@ private final class HostVoiceBridge {
                     nil, nil, true
                 )
             }
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI(overrideSubtitle: "已跳过润色并写回原稿")
         } else {
             publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: raw, final: true,
                               error: "", context: context, rawText: raw, aiModel: model, polished: false)
+            syncLiveActivity(phase: isArmed ? .armed : nil)
             refreshCardUI()
         }
     }
