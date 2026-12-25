@@ -17,7 +17,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
 
 /**
  * Hosts Mypeless's native [IMEKeyboard] directly inside the mobile host [Activity],
@@ -56,8 +55,20 @@ internal class EmbeddedKeyboardController(
     private var navBottomPx = 0
     private var lastReportedHeightDp = -1.0
 
-    private var decodeTask: Future<*>? = null
-    private var englishTask: Future<*>? = null
+    private val decodeLock = Any()
+    private data class DecodeJob(
+        val generation: Long,
+        val raw: String,
+        val previous: String,
+        val composing: Boolean,
+        val secure: Boolean,
+        val expanded: Boolean
+    )
+    private var nextDecodeJob: DecodeJob? = null
+    private var decodeRunning = false
+    private data class EnglishJob(val ticket: Long, val word: String)
+    private var nextEnglishJob: EnglishJob? = null
+    private var englishRunning = false
 
     override val imeSession: PinyinSession = PinyinSession(
         commit = { text ->
@@ -101,12 +112,8 @@ internal class EmbeddedKeyboardController(
                 }
             }
         }
-        onTransformCandidates = { raw, candidates, _, generation, secure ->
-            UserLexiconBridge.apply(userLexicon, raw, candidates, generation, secure)
-        }
-        onExtraAssociations = { previous, limit, secure ->
-            if (secure || previous.isEmpty()) emptyList() else userLexicon.associations(previous, limit)
-        }
+        // UserLexiconBridge boosting & associations run inside drainDecodeLoop on the worker thread
+        // so the main thread never contends with UserLexiconStore's disk lock/fsync.
     }
 
     private fun emitEvent(payload: JSONObject) {
@@ -247,8 +254,7 @@ internal class EmbeddedKeyboardController(
         visible = true
         if (!wasVisible) {
             candidateExpanded = false
-            decodeTask?.cancel(true)
-            decodeTask = null
+            synchronized(decodeLock) { nextDecodeJob = null }
             clearEnglishSuggestions(notify = false)
             imeSession.reset(password = secureField, zh = !secureField)
             kb.reset(EditorInfo(), InputFieldProfile.classify(0), oneHandedMode)
@@ -272,7 +278,12 @@ internal class EmbeddedKeyboardController(
         val density = activeContext.resources.displayMetrics.density.coerceAtLeast(1f)
         emitMetrics(true, kb.currentHeightPx.toDouble() / density.toDouble())
 
-        worker.execute { runCatching { engine.decoder() } }
+        worker.execute {
+            runCatching {
+                engine.invalidatePackCache()
+                engine.decoder()
+            }
+        }
     }
 
     private fun updateOnMain(args: JSONObject) {
@@ -297,8 +308,7 @@ internal class EmbeddedKeyboardController(
     }
 
     private fun hideOnMain() {
-        decodeTask?.cancel(true)
-        decodeTask = null
+        synchronized(decodeLock) { nextDecodeJob = null }
         clearEnglishSuggestions(notify = false)
         candidateExpanded = false
         imeSession.reset(password = secureField, zh = imeSession.chinese)
@@ -330,8 +340,7 @@ internal class EmbeddedKeyboardController(
     }
 
     private fun clearEnglishSuggestions(notify: Boolean) {
-        englishTask?.cancel(true)
-        englishTask = null
+        synchronized(decodeLock) { nextEnglishJob = null }
         englishGen++
         directEnglishWord = ""
         if (englishSuggestions.isNotEmpty()) {
@@ -343,8 +352,7 @@ internal class EmbeddedKeyboardController(
     private fun scheduleEnglishSuggestions() {
         val word = activeEnglishWord()
         if (word.length < 2) {
-            englishTask?.cancel(true)
-            englishTask = null
+            synchronized(decodeLock) { nextEnglishJob = null }
             englishGen++
             if (englishSuggestions.isNotEmpty()) {
                 englishSuggestions = emptyList()
@@ -353,11 +361,34 @@ internal class EmbeddedKeyboardController(
             return
         }
         val ticket = ++englishGen
-        englishTask?.cancel(true)
-        englishTask = worker.submit {
-            val results = runCatching { engine.decoder().decodeEnglish(word, ticket, limit = 8) }.getOrDefault(emptyList())
+        val job = EnglishJob(ticket, word)
+        val shouldStart: Boolean
+        synchronized(decodeLock) {
+            nextEnglishJob = job
+            shouldStart = !englishRunning
+            if (shouldStart) englishRunning = true
+        }
+        if (shouldStart) {
+            worker.execute(::drainEnglishLoop)
+        }
+    }
+
+    private fun drainEnglishLoop() {
+        while (true) {
+            val job: EnglishJob?
+            synchronized(decodeLock) {
+                job = nextEnglishJob
+                nextEnglishJob = null
+                if (job == null) {
+                    englishRunning = false
+                    return
+                }
+            }
+            val results = runCatching { engine.decoder().decodeEnglish(job.word, job.ticket, limit = 8) }.getOrDefault(emptyList())
+            val superseded = synchronized(decodeLock) { nextEnglishJob != null }
+            if (superseded) continue
             main.post {
-                if (!visible || ticket != englishGen || imeSession.chinese || secureField) return@post
+                if (!visible || job.ticket != englishGen || imeSession.chinese || secureField) return@post
                 englishSuggestions = results
                 refreshTopStrip()
             }
@@ -365,31 +396,56 @@ internal class EmbeddedKeyboardController(
     }
 
     private fun scheduleDecode(expanded: Boolean = candidateExpanded) {
-        decodeTask?.cancel(true)
         val generation = imeSession.generation
         val raw = imeSession.raw
         val previous = imeSession.previous
         val composing = imeSession.composing
         val chinese = imeSession.chinese
         val secure = secureField
-        if (!chinese || secure) return
-        val limit = if (expanded) PinyinInput.EXPANDED_LIMIT else PinyinInput.NORMAL_LIMIT
-        if (!composing && previous.isEmpty()) return
+        if (!chinese || secure || (!composing && previous.isEmpty())) {
+            synchronized(decodeLock) { nextDecodeJob = null }
+            return
+        }
+        val job = DecodeJob(generation, raw, previous, composing, secure, expanded)
+        val shouldStart: Boolean
+        synchronized(decodeLock) {
+            nextDecodeJob = job
+            shouldStart = !decodeRunning
+            if (shouldStart) decodeRunning = true
+        }
+        if (shouldStart) {
+            worker.execute(::drainDecodeLoop)
+        }
+    }
 
-        decodeTask = worker.submit {
+    private fun drainDecodeLoop() {
+        while (true) {
+            val job: DecodeJob?
+            synchronized(decodeLock) {
+                job = nextDecodeJob
+                nextDecodeJob = null
+                if (job == null) {
+                    decodeRunning = false
+                    return
+                }
+            }
+            val limit = if (job.expanded) PinyinInput.EXPANDED_LIMIT else PinyinInput.NORMAL_LIMIT
             val results = runCatching {
                 val decoder = engine.decoder()
-                if (composing && raw.isNotEmpty()) {
-                    decoder.decode(raw, generation, previous, limit)
+                if (job.composing && job.raw.isNotEmpty()) {
+                    val decoded = decoder.decode(job.raw, job.generation, job.previous, limit)
+                    UserLexiconBridge.apply(userLexicon, job.raw, decoded, job.generation, job.secure)
                 } else {
-                    val extra = userLexicon.associations(previous, 6)
-                    decoder.nextForContext(previous, generation, extra, minOf(limit, 24))
+                    val extra = if (job.secure) emptyList() else userLexicon.associations(job.previous, 6)
+                    val base = decoder.nextForContext(job.previous, job.generation, extra, minOf(limit, 24))
+                    UserLexiconBridge.mergeAssociations(extra, base, job.generation, minOf(limit, 24))
                 }
             }.getOrDefault(emptyList())
-
+            val superseded = synchronized(decodeLock) { nextDecodeJob != null }
+            if (superseded) continue
             main.post {
                 if (!visible) return@post
-                imeSession.accept(generation, results)
+                imeSession.acceptPrepared(job.generation, results)
                 refreshTopStrip()
             }
         }
@@ -409,12 +465,10 @@ internal class EmbeddedKeyboardController(
             if (imeSession.composing || imeSession.previous.isNotEmpty()) {
                 scheduleDecode(candidateExpanded)
             } else {
-                decodeTask?.cancel(true)
-                decodeTask = null
+                synchronized(decodeLock) { nextDecodeJob = null }
             }
         } else {
-            decodeTask?.cancel(true)
-            decodeTask = null
+            synchronized(decodeLock) { nextDecodeJob = null }
             scheduleEnglishSuggestions()
             refreshTopStrip()
         }

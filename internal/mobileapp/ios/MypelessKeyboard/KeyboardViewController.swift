@@ -168,6 +168,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var expandedFetched = false
     private var lastLimitHit = false
     private var feedbackMessage: String?
+    private var cachedPolishHasContext: Bool?
 
     // Clipboard quick-paste state
     private var clipState: TopStripView.ClipboardDisplay = .none
@@ -943,6 +944,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func resetTyping(newField: Bool = false, clearProxyMarkedText: Bool = true) {
         cancelTyping()
+        cachedPolishHasContext = nil
         if clearProxyMarkedText && !newField {
             clearMarkedText(commit: false)
         } else {
@@ -972,32 +974,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // MARK: - Local Self-Learning User Lexicon Wiring
 
     private func wireUserLexiconHooks() {
-        if onCandidateBoost == nil {
-            onCandidateBoost = { [weak self, userLexicon] raw, candidates, _ in
-                guard let self else { return candidates }
-                let isSecure = self.secure || self.session.secure
-                guard !isSecure, let store = userLexicon.current() else {
-                    return candidates
-                }
-                let generation = candidates.first?.generation ?? self.session.generation
-                return UserLexiconBridge.apply(
-                    store: store,
-                    raw: raw,
-                    candidates: candidates,
-                    generation: generation,
-                    secure: isSecure
-                )
-            }
-        }
-        if onExtraAssociations == nil {
-            onExtraAssociations = { [weak self, userLexicon] contextTail, limit in
-                guard let self, !self.secure, !self.session.secure, !contextTail.isEmpty,
-                      let store = userLexicon.current() else {
-                    return []
-                }
-                return store.associations(after: contextTail, limit: limit)
-            }
-        }
+        // Note: UserLexiconBridge boosting & extra associations execute strictly inside
+        // decode()'s detached background task to avoid main-thread lock contention with
+        // lexiconQueue's flock/atomic disk writes.
         if onWordCommitted == nil {
             onWordCommitted = { [weak self, userLexicon, lexiconQueue] text, keys, previous in
                 guard let self else { return }
@@ -1031,37 +1010,64 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             activeDecodeID += 1
         }
         let current = session, revision = edit, shared = hasFullAccess, decodeID = activeDecodeID
-        let extraAssoc = current.raw.isEmpty ? (onExtraAssociations?(current.previous, 16) ?? []) : []
+        let lexBox = userLexicon
+        let externalBoost = onCandidateBoost
+        let externalExtra = onExtraAssociations
+        let isSecure = secure || current.secure
         let priority: TaskPriority = isExpansion ? .utility : .userInitiated
-        let task = Task(priority: priority) { [weak self, worker] in
+        let task = Task.detached(priority: priority) { [weak self, worker] in
+            var extraAssoc = [String]()
+            if current.raw.isEmpty && !isSecure && !current.previous.isEmpty {
+                if let store = lexBox.current() {
+                    extraAssoc = store.associations(after: current.previous, limit: 16)
+                }
+                if let externalExtra {
+                    extraAssoc = externalExtra(current.previous, 16)
+                }
+            }
             var values = (try? await worker.query(current, limit: limit, extraAssociations: extraAssoc)) ?? []
-            guard let self else { return }
-            if !isExpansion && self.activeDecodeID == decodeID {
-                self.decoding = nil
-                self.cancelDecodeWatchdog()
+            if !Task.isCancelled && !current.raw.isEmpty && !isSecure {
+                if let store = lexBox.current() {
+                    values = UserLexiconBridge.apply(
+                        store: store,
+                        raw: current.raw,
+                        candidates: values,
+                        generation: current.generation,
+                        secure: false
+                    )
+                }
+                if let externalBoost {
+                    values = externalBoost(current.raw, values, current.previous)
+                }
             }
-            guard !Task.isCancelled, self.visible, self.edit == revision,
-                  self.session.generation == current.generation else { return }
-            if isExpansion {
-                self.expansionTask = nil
-                self.expandedFetched = true
-            }
-            guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
-            if !current.raw.isEmpty, let boost = self.onCandidateBoost {
-                values = boost(current.raw, values, current.previous)
-            }
-            self.session.receive(values, generation: current.generation)
-            self.topStrip.candidateBar.show(self.session, limit: self.lastLimitHit, expanded: self.candidateExpanded)
-            if self.candidateExpanded {
-                self.candidateGrid.update(candidates: self.session.displayCandidates,
-                                          composing: self.session.composing,
-                                          preserveOffset: isExpansion)
-            }
-            self.syncTopStripMode()
-            if !isExpansion {
-                let pendingEvents = self.queued
-                self.queued = []
-                for event in pendingEvents { self.handle(event) }
+            guard !Task.isCancelled else { return }
+            let finalValues = values
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !isExpansion && self.activeDecodeID == decodeID {
+                    self.decoding = nil
+                    self.cancelDecodeWatchdog()
+                }
+                guard self.visible, self.edit == revision,
+                      self.session.generation == current.generation else { return }
+                if isExpansion {
+                    self.expansionTask = nil
+                    self.expandedFetched = true
+                }
+                guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
+                self.session.receive(finalValues, generation: current.generation)
+                self.topStrip.candidateBar.show(self.session, limit: self.lastLimitHit, expanded: self.candidateExpanded)
+                if self.candidateExpanded {
+                    self.candidateGrid.update(candidates: self.session.displayCandidates,
+                                              composing: self.session.composing,
+                                              preserveOffset: isExpansion)
+                }
+                self.syncTopStripMode()
+                if !isExpansion {
+                    let pendingEvents = self.queued
+                    self.queued = []
+                    for event in pendingEvents { self.handle(event) }
+                }
             }
         }
         if isExpansion {
@@ -1126,6 +1132,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
                 textDocumentProxy.insertText(text)
+                if let last = text.last {
+                    cachedPolishHasContext = (last != "\n" && last != "\r")
+                }
                 mutatedProxy = true
             case .delete:
                 if markedTextActive {
@@ -1133,6 +1142,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
                 textDocumentProxy.deleteBackward()
+                cachedPolishHasContext = nil
                 mutatedProxy = true
             case .limit: break
             }
@@ -1177,7 +1187,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                                  composing: session.composing,
                                  preserveOffset: false)
         }
-        updateEnglishSuggestions()
+        if !session.enabled {
+            updateEnglishSuggestions()
+        }
         updatePolish()
         if pendingHeightSync && !session.composing && queued.isEmpty {
             pendingHeightSync = false
@@ -1238,6 +1250,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if grid.isTrackpadActive { return }
 
         let now = ProcessInfo.processInfo.systemUptime
+        if now > selfEditUntil || !isSelectionOnly {
+            cachedPolishHasContext = nil
+        }
         let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
 
         // Protect active inline voice dictation/polishing from host async selectionDidChange
@@ -1400,7 +1415,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         textDocumentProxy.deleteBackward()
         textDocumentProxy.insertText(". ")
         rememberDocument()
-        updateEnglishSuggestions()
+        if !session.enabled {
+            updateEnglishSuggestions()
+        }
         updatePolish()
         syncTopStripMode()
     }
@@ -1687,7 +1704,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
         rememberDocument()
         grid.syncAutoCapitalization()
-        updateEnglishSuggestions()
+        if !session.enabled {
+            updateEnglishSuggestions()
+        }
         updatePolish()
         syncTopStripMode()
     }
@@ -1898,7 +1917,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
         rememberDocument()
         grid.syncAutoCapitalization()
-        updateEnglishSuggestions()
+        if !session.enabled {
+            updateEnglishSuggestions()
+        }
         updatePolish()
         syncTopStripMode()
     }
@@ -1917,7 +1938,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         lastProbedClipCount = latestCount
         clearClipboardDisplay()
         rememberDocument()
-        updateEnglishSuggestions()
+        if !session.enabled {
+            updateEnglishSuggestions()
+        }
         updatePolish()
         syncTopStripMode()
     }
@@ -2294,9 +2317,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func updatePolish() {
-        let eligible = !secure && phase == .idle && hasFullAccess && route?.ai == true &&
-            pending == nil && !session.composing && hasFastPolishContext()
-        topStrip.setPolishVisible(eligible, animated: visible)
+        let canCheck = !secure && phase == .idle && hasFullAccess && route?.ai == true &&
+            pending == nil && !session.composing
+        guard canCheck else {
+            topStrip.setPolishVisible(false, animated: visible)
+            return
+        }
+        let hasContext: Bool
+        if let cached = cachedPolishHasContext {
+            hasContext = cached
+        } else {
+            hasContext = hasFastPolishContext()
+            cachedPolishHasContext = hasContext
+        }
+        topStrip.setPolishVisible(hasContext, animated: visible)
     }
 
     private func prepareVoice() -> Bool {

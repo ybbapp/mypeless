@@ -29,8 +29,24 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     private var preferChinese = true
     private var currentProfile = InputFieldProfile.classify(0)
-    private var task: Future<*>? = null
-    private var englishTask: Future<*>? = null
+    private val decodeLock = Any()
+    private data class DecodeJob(
+        val ticket: Long,
+        val raw: String,
+        val previous: String,
+        val composing: Boolean,
+        val secure: Boolean,
+        val connection: InputConnection?
+    )
+    private var nextDecodeJob: DecodeJob? = null
+    private var decodeRunning = false
+    private data class EnglishJob(
+        val ticket: Long,
+        val word: String,
+        val connection: InputConnection?
+    )
+    private var nextEnglishJob: EnglishJob? = null
+    private var englishRunning = false
     private var expandedTask: Future<*>? = null
     private val pending = ArrayDeque<() -> Unit>()
     private var editor: InputConnection? = null
@@ -44,8 +60,12 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     private var englishWord = ""
     var englishSuggestions: List<Candidate> = emptyList()
         private set
+    var transformCandidatesOnWorker: ((raw: String, candidates: List<Candidate>, previous: String, generation: Long, secure: Boolean) -> List<Candidate>)? = null
+    var extraAssociationsOnWorker: ((previous: String, limit: Int, secure: Boolean) -> List<String>)? = null
 
     val isBarOnly: Boolean get() = barOnly
+    val activeSpan: String get() = span
+    val activeConnection: InputConnection? get() = editor
 
     private data class Selection(val cursor: Int, val start: Int, val composing: Boolean)
     private val expected = ArrayDeque<Selection>()
@@ -57,6 +77,8 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         { Toast.makeText(ime, "拼音最多 64 键", Toast.LENGTH_SHORT).show() }
     )
 
+    @Volatile private var queryInFlight = false
+
     fun start(info: EditorInfo, profile: InputFieldProfile) {
         cancel(false)
         currentProfile = profile
@@ -67,8 +89,9 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         expandedFetched = false
         clearEnglishSuggestions(notify = false)
         session.reset(profile.secure, profile.effectiveChinese(preferChinese))
-        worker.execute {
-            if (!profile.secure && !profile.disablePinyin) {
+        if (!profile.secure && !profile.disablePinyin) {
+            runCatching { engine.invalidatePackCache() }
+            worker.execute {
                 decoderOnWorker() // warm up packs off the first keystroke
             }
         }
@@ -169,7 +192,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         val stillOwned = span.isNotEmpty() && anchor >= 0 && composingStart == anchor && composingEnd == anchor + span.length
         val removed = stillOwned && clearSpan()
         clearEnglishSuggestions(notify = false)
-        if (session.composing || session.previous.isNotEmpty() || task != null) cancel(false)
+        if (session.composing || session.previous.isNotEmpty() || queryInFlight) cancel(false)
         expected.clear()
         cursor = minOf(start, end)
         if (removed && editor === ime.currentInputConnection) {
@@ -181,8 +204,10 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     }
 
     fun cancel(erase: Boolean = true) {
-        task?.cancel(true)
-        task = null
+        synchronized(decodeLock) {
+            nextDecodeJob = null
+        }
+        queryInFlight = false
         expandedTask?.cancel(true)
         expandedTask = null
         expandedFetched = false
@@ -217,29 +242,71 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     }
 
     private fun query() {
-        task?.cancel(true)
-        task = null
         expandedTask?.cancel(true)
         expandedTask = null
         expandedFetched = false
         val ticket = session.generation
         val raw = session.raw
         val previous = session.previous
-        if (!session.chinese || session.voice || (raw.isEmpty() && previous.isEmpty())) return
-        val connection = editor
-        task = worker.submit {
-            val decoder = decoderOnWorker()
-            val results = if (raw.isEmpty()) {
-                decoder.next(previous, ticket)
-            } else {
-                decoder.decode(raw, ticket, previous, limit = NORMAL_LIMIT)
+        val composing = session.composing
+        val secure = session.secure
+        if (!session.chinese || session.voice || (raw.isEmpty() && previous.isEmpty())) {
+            synchronized(decodeLock) { nextDecodeJob = null }
+            queryInFlight = false
+            return
+        }
+        val job = DecodeJob(ticket, raw, previous, composing, secure, editor)
+        val shouldStartWorker: Boolean
+        synchronized(decodeLock) {
+            nextDecodeJob = job
+            queryInFlight = true
+            shouldStartWorker = !decodeRunning
+            if (shouldStartWorker) decodeRunning = true
+        }
+        if (shouldStartWorker) {
+            worker.execute(::drainDecodeLoop)
+        }
+    }
+
+    private fun drainDecodeLoop() {
+        while (true) {
+            val job: DecodeJob?
+            synchronized(decodeLock) {
+                job = nextDecodeJob
+                nextDecodeJob = null
+                if (job == null) {
+                    decodeRunning = false
+                    return
+                }
             }
+            val results = runCatching {
+                val decoder = decoderOnWorker()
+                val rawResults = if (job.raw.isEmpty()) {
+                    decoder.next(job.previous, job.ticket)
+                } else {
+                    decoder.decode(job.raw, job.ticket, job.previous, limit = NORMAL_LIMIT)
+                }
+                when {
+                    job.composing && job.raw.isNotEmpty() ->
+                        transformCandidatesOnWorker?.invoke(job.raw, rawResults, job.previous, job.ticket, job.secure) ?: rawResults
+                    !job.composing && job.previous.isNotEmpty() -> {
+                        val extra = extraAssociationsOnWorker?.invoke(job.previous, 16, job.secure).orEmpty()
+                        UserLexiconBridge.mergeAssociations(extra, rawResults, job.ticket, limit = 16)
+                    }
+                    else -> rawResults
+                }
+            }.getOrDefault(emptyList())
+            // Skip posting stale intermediate results if a newer keystroke already queued.
+            val superseded = synchronized(decodeLock) { nextDecodeJob != null }
+            if (superseded) continue
             main.post {
-                if (ticket != session.generation || connection !== editor || connection !== ime.currentInputConnection) return@post
-                task = null
-                session.accept(ticket, results)
+                if (job.ticket != session.generation || job.connection !== editor || job.connection !== ime.currentInputConnection) {
+                    return@post
+                }
+                queryInFlight = false
+                session.acceptPrepared(job.ticket, results)
                 render()
-                while (pending.isNotEmpty() && task == null) pending.removeFirst().invoke()
+                while (pending.isNotEmpty() && !queryInFlight) pending.removeFirst().invoke()
             }
         }
     }
@@ -257,24 +324,25 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         val ticket = session.generation
         val raw = session.raw
         val previous = session.previous
+        val secure = session.secure
         val connection = editor ?: return
         expandedTask?.cancel(true)
         expandedTask = worker.submit {
             val decoder = decoderOnWorker()
-            val results = decoder.decode(raw, ticket, previous, limit = EXPANDED_LIMIT)
+            val rawResults = decoder.decode(raw, ticket, previous, limit = EXPANDED_LIMIT)
+            val results = transformCandidatesOnWorker?.invoke(raw, rawResults, previous, ticket, secure) ?: rawResults
             main.post {
                 if (ticket != session.generation || connection !== editor || connection !== ime.currentInputConnection) return@post
                 expandedTask = null
                 expandedFetched = true
-                session.accept(ticket, results)
+                session.acceptPrepared(ticket, results)
                 render()
             }
         }
     }
 
     private fun clearEnglishSuggestions(notify: Boolean = true) {
-        englishTask?.cancel(true)
-        englishTask = null
+        synchronized(decodeLock) { nextEnglishJob = null }
         englishGen++
         val changed = englishWord.isNotEmpty() || englishSuggestions.isNotEmpty()
         englishWord = ""
@@ -307,8 +375,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         }
         englishWord = word
         if (word.length < 2) {
-            englishTask?.cancel(true)
-            englishTask = null
+            synchronized(decodeLock) { nextEnglishJob = null }
             englishGen++
             if (englishSuggestions.isNotEmpty()) {
                 englishSuggestions = emptyList()
@@ -317,14 +384,37 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
             return
         }
         val ticket = ++englishGen
-        englishTask?.cancel(true)
-        englishTask = worker.submit {
-            val decoder = decoderOnWorker()
-            val results = decoder.decodeEnglish(word, ticket, limit = 8)
+        val job = EnglishJob(ticket, word, connection)
+        val shouldStart: Boolean
+        synchronized(decodeLock) {
+            nextEnglishJob = job
+            shouldStart = !englishRunning
+            if (shouldStart) englishRunning = true
+        }
+        if (shouldStart) {
+            worker.execute(::drainEnglishLoop)
+        }
+    }
+
+    private fun drainEnglishLoop() {
+        while (true) {
+            val job: EnglishJob?
+            synchronized(decodeLock) {
+                job = nextEnglishJob
+                nextEnglishJob = null
+                if (job == null) {
+                    englishRunning = false
+                    return
+                }
+            }
+            val results = runCatching {
+                decoderOnWorker().decodeEnglish(job.word, job.ticket, limit = 8)
+            }.getOrDefault(emptyList())
+            val superseded = synchronized(decodeLock) { nextEnglishJob != null }
+            if (superseded) continue
             main.post {
-                if (ticket != englishGen || session.chinese || session.secure || session.voice ||
-                    connection !== editor || connection !== ime.currentInputConnection) return@post
-                englishTask = null
+                if (job.ticket != englishGen || session.chinese || session.secure || session.voice ||
+                    job.connection !== editor || job.connection !== ime.currentInputConnection) return@post
                 englishSuggestions = results
                 render()
             }
@@ -356,7 +446,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     // A fast space/punctuation must wait for its own candidates, without blocking the main thread.
     private fun event(needsChoices: Boolean = false, action: () -> Unit) {
         if (editor == null || editor !== ime.currentInputConnection) return
-        if (pending.isNotEmpty() || (needsChoices && session.composing && task != null)) {
+        if (pending.isNotEmpty() || (needsChoices && session.composing && queryInFlight)) {
             pending.add { runEvent(action) }
         } else runEvent(action)
     }

@@ -3008,3 +3008,60 @@ do {
     check(remoteSrc.contains("CGRect(x: 0, y: 0, width: 1, height: 1)"))
 }
 print("RemoteInput silent volume control regression checks passed")
+
+// MARK: - 26. Rapid-Tap Feel Regression Checks (iOS + Android)
+
+do {
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let mobileRoot = iosRoot.deletingLastPathComponent()
+    let gridSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardGrid.swift"), encoding: .utf8)
+    let popupSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyPopupView.swift"), encoding: .utf8)
+    let barSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/CandidateBar.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    let embeddedIosSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+
+    // iOS: press-order rollover snapshot including chorded Shift, touchDown delete, no drift swallow
+    check(gridSrc.contains(".sorted { $0.seq < $1.seq }"))
+    check(gridSrc.contains("case .type, .compoundPunctuation, .space, .shift: return true"))
+    check(gridSrc.contains("track.committed = true\n                track.deleteFiredDuringHold = true\n                commit(.delete)"))
+    check(!gridSrc.contains("Never allow a character touch to slide down onto"))
+    check(gridSrc.contains("if elapsed <= KeyboardLayoutSpec.doubleSpaceThreshold"))
+
+    // iOS: instant popup path updates without implicit Core Animation lag
+    check(popupSrc.contains("CATransaction.setDisableActions(true)"))
+
+    // iOS: CandidateBar width cache and conditional layoutIfNeeded
+    check(barSrc.contains("widthCache"))
+    check(barSrc.contains("candidatesChanged("))
+
+    // iOS: background lexicon boost/assoc off @MainActor & cached polish context
+    check(kvcSrc.contains("Task.detached(priority: priority)"))
+    check(kvcSrc.contains("cachedPolishHasContext"))
+
+    // iOS: EmbeddedKeyboard queues fast space/punct during active decode
+    check(embeddedIosSrc.contains("queuedEvents"))
+
+    // Android: press-order rollover snapshot, backspace drag-out cancel, non-char slop, latest-wins worker
+    let androidRoot = mobileRoot.appendingPathComponent("android")
+    let kbKt = try String(contentsOf: androidRoot.appendingPathComponent("IMEKeyboard.kt"), encoding: .utf8)
+    let pinyinInputKt = try String(contentsOf: androidRoot.appendingPathComponent("PinyinInput.kt"), encoding: .utf8)
+    let imeKt = try String(contentsOf: androidRoot.appendingPathComponent("MypelessIME.kt"), encoding: .utf8)
+    let engineKt = try String(contentsOf: androidRoot.appendingPathComponent("SharedPinyinEngine.kt"), encoding: .utf8)
+    let embeddedKt = try String(contentsOf: androidRoot.appendingPathComponent("EmbeddedKeyboardController.kt"), encoding: .utf8)
+
+    check(kbKt.contains("soundExecutor"))
+    check(kbKt.contains(".sortedBy { it.seq }"))
+    check(kbKt.contains("KeyKind.SHIFT"))
+    check(kbKt.contains("if (track.startKey.kind == KeyKind.BACKSPACE && pid == deletePointerId)"))
+    check(!kbKt.contains("Never retarget a character press onto a bottom-row switch key."))
+    check(pinyinInputKt.contains("drainDecodeLoop"))
+    check(pinyinInputKt.contains("acceptPrepared"))
+    check(imeKt.contains("input.activeSpan == preedit"))
+    check(imeKt.contains("cachedPolishHasContext"))
+    check(engineKt.contains("STAMP_TTL_MS"))
+    check(embeddedKt.contains("drainDecodeLoop"))
+    check(embeddedKt.contains("acceptPrepared"))
+}
+print("Rapid-tap feel regression checks (iOS + Android) passed")

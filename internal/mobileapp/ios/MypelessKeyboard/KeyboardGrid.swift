@@ -33,7 +33,7 @@ private enum KeyStroke: Equatable {
 
     var isRolloverEligible: Bool {
         switch self {
-        case .type, .compoundPunctuation, .space: return true
+        case .type, .compoundPunctuation, .space, .shift: return true
         default: return false
         }
     }
@@ -337,6 +337,7 @@ final class KeyboardGrid: UIView {
     // Multi-touch tracking state
     private final class TouchTrack {
         let id: ObjectIdentifier
+        let seq: UInt64
         let initialCell: KeyCellView
         let initialStroke: KeyStroke
         var cell: KeyCellView?
@@ -352,8 +353,9 @@ final class KeyboardGrid: UIView {
         var deleteFiredDuringHold = false
         var spaceHoldTimer: Timer?
 
-        init(id: ObjectIdentifier, cell: KeyCellView, stroke: KeyStroke, startPoint: CGPoint) {
+        init(id: ObjectIdentifier, seq: UInt64, cell: KeyCellView, stroke: KeyStroke, startPoint: CGPoint) {
             self.id = id
+            self.seq = seq
             self.initialCell = cell
             self.initialStroke = stroke
             self.cell = cell
@@ -369,6 +371,7 @@ final class KeyboardGrid: UIView {
     }
 
     private var activeTouches = [ObjectIdentifier: TouchTrack]()
+    private var nextTouchSeq: UInt64 = 0
 
     // Trackpad state
     private(set) var isTrackpadActive = false
@@ -1042,19 +1045,24 @@ final class KeyboardGrid: UIView {
 
             let id = ObjectIdentifier(touch)
 
-            // Rollover: if another finger is holding a character, compound punctuation, or space key, commit it immediately!
-            for other in activeTouches.values where !other.committed && !other.cancelledByDragOut && !other.isTrackpad {
-                if other.stroke.isRolloverEligible, let otherCell = other.cell {
-                    other.cancelTimers()
-                    other.committed = true
-                    otherCell.isPressed = false
-                    otherCell.isCompoundSwipedUp = false
-                    popupOverlay?.dismiss(for: other.id, dwell: false)
-                    commit(other.stroke, compoundSwipedUp: other.compoundSwipedUp)
-                }
+            // Rollover: snapshot & commit pending eligible touches in press order (seq) so
+            // multi-thumb rapid typing and chorded Shift+letter never drop or reorder keys.
+            let rolloverTracks = activeTouches.values
+                .filter { !$0.committed && !$0.cancelledByDragOut && !$0.isTrackpad && $0.stroke.isRolloverEligible }
+                .sorted { $0.seq < $1.seq }
+            for other in rolloverTracks {
+                guard activeTouches[other.id] === other, !other.committed, !other.cancelledByDragOut, !other.isTrackpad,
+                      let otherCell = other.cell else { continue }
+                other.cancelTimers()
+                other.committed = true
+                otherCell.isPressed = false
+                otherCell.isCompoundSwipedUp = false
+                popupOverlay?.dismiss(for: other.id, dwell: false)
+                commit(other.stroke, compoundSwipedUp: other.compoundSwipedUp)
             }
 
-            let track = TouchTrack(id: id, cell: target, stroke: target.stroke, startPoint: point)
+            nextTouchSeq &+= 1
+            let track = TouchTrack(id: id, seq: nextTouchSeq, cell: target, stroke: target.stroke, startPoint: point)
             activeTouches[id] = track
 
             playKeyFeedback(for: target.stroke)
@@ -1066,6 +1074,11 @@ final class KeyboardGrid: UIView {
             }
 
             if target.stroke == .delete {
+                // Delete immediately on touchDown (after rollover commits any held char)
+                // so rapid backspace taps have zero lift latency while still allowing drag-out repeat cancel.
+                track.committed = true
+                track.deleteFiredDuringHold = true
+                commit(.delete)
                 armDeleteRepeat(for: track)
             } else if target.stroke == .space && !composing {
                 armSpaceTrackpad(for: track)
@@ -1081,6 +1094,16 @@ final class KeyboardGrid: UIView {
 
             if track.isTrackpad && trackpadTouchID == id {
                 handleTrackpadMove(to: point)
+                continue
+            }
+
+            if track.initialStroke == .delete {
+                if !track.cancelledByDragOut && (point.y < -24 || !track.initialCell.frame.insetBy(dx: -18, dy: -18).contains(point)) {
+                    track.cancelTimers()
+                    track.cell?.isPressed = false
+                    track.cell = nil
+                    track.cancelledByDragOut = true
+                }
                 continue
             }
 
@@ -1123,18 +1146,10 @@ final class KeyboardGrid: UIView {
                 }
             }
 
-            if track.initialStroke == .delete {
-                if point.y < -24 || !track.initialCell.frame.insetBy(dx: -18, dy: -18).contains(point) {
-                    track.cancelTimers()
-                    track.cell?.isPressed = false
-                    track.cell = nil
-                    track.cancelledByDragOut = true
-                }
-                continue
-            }
-
             // Character keys: allow gentle micro-slide onto an adjacent character key,
-            // cancel completely on drag-out past cancel threshold or off onto a non-character key!
+            // cancel completely on drag-out past cancel threshold.
+            // If thumb briefly rolls onto a non-character key (e.g. bottom row z/x/c/v/b/n/m -> Space/123/中英),
+            // lock the last valid character cell instead of swallowing the tap!
             if Self.isCharacterStroke(track.initialStroke) {
                 if TypingMistouchSpec.shouldCancelCharacterByDragOut(
                     startPoint: track.startPoint,
@@ -1148,20 +1163,13 @@ final class KeyboardGrid: UIView {
                     popupOverlay?.dismiss(for: id, dwell: false)
                     continue
                 }
-                if let nextCell = cell(at: point) {
-                    if Self.isCharacterStroke(nextCell.stroke) {
-                        if nextCell !== track.cell {
-                            track.cell?.isPressed = false
-                            track.cell = nextCell
-                            track.stroke = nextCell.stroke
-                            nextCell.isPressed = true
-                            showPopupIfNeeded(for: id, cell: nextCell)
-                        }
-                    } else {
-                        // Never allow a character touch to slide down onto 中/英, 123, Enter, etc.
+                if let nextCell = cell(at: point), Self.isCharacterStroke(nextCell.stroke) {
+                    if nextCell !== track.cell {
                         track.cell?.isPressed = false
-                        track.cell = nil
-                        popupOverlay?.dismiss(for: id, dwell: false)
+                        track.cell = nextCell
+                        track.stroke = nextCell.stroke
+                        nextCell.isPressed = true
+                        showPopupIfNeeded(for: id, cell: nextCell)
                     }
                 }
                 continue
@@ -1442,37 +1450,73 @@ final class KeyboardGrid: UIView {
             syncAutoCapitalization()
         case .type(let text):
             onCharacterTyped?()
-            if page == .letters && text.count == 1 && text.first?.isLetter == true {
+            let isLetter = page == .letters && text.count == 1 && text.first?.isLetter == true
+            if isLetter {
                 lastLetterKeyTime = ProcessInfo.processInfo.systemUptime
             }
             let out = (shift != .off && text.count == 1) ? text.uppercased() : text
             send?(.type(out))
             if shift == .once { shift = .off; autoShiftActive = false; updateCase() }
-            syncAutoCapitalization()
+            // Avoid synchronous documentContextBeforeInput XPC after typing letters/digits
+            // since mid-word characters never trigger sentence-start auto-capitalization.
+            let isWordChar = text.count == 1 && (text.first?.isLetter == true || text.first?.isNumber == true)
+            if !isWordChar {
+                syncAutoCapitalization()
+            }
         case .space:
             onCharacterTyped?()
+            var cachedBeforeForAutoCap: String?
+            var didReadBefore = false
             if !chinese && !composing && !secure && allowsEnglishAutoText {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = lastEnglishSpaceTime > 0 ? (now - lastEnglishSpaceTime) : .greatestFiniteMagnitude
-                let beforeInput = proxy?.documentContextBeforeInput ?? embeddedContextBefore?()
-                if KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: beforeInput, elapsed: elapsed) {
-                    lastEnglishSpaceTime = 0
-                    onDoubleSpacePeriod?()
-                    if page == .numbers || page == .symbols { page = .letters; configureLayout() }
-                    syncAutoCapitalization()
-                    updateReturnKey()
-                    return
+                if elapsed <= KeyboardLayoutSpec.doubleSpaceThreshold {
+                    didReadBefore = true
+                    cachedBeforeForAutoCap = proxy?.documentContextBeforeInput ?? embeddedContextBefore?()
+                    if KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: cachedBeforeForAutoCap, elapsed: elapsed) {
+                        lastEnglishSpaceTime = 0
+                        onDoubleSpacePeriod?()
+                        if page == .numbers || page == .symbols { page = .letters; configureLayout() }
+                        if shift != .locked {
+                            shift = .once
+                            autoShiftActive = true
+                            updateCase()
+                        }
+                        updateReturnKey()
+                        return
+                    }
                 }
                 lastEnglishSpaceTime = now
             }
             send?(.space)
             if page == .numbers || page == .symbols { page = .letters; configureLayout() }
-            syncAutoCapitalization()
+            if didReadBefore {
+                if !chinese && !secure && allowsEnglishAutoText && shift != .locked &&
+                    proxy?.autocapitalizationType != UITextAutocapitalizationType.none {
+                    let shouldCap = KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: (cachedBeforeForAutoCap ?? "") + " ")
+                    if shouldCap && shift == .off {
+                        shift = .once; autoShiftActive = true; updateCase()
+                    } else if !shouldCap && shift == .once && autoShiftActive {
+                        shift = .off; autoShiftActive = false; updateCase()
+                    }
+                }
+            } else {
+                syncAutoCapitalization()
+            }
         case .enter:
             onCharacterTyped?()
             send?(.enter)
             if page == .numbers || page == .symbols { page = .letters; configureLayout() }
-            syncAutoCapitalization()
+            if !chinese && !secure && allowsEnglishAutoText && shift != .locked &&
+                proxy?.autocapitalizationType != UITextAutocapitalizationType.none {
+                if shift == .off {
+                    shift = .once
+                    autoShiftActive = true
+                    updateCase()
+                }
+            } else {
+                syncAutoCapitalization()
+            }
         case .delete:
             send?(.delete)
             syncAutoCapitalization()

@@ -75,6 +75,14 @@ internal class PinyinSession(
         voice = false
     }
 
+    fun acceptPrepared(ticket: Long, values: List<Candidate>) {
+        if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) {
+            choices = values
+            stale = false
+            turn(0)
+        }
+    }
+
     fun accept(ticket: Long, values: List<Candidate>) {
         if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) {
             val transformed = when {
