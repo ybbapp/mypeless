@@ -303,7 +303,7 @@ func TestHealthCheck(t *testing.T) {
 		if request.URL.String() != "https://example.org/api/health" {
 			t.Fatal(request.URL)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"minMobileVersion":"0.2.2","latestMobileVersion":"0.3.103","minHostProtocol":3,"minAppVersion":"1.10.0"}`))}, nil
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"minMobileVersion":"0.2.2","latestMobileVersion":"0.3.104","minHostProtocol":3,"minAppVersion":"1.10.0"}`))}, nil
 	})}
 	versions := checkVersions(t.Context(), client, "https://example.org")
 	if len(versions.banners(event{ProtocolVersion: "2"})) != 2 || len(versions.banners(event{AppVersion: "v1.9.9"})) != 2 || len(versions.banners(event{ProtocolVersion: "3", AppVersion: "1.10.0"})) != 1 {
