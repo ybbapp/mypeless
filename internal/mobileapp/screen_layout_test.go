@@ -583,3 +583,181 @@ func TestFullscreenVoiceSingleHapticAndStartingDistinction(t *testing.T) {
 		t.Fatalf("expected exactly 1 light haptic when tapping fullscreen voice button, got %d", haptics.lights)
 	}
 }
+
+func TestDynamicIslandLandscapeFullscreenLayout(t *testing.T) {
+	// 1. Layout math across asymmetric left-flip, right-flip, and symmetric Dynamic Island insets.
+	leftFlip := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW: 874, ViewportH: 402,
+		SafeTop: 0, SafeBottom: 21, SafeLeft: 59, SafeRight: 0,
+		StreamW: 1280, StreamH: 800,
+	})
+	rightFlip := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW: 874, ViewportH: 402,
+		SafeTop: 0, SafeBottom: 21, SafeLeft: 0, SafeRight: 59,
+		StreamW: 1280, StreamH: 800,
+	})
+	sym := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW: 874, ViewportH: 402,
+		SafeTop: 0, SafeBottom: 21, SafeLeft: 59, SafeRight: 59,
+		StreamW: 1280, StreamH: 800,
+	})
+	if leftFlip.PadLeft != 59 || leftFlip.PadRight != fullscreenNonIslandEdgePad || leftFlip.PadBottom != 21 {
+		t.Fatalf("left-flip outer insets wrong: %+v", leftFlip)
+	}
+	if rightFlip.PadLeft != fullscreenNonIslandEdgePad || rightFlip.PadRight != 59 || rightFlip.PadBottom != 21 {
+		t.Fatalf("right-flip outer insets wrong: %+v", rightFlip)
+	}
+	if sym.PadLeft != 59 || sym.PadRight != 59 || sym.PadBottom != 21 {
+		t.Fatalf("symmetric outer insets wrong: %+v", sym)
+	}
+	leftStageW := 874 - leftFlip.PadLeft - leftFlip.PadRight - leftFlip.LeftWingW - leftFlip.RightWingW
+	rightStageW := 874 - rightFlip.PadLeft - rightFlip.PadRight - rightFlip.LeftWingW - rightFlip.RightWingW
+	symStageW := 874 - sym.PadLeft - sym.PadRight - sym.LeftWingW - sym.RightWingW
+	if leftStageW != rightStageW {
+		t.Fatalf("asymmetric left/right flips should yield identical stage width: left=%.1f right=%.1f", leftStageW, rightStageW)
+	}
+	if leftStageW < symStageW+40 {
+		t.Fatalf("asymmetric flip should reclaim non-island width for canvas: asym=%.1f sym=%.1f", leftStageW, symStageW)
+	}
+	if leftFlip.BottomStrip != fullscreenStripSingle || rightFlip.BottomStrip != fullscreenStripSingle || sym.BottomStrip != fullscreenStripSingle {
+		t.Fatalf("expected single-row OLED bar across all iPhone 17 landscape modes: L=%s R=%s S=%s", leftFlip.BottomStrip, rightFlip.BottomStrip, sym.BottomStrip)
+	}
+
+	// 2. End-to-end ui.Tester verification on iPhone 17 landscape (874x402).
+	v := render(t, nil)
+	v.message(`{"type":"apps","items":[{"pid":10,"bundleId":"com.apple.Safari","name":"Safari","active":true},{"pid":11,"bundleId":"com.apple.Terminal","name":"Terminal"}]}`)
+	v.Resize(874, 402)
+	v.SetInsets(0, 0, 21, 59) // Left-flip: Dynamic Island on left (59pt), Home Indicator at bottom (21pt)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+
+	assertLandscapeInvariants := func(name string, safeL, safeR, safeB float32, expectCompactLeft, expectCompactRight bool) {
+		t.Helper()
+		leftWing := v.bounds("左侧控栏")
+		stage := v.bounds("桌面画面")
+		rightWing := v.bounds("右侧控栏")
+		bottomBar := v.bounds("全屏底栏")
+
+		if leftWing.X < safeL-0.5 {
+			t.Fatalf("%s: left wing collided with left safe area %.1f: %+v", name, safeL, leftWing)
+		}
+		if rightWing.X+rightWing.W > 874-safeR+0.5 {
+			t.Fatalf("%s: right wing collided with right safe area %.1f: %+v", name, safeR, rightWing)
+		}
+		if expectCompactRight {
+			rightGap := 874 - (rightWing.X + rightWing.W)
+			if rightGap < 8 || rightGap > 14 {
+				t.Fatalf("%s: expected compact 8-14pt right margin (no huge black bar), got %.1f (rightWing=%+v)", name, rightGap, rightWing)
+			}
+		}
+		if expectCompactLeft {
+			leftGap := leftWing.X
+			if leftGap < 8 || leftGap > 14 {
+				t.Fatalf("%s: expected compact 8-14pt left margin (no huge black bar), got %.1f (leftWing=%+v)", name, leftGap, leftWing)
+			}
+		}
+		if stage.X < leftWing.X+leftWing.W-0.5 || rightWing.X < stage.X+stage.W-0.5 {
+			t.Fatalf("%s: wings overlapped stage: L=%+v stage=%+v R=%+v", name, leftWing, stage, rightWing)
+		}
+		if bottomBar.X < leftWing.X+leftWing.W-0.5 || bottomBar.X+bottomBar.W > rightWing.X+0.5 {
+			t.Fatalf("%s: bottom OLED bar overlapped side wings: L=%+v bar=%+v R=%+v", name, leftWing, bottomBar, rightWing)
+		}
+		if bottomBar.Y < stage.Y+stage.H-0.5 {
+			t.Fatalf("%s: bottom OLED bar overlapped stage: stage=%+v bar=%+v", name, stage, bottomBar)
+		}
+		if bottomBar.Y+bottomBar.H > 402-safeB+0.5 {
+			t.Fatalf("%s: bottom OLED bar collided with Bottom=%.1f Home Indicator: bar=%+v", name, safeB, bottomBar)
+		}
+		if leftWing.Y+leftWing.H > 402-safeB+0.5 || rightWing.Y+rightWing.H > 402-safeB+0.5 {
+			t.Fatalf("%s: side wings collided with Bottom=%.1f Home Indicator: L=%+v R=%+v", name, safeB, leftWing, rightWing)
+		}
+		// Dual zoom controls (toggle + ratio) must BOTH stay present and distinct.
+		zoomToggle := v.bounds("缩放")
+		zoomLevel := v.bounds("2.2×")
+		if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
+			t.Fatalf("%s: dual zoom buttons overlapped or merged: toggle=%+v level=%+v", name, zoomToggle, zoomLevel)
+		}
+	}
+
+	// Left-flip (Left=59, Right=0, Bottom=21)
+	assertLandscapeInvariants("iPhone17-left-flip", 59, 0, 21, false, true)
+	leftFlipStage := v.bounds("桌面画面")
+	if leftFlipStage.W < 580 {
+		t.Fatalf("left-flip stage width should be maximized (>=580pt), got %.1f", leftFlipStage.W)
+	}
+
+	// Verify clipboard banner and sheet overlays also obey left-flip Dynamic Island + Home Indicator.
+	receiveJSON(t, v.remote, `{"type":"clipboard-sync","mode":"smart","autoWrite":false,"id":"di-left","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"hello island","preview":"hello island","originName":"Mac","originPlatform":"macos","createdAtMs":1700000001,"byteLen":12}`)
+	v.Frame()
+	banner := v.bounds("剪贴板横幅")
+	if banner.X < 59 || banner.X+banner.W > 874-10 {
+		t.Fatalf("left-flip clipboard banner violated safe area: %+v", banner)
+	}
+	v.click("跨端剪贴板")
+	sheet := v.bounds("剪贴板面板")
+	if sheet.X < 59 || sheet.Y+sheet.H > 402-21 {
+		t.Fatalf("left-flip clipboard sheet violated safe area: %+v", sheet)
+	}
+	v.click("关闭剪贴板面板")
+
+	// Right-flip (Left=0, Right=59, Bottom=21)
+	v.SetInsets(0, 59, 21, 0)
+	v.Frame()
+	assertLandscapeInvariants("iPhone17-right-flip", 0, 59, 21, true, false)
+	rightFlipStage := v.bounds("桌面画面")
+	if rightFlipStage.W != leftFlipStage.W {
+		t.Fatalf("right-flip stage width %.1f should match left-flip %.1f", rightFlipStage.W, leftFlipStage.W)
+	}
+	banner = v.bounds("剪贴板横幅")
+	if banner.X < 10 || banner.X+banner.W > 874-59 {
+		t.Fatalf("right-flip clipboard banner collided with right Dynamic Island: %+v", banner)
+	}
+	v.click("跨端剪贴板")
+	sheet = v.bounds("剪贴板面板")
+	if sheet.X+sheet.W > 874-59 || sheet.Y+sheet.H > 402-21 {
+		t.Fatalf("right-flip clipboard sheet violated safe area: %+v", sheet)
+	}
+	v.click("关闭剪贴板面板")
+
+	// Symmetric iOS report (Left=59, Right=59, Bottom=21)
+	v.SetInsets(0, 59, 21, 59)
+	v.Frame()
+	assertLandscapeInvariants("iPhone17-symmetric", 59, 59, 21, false, false)
+	symStage := v.bounds("桌面画面")
+	if centerDiff := (symStage.X + symStage.W/2) - 437; centerDiff < -1 || centerDiff > 1 {
+		t.Fatalf("symmetric stage should be horizontally centered at 437, got %.1f (%+v)", symStage.X+symStage.W/2, symStage)
+	}
+
+	// Collapsed fullscreen floating capsule obeys Dynamic Island insets too.
+	v.click("收起或展开浮控")
+	capsule := v.bounds("全屏悬浮控制")
+	if capsule.X+capsule.W > 874-59+0.5 {
+		t.Fatalf("collapsed fullscreen capsule collided with right Dynamic Island: %+v", capsule)
+	}
+	v.click("收起或展开浮控")
+
+	// 3. Zero regression on iPhone SE landscape (667x375, all insets 0) and iPad landscape (1133x744, Top=24 Bottom=20).
+	v.Resize(667, 375)
+	v.SetInsets(0, 0, 0, 0)
+	v.Frame()
+	seLeft := v.bounds("左侧控栏")
+	seRight := v.bounds("右侧控栏")
+	if seLeft.X > 1 || seRight.X+seRight.W < 666 {
+		t.Fatalf("iPhone SE landscape should stay edge-to-edge without extra margins: L=%+v R=%+v", seLeft, seRight)
+	}
+
+	v.Resize(1133, 744)
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	ipadRail := v.bounds("侧边控轨")
+	ipadStage := v.bounds("桌面画面")
+	ipadBar := v.bounds("全屏底栏")
+	if ipadStage.Y < 23.5 || ipadRail.Y < 23.5 || ipadBar.Y+ipadBar.H > 744-20+0.5 {
+		t.Fatalf("iPad landscape safe area violated: stage=%+v rail=%+v bar=%+v", ipadStage, ipadRail, ipadBar)
+	}
+	if ipadRail.X < ipadStage.X+ipadStage.W-0.5 || ipadRail.X+ipadRail.W < 1132 {
+		t.Fatalf("iPad landscape side rail placement regressed: stage=%+v rail=%+v", ipadStage, ipadRail)
+	}
+}

@@ -1786,6 +1786,8 @@ func (a *app) setClipboardSyncMode(mode domain.ClipboardSyncMode) bool {
 
 func (a *app) clipboardBannerOverlay() {
 	ctx := ui.Current()
+	safeArea := ctx.SafeArea()
+	size := ctx.Size()
 	ui.DynamicOn(func() int {
 		a.revision.Get()
 		if a.clipTick != nil {
@@ -1811,11 +1813,35 @@ func (a *app) clipboardBannerOverlay() {
 		}
 		title := fmt.Sprintf("📋 来自 %s: %s", origin, preview)
 
-		ui.Row().KeepFocus().Style(
-			s.Position(s.Absolute), s.Top(54), s.Left(12), s.Right(12),
+		ui.Row().KeepFocus().Label("剪贴板横幅").Style(
+			s.Position(s.Absolute), s.ZIndex(55),
 			s.Padding(8, 10), s.Gap(8), s.Align(s.Center),
 			s.Background(th.FloatingBg), s.BorderWidth(1), s.BorderColor(th.BorderStrong),
 			s.Radius(radiusSubrow), s.Shadow(th.ShadowFloat),
+			s.Dynamic(func() s.Attr {
+				a.revision.Get()
+				in := safeArea.Get()
+				sz := size.Get()
+				full := a.desktop.open && (a.desktop.full || (sz.Width > sz.Height && !a.desktop.exitLandscape))
+				topOffset := float32(56)
+				leftInset := max(float32(0), in.Left)
+				rightInset := max(float32(0), in.Right)
+				if full {
+					_, rightInset, _, leftInset = fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
+					if a.desktop.collapsed {
+						topOffset = 54
+					} else if sz.Width > sz.Height {
+						topOffset = 10
+					} else {
+						topOffset = fullscreenTopBarH + 6
+					}
+				}
+				return s.Of(
+					s.Top(max(float32(0), in.Top)+topOffset),
+					s.Left(leftInset+12),
+					s.Right(rightInset+12),
+				)
+			}),
 		).Children(func() {
 			ui.Text(title).Style(
 				s.Grow(1), s.Basis(0), s.MinWidth(0),
@@ -1851,6 +1877,8 @@ func (a *app) clipboardBannerOverlay() {
 
 func (a *app) clipboardSheetOverlay() {
 	ctx := ui.Current()
+	safeArea := ctx.SafeArea()
+	size := ctx.Size()
 	ui.DynamicOn(func() int {
 		a.revision.Get()
 		if a.clipTick != nil {
@@ -1864,20 +1892,41 @@ func (a *app) clipboardSheetOverlay() {
 		th := remotePalette(ctx.Theme().Dark)
 		modeBadge := clipboardSyncModeLabel(a.clip.mode)
 
+		sheetPads := func(in ui.Insets) (top, right, bottom, left float32) {
+			return max(float32(16), in.Top+16),
+				max(float32(14), in.Right+12),
+				max(float32(16), in.Bottom+12),
+				max(float32(14), in.Left+12)
+		}
+
 		ui.Box().Style(
 			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+			s.ZIndex(70),
 			s.Background(s.Hex("#000000").Alpha(0.38)),
-			s.Padding(72, 14, 24, 14), s.Align(s.Center), s.Justify(s.End),
+			s.Align(s.Center), s.Justify(s.End),
+			s.Dynamic(func() s.Attr {
+				top, right, bottom, left := sheetPads(safeArea.Get())
+				return s.Padding(top, right, bottom, left)
+			}),
 		).Children(func() {
 			// Backdrop tap target behind the card.
 			ui.Box().Role(ui.RoleButton).Label("关闭剪贴板背景").OnClick(func() {
 				a.closeClipboardSheet()
 			}).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0))
 
-			ui.Column().Style(
-				s.Width(s.Fill), s.MaxHeight(460), s.Padding(14), s.Gap(10),
+			ui.Column().Label("剪贴板面板").Style(
+				s.Width(s.Fill), s.MaxWidth(560), s.Padding(14), s.Gap(10),
 				s.Background(th.FloatingBg), s.BorderWidth(1), s.BorderColor(th.BorderStrong),
 				s.Radius(radiusStage), s.Shadow(th.ShadowFloat),
+				s.Dynamic(func() s.Attr {
+					top, _, bottom, _ := sheetPads(safeArea.Get())
+					availH := size.Get().Height - top - bottom
+					maxH := float32(460)
+					if availH > 0 {
+						maxH = min(maxH, max(float32(200), availH))
+					}
+					return s.MaxHeight(maxH)
+				}),
 			).Children(func() {
 				// Header row: title + mode badge + close button.
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
@@ -1975,7 +2024,15 @@ func (a *app) clipboardSheetOverlay() {
 					return
 				}
 
-				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MaxHeight(290)).Children(func() {
+				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Shrink(1), s.Dynamic(func() s.Attr {
+					top, _, bottom, _ := sheetPads(safeArea.Get())
+					availH := size.Get().Height - top - bottom
+					maxListH := float32(290)
+					if availH > 0 {
+						maxListH = min(maxListH, max(float32(80), availH-170))
+					}
+					return s.MaxHeight(maxListH)
+				})).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 						for i, raw := range a.clip.history {
 							item := raw
