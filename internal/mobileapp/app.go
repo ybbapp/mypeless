@@ -139,6 +139,8 @@ type app struct {
 	pendingLiveOpenDesktop                 bool
 	liveActivityLast                       liveActivitySnapshot
 	liveActivityFn                         func(method string, payload map[string]any)
+	updater                                *mobileUpdater
+	updateTick                             *ui.Signal[int]
 }
 
 type liveActivitySnapshot struct {
@@ -219,6 +221,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		touchBarTick:         ui.NewSignal(0),
 		mirrorTick:           ui.NewSignal(0),
 		clipTick:             ui.NewSignal(0),
+		updateTick:           ui.NewSignal(0),
 		modLease:             new(modifierLease),
 		pad:                  pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
@@ -267,6 +270,23 @@ func Open() {
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
 	remote.syncIMEPrefs()
+	updateCtx, cancelUpdate := context.WithCancel(context.Background())
+	remote.updater = newMobileUpdater(mobileUpdaterConfig{
+		Enabled: androidUpdaterSupported,
+		IsBusy:  remote.isUpdateAutoCheckBlocked,
+		LoadState: func() ([]byte, error) {
+			return mygo.Secrets.Get(mobileUpdateStateKey)
+		},
+		SaveState: func(data []byte) error {
+			return mygo.Secrets.Set(mobileUpdateStateKey, data)
+		},
+		OnChange: func(mobileUpdateSnapshot) {
+			if remote.window != nil {
+				remote.window.Update(remote.bumpUpdate)
+			}
+		},
+	})
+	remote.updater.start(updateCtx)
 	if watchReady {
 		remote.syncWatch()
 	}
@@ -341,6 +361,15 @@ func Open() {
 				remote.desktop.foldSplitY = payload.SplitY
 				remote.refresh()
 			}
+		}
+	})
+	offInstallPerm := plugin.On("installPermissionResult", func(raw []byte) {
+		var payload struct {
+			Allowed     bool   `json:"allowed"`
+			PendingPath string `json:"pendingPath"`
+		}
+		if json.Unmarshal(raw, &payload) == nil && remote.updater != nil {
+			remote.updater.onPermissionResult(payload.Allowed, payload.PendingPath)
 		}
 	})
 	go plugin.Call(context.Background(), "observe", nil, nil)
@@ -462,6 +491,11 @@ func Open() {
 		offDroppedFile()
 		offAudioProfile()
 		offFoldMetrics()
+		offInstallPerm()
+		cancelUpdate()
+		if remote.updater != nil {
+			remote.updater.stop()
+		}
 		remote.stopLANDiscovery()
 		remote.handset.close()
 		remote.disconnect()
@@ -1547,6 +1581,20 @@ func (remote *app) bumpCaption() {
 	if remote.captionTick != nil {
 		remote.captionTick.Set(remote.captionTick.Peek() + 1)
 	}
+}
+
+func (remote *app) bumpUpdate() {
+	if remote.updateTick != nil {
+		remote.updateTick.Set(remote.updateTick.Peek() + 1)
+	}
+	remote.refresh()
+}
+
+func (remote *app) isUpdateAutoCheckBlocked() bool {
+	if remote.micLive || remote.micOpening || remote.starting || remote.pendingStart {
+		return true
+	}
+	return remote.desktop.open && remote.desktop.full
 }
 
 func (remote *app) wantMic() bool {
