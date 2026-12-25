@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.3.104] - 2026-12-25
+
+- **修复 macOS 120Hz 光标查询内存泄漏**：补齐缺失的 AutoreleasePool，消除长时间远程桌面会话下的严重内存暴涨。
+- **根治 `s.remote.mu ↔ encoder.close` AB-BA 死锁**：消除编码器关闭与会话锁互等导致的设备长时间显示离线与连接堆积。
+- **修复移动端回前台「离线状态粘滞」**：回前台立刻清理陈旧离线缓存并重探主机、重置长退避；`pingOne` 禁用 Keep-Alive 避免复用死连接；`watchHosts` 感知 IP 变更并即时切换。
+- **有界并发多平台发布与多设备部署**：新增有界并发多平台 Release 构建与多设备并发部署脚本。
+
 ## [0.3.103] - 2026-12-25
 
 - **远程桌面 Tailscale 与 ICE-TCP 兜底**：支持 Tailscale / CGNAT 网段直连并补齐 WebRTC ICE-TCP 回退，改善跨网与复杂网络下的画面连接稳定性；修复 `screen.start` 丢失 `transport` 字段导致新客户端无法出画的问题。
