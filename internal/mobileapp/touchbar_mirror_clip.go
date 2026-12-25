@@ -355,7 +355,7 @@ func (a *app) executeTouchBarItem(item domain.TouchBarItem) bool {
 			if a.desktop.open {
 				a.closeScreen()
 			} else {
-				a.startScreen()
+				a.openScreen()
 			}
 			return true
 		case domain.TouchBarActionFileDrop:

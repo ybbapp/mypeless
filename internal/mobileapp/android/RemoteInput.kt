@@ -32,6 +32,7 @@ import android.util.Log
 import android.view.DragEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
@@ -76,6 +77,11 @@ class RemoteInput : MyGoPlugin {
     private var systemBarColor: Int? = null
     private var foldListenerInstalled = false
     private var lastFoldSplitDp: Float = -1f
+    private var orientationListener: OrientationEventListener? = null
+    private var lastEmittedPhysicalOrientation: String = ""
+    private var lastEmittedIsTablet: Boolean? = null
+    private var pendingOrientation: String? = null
+    private var pendingOrientationRunnable: Runnable? = null
 
     private val micQueue = Executors.newSingleThreadExecutor()
     private val packQueue = Executors.newSingleThreadExecutor()
@@ -87,9 +93,11 @@ class RemoteInput : MyGoPlugin {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
         override fun onActivityStarted(activity: Activity) = Unit
         override fun onActivityResumed(activity: Activity) {
+            startOrientationMonitoring()
             maybeRecoverMicOnForeground("activityResumed")
         }
         override fun onActivityPaused(activity: Activity) {
+            stopOrientationMonitoring()
             embeddedKeyboard.hide()
         }
         override fun onActivityStopped(activity: Activity) = Unit
@@ -524,6 +532,7 @@ class RemoteInput : MyGoPlugin {
                 "micModeStatus", "showMicModes" -> return reply.success(JSONObject().put("supported", false))
                 "observe" -> {
                     registerMicLifecycleOnce()
+                    startOrientationMonitoring()
                     PluginHost.activity?.let { activity ->
                         val window = activity.window
                         val original = window.callback
@@ -557,12 +566,15 @@ class RemoteInput : MyGoPlugin {
                 }
                 "setOrientation" -> {
                     val mode = args.optString("mode", "auto").lowercase()
+                    val target = when (mode) {
+                        "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
                     PluginHost.activity?.let { act ->
                         act.runOnUiThread {
-                            act.requestedOrientation = when (mode) {
-                                "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            if (act.requestedOrientation != target) {
+                                act.requestedOrientation = target
                             }
                         }
                     }
@@ -717,6 +729,72 @@ class RemoteInput : MyGoPlugin {
                 lastFoldSplitDp = splitDp
                 PluginHost.emit("remoteinput", "foldMetrics", JSONObject().put("splitY", splitDp.toDouble()))
             }
+            if (lastEmittedIsTablet != null && lastEmittedIsTablet != isTabletDevice()) {
+                emitDeviceOrientation("")
+            }
+        }
+    }
+
+    private fun isTabletDevice(): Boolean {
+        return PluginHost.context.resources.configuration.smallestScreenWidthDp >= 600
+    }
+
+    private fun emitDeviceOrientation(orientation: String) {
+        val tablet = isTabletDevice()
+        if (orientation.isEmpty() && lastEmittedIsTablet == tablet) return
+        if (orientation.isNotEmpty() && orientation == lastEmittedPhysicalOrientation && lastEmittedIsTablet == tablet) return
+        if (orientation.isNotEmpty()) {
+            lastEmittedPhysicalOrientation = orientation
+        }
+        lastEmittedIsTablet = tablet
+        val payload = JSONObject().put("isTablet", tablet)
+        if (orientation.isNotEmpty()) {
+            payload.put("orientation", orientation)
+        }
+        PluginHost.emit("remoteinput", "deviceOrientation", payload)
+    }
+
+    private fun startOrientationMonitoring() {
+        runOnMain {
+            val listener = orientationListener ?: object : OrientationEventListener(PluginHost.context) {
+                override fun onOrientationChanged(angle: Int) {
+                    if (angle == ORIENTATION_UNKNOWN) return
+                    val next = when {
+                        angle <= 25 || angle >= 335 -> "portrait"
+                        angle in 65..115 || angle in 245..295 -> "landscape"
+                        else -> return
+                    }
+                    if (next == lastEmittedPhysicalOrientation && lastEmittedIsTablet == isTabletDevice()) {
+                        pendingOrientationRunnable?.let { mainHandler.removeCallbacks(it) }
+                        pendingOrientationRunnable = null
+                        pendingOrientation = null
+                        return
+                    }
+                    if (next == pendingOrientation) return
+                    pendingOrientationRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingOrientation = next
+                    val task = Runnable {
+                        pendingOrientationRunnable = null
+                        pendingOrientation = null
+                        emitDeviceOrientation(next)
+                    }
+                    pendingOrientationRunnable = task
+                    mainHandler.postDelayed(task, 180L)
+                }
+            }.also { orientationListener = it }
+            if (listener.canDetectOrientation()) {
+                listener.enable()
+            }
+            emitDeviceOrientation(lastEmittedPhysicalOrientation)
+        }
+    }
+
+    private fun stopOrientationMonitoring() {
+        runOnMain {
+            pendingOrientationRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingOrientationRunnable = null
+            pendingOrientation = null
+            orientationListener?.disable()
         }
     }
 

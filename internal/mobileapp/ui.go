@@ -82,7 +82,7 @@ func (remote *app) view() {
 				prevSuppress := remote.suppressProximitySensor()
 				v.viewportW, v.viewportH = sz.Width, sz.Height
 				nowLandscape := v.isLandscape()
-				if !nowLandscape {
+				if !nowLandscape && v.physicalOrientation != "landscape" {
 					v.exitLandscape = false
 				}
 				if remote.suppressProximitySensor() != prevSuppress {
@@ -110,7 +110,7 @@ func (remote *app) view() {
 				remote.revision.Get()
 				v := &remote.desktop
 				bounds := size.Get()
-				if bounds.Width <= bounds.Height {
+				if bounds.Width <= bounds.Height && v.physicalOrientation != "landscape" {
 					v.exitLandscape = false
 				}
 				return v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
@@ -372,12 +372,7 @@ func (remote *app) content() {
 						if remote.desktop.open {
 							remote.closeScreen()
 						} else {
-							remote.desktop.exitLandscape = false
-							if !remote.desktop.isLargeScreen() && !remote.desktop.isLandscape() {
-								remote.desktop.forcedLandscape = true
-								remote.requestOrientation("landscape")
-							}
-							remote.startScreen()
+							remote.openScreen()
 						}
 					})
 				} else if remote.connected {
@@ -2640,7 +2635,16 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 					}).Label("画质档位").Style(s.Height(34), s.Basis(54), s.Grow(0))
 				})
 				ui.Box().Style(s.Grow(1))
-				button("全屏", func() { a.dismissKeyboard(); v.full = true; v.exitLandscape = false; a.refresh() }).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				button("全屏", func() {
+					a.dismissKeyboard()
+					v.full = true
+					v.exitLandscape = false
+					if !v.isTablet() {
+						v.forcedLandscape = true
+					}
+					a.syncOrientation()
+					a.refresh()
+				}).Style(s.Height(34), s.Basis(54), s.Grow(0))
 				iconButton("关闭桌面", "close", s.Palette.Text, a.closeScreen).Style(s.Height(34), s.Basis(36), s.Grow(0))
 			})
 		})
@@ -2746,10 +2750,7 @@ func (a *app) screenCapsule() {
 			}
 		}).Style(s.Width(40), s.Height(40), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("●").Style(s.TextColor(s.Hex("#ffffff"))) })
 		iconButton("退出全屏", "back", s.Hex("#ffffff"), func() {
-			a.dismissKeyboard()
-			a.desktop.full = false
-			a.desktop.exitLandscape = size.Get().Width > size.Get().Height
-			a.refresh()
+			a.exitFullscreenDesktop(size.Get().Width > size.Get().Height)
 		}).Style(s.Width(40), s.Basis(40), s.Height(40), s.Grow(0), s.Background(s.Transparent))
 	})
 	ui.Column().Style(s.Position(s.Absolute), s.Left(10), s.Right(10), s.Bottom(6), s.Gap(4), s.Dynamic(func() s.Attr {

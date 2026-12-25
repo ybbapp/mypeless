@@ -155,6 +155,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var tapped = false
     private var interrupted = false
     private weak var observed: UIView?
+    private var orientationObserver: NSObjectProtocol?
+    private var orientationGenerating = false
+    private var lastEmittedPhysicalOrientation = ""
+    private var lastEmittedIsTablet: Bool?
+    private var pendingPhysicalOrientation = ""
+    private var pendingPhysicalOrientationWork: DispatchWorkItem?
     private weak var twoFingerTapRecognizer: UITapGestureRecognizer?
     private weak var twoFingerPanRecognizer: UIPanGestureRecognizer?
     private weak var threeFingerRecognizer: ThreeFingerDragGestureRecognizer?
@@ -226,6 +232,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     deinit {
+        stopOrientationMonitoring()
         cancelBridgeWindowWait()
         pendingProximityWork?.cancel()
         pendingProximityWork = nil
@@ -297,6 +304,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     @objc private func becameActive() {
         backgrounded = false
+        startOrientationMonitoring()
         syncProximityMonitoring()
         if volumeControlWanted && !volumeControlActive {
             startVolumeControl()
@@ -307,6 +315,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     @objc private func enteredBackground() {
         backgrounded = true
+        stopOrientationMonitoring()
         embeddedKeyboard.hide()
         stopVolumeControl()
         lanBrowser.stop()
@@ -1297,15 +1306,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                         let mask: UIInterfaceOrientationMask
                         switch mode {
                         case "landscape":
-                            mask = .landscapeRight
+                            mask = .landscape
                         case "portrait":
                             mask = .portrait
                         default:
                             mask = .all
                         }
+                        win.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                         let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
                         scene.requestGeometryUpdate(prefs) { _ in }
-                        win.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                     }
                 }
             case "confirmDictation": confirmDictation()
@@ -1392,8 +1401,96 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
     }
 
+    private var isPadDevice: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    private func currentPhysicalOrientationName() -> String {
+        switch UIDevice.current.orientation {
+        case .portrait:
+            return "portrait"
+        case .landscapeLeft, .landscapeRight:
+            return "landscape"
+        default:
+            return ""
+        }
+    }
+
+    private func emitDeviceOrientation(_ orientation: String) {
+        let tablet = isPadDevice
+        if orientation.isEmpty && lastEmittedIsTablet == tablet { return }
+        if !orientation.isEmpty && orientation == lastEmittedPhysicalOrientation && lastEmittedIsTablet == tablet { return }
+        if !orientation.isEmpty {
+            lastEmittedPhysicalOrientation = orientation
+        }
+        lastEmittedIsTablet = tablet
+        var payload: [String: Any] = ["isTablet": tablet]
+        if !orientation.isEmpty {
+            payload["orientation"] = orientation
+        }
+        PluginHost.emit("remoteinput", "deviceOrientation", payload)
+    }
+
+    private func startOrientationMonitoring() {
+        guard !backgrounded else { return }
+        if !orientationGenerating {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            orientationGenerating = true
+        }
+        if orientationObserver == nil {
+            orientationObserver = NotificationCenter.default.addObserver(
+                forName: UIDevice.orientationDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handlePhysicalOrientationChange()
+            }
+        }
+        emitDeviceOrientation(currentPhysicalOrientationName())
+    }
+
+    private func stopOrientationMonitoring() {
+        pendingPhysicalOrientationWork?.cancel()
+        pendingPhysicalOrientationWork = nil
+        pendingPhysicalOrientation = ""
+        if let orientationObserver {
+            NotificationCenter.default.removeObserver(orientationObserver)
+            self.orientationObserver = nil
+        }
+        if orientationGenerating {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            orientationGenerating = false
+        }
+    }
+
+    private func handlePhysicalOrientationChange() {
+        guard !backgrounded else { return }
+        let next = currentPhysicalOrientationName()
+        guard !next.isEmpty else { return }
+        if next == lastEmittedPhysicalOrientation && lastEmittedIsTablet == isPadDevice {
+            pendingPhysicalOrientationWork?.cancel()
+            pendingPhysicalOrientationWork = nil
+            pendingPhysicalOrientation = ""
+            return
+        }
+        guard next != pendingPhysicalOrientation else { return }
+        pendingPhysicalOrientationWork?.cancel()
+        pendingPhysicalOrientation = next
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.backgrounded else { return }
+            self.pendingPhysicalOrientationWork = nil
+            self.pendingPhysicalOrientation = ""
+            self.emitDeviceOrientation(next)
+        }
+        pendingPhysicalOrientationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
     private func observe() {
         checkBridge()
+        DispatchQueue.main.async { [weak self] in
+            self?.startOrientationMonitoring()
+        }
         guard let view = PluginHost.window else { return }
         if volumeControlWanted && !volumeControlActive && !backgrounded {
             startVolumeControl()

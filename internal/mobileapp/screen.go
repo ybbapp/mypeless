@@ -393,6 +393,10 @@ type desktopView struct {
 	collapsed                 bool
 	autoOpened                bool
 	forcedLandscape           bool
+	tabletKnown               bool
+	tablet                    bool
+	physicalOrientation       string
+	lastOrientation           string
 	foldSplitY                float32
 	viewportW, viewportH      float32
 	notice                    string
@@ -415,11 +419,22 @@ func (v *desktopView) isLargeScreen() bool {
 	return min(v.viewportW, v.viewportH) >= 560
 }
 
+func (v *desktopView) isTablet() bool {
+	if v.tabletKnown {
+		return v.tablet
+	}
+	return v.isLargeScreen()
+}
+
 func (v *desktopView) isLandscape() bool {
 	return v.viewportW > 0 && v.viewportW > v.viewportH
 }
 
 func (a *app) requestOrientation(mode string) {
+	if a.desktop.lastOrientation == mode {
+		return
+	}
+	a.desktop.lastOrientation = mode
 	if a.setOrientationFn != nil {
 		a.setOrientationFn(mode)
 		return
@@ -427,15 +442,85 @@ func (a *app) requestOrientation(mode string) {
 	if a.window == nil {
 		return
 	}
-	go mygo.Native("remoteinput").Call(context.Background(), "setOrientation", map[string]string{"mode": mode}, nil)
+	switch mode {
+	case "landscape":
+		mygo.SetOrientations(mygo.OrientationLandscape)
+	case "portrait":
+		mygo.SetOrientations(mygo.OrientationPortrait)
+	default:
+		mygo.SetOrientations(mygo.OrientationAny)
+	}
+}
+
+func (a *app) syncOrientation() {
+	v := &a.desktop
+	if v.isTablet() {
+		v.forcedLandscape = false
+		a.requestOrientation("auto")
+		return
+	}
+	if v.open && (v.full || (!v.exitLandscape && (v.forcedLandscape || v.isLandscape()))) {
+		a.requestOrientation("landscape")
+		return
+	}
+	v.forcedLandscape = false
+	a.requestOrientation("portrait")
 }
 
 func (a *app) restoreOrientationIfForced() {
-	if !a.desktop.forcedLandscape {
+	a.desktop.forcedLandscape = false
+	a.syncOrientation()
+}
+
+func (a *app) handleDeviceOrientation(orientation string, isTablet bool) {
+	v := &a.desktop
+	v.tabletKnown = true
+	v.tablet = isTablet
+	switch orientation {
+	case "portrait":
+		v.physicalOrientation = "portrait"
+		if !v.isTablet() || !v.isLandscape() {
+			v.exitLandscape = false
+		}
+	case "landscape":
+		v.physicalOrientation = "landscape"
+		if !v.isTablet() && a.canAutoOpenScreen() && !v.exitLandscape {
+			a.autoOpenScreen(true)
+			return
+		}
+	}
+	a.syncOrientation()
+}
+
+func (a *app) shouldKeepExitLandscape(viewportLandscape bool) bool {
+	if a.desktop.exitLandscape {
+		return true
+	}
+	if a.desktop.physicalOrientation != "" {
+		return a.desktop.physicalOrientation == "landscape"
+	}
+	return viewportLandscape
+}
+
+func (a *app) exitFullscreenDesktop(viewportLandscape bool) {
+	a.dismissKeyboard()
+	a.desktop.full = false
+	a.desktop.collapsed = false
+	a.desktop.exitLandscape = a.shouldKeepExitLandscape(viewportLandscape)
+	a.restoreOrientationIfForced()
+	a.refresh()
+}
+
+func (a *app) openScreen() {
+	if a.backgrounded || !a.hasControl() || !a.desktop.state.Available {
 		return
 	}
-	a.desktop.forcedLandscape = false
-	a.requestOrientation("auto")
+	a.desktop.exitLandscape = false
+	if !a.desktop.isTablet() {
+		a.desktop.forcedLandscape = true
+		a.requestOrientation("landscape")
+	}
+	a.startScreen()
 }
 
 func (a *app) canAutoOpenScreen() bool {
@@ -449,6 +534,10 @@ func (a *app) autoOpenScreen(keepFullInPortrait bool) {
 	v.autoOpened = true
 	v.full = keepFullInPortrait
 	v.exitLandscape = false
+	if !v.isTablet() {
+		v.forcedLandscape = true
+		a.requestOrientation("landscape")
+	}
 	a.startScreen()
 }
 
@@ -460,8 +549,17 @@ func (a *app) maybeAutoOpenScreen() {
 	if !a.canAutoOpenScreen() || v.exitLandscape {
 		return
 	}
+	if !v.isTablet() {
+		switch v.physicalOrientation {
+		case "landscape":
+			a.autoOpenScreen(true)
+			return
+		case "portrait":
+			return
+		}
+	}
 	if v.isLandscape() {
-		a.autoOpenScreen(v.isLargeScreen())
+		a.autoOpenScreen(v.isTablet())
 		return
 	}
 	if v.isLargeScreen() && !v.autoOpened {
@@ -605,9 +703,13 @@ func (v *desktopView) resetSession() {
 		v.soloConfirmCancel()
 	}
 	*v = desktopView{
-		foldSplitY: v.foldSplitY,
-		viewportW:  v.viewportW,
-		viewportH:  v.viewportH,
+		tabletKnown:         v.tabletKnown,
+		tablet:              v.tablet,
+		physicalOrientation: v.physicalOrientation,
+		lastOrientation:     v.lastOrientation,
+		foldSplitY:          v.foldSplitY,
+		viewportW:           v.viewportW,
+		viewportH:           v.viewportH,
 	}
 }
 
@@ -795,21 +897,27 @@ func (a *app) stopFeed() {
 
 func (a *app) closeScreen() {
 	if !a.desktop.open {
+		a.syncOrientation()
 		return
 	}
 	a.stopFeed()
 	a.clearScreenToast()
 	a.cancelSoloDisplayConfirm()
-	a.restoreOrientationIfForced()
+	keepExitLandscape := a.shouldKeepExitLandscape(a.desktop.isLandscape())
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
-		state:         a.desktop.state,
-		autoOpened:    a.desktop.autoOpened,
-		exitLandscape: a.desktop.exitLandscape,
-		foldSplitY:    a.desktop.foldSplitY,
-		viewportW:     a.desktop.viewportW,
-		viewportH:     a.desktop.viewportH,
+		state:               a.desktop.state,
+		autoOpened:          a.desktop.autoOpened,
+		exitLandscape:       keepExitLandscape,
+		tabletKnown:         a.desktop.tabletKnown,
+		tablet:              a.desktop.tablet,
+		physicalOrientation: a.desktop.physicalOrientation,
+		lastOrientation:     a.desktop.lastOrientation,
+		foldSplitY:          a.desktop.foldSplitY,
+		viewportW:           a.desktop.viewportW,
+		viewportH:           a.desktop.viewportH,
 	}
+	a.syncOrientation()
 	a.syncPower()
 	a.handset.sync()
 	a.refresh()
