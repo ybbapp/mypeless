@@ -64,7 +64,7 @@ func TestAppStyleHostRulesCreateAndDisplay(t *testing.T) {
 	})
 
 	// 4. Delete all rules via Edit -> Delete -> Confirm and verify empty state is rendered.
-	for i := 0; i < 3; i++ {
+	for i, target := range []string{"Slack", "github.com", "*.feishu.cn"} {
 		syncClick(t, tt, "Edit")
 		syncClick(t, tt, "Delete")
 		if !tt.HasText("Delete this app style?") {
@@ -74,6 +74,9 @@ func TestAppStyleHostRulesCreateAndDisplay(t *testing.T) {
 		wantLen := 2 - i
 		waitFor(t, tt, "rule deleted", func() bool {
 			if _, editing := tt.Find("Writing instructions"); editing {
+				return false
+			}
+			if tt.HasText(target) {
 				return false
 			}
 			rules, _ := ctrl.ListAppStyleRules(t.Context())
