@@ -487,12 +487,9 @@ func (remote *app) content() {
 		})
 		ui.DynamicOn(func() string {
 			remote.revision.Get()
-			if remote.settings || remote.backgrounded || remote.scanner != nil || (remote.connected && !remote.hostMenuOpen) {
-				return ""
-			}
-			return strings.Join(remote.recent, "\n")
-		}, func(links string) {
-			if links != "" {
+			return remote.watchHostsKey()
+		}, func(key string) {
+			if key != "" {
 				remote.watchHosts()
 			}
 		})

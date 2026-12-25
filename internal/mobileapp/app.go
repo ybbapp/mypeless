@@ -60,6 +60,7 @@ type app struct {
 	manualPair, hostMenuOpen               bool
 	lan                                    lanDiscoveryState
 	routes                                 *ui.Signal[int]
+	routesRefresh                          *ui.Signal[int]
 	found                                  map[string]hostRoute
 	lastAutoRaw                            string
 	connected, connecting                  bool
@@ -206,6 +207,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		routes:               ui.NewSignal(0),
+		routesRefresh:        ui.NewSignal(0),
 		toolsSig:             ui.NewSignal(""),
 		composerMode:             ui.NewSignal("voice"),
 		keyboardSource:           ui.NewSignal(keyboardSourceSystem),
@@ -465,6 +467,7 @@ func Open() {
 		} else {
 			remote.maybeAutoOpenScreen()
 		}
+		remote.handleForegroundHostsAndReconnect(remote.dial)
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
@@ -472,12 +475,6 @@ func Open() {
 			go plugin.Call(context.Background(), method, nil, nil)
 		})
 		remote.refreshNativeStatus()
-		if remote.reconnecting {
-			logConn("foreground reconnect: resetting backoff")
-			remote.resetBackoff()
-			remote.resetPeer()
-			remote.dial()
-		}
 	})
 	mygo.App.OnQuit(func() {
 		close(remote.ime.updates)

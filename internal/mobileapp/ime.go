@@ -292,12 +292,18 @@ func pingCompute(config imeConfig, transport http.RoundTripper) string {
 }
 
 func pingOne(ctx context.Context, config imeConfig, transport http.RoundTripper) (string, bool) {
+	if transport == nil {
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		transport = tr
+	}
 	client := http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	addr := net.JoinHostPort(config.IP, strconv.Itoa(config.ComputePort))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/compute/ping", nil)
 	if err != nil {
 		return "主机地址无效", false
 	}
+	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+config.ComputeToken)
 	req.Header.Set("X-Mypeless-Device-ID", config.DeviceID)
 	response, err := client.Do(req)

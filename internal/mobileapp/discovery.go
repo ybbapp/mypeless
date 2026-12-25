@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -101,6 +102,76 @@ func discoverHosts(ctx context.Context, hosts map[string]imeConfig, deviceID str
 		}
 	}
 	return best
+}
+
+// watchHostsKey drives ui.DynamicOn for watchHosts so that any change to
+// recent links, resolved IPs/port, or the foreground refresh nonce restarts
+// probing immediately instead of polling stale addresses or waiting 10s.
+func (remote *app) watchHostsKey() string {
+	var refresh int
+	if remote.routesRefresh != nil {
+		refresh = remote.routesRefresh.Get()
+	}
+	if remote.settings || remote.backgrounded || remote.scanner != nil || (remote.connected && !remote.hostMenuOpen) || len(remote.recent) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d\n", refresh)
+	for _, link := range remote.recent {
+		cfg := remote.computeHost(link)
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%d\n", link, cfg.IP, strings.Join(cfg.IPs, ","), cfg.ComputePort)
+	}
+	return b.String()
+}
+
+func (remote *app) clearStaleOfflineRoutes() bool {
+	if len(remote.found) == 0 {
+		return false
+	}
+	cleared := false
+	for link, route := range remote.found {
+		if !route.online {
+			delete(remote.found, link)
+			cleared = true
+		}
+	}
+	if cleared && remote.routes != nil {
+		remote.routes.Set(remote.routes.Peek() + 1)
+	}
+	return cleared
+}
+
+func (remote *app) triggerHostProbe() {
+	if remote.routesRefresh != nil {
+		remote.routesRefresh.Set(remote.routesRefresh.Peek() + 1)
+	}
+}
+
+func (remote *app) shouldReconnectOnForeground() bool {
+	if remote.reconnecting {
+		return true
+	}
+	if remote.connected || remote.connecting || remote.room.code == "" {
+		return false
+	}
+	return remote.failStreak > 0 || remote.backoff > 0 || remote.retry != nil
+}
+
+func (remote *app) handleForegroundHostsAndReconnect(dial func()) {
+	remote.clearStaleOfflineRoutes()
+	remote.triggerHostProbe()
+	if remote.shouldReconnectOnForeground() {
+		logConn("foreground reconnect: resetting backoff")
+		if remote.retry != nil {
+			remote.retry.Stop()
+			remote.retry = nil
+		}
+		remote.resetBackoff()
+		remote.resetPeer()
+		if dial != nil {
+			dial()
+		}
+	}
 }
 
 // Snapshot UI-owned metadata and poll only while the device list is visible.

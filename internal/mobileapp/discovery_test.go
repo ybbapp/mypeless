@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,4 +139,226 @@ func TestSwitchPairedRoom(t *testing.T) {
 		t.Fatal("room did not switch")
 	}
 	view.bounds("取消连接")
+}
+
+func TestWatchHostsKeyTracksMetadataAndRefresh(t *testing.T) {
+	link := "https://example.org/m#" + strings.Repeat("b", 32)
+	remote := newApp(nil, nil)
+	remote.recent = []string{link}
+	remote.hostsMeta = map[string]recentHost{
+		link: {HostName: "Elo", ConnectedIP: "192.168.50.50", LocalIPs: []string{"192.168.50.81"}, ComputePort: 19421},
+	}
+
+	baseKey := remote.watchHostsKey()
+	if baseKey == "" {
+		t.Fatal("expected non-empty watchHostsKey")
+	}
+
+	// Hidden states suppress watching.
+	remote.settings = true
+	if got := remote.watchHostsKey(); got != "" {
+		t.Fatalf("expected empty key in settings, got %q", got)
+	}
+	remote.settings = false
+	remote.backgrounded = true
+	if got := remote.watchHostsKey(); got != "" {
+		t.Fatalf("expected empty key when backgrounded, got %q", got)
+	}
+	remote.backgrounded = false
+	remote.connected = true
+	remote.hostMenuOpen = false
+	if got := remote.watchHostsKey(); got != "" {
+		t.Fatalf("expected empty key when connected with menu closed, got %q", got)
+	}
+	remote.hostMenuOpen = true
+	if got := remote.watchHostsKey(); got != baseKey {
+		t.Fatalf("expected baseKey when host menu open, got %q != %q", got, baseKey)
+	}
+	remote.connected = false
+	remote.hostMenuOpen = false
+
+	// Changing primary IP changes key.
+	remote.hostsMeta[link] = recentHost{HostName: "Elo", ConnectedIP: "192.168.50.99", LocalIPs: []string{"192.168.50.81"}, ComputePort: 19421}
+	ipKey := remote.watchHostsKey()
+	if ipKey == baseKey {
+		t.Fatalf("expected key to change when ConnectedIP changes: %q", ipKey)
+	}
+
+	// Changing secondary LocalIPs changes key.
+	remote.hostsMeta[link] = recentHost{HostName: "Elo", ConnectedIP: "192.168.50.99", LocalIPs: []string{"192.168.50.82"}, ComputePort: 19421}
+	ipsKey := remote.watchHostsKey()
+	if ipsKey == ipKey {
+		t.Fatalf("expected key to change when LocalIPs changes: %q", ipsKey)
+	}
+
+	// Changing ComputePort changes key.
+	remote.hostsMeta[link] = recentHost{HostName: "Elo", ConnectedIP: "192.168.50.99", LocalIPs: []string{"192.168.50.82"}, ComputePort: 19422}
+	portKey := remote.watchHostsKey()
+	if portKey == ipsKey {
+		t.Fatalf("expected key to change when ComputePort changes: %q", portKey)
+	}
+
+	// Foreground refresh nonce changes key even with identical metadata.
+	remote.triggerHostProbe()
+	refreshKey := remote.watchHostsKey()
+	if refreshKey == portKey {
+		t.Fatalf("expected key to change after triggerHostProbe(): %q", refreshKey)
+	}
+}
+
+func TestForegroundHostsClearAndReconnect(t *testing.T) {
+	offline := "https://example.org/m#" + strings.Repeat("c", 32)
+	online := "https://example.org/m#" + strings.Repeat("d", 32)
+
+	t.Run("clears stale offline cache and resets long backoff when reconnecting", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.recent = []string{offline, online}
+		remote.hostsMeta = map[string]recentHost{
+			offline: {HostName: "Elo", ConnectedIP: "192.168.50.50"},
+			online:  {HostName: "Mini", ConnectedIP: "192.168.50.51"},
+		}
+		remote.found = map[string]hostRoute{
+			offline: {online: false},
+			online:  {online: true, latency: 4 * time.Millisecond},
+		}
+		remote.room = pairing{origin: "https://example.org", code: code}
+		remote.reconnecting = true
+		remote.failStreak = 6
+		remote.backoff = 60 * time.Second
+		remote.lastRetryDelay = 55 * time.Second
+		remote.retry = time.AfterFunc(time.Minute, func() {})
+		defer func() {
+			if remote.retry != nil {
+				remote.retry.Stop()
+			}
+		}()
+
+		beforeRefresh := remote.routesRefresh.Peek()
+		beforeRoutes := remote.routes.Peek()
+		dials := 0
+		remote.handleForegroundHostsAndReconnect(func() { dials++ })
+
+		if _, exists := remote.found[offline]; exists {
+			t.Fatal("expected stale offline route to be cleared")
+		}
+		if got := remote.hostStatus(offline); got != "探测中…" {
+			t.Fatalf("hostStatus(offline) = %q, want 探测中…", got)
+		}
+		if !remote.found[online].online {
+			t.Fatal("expected online route to be preserved")
+		}
+		if remote.routesRefresh.Peek() != beforeRefresh+1 {
+			t.Fatalf("routesRefresh = %d, want %d", remote.routesRefresh.Peek(), beforeRefresh+1)
+		}
+		if remote.routes.Peek() != beforeRoutes+1 {
+			t.Fatalf("routes = %d, want %d", remote.routes.Peek(), beforeRoutes+1)
+		}
+		if dials != 1 || remote.failStreak != 0 || remote.backoff != 0 || remote.retry != nil {
+			t.Fatalf("expected backoff reset and immediate dial: dials=%d streak=%d backoff=%s retry=%v", dials, remote.failStreak, remote.backoff, remote.retry)
+		}
+	})
+
+	t.Run("resets backoff when disconnected with pending retry", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.room = pairing{origin: "https://example.org", code: code}
+		remote.failStreak = 5
+		remote.backoff = 32 * time.Second
+		remote.retry = time.AfterFunc(time.Minute, func() {})
+		defer func() {
+			if remote.retry != nil {
+				remote.retry.Stop()
+			}
+		}()
+
+		dials := 0
+		remote.handleForegroundHostsAndReconnect(func() { dials++ })
+		if dials != 1 || remote.failStreak != 0 || remote.backoff != 0 || remote.retry != nil {
+			t.Fatalf("expected immediate reconnect from disconnected backoff: dials=%d streak=%d backoff=%s retry=%v", dials, remote.failStreak, remote.backoff, remote.retry)
+		}
+	})
+
+	t.Run("does not interrupt healthy connected session", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.recent = []string{offline}
+		remote.hostsMeta = map[string]recentHost{offline: {ConnectedIP: "192.168.50.50"}}
+		remote.found = map[string]hostRoute{offline: {online: false}}
+		remote.room = pairing{origin: "https://example.org", code: code}
+		remote.connected = true
+		remote.reconnecting = false
+
+		dials := 0
+		remote.handleForegroundHostsAndReconnect(func() { dials++ })
+		if dials != 0 {
+			t.Fatalf("must not redial healthy connected session, got dials=%d", dials)
+		}
+		if _, exists := remote.found[offline]; exists {
+			t.Fatal("expected stale offline route to still be cleared on foreground")
+		}
+	})
+
+	t.Run("does not dial when disconnected without backoff", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.room = pairing{origin: "https://example.org", code: code}
+		dials := 0
+		remote.handleForegroundHostsAndReconnect(func() { dials++ })
+		if dials != 0 {
+			t.Fatalf("expected no dial when not in backoff, got %d", dials)
+		}
+	})
+}
+
+func TestPingOneDisablesKeepAliveByDefault(t *testing.T) {
+	var newConns atomic.Int32
+	var sawClose atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Close || strings.EqualFold(r.Header.Get("Connection"), "close") {
+			sawClose.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"sttEngine":"apple","aiEnabled":false}`)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := imeConfig{IP: host, ComputePort: port, ComputeToken: "tok", DeviceID: "dev"}
+
+	for range 2 {
+		if _, ok := pingOne(context.Background(), cfg, nil); !ok {
+			t.Fatal("expected pingOne to succeed")
+		}
+	}
+	if sawClose.Load() != 2 {
+		t.Fatalf("expected Connection: close on both probes, got %d", sawClose.Load())
+	}
+	if newConns.Load() != 2 {
+		t.Fatalf("expected no keep-alive reuse (2 new TCP conns), got %d", newConns.Load())
+	}
+
+	// Custom transport must still be honored when provided.
+	customCalled := false
+	fake := transport(func(req *http.Request) (*http.Response, error) {
+		customCalled = true
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true,"sttEngine":"fake","aiEnabled":true}`)),
+		}, nil
+	})
+	status, ok := pingOne(context.Background(), cfg, fake)
+	if !customCalled || !ok || !strings.Contains(status, "fake") {
+		t.Fatalf("custom transport not honored: called=%v ok=%v status=%q", customCalled, ok, status)
+	}
 }
