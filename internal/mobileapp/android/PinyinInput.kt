@@ -270,15 +270,14 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     private fun drainDecodeLoop() {
         while (true) {
-            val job: DecodeJob?
-            synchronized(decodeLock) {
-                job = nextDecodeJob
+            val job = synchronized(decodeLock) {
+                val next = nextDecodeJob
                 nextDecodeJob = null
-                if (job == null) {
+                if (next == null) {
                     decodeRunning = false
-                    return
                 }
-            }
+                next
+            } ?: return
             val results = runCatching {
                 val decoder = decoderOnWorker()
                 val rawResults = if (job.raw.isEmpty()) {
@@ -398,15 +397,14 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     private fun drainEnglishLoop() {
         while (true) {
-            val job: EnglishJob?
-            synchronized(decodeLock) {
-                job = nextEnglishJob
+            val job = synchronized(decodeLock) {
+                val next = nextEnglishJob
                 nextEnglishJob = null
-                if (job == null) {
+                if (next == null) {
                     englishRunning = false
-                    return
                 }
-            }
+                next
+            } ?: return
             val results = runCatching {
                 decoderOnWorker().decodeEnglish(job.word, job.ticket, limit = 8)
             }.getOrDefault(emptyList())
