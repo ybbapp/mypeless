@@ -19,6 +19,7 @@ var cursorShapeCache struct {
 
 func initCursorShapes() {
 	cursorShapeCache.once.Do(func() {
+		defer autoreleasePool()()
 		_, _ = framework("AppKit")
 		nsCursor := class("NSCursor")
 		if nsCursor == 0 {
@@ -40,7 +41,7 @@ func initCursorShapes() {
 				cursorShapeCache.shapes = append(cursorShapeCache.shapes, struct {
 					cursor objc.ID
 					shape  domain.ScreenCursorShape
-				}{cursor: c, shape: e.shape})
+				}{cursor: send[objc.ID](c, "retain"), shape: e.shape})
 			}
 		}
 	})
@@ -49,6 +50,7 @@ func initCursorShapes() {
 // currentCursorShape inspects NSCursor.currentSystemCursor and maps known
 // system cursors to compact protocol shape tokens, falling back to arrow.
 func currentCursorShape() domain.ScreenCursorShape {
+	defer autoreleasePool()()
 	initCursorShapes()
 	nsCursor := class("NSCursor")
 	if nsCursor == 0 {
