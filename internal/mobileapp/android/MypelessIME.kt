@@ -50,8 +50,14 @@ class MypelessIME : InputMethodService() {
         override fun imeType(text: String) = input.type(text)
         override fun imeCommitDirect(text: String) = input.commitDirect(text)
         override fun imeReplaceTrailingSpaceWithPeriod(): Boolean = input.replaceTrailingSpaceWithPeriod()
-        override fun imeBackspace() = input.backspace()
-        override fun imeReturnKey() = input.returnKey()
+        override fun imeBackspace() {
+            cachedPolishHasContext = null
+            input.backspace()
+        }
+        override fun imeReturnKey() {
+            cachedPolishHasContext = false
+            input.returnKey()
+        }
         override fun imeToggleLanguage(onAfter: () -> Unit) = input.toggle(onAfter)
         override fun imeSettle(onAfter: () -> Unit) = input.settle(onAfter)
         override fun imeApplyEnglishSuggestion(item: Candidate) = input.applyEnglishSuggestion(item)
@@ -245,6 +251,7 @@ class MypelessIME : InputMethodService() {
     private var lastComposingText = ""
     private var composingConnection: InputConnection? = null
     private var selfComposingUntilMs = 0L
+    private var cachedPolishHasContext: Boolean? = null
 
     // Android 11+ (API 30+) Inline Autofill state with monotonic generation guard
     private var inlineSessionId = 0L
@@ -297,7 +304,9 @@ class MypelessIME : InputMethodService() {
         runCatching { clipboard?.addPrimaryClipChangedListener(clipListener) }
         SyncedClipboardStore.addListener(syncedClipListener)
         lexiconWorker.execute { ensureUserLexiconOnBackground() }
-        input.session.onTransformCandidates = { raw, candidates, previous, gen, secure ->
+        // Wire lexicon boosting & associations strictly onto PinyinInput's worker thread so
+        // the IME main thread never blocks on UserLexiconStore's FileChannel.lock()/fd.sync().
+        input.transformCandidatesOnWorker = { raw, candidates, previous, gen, secure ->
             if (secure) {
                 candidates
             } else {
@@ -307,7 +316,7 @@ class MypelessIME : InputMethodService() {
                 candidateBoostHook?.invoke(raw, boosted, previous) ?: boosted
             }
         }
-        input.session.onExtraAssociations = { prev, limit, secure ->
+        input.extraAssociationsOnWorker = { prev, limit, secure ->
             if (secure || prev.isEmpty()) emptyList() else extraAssociationsFor(prev, limit)
         }
         input.session.onCommit = { committed ->
@@ -435,6 +444,7 @@ class MypelessIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         // Switching to a new input field: reset local composing flags only, never pollute the new editor.
+        cachedPolishHasContext = null
         resetComposingTracking()
         clearContextAssociations(clearDismissed = true)
         dismissVoiceRevertOffer(refresh = false)
@@ -585,6 +595,9 @@ class MypelessIME : InputMethodService() {
             }
             if (voiceRevertOffer != null && now > selfComposingUntilMs) {
                 dismissVoiceRevertOffer(refresh = false)
+            }
+            if (now > selfComposingUntilMs) {
+                cachedPolishHasContext = null
             }
             input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         }
@@ -1160,16 +1173,17 @@ class MypelessIME : InputMethodService() {
 
     internal fun onUserTypingKey() {
         dismissVoiceRevertOffer(refresh = false)
+        cachedPolishHasContext = true
         if (!input.session.composing) {
-            preComposeContextTail = lastContextAssocTail.ifEmpty {
-                if (!input.session.secure) {
+            if (input.session.chinese && !input.session.secure) {
+                preComposeContextTail = lastContextAssocTail.ifEmpty {
                     PinyinDecoder.extractHanTail(
                         runCatching { currentInputConnection?.getTextBeforeCursor(16, 0) }.getOrNull(),
                         maxChars = 4
                     )
-                } else {
-                    ""
                 }
+            } else {
+                preComposeContextTail = ""
             }
         }
         clearContextAssociations(clearDismissed = true)
@@ -1386,11 +1400,15 @@ class MypelessIME : InputMethodService() {
     private fun canShowInlinePolish(): Boolean {
         if (input.session.secure || busy) return false
         if (activeRoute == null && target() == null) return false
+        cachedPolishHasContext?.let { return it }
         val ic = currentInputConnection ?: return false
         val sel = runCatching { ic.getSelectedText(0) }.getOrNull()
-        if (!sel.isNullOrBlank()) return true
-        val prev = runCatching { ic.getTextBeforeCursor(64, 0) }.getOrNull()
-        return !prev.isNullOrBlank()
+        val ok = if (!sel.isNullOrBlank()) true else {
+            val prev = runCatching { ic.getTextBeforeCursor(64, 0) }.getOrNull()
+            !prev.isNullOrBlank()
+        }
+        cachedPolishHasContext = ok
+        return ok
     }
 
     private fun resetComposingTracking() {
@@ -1411,7 +1429,12 @@ class MypelessIME : InputMethodService() {
             }
             if (!composingActive || lastComposingText != preedit || composingConnection !== ic) {
                 selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
-                val applied = runCatching { ic.setComposingText(preedit, 1) }.getOrDefault(false)
+                // Skip duplicate Binder IPC when PinyinInput.preview() already pushed this exact span.
+                val applied = if (input.activeSpan == preedit && input.activeConnection === ic) {
+                    true
+                } else {
+                    runCatching { ic.setComposingText(preedit, 1) }.getOrDefault(false)
+                }
                 if (applied) {
                     composingActive = true
                     lastComposingText = preedit

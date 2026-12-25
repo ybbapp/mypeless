@@ -225,6 +225,14 @@ final class CandidateBar: UIView {
     private var chipPool = [CandidateChip]()
     private var dividerPool = [UIView]()
 
+    private struct WidthCacheKey: Hashable {
+        let text: String
+        let compact: Bool
+        let primary: Bool
+    }
+    private var widthCache = [WidthCacheKey: CGFloat]()
+    private static let maxWidthCacheEntries = 512
+
     private var candidates = [PinyinCandidate]()
     private var renderedTexts = [String]()
     private var renderedComposing = false
@@ -417,25 +425,36 @@ final class CandidateBar: UIView {
 
         refreshPreedit()
 
-        let nextTexts = list.map(\.text)
-        let chipsChanged = nextTexts != renderedTexts || isComposing != renderedComposing || prevPreedit != showsPreeditStrip || prevComposing != isComposing
+        let chipsChanged = candidatesChanged(list) || isComposing != renderedComposing || prevPreedit != showsPreeditStrip || prevComposing != isComposing
         candidates = list
         if chipsChanged {
-            renderedTexts = nextTexts
+            renderedTexts = list.map(\.text)
             renderedComposing = isComposing
             UIView.performWithoutAnimation {
                 rebuildChips()
                 setNeedsLayout()
-                layoutIfNeeded()
-                if freshResult {
-                    scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
+                let originX = -scrollView.contentInset.left
+                if freshResult && abs(scrollView.contentOffset.x - originX) > 0.5 {
+                    layoutIfNeeded()
+                    scrollView.setContentOffset(CGPoint(x: originX, y: 0), animated: false)
                 }
             }
         } else if freshResult && !list.isEmpty {
-            UIView.performWithoutAnimation {
-                scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
+            let originX = -scrollView.contentInset.left
+            if abs(scrollView.contentOffset.x - originX) > 0.5 {
+                UIView.performWithoutAnimation {
+                    scrollView.setContentOffset(CGPoint(x: originX, y: 0), animated: false)
+                }
             }
         }
+    }
+
+    private func candidatesChanged(_ list: [PinyinCandidate]) -> Bool {
+        guard list.count == renderedTexts.count else { return true }
+        for i in 0..<list.count where list[i].text != renderedTexts[i] {
+            return true
+        }
+        return false
     }
 
     private func borrowChip(at index: Int) -> CandidateChip {
@@ -504,6 +523,7 @@ final class CandidateBar: UIView {
         let compact = height < 40
         if compact != isCompactLayout {
             isCompactLayout = compact
+            widthCache.removeAll(keepingCapacity: true)
             updateBackIcon()
             refreshPreedit()
             rebuildChips()
@@ -530,9 +550,21 @@ final class CandidateBar: UIView {
         chipWidths.reserveCapacity(candidates.count)
         var totalChipW: CGFloat = 0
         for (i, item) in candidates.enumerated() {
-            let font = UIFont.systemFont(ofSize: size, weight: (isComposing && i == 0) ? .semibold : .regular)
-            let textW = ceil((item.text as NSString).size(withAttributes: [.font: font]).width)
-            let w = max(chipMinW, textW + chipPadW)
+            let primary = isComposing && i == 0
+            let key = WidthCacheKey(text: item.text, compact: compact, primary: primary)
+            let w: CGFloat
+            if let cached = widthCache[key] {
+                w = cached
+            } else {
+                let font = UIFont.systemFont(ofSize: size, weight: primary ? .semibold : .regular)
+                let textW = ceil((item.text as NSString).size(withAttributes: [.font: font]).width)
+                let measured = max(chipMinW, textW + chipPadW)
+                if widthCache.count >= Self.maxWidthCacheEntries {
+                    widthCache.removeAll(keepingCapacity: true)
+                }
+                widthCache[key] = measured
+                w = measured
+            }
             chipWidths.append(w)
             totalChipW += w
         }

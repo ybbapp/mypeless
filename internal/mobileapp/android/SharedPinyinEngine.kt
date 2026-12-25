@@ -1,6 +1,7 @@
 package dev.mygo
 
 import android.content.Context
+import android.os.SystemClock
 import android.system.Os
 import java.io.File
 import java.io.FileInputStream
@@ -25,6 +26,12 @@ internal class SharedPinyinEngine(
     private var personalPack: PinyinPack? = null
     private var domainPacks: List<PinyinPack> = emptyList()
     private var cachedDecoder: PinyinDecoder? = null
+    @Volatile private var forceReload: Boolean = true
+    private var lastCheckElapsedMs: Long = 0L
+
+    fun invalidatePackCache() {
+        forceReload = true
+    }
 
     private fun readVersion(): Version? = runCatching {
         val active = store.active()
@@ -48,7 +55,14 @@ internal class SharedPinyinEngine(
     }.getOrNull()
 
     fun decoder(): PinyinDecoder {
-        var dirty = cachedDecoder == null
+        val now = SystemClock.elapsedRealtime()
+        val existing = cachedDecoder
+        if (existing != null && !forceReload && (now - lastCheckElapsedMs) < STAMP_TTL_MS) {
+            return existing
+        }
+        forceReload = false
+        lastCheckElapsedMs = now
+        var dirty = existing == null
         val version = readVersion()
         if (loadedPersonalVersion != version) {
             personalPack = version?.let { runCatching { store.read(it.active) }.getOrNull() }
@@ -68,6 +82,8 @@ internal class SharedPinyinEngine(
     }
 
     companion object {
+        private const val STAMP_TTL_MS = 5000L
+
         fun extractEnglishWord(before: String): String {
             if (before.isEmpty()) return ""
             var i = before.length

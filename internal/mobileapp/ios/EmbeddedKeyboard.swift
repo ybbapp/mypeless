@@ -36,6 +36,7 @@ final class EmbeddedKeyboardHostView: UIView {
     private var expandedCandidates = false
     private var hitLimit = false
     private var decodeTask: Task<Void, Never>?
+    private var queuedEvents = [PinyinSession.Event]()
     private var lastReportedHeight: CGFloat = -1
 
     var onMetricsChanged: ((_ visible: Bool, _ contentHeight: CGFloat) -> Void)?
@@ -294,6 +295,7 @@ final class EmbeddedKeyboardHostView: UIView {
         englishSuggestions.cancel()
         decodeTask?.cancel()
         decodeTask = nil
+        queuedEvents.removeAll()
         _ = session.send(.reset)
         keyboardGrid.reset(preferredLayout: .letters)
         keyboardGrid.show(session)
@@ -306,6 +308,7 @@ final class EmbeddedKeyboardHostView: UIView {
     func suspendForHide() {
         decodeTask?.cancel()
         decodeTask = nil
+        queuedEvents.removeAll()
         directEnglishBuffer = ""
         englishSuggestions.cancel()
         keyboardGrid.suspend()
@@ -414,6 +417,18 @@ final class EmbeddedKeyboardHostView: UIView {
     }
 
     private func handleSessionEvent(_ event: PinyinSession.Event) {
+        if decodeTask != nil && session.composing {
+            var wait = !queuedEvents.isEmpty
+            switch event {
+            case .space, .toggle, .numbers: wait = true
+            case .type(let s): wait = wait || (s != "'" && s.first?.isLetter != true)
+            default: break
+            }
+            if wait {
+                queuedEvents.append(event)
+                return
+            }
+        }
         hitLimit = false
         let actions = session.send(event)
         let committed = session.lastCommit
@@ -513,12 +528,29 @@ final class EmbeddedKeyboardHostView: UIView {
                 let finalResults = results
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.decodeTask = nil
                     self.session.receive(finalResults, generation: generation)
                     self.refreshCandidates()
                     self.syncStripVisibility()
+                    let pending = self.queuedEvents
+                    self.queuedEvents.removeAll()
+                    for ev in pending {
+                        self.handleSessionEvent(ev)
+                    }
                 }
             } catch {
-                // Ignore cancellation or missing pack errors.
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if self.session.generation == generation {
+                        self.decodeTask = nil
+                        let pending = self.queuedEvents
+                        self.queuedEvents.removeAll()
+                        for ev in pending {
+                            self.handleSessionEvent(ev)
+                        }
+                    }
+                }
             }
         }
     }

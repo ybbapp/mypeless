@@ -78,15 +78,22 @@ final class KeyPopupView: UIView {
             let b = baseRect.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
 
             let path = Self.makeBubblePath(head: h, base: b)
+            let compact = headH < 40
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             shapeLayer.frame = bounds
             shapeLayer.path = path.cgPath
             shapeLayer.shadowPath = path.cgPath
+            CATransaction.commit()
 
-            label.text = text
-            let compact = headH < 40
-            label.font = .systemFont(ofSize: compact ? 26 : 32, weight: .regular)
+            if label.text != text {
+                label.text = text
+            }
+            let targetSize: CGFloat = compact ? 26 : 32
+            if label.font.pointSize != targetSize {
+                label.font = .systemFont(ofSize: targetSize, weight: .regular)
+            }
             label.frame = h.insetBy(dx: 4, dy: 2)
-            updateColors()
             isHidden = false
         }
 
