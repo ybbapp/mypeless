@@ -17,10 +17,11 @@
         "ios/MypelessKeyboard/PinyinSession.swift",
         "ios/MypelessKeyboard/SharedPinyinWorker.swift",
         "ios/MypelessKeyboard/EnglishSuggestions.swift",
-        "ios/MypelessKeyboard/SupplementaryLexicon.swift"
+        "ios/MypelessKeyboard/SupplementaryLexicon.swift",
+        "ios/MypelessLiveActivity/MypelessActivityAttributes.swift"
       ],
       "class": "RemoteInput",
-      "frameworks": ["AVFoundation", "CallKit", "CoreMotion", "MediaPlayer", "PhotosUI", "UniformTypeIdentifiers", "WatchConnectivity"]
+      "frameworks": ["ActivityKit", "AVFoundation", "CallKit", "CoreMotion", "MediaPlayer", "PhotosUI", "UniformTypeIdentifiers", "WatchConnectivity"]
     },
     "android": {
       "sources": ["android/*.kt"], "class": "RemoteInput",

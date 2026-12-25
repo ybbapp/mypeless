@@ -136,6 +136,16 @@ type app struct {
 	setSyncedClipboardFn                   func(map[string]any)
 	readClipboardFn                        func() (string, error)
 	writeClipboardFn                       func(string) error
+	pendingLiveOpenDesktop                 bool
+	liveActivityLast                       liveActivitySnapshot
+	liveActivityFn                         func(method string, payload map[string]any)
+}
+
+type liveActivitySnapshot struct {
+	Connected     bool
+	DesktopActive bool
+	HostName      string
+	VoicePhase    string
 }
 
 func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
@@ -265,6 +275,11 @@ func Open() {
 		remote.pair()
 	}
 	plugin := mygo.Native("remoteinput")
+	if runtime.GOOS == "ios" {
+		remote.liveActivityFn = func(method string, payload map[string]any) {
+			go plugin.Call(context.Background(), method, payload, nil)
+		}
+	}
 	go remote.managePower(remote.power)
 	offURL := mygo.App.OnOpenURL(func(url string) {
 		remote.handleOpenURL(url, func(method string) {
@@ -406,7 +421,12 @@ func Open() {
 		remote.syncModifierLease(false)
 		remote.syncVolumeControl()
 		remote.packRefresh(false)
-		remote.maybeAutoOpenScreen()
+		if remote.pendingLiveOpenDesktop {
+			remote.pendingLiveOpenDesktop = false
+			remote.openDesktopFromLiveActivity()
+		} else {
+			remote.maybeAutoOpenScreen()
+		}
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
@@ -445,6 +465,7 @@ func Open() {
 		remote.stopLANDiscovery()
 		remote.handset.close()
 		remote.disconnect()
+		remote.endLiveActivity()
 		close(remote.power)
 		remote.power = nil
 	})
@@ -452,7 +473,7 @@ func Open() {
 
 func parseRemoteActionURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	for _, scheme := range []string{"mypeless-remote://", "mypeless-remote-beta://"} {
+	for _, scheme := range []string{"mypeless-remote://", "mypeless-remote-beta://", "mypeless://", "mypeless-beta://"} {
 		if strings.HasPrefix(trimmed, scheme) {
 			action := strings.TrimPrefix(trimmed, scheme)
 			if i := strings.IndexAny(action, "?#"); i >= 0 {
@@ -460,10 +481,16 @@ func parseRemoteActionURL(raw string) string {
 			}
 			action = strings.Trim(action, "/")
 			switch action {
-			case "dictate", "confirm-dictation", "voice-arm":
+			case "live/stop-mic", "live/open-desktop":
 				return action
+			case "dictate", "confirm-dictation", "voice-arm":
+				if scheme == "mypeless-remote://" || scheme == "mypeless-remote-beta://" {
+					return action
+				}
 			case "keyboard-settings", "settings":
-				return "keyboard-settings"
+				if scheme == "mypeless-remote://" || scheme == "mypeless-remote-beta://" {
+					return "keyboard-settings"
+				}
 			}
 			return ""
 		}
@@ -493,8 +520,37 @@ func remoteActionArgs(method, raw string) any {
 	return nil
 }
 
+func (remote *app) openDesktopFromLiveActivity() {
+	remote.closeCamera()
+	remote.closeHostMenu()
+	remote.stopLANDiscovery()
+	remote.dismissKeyboard()
+	remote.blackout = false
+	remote.closeClipboardSheet()
+	remote.lan.guideHost = ""
+	remote.settings = false
+	if remote.backgrounded {
+		remote.pendingLiveOpenDesktop = true
+		remote.refresh()
+		return
+	}
+	remote.pendingLiveOpenDesktop = false
+	if remote.connected && remote.hasControl() && remote.desktop.state.Available && !remote.desktop.open {
+		remote.startScreen()
+		return
+	}
+	remote.refresh()
+}
+
 func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
 	switch parseRemoteActionURL(raw) {
+	case "live/stop-mic":
+		if callNative != nil {
+			callNative("voiceDisarm")
+		}
+		remote.syncLiveActivity()
+	case "live/open-desktop":
+		remote.openDesktopFromLiveActivity()
 	case "voice-arm":
 		if callNative != nil {
 			callNative("voiceArm")
@@ -514,8 +570,97 @@ func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
 	}
 }
 
+func liveActivityHostName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if len(name) > 6 && strings.EqualFold(name[len(name)-6:], ".local") {
+		name = strings.TrimSpace(name[:len(name)-6])
+	}
+	if name == "" {
+		return "Mypeless"
+	}
+	runes := []rune(name)
+	if len(runes) > 24 {
+		return string(runes[:24])
+	}
+	return name
+}
+
+func (remote *app) currentLiveActivityHostName() string {
+	if remote.cluster.Enabled && remote.cluster.ActiveHostID != "" {
+		for _, item := range remote.cluster.Hosts {
+			if item.ID == remote.cluster.ActiveHostID && strings.TrimSpace(item.Name) != "" {
+				return liveActivityHostName(item.Name)
+			}
+		}
+	}
+	if strings.TrimSpace(remote.info.HostName) != "" {
+		return liveActivityHostName(remote.info.HostName)
+	}
+	if link := remote.currentRoomLink(); link != "" && remote.hostsMeta != nil {
+		if meta, ok := remote.hostsMeta[link]; ok && strings.TrimSpace(meta.HostName) != "" {
+			return liveActivityHostName(meta.HostName)
+		}
+	}
+	return "Mypeless"
+}
+
+func (remote *app) liveActivityState() liveActivitySnapshot {
+	connected := remote.connected && !remote.reconnecting
+	if !connected {
+		return liveActivitySnapshot{}
+	}
+	voicePhase := ""
+	if remote.hasControl() {
+		switch {
+		case remote.caption.Phase == "listening" && !remote.pendingStop:
+			voicePhase = "listening"
+		case remote.caption.Phase == "polishing":
+			voicePhase = "polishing"
+		case remote.caption.Phase == "transcribing" || remote.pendingStop:
+			voicePhase = "transcribing"
+		}
+	}
+	return liveActivitySnapshot{
+		Connected:     true,
+		DesktopActive: remote.desktop.open && remote.desktop.state.Active && remote.desktop.notice == "",
+		HostName:      remote.currentLiveActivityHostName(),
+		VoicePhase:    voicePhase,
+	}
+}
+
+func (remote *app) syncLiveActivity() {
+	if remote.liveActivityFn == nil {
+		return
+	}
+	next := remote.liveActivityState()
+	if next == remote.liveActivityLast {
+		return
+	}
+	remote.liveActivityLast = next
+	remote.liveActivityFn("syncLiveActivity", map[string]any{
+		"connected":     next.Connected,
+		"desktopActive": next.DesktopActive,
+		"hostName":      next.HostName,
+		"voicePhase":    next.VoicePhase,
+	})
+}
+
+func (remote *app) endLiveActivity() {
+	if remote.liveActivityFn == nil {
+		return
+	}
+	remote.liveActivityLast = liveActivitySnapshot{}
+	remote.liveActivityFn("syncLiveActivity", map[string]any{
+		"connected":     false,
+		"desktopActive": false,
+		"hostName":      "",
+		"voicePhase":    "",
+	})
+}
+
 func (remote *app) refresh() {
 	remote.handset.sync()
+	remote.syncLiveActivity()
 	remote.revision.Set(remote.revision.Peek() + 1)
 }
 
@@ -1056,6 +1201,7 @@ func (remote *app) receive(message event) {
 		if remote.captionLoop != nil {
 			remote.captionLoop.Start()
 		}
+		remote.syncLiveActivity()
 		if before != remote.voiceControls() {
 			remote.refresh()
 		}
