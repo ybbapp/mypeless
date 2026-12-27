@@ -7,11 +7,13 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -37,6 +39,7 @@ import (
 	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 	"github.com/ybbapp/mypeless/internal/ui"
 	"github.com/ybbapp/mypeless/internal/ui/overlay"
+	"github.com/ybbapp/mypeless/internal/unattended"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -51,6 +54,26 @@ func main() {
 	args := os.Args[1:]
 	if len(args) == 1 && isVersionFlag(args) {
 		fmt.Printf("%s v%s\n", buildinfo.AppName, appVersion)
+		return
+	}
+	if len(args) == 1 && args[0] == unattended.FlagDaemon {
+		closeLog := setupLogging()
+		defer closeLog()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := unattended.RunDaemon(ctx, unattended.DefaultConfig()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(args) == 1 && args[0] == unattended.FlagAgent {
+		closeLog := setupLogging()
+		defer closeLog()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := unattended.RunAgent(ctx, unattended.DefaultConfig(), newHeadlessUnattendedService); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if isCLIInvocation(args) {
@@ -135,10 +158,12 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		server.Close()
 		return fmt.Errorf("recover setup: %w", err)
 	}
+	phoneDeviceStorePath := filepath.Join(filepath.Dir(path), "phone-devices.json")
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets),
 		phonemic.WithBaseURL(buildinfo.DefaultStreamURL()),
-		phonemic.WithDeviceStore(filepath.Join(filepath.Dir(path), "phone-devices.json")))
+		phonemic.WithDeviceStore(phoneDeviceStorePath))
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
+	go startUnattendedGUILease(ctx, phoneDeviceStorePath)
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
 	historyAudio := audio.NewArchiveStore(store.AudioDir())
@@ -1246,4 +1271,72 @@ func (p localEnvProbe) CodexReady() bool {
 func (p localEnvProbe) HasAPIKey(slot string) bool {
 	key, err := p.secrets.Get(p.ctx, slot)
 	return err == nil && len(key) > 0
+}
+
+func startUnattendedGUILease(ctx context.Context, deviceStorePath string) {
+	cfg := unattended.DefaultConfig()
+	if !cfg.IsInstalled() {
+		return
+	}
+	pid := os.Getpid()
+	uid := os.Getuid()
+	binPath, _ := os.Executable()
+	leases := unattended.NewLeaseStore(cfg.SharedLeasePath())
+	writeLease := func() {
+		if err := leases.WriteGUILease(unattended.Lease{
+			PID:        pid,
+			UID:        uid,
+			Session:    unattended.SessionAqua,
+			Port:       19421,
+			BinaryPath: binPath,
+			UpdatedAt:  time.Now().UTC(),
+		}); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("unattended gui lease: %v", err)
+		}
+		if err := unattended.SyncApprovedDevices(deviceStorePath, cfg.SharedApprovedDevicesPath()); err != nil {
+			log.Printf("unattended sync approved devices: %v", err)
+		}
+	}
+	writeLease()
+	ticker := time.NewTicker(unattended.DefaultHeartbeatInterval)
+	defer ticker.Stop()
+	defer func() { _ = leases.RemoveGUILease(pid) }()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			writeLease()
+		}
+	}
+}
+
+func newHeadlessUnattendedService(ctx context.Context, approvedDevicesPath string) (func(), error) {
+	svc := phonemic.NewService(
+		phonemic.WithBaseURL(buildinfo.DefaultStreamURL()),
+		phonemic.WithDeviceStore(approvedDevicesPath),
+	)
+	svc.SetHostVersion(appVersion, hostProtocolVer)
+	svc.SetScreenStreamer(screen.NewStreamer())
+	bridge := native.NewNativeBridge()
+	if remote, ok := bridge.(domain.RemoteDesktop); ok {
+		svc.SetRemote(remote, nil)
+	}
+	svc.SetRemoteState(true, true)
+	svc.SetScreenPermission(true)
+	if err := svc.Connect(""); err != nil {
+		log.Printf("unattended agent connect: %v", err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			svc.Close()
+		case <-stopped:
+		}
+	}()
+	return func() {
+		close(stopped)
+		svc.Close()
+	}, nil
 }
