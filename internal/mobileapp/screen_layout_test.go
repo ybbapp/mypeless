@@ -1,9 +1,12 @@
 package mobileapp
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
@@ -890,6 +893,194 @@ func TestPhonePortraitLockAndPhysicalTiltAutoOpen(t *testing.T) {
 	for _, m := range ipadOrientations {
 		if m != "auto" {
 			t.Fatalf("iPad orientation must never be locked away from auto, got %v", ipadOrientations)
+		}
+	}
+}
+
+func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T) {
+	v, _ := renderWithBuiltinKeyboard(t, nil)
+	v.Resize(1180, 820)
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+
+	// Mac focuses a secure password field -> floating focus banner appears on fullscreen stage.
+	receiveJSON(t, v.remote, `{"type":"input-mirror-state","active":true,"editable":true,"secure":true,"appName":"loginwindow","revision":1}`)
+	v.Frame()
+	v.bounds("🔒 检测到密码框 · 轻点输入")
+
+	// Clicking the focus floating pill opens the built-in keyboard in iPad landscape compact mode.
+	v.click("🔒 检测到密码框 · 轻点输入")
+	v.remote.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":196}`))
+	v.Frame()
+
+	// 1. Hard Red Line #1: Top bar preserves BOTH "缩放" toggle and "2.2×" ratio buttons.
+	zoomToggle := v.bounds("缩放")
+	zoomLevel := v.bounds("2.2×")
+	if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
+		t.Fatalf("dual zoom buttons overlapped or merged: toggle=%+v level=%+v", zoomToggle, zoomLevel)
+	}
+
+	// 2. Single-row 48pt compact control bar sits cleanly above the 196pt keyboard with ZERO clipping,
+	//    and the elastic stage reclaims >= 420pt of height (no 44pt truncation!).
+	bar := v.bounds("iPad紧凑键盘控制条")
+	stage := v.bounds("桌面画面")
+	hideBtn := v.bounds("收起键盘")
+	retBtn := v.bounds("回车")
+	if bar.H < 47 || bar.H > 49 {
+		t.Fatalf("expected 48pt single-row iPad keyboard bar, got H=%.1f (%+v)", bar.H, bar)
+	}
+	kbdTopY := float32(820 - 20 - 196)
+	if bar.Y+bar.H > kbdTopY+1 || hideBtn.Y+hideBtn.H > kbdTopY+1 || retBtn.Y+retBtn.H > kbdTopY+1 {
+		t.Fatalf("bottom control bar clipped by keyboard (kbdTopY=%.1f): bar=%+v hide=%+v ret=%+v", kbdTopY, bar, hideBtn, retBtn)
+	}
+	if stage.H < 420 {
+		t.Fatalf("expected expanded iPad landscape desktop stage >=420pt with compact keyboard, got %.1f", stage.H)
+	}
+	if stage.Y+stage.H > bar.Y+1 {
+		t.Fatalf("stage overlapped iPad compact keyboard bar: stage=%+v bar=%+v", stage, bar)
+	}
+
+	// 3. Deduplicated i18n secure capsule: shows single "🔒 安全输入", NEVER duplicate "Built-in keyboard · secure input".
+	if !v.HasText("🔒 安全输入") {
+		t.Fatalf("expected single deduplicated secure badge 🔒 安全输入, got %v", v.Texts())
+	}
+	if v.HasText("Built-in keyboard · secure input") || v.HasText("内置键盘 · 安全直发") {
+		t.Fatalf("duplicate secure input text must not appear alongside secure capsule: %v", v.Texts())
+	}
+
+	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail!
+	handle := v.bounds("键盘下拉收起条")
+	v.Drag(handle.Center(), ui.Point{X: handle.Center().X, Y: handle.Center().Y + 44})
+	v.Frame()
+	if v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "voice" {
+		t.Fatalf("expected downward swipe >=36pt to dismiss keyboard: open=%v mode=%s", v.remote.keyboardOpen.Peek(), v.remote.composerModeValue())
+	}
+	v.bounds("侧边控轨")
+}
+
+func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T) {
+	now := time.Unix(10000, 0)
+	v, _ := renderWithBuiltinKeyboard(t, func(a *app) {
+		a.now = func() time.Time { return now }
+	})
+	v.Resize(1180, 820)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	// Focus secure password field and open built-in keyboard.
+	receiveJSON(t, v.remote, `{"type":"input-mirror-state","active":true,"editable":true,"secure":true,"appName":"SecurityAgent","revision":1}`)
+	v.Frame()
+	v.click("🔒 检测到密码框 · 轻点输入")
+	v.Frame()
+	if !v.remote.isBuiltinKeyboardActive() {
+		t.Fatal("expected built-in keyboard active")
+	}
+
+	// Press Enter to submit password, then Mac exits secure input 600ms later (< 1.5s) -> auto-dismisses keyboard!
+	v.remote.handleBuiltinKeyboardEvent([]byte(`{"action":"enter"}`))
+	now = now.Add(600 * time.Millisecond)
+	receiveJSON(t, v.remote, `{"type":"input-mirror-state","active":false,"editable":false,"secure":false,"revision":2}`)
+	v.Frame()
+	if v.remote.keyboardOpen.Peek() || v.remote.isBuiltinKeyboardActive() {
+		t.Fatal("expected built-in keyboard to auto-dismiss when Mac exits secure input within 1.5s of Enter")
+	}
+	v.bounds("侧边控轨")
+
+	// Mac lock-screen state (screenLocked=true) displays clear human-friendly hint explaining macOS security limit.
+	if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":3}`)); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	v.bounds("锁屏提示")
+	if !v.HasText("🔒 Mac 已锁屏 · 受系统安全策略限制，请在电脑端输入密码解锁") {
+		t.Fatalf("expected clear lock-screen explanation banner, got %v", v.Texts())
+	}
+
+	// Mac remote-error codes for screen_locked / secure_input / secure_field surface clear non-technical toasts.
+	for _, tc := range []struct {
+		code string
+		want string
+	}{
+		{"screen_locked", "锁屏状态"},
+		{"secure_input", "安全输入保护"},
+		{"secure_field", "密码框"},
+	} {
+		v.remote.desktop.toast = ""
+		v.remote.status = ""
+		v.message(`{"type":"remote-error","code":"` + tc.code + `"}`)
+		v.Frame()
+		if !strings.Contains(v.remote.desktop.toast, tc.want) || !strings.Contains(v.remote.status, tc.want) {
+			t.Fatalf("remote-error %q did not show expected non-technical hint %q: toast=%q status=%q", tc.code, tc.want, v.remote.desktop.toast, v.remote.status)
+		}
+		if !v.HasText(v.remote.desktop.toast) {
+			t.Fatalf("remote-error %q toast not rendered visibly: toast=%q texts=%v", tc.code, v.remote.desktop.toast, v.Texts())
+		}
+	}
+}
+
+func TestIPadFloatingOrHardwareKeyboardNotDismissedBySafeAreaGuard(t *testing.T) {
+	v := render(t, func(a *app) {
+		a.builtinKeyboardSupported = false
+	})
+	v.Resize(1180, 820)
+	v.Frame()
+	v.remote.handleDeviceOrientation("landscape", true)
+	v.click("展开键盘")
+	v.Frame()
+	if !v.remote.keyboardOpen.Peek() || !v.Focused("文字") {
+		t.Fatalf("expected system keyboard focused on iPad: open=%v focused=%v", v.remote.keyboardOpen.Peek(), v.Focused("文字"))
+	}
+
+	// Simulate small bottom safe-area fluctuation (e.g. 110pt -> 0pt from iPad floating/hardware keyboard bar).
+	v.SetInsets(24, 0, 110, 0)
+	v.Frame()
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	if !v.remote.keyboardOpen.Peek() || !v.Focused("文字") {
+		t.Fatalf("iPad floating/hardware keyboard must not be dismissed by >90pt phone safeArea guard: open=%v focused=%v", v.remote.keyboardOpen.Peek(), v.Focused("文字"))
+	}
+}
+
+func TestNativeGestureAndCompactKeyboardContracts(t *testing.T) {
+	checks := map[string][]string{
+		"ios/RemoteInput.swift": {
+			"TwoFingerArbiterGestureRecognizer",
+			`"phase": phase, "cx": cx, "cy": cy, "spread": spread`,
+			"preemptForThreeFinger",
+		},
+		"ios/EmbeddedKeyboard.swift": {
+			"isPadLandscapeContainer",
+			"handleTopEdgeDismissPan",
+			"swipeDismissMinDistance",
+		},
+		"ios/MypelessKeyboard/KeyboardLayoutSpec.swift": {
+			"isPadLandscape: Bool = false",
+			"bodyHeight = 196",
+		},
+		"android/RemoteInput.kt": {
+			`.put("phase", "begin")`,
+			`.put("spread", spread)`,
+		},
+		"android/EmbeddedKeyboardController.kt": {
+			"swipeDismissMinPx",
+			`JSONObject().put("action", "hide")`,
+		},
+	}
+	for path, needles := range checks {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		src := string(raw)
+		for _, needle := range needles {
+			if !strings.Contains(src, needle) {
+				t.Errorf("%s missing expected contract %q", path, needle)
+			}
 		}
 	}
 }

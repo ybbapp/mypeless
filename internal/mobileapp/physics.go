@@ -46,7 +46,232 @@ const (
 	threeFingerCoolDelay   = 200 * time.Millisecond
 	threeFingerMaxStepPt   = 80.0
 	threeFingerCancelGrace = 120 * time.Millisecond
+
+	fullscreenDeadzonePt       = 2.5
+	fullscreenTapMaxDuration   = 240 * time.Millisecond
+	fullscreenDoubleTapWindow  = 260 * time.Millisecond
+	fullscreenDoubleTapRadius  = 28.0
+	fullscreenDoubleTapHoldMin = 120 * time.Millisecond
+	fullscreenRefSpanPortrait  = 340.0
+	fullscreenRefSpanLandscape = 420.0
+
+	twoFingerPinchMinSpreadDelta = 14.0
+	twoFingerPinchMinRelDelta    = 0.08
+	twoFingerPinchMinRatio       = 0.85
+	twoFingerScrollMinCenter     = 10.0
+	twoFingerScrollMaxSpread     = 12.0
+	twoFingerScrollMinRatio      = 1.4
+	twoFingerTapMaxDuration      = 220 * time.Millisecond
+	twoFingerTapMaxTravel        = 10.0
+	twoFingerAxisLockTan         = 0.26794919 // tan(15 deg)
+	pinchSyncThrottleInterval    = 120 * time.Millisecond
+	pinchSnapTolerance           = 0.08
+	pinchResetToOneLimit         = 1.12
 )
+
+var pinchSnapPresets = [...]float64{1.0, 1.6, 2.2, 3.0, 4.0}
+
+// snapPinchZoom snaps a final pinch zoom level to nearby clean presets and
+// resets subtle zoom-out (< 1.12) back to 1.0x.
+func snapPinchZoom(z float64) float64 {
+	z = min(4.0, max(1.0, z))
+	if z <= pinchResetToOneLimit {
+		return 1.0
+	}
+	for _, preset := range pinchSnapPresets {
+		if math.Abs(z-preset) <= pinchSnapTolerance {
+			return preset
+		}
+	}
+	return math.Round(z*100) / 100
+}
+
+type twoFingerLockState int
+
+const (
+	twoFingerIdle twoFingerLockState = iota
+	twoFingerArbitrating
+	twoFingerPinchLocked
+	twoFingerScrollLocked
+)
+
+type twoFingerActionKind int
+
+const (
+	twoFingerActionNone twoFingerActionKind = iota
+	twoFingerActionScroll
+	twoFingerActionPinchPreview
+	twoFingerActionPinchEnd
+	twoFingerActionTap
+	twoFingerActionScrollEnd
+)
+
+type twoFingerAction struct {
+	kind        twoFingerActionKind
+	dx, dy      float64
+	previewZoom float64
+	syncRemote  bool
+	finalZoom   float64
+	scrollVel   point
+}
+
+// twoFingerArbiter is the single authoritative two-finger intent-locking state
+// machine shared by iOS, Android, and desktop tests. Once a gesture locks into
+// PinchZoomLocked or TwoFingerScrollLocked it never switches mid-gesture.
+type twoFingerArbiter struct {
+	state        twoFingerLockState
+	allowPinch   bool
+	baseZoom     float64
+	previewZoom  float64
+	startCenter  point
+	lastCenter   point
+	startSpread  float64
+	lastSpread   float64
+	maxTravel    float64
+	startTime    time.Time
+	lastMoveTime time.Time
+	lastSyncAt   time.Time
+	scrollVel    point
+}
+
+func (a *twoFingerArbiter) isActive() bool {
+	return a.state != twoFingerIdle
+}
+
+func (a *twoFingerArbiter) isPinching() bool {
+	return a.state == twoFingerPinchLocked
+}
+
+func (a *twoFingerArbiter) begin(cx, cy, spread float64, now time.Time, allowPinch bool, baseZoom float64) {
+	if baseZoom < 1 {
+		baseZoom = 1
+	}
+	a.state = twoFingerArbitrating
+	a.allowPinch = allowPinch
+	a.baseZoom = min(4.0, max(1.0, baseZoom))
+	a.previewZoom = a.baseZoom
+	a.startCenter = point{cx, cy}
+	a.lastCenter = point{cx, cy}
+	a.startSpread = max(0, spread)
+	a.lastSpread = a.startSpread
+	a.maxTravel = 0
+	a.startTime = now
+	a.lastMoveTime = now
+	a.lastSyncAt = time.Time{}
+	a.scrollVel = point{}
+}
+
+func applyTwoFingerAxisLock(dx, dy float64) (float64, float64) {
+	ax, ay := math.Abs(dx), math.Abs(dy)
+	if ay > 0 && ax < ay*twoFingerAxisLockTan {
+		dx = 0
+	} else if ax > 0 && ay < ax*twoFingerAxisLockTan {
+		dy = 0
+	}
+	return dx, dy
+}
+
+func (a *twoFingerArbiter) move(cx, cy, spread float64, now time.Time) twoFingerAction {
+	if a.state == twoFingerIdle {
+		return twoFingerAction{}
+	}
+	cur := point{cx, cy}
+	step := cur.sub(a.lastCenter)
+	dt := max(0.004, now.Sub(a.lastMoveTime).Seconds())
+	a.lastCenter = cur
+	a.lastSpread = max(0, spread)
+	a.lastMoveTime = now
+
+	totalCenter := cur.sub(a.startCenter).length()
+	if totalCenter > a.maxTravel {
+		a.maxTravel = totalCenter
+	}
+	dSpread := math.Abs(a.lastSpread - a.startSpread)
+
+	if a.state == twoFingerArbitrating {
+		relSpread := 0.0
+		if a.startSpread > 1 {
+			relSpread = dSpread / a.startSpread
+		}
+		if a.allowPinch &&
+			a.startSpread > 1 &&
+			dSpread >= twoFingerPinchMinSpreadDelta &&
+			relSpread >= twoFingerPinchMinRelDelta &&
+			dSpread/(totalCenter+1) >= twoFingerPinchMinRatio {
+			a.state = twoFingerPinchLocked
+		} else if totalCenter >= twoFingerScrollMinCenter &&
+			(!a.allowPinch || (dSpread < twoFingerScrollMaxSpread && totalCenter/(dSpread+1) >= twoFingerScrollMinRatio)) {
+			a.state = twoFingerScrollLocked
+			// Emit the initial displacement cleanly without jumping.
+			dx, dy := applyTwoFingerAxisLock(step.x, step.y)
+			if dx == 0 && dy == 0 {
+				total := cur.sub(a.startCenter)
+				dx, dy = applyTwoFingerAxisLock(total.x*0.35, total.y*0.35)
+			}
+			a.scrollVel = point{dx / dt, dy / dt}
+			return twoFingerAction{kind: twoFingerActionScroll, dx: dx, dy: dy}
+		} else {
+			return twoFingerAction{}
+		}
+	}
+
+	switch a.state {
+	case twoFingerPinchLocked:
+		scale := 1.0
+		if a.startSpread > 1 && a.lastSpread > 1 {
+			scale = a.lastSpread / a.startSpread
+		}
+		a.previewZoom = min(4.0, max(1.0, a.baseZoom*scale))
+		syncRemote := a.lastSyncAt.IsZero() || now.Sub(a.lastSyncAt) >= pinchSyncThrottleInterval
+		if syncRemote {
+			a.lastSyncAt = now
+		}
+		return twoFingerAction{
+			kind:        twoFingerActionPinchPreview,
+			previewZoom: a.previewZoom,
+			syncRemote:  syncRemote,
+		}
+	case twoFingerScrollLocked:
+		dx, dy := applyTwoFingerAxisLock(step.x, step.y)
+		if dx == 0 && dy == 0 {
+			return twoFingerAction{}
+		}
+		inst := point{dx / dt, dy / dt}
+		a.scrollVel = point{a.scrollVel.x*0.55 + inst.x*0.45, a.scrollVel.y*0.55 + inst.y*0.45}
+		return twoFingerAction{kind: twoFingerActionScroll, dx: dx, dy: dy}
+	}
+	return twoFingerAction{}
+}
+
+func (a *twoFingerArbiter) end(now time.Time, cancel bool) twoFingerAction {
+	prev := a.state
+	previewZoom := a.previewZoom
+	maxTravel := a.maxTravel
+	startTime := a.startTime
+	lastMove := a.lastMoveTime
+	vel := a.scrollVel
+	a.state = twoFingerIdle
+	a.scrollVel = point{}
+	if cancel || prev == twoFingerIdle {
+		return twoFingerAction{}
+	}
+	switch prev {
+	case twoFingerArbitrating:
+		if now.Sub(startTime) < twoFingerTapMaxDuration && maxTravel < twoFingerTapMaxTravel {
+			return twoFingerAction{kind: twoFingerActionTap}
+		}
+	case twoFingerPinchLocked:
+		return twoFingerAction{
+			kind:      twoFingerActionPinchEnd,
+			finalZoom: snapPinchZoom(previewZoom),
+		}
+	case twoFingerScrollLocked:
+		if now.Sub(lastMove) < 70*time.Millisecond && vel.length() > 180 {
+			return twoFingerAction{kind: twoFingerActionScrollEnd, scrollVel: vel}
+		}
+	}
+	return twoFingerAction{}
+}
 
 type appSwitchClient struct {
 	mu                sync.Mutex
@@ -386,6 +611,8 @@ type pad struct {
 	effectiveSpeed, travelDist                              float64
 	edgeWidth                                               float64
 	directions, invertScroll                                bool
+	fullscreenCanvas, disallowHoldSwitcher                  bool
+	zoomScale                                               float64
 	threeFingerDragDisabled, doubleTapDragDisabled          bool
 	threeFingerDragging, threeFingerMoved                   bool
 	threeFingerExpectCancel                                 bool
@@ -394,6 +621,8 @@ type pad struct {
 	down, moved, edge, second, dragging, switching, braking bool
 	activeDir, flashDir                                     string
 	pressed, movedAt, released, ticked, edgeTick            time.Time
+	lastFullscreenTapAt                                     time.Time
+	lastFullscreenTapPos                                    point
 	flashUntil, twoFingerScrollUntil                        time.Time
 	tap                                                     point
 	apps                                                    []application
@@ -489,13 +718,46 @@ func gain(speed float64) float64 {
 	return .06 + .10*smooth(speed, 20, 180) + .48*smooth(speed, 160, 560) + 1.01*smooth(speed, 540, 1200)
 }
 
+// fullscreenGain recalibrates pointer acceleration for direct-canvas full-screen
+// control (especially iPad large viewports): raises slow-speed floor to 0.28 so
+// micro-aiming never feels sticky, and caps high-speed sweep smoothly at 1.35.
+func fullscreenGain(speed float64) float64 {
+	return 0.28 + 0.42*smooth(speed, 40, 260) + 0.65*smooth(speed, 240, 950)
+}
+
+func (pad *pad) fullscreenRefSpan() float64 {
+	if pad.size.x > pad.size.y && min(pad.size.x, pad.size.y) >= 500 {
+		return fullscreenRefSpanLandscape
+	}
+	if pad.size.x > pad.size.y {
+		return 380.0
+	}
+	return fullscreenRefSpanPortrait
+}
+
 func (pad *pad) applyPointerDelta(delta point, seconds float64, firstFrame bool) point {
-	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
-	narrowness := min(1.65, max(1, height/width))
 	dtSpeed := seconds
 	if firstFrame {
 		dtSpeed = max(seconds, firstFrameMinDT)
 	}
+	if pad.fullscreenCanvas {
+		instSpeed := delta.length() / dtSpeed
+		alpha := 1 - math.Exp(-seconds/speedEMATau)
+		pad.effectiveSpeed += (instSpeed - pad.effectiveSpeed) * alpha
+		refSpan := pad.fullscreenRefSpan()
+		baseDensity := max(1, pad.screen.y) / refSpan
+		z := pad.zoomScale
+		if z < 1 {
+			z = 1
+		}
+		zoomFactor := 1.0 / math.Pow(z, 0.35)
+		factor := fullscreenGain(pad.effectiveSpeed) * baseDensity * zoomFactor
+		pixels := point{delta.x * factor, delta.y * factor}
+		pad.movePixels(pixels)
+		return pixels
+	}
+	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
+	narrowness := min(1.65, max(1, height/width))
 	instSpeed := math.Hypot(delta.x*narrowness, delta.y) / dtSpeed
 	alpha := 1 - math.Exp(-seconds/speedEMATau)
 	pad.effectiveSpeed += (instSpeed - pad.effectiveSpeed) * alpha
@@ -535,12 +797,19 @@ func (pad *pad) press(pos point, now time.Time) {
 	pad.smoothVel = point{}
 	pad.effectiveSpeed = 0
 	pad.travelDist = 0
-	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < doubleTapWindow && pos.sub(pad.tap).length() < doubleTapRadius
-	if !pad.second {
-		pad.flushTap()
+	if pad.fullscreenCanvas {
+		pad.second = !pad.lastFullscreenTapAt.IsZero() &&
+			now.Sub(pad.lastFullscreenTapAt) < fullscreenDoubleTapWindow &&
+			pos.sub(pad.lastFullscreenTapPos).length() < fullscreenDoubleTapRadius
+		pad.released = time.Time{}
+	} else {
+		pad.second = !pad.released.IsZero() && now.Sub(pad.released) < doubleTapWindow && pos.sub(pad.tap).length() < doubleTapRadius
+		if !pad.second {
+			pad.flushTap()
+		}
+		pad.released = time.Time{}
 	}
-	pad.released = time.Time{}
-	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-padEdgeWidth
+	pad.down, pad.moved, pad.edge = true, false, !pad.fullscreenCanvas && pos.x > pad.size.x-padEdgeWidth
 	pad.switchCanceled = false
 	pad.SwitchCancelActive = false
 	pad.SwitchCancelProgress = 0
@@ -580,9 +849,13 @@ func (pad *pad) hold(now time.Time) {
 	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
 		return
 	}
-	if pad.second && pad.doubleTapDragEnabled() && now.Sub(pad.pressed) >= 140*time.Millisecond {
+	dragHoldDelay := 140 * time.Millisecond
+	if pad.fullscreenCanvas {
+		dragHoldDelay = fullscreenDoubleTapHoldMin
+	}
+	if pad.second && pad.doubleTapDragEnabled() && now.Sub(pad.pressed) >= dragHoldDelay {
 		pad.startDrag()
-	} else if !pad.second && now.Sub(pad.pressed) >= appSwitchHoldDelay {
+	} else if !pad.second && !pad.disallowHoldSwitcher && now.Sub(pad.pressed) >= appSwitchHoldDelay {
 		if pad.SystemSwitcherSupported {
 			if !pad.ensureSwitcher().begin(pad.send, now) {
 				return
@@ -738,7 +1011,11 @@ func (pad *pad) move(pos point, now time.Time) {
 	if distance >= 8 {
 		pad.burstUntil = time.Time{}
 	}
-	if !pad.moved && (distance < 4 || (pad.activeDir != "" && distance < 6)) {
+	deadzone := 4.0
+	if pad.fullscreenCanvas {
+		deadzone = fullscreenDeadzonePt
+	}
+	if !pad.moved && (distance < deadzone || (pad.activeDir != "" && distance < 6)) {
 		return
 	}
 	pad.activeDir = ""
@@ -750,8 +1027,15 @@ func (pad *pad) move(pos point, now time.Time) {
 		pad.startDrag()
 	}
 	delta := pos.sub(pad.last)
-	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 	wasMoved := pad.moved
+	if !wasMoved && pad.fullscreenCanvas && distance > 0 {
+		// Subtract the 2.5pt start deadzone itself so crossing the threshold
+		// never injects an artificial first-frame jump spike.
+		excess := max(0, distance-deadzone)
+		scale := excess / distance
+		delta = point{travel.x * scale, travel.y * scale}
+	}
+	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 	pad.last, pad.movedAt, pad.moved = pos, now, true
 	if pad.edge {
 		sign := pad.scrollSign()
@@ -986,7 +1270,26 @@ func (pad *pad) release(now time.Time, cancel bool) {
 			return
 		}
 	case !pad.braking && now.Sub(pad.pressed) < 320*time.Millisecond:
-		if key != "" && now.Sub(pad.pressed) < 240*time.Millisecond && pad.send(command{Type: "key", Key: key}) {
+		if pad.fullscreenCanvas {
+			if now.Sub(pad.pressed) < fullscreenTapMaxDuration {
+				if pad.second {
+					pad.lastFullscreenTapAt = time.Time{}
+					if pad.send(command{Type: "mouse-click", Button: "left", Count: 2}) {
+						pad.notifyMouseAction()
+						pad.notifyClick("left")
+					}
+					pad.haptic.Medium()
+				} else {
+					pad.lastFullscreenTapAt = now
+					pad.lastFullscreenTapPos = pad.start
+					if pad.send(command{Type: "mouse-click", Button: "left", Count: 1}) {
+						pad.notifyMouseAction()
+						pad.notifyClick("left")
+					}
+					pad.haptic.Light()
+				}
+			}
+		} else if key != "" && now.Sub(pad.pressed) < 240*time.Millisecond && pad.send(command{Type: "key", Key: key}) {
 			pad.notifyInputActivity()
 			pad.burstUntil = now.Add(arrowBurst)
 			pad.haptic.Selection()

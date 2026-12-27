@@ -291,3 +291,65 @@ func TestLocalCursorFallbackAgainstStaleScreenState(t *testing.T) {
 		t.Fatal("expected local cursor to stay enabled when host actively emits screen-cursor despite stale cursorSep=false")
 	}
 }
+
+func TestCursorPredictionSuppressesBackwardRTTPullAndConvergesOnStop(t *testing.T) {
+	t0 := time.Unix(5000, 0)
+	var cur remoteCursorState
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.30, Y: 0.50, Visible: true, Shape: domain.ScreenCursorArrow}, t0)
+
+	// Fast rightward drag advances prediction from 0.30 -> 0.42 (+0.12 > old cursorSnapDist 0.08).
+	cur.applyLocalDelta(60, 0, 1000, 1000, t0.Add(8*time.Millisecond))
+	cur.applyLocalDelta(60, 0, 1000, 1000, t0.Add(16*time.Millisecond))
+	beforeX, _, _ := cur.displayPos()
+	if math.Abs(beforeX-0.42) > 1e-6 {
+		t.Fatalf("expected PredX=0.42, got %.4f", beforeX)
+	}
+
+	// RTT-delayed remote echo arrives 12ms later still at 0.31 (0.11 behind!).
+	// Must NOT hard-snap backwards to 0.31 and must suppress backward pull-back (< 6% of gap).
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.31, Y: 0.50, Visible: true, Shape: domain.ScreenCursorArrow}, t0.Add(28*time.Millisecond))
+	afterX, _, _ := cur.displayPos()
+	pullBack := beforeX - afterX
+	if pullBack > 0.01 {
+		t.Fatalf("expected backward RTT pull-back suppressed (<0.01), got pullBack=%.4f (before=%.4f after=%.4f)", pullBack, beforeX, afterX)
+	}
+
+	// After stopping for > cursorPredSettleTime (e.g. 90ms after last pred), remote smoothly pulls closer.
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.40, Y: 0.50, Visible: true, Shape: domain.ScreenCursorArrow}, t0.Add(110*time.Millisecond))
+	settledX, _, _ := cur.displayPos()
+	if !(settledX > 0.40 && settledX < afterX) {
+		t.Fatalf("expected smooth convergence after stop, got settledX=%.4f (afterX=%.4f)", settledX, afterX)
+	}
+
+	// Once cursorPredActiveTime (180ms) elapses, converges cleanly to authoritative remote coordinate.
+	cur.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.40, Y: 0.50, Visible: true, Shape: domain.ScreenCursorArrow}, t0.Add(220*time.Millisecond))
+	finalX, _, _ := cur.displayPos()
+	if math.Abs(finalX-0.40) > 1e-6 {
+		t.Fatalf("expected exact convergence after pred window, got %.4f", finalX)
+	}
+}
+
+func TestActiveDisplayLogicalSizeAvoidsRetinaEncodedPixelDrift(t *testing.T) {
+	a := newApp(nil, func(command) bool { return true })
+	a.pad.screen = point{0, 0}
+
+	// Active display reports 2880x1800 Retina dimensions -> normalized to logical 1440x900.
+	a.desktop.state = screenState{
+		Width:  2880,
+		Height: 1800,
+		Displays: []domain.ScreenDisplay{
+			{ID: 1, Name: "Built-in", Active: true, Enabled: true, Width: 1512, Height: 982},
+		},
+	}
+	w, h := a.activeDisplayLogicalSize()
+	if w != 1512 || h != 982 {
+		t.Fatalf("expected active display logical size 1512x982, got %.0fx%.0f", w, h)
+	}
+
+	// When Displays is empty and pad.screen is unset, Retina encoded >2200 is halved rather than mixing 2x pixels.
+	a.desktop.state.Displays = nil
+	w, h = a.activeDisplayLogicalSize()
+	if w != 1440 || h != 900 {
+		t.Fatalf("expected Retina encoded fallback halved to 1440x900, got %.0fx%.0f", w, h)
+	}
+}

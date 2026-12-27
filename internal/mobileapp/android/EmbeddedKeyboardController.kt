@@ -185,7 +185,41 @@ internal class EmbeddedKeyboardController(
 
         activeContext = themedContext(activity)
         val kb = IMEKeyboard(this, heightPreset)
-        val container = FrameLayout(activeContext).apply {
+        val density = activeContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val topSwipeZonePx = 28f * density
+        val swipeDismissMinPx = 36f * density
+        val container = object : FrameLayout(activeContext) {
+            private var swipeTracking = false
+            private var swipeStartX = 0f
+            private var swipeStartY = 0f
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        swipeTracking = ev.y <= topSwipeZonePx
+                        swipeStartX = ev.x
+                        swipeStartY = ev.y
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (swipeTracking && ev.pointerCount == 1) {
+                            val dy = ev.y - swipeStartY
+                            val dx = kotlin.math.abs(ev.x - swipeStartX)
+                            if (dy >= swipeDismissMinPx && dy > dx * 1.3f) {
+                                swipeTracking = false
+                                emitEvent(JSONObject().put("action", "hide"))
+                                return true
+                            }
+                        } else {
+                            swipeTracking = false
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        swipeTracking = false
+                    }
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+        }.apply {
             setBackgroundColor(kb.canvasBg)
             isClickable = true
             isFocusable = false

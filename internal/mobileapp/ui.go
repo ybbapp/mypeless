@@ -61,10 +61,20 @@ func (remote *app) view() {
 		remote.syncSystemBars(dark)
 	})
 	safeArea := context.SafeArea()
-	// The system can hide its IME while leaving the text client focused.
-	// Only dismiss on safeArea collapse when the OS system keyboard is active.
-	ui.Watch(func() bool { return safeArea.Get().Bottom > 90 }, func(covered, wasCovered bool) {
+	// The system can hide its full-width docked IME while leaving the text client
+	// focused. Use a tablet-aware threshold and never dismiss an actively focused
+	// editor on iPad where floating or external hardware keyboards keep safeArea small.
+	ui.Watch(func() bool {
+		threshold := float32(90)
+		if remote.desktop.isTablet() {
+			threshold = 150
+		}
+		return safeArea.Get().Bottom > threshold
+	}, func(covered, wasCovered bool) {
 		if wasCovered && !covered && !remote.isBuiltinKeyboardActive() {
+			if remote.desktop.isTablet() && remote.editor != nil && remote.editor.Focused() {
+				return
+			}
 			remote.dismissKeyboard()
 		}
 	})
@@ -132,6 +142,7 @@ func (remote *app) view() {
 		ui.Box().Role(ui.RoleButton).Label("轻触唤醒").OnClick(func() {
 			remote.blackout = false
 			remote.suppressUntil = context.Now().Add(350 * time.Millisecond)
+			remote.blackoutWakeUntil = context.Now().Add(350 * time.Millisecond)
 			remote.refresh()
 		}).Style(s.Grow(1), s.Background(s.Hex("#000000")), s.Align(s.Center), s.Justify(s.Center), s.Dynamic(func() s.Attr { in := safe.Get(); return s.Margin(-in.Top, -in.Right, -in.Bottom, -in.Left) })).Children(func() {
 			remote.dynamic(func() {
@@ -2524,7 +2535,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
 			if v.texture != nil {
-				z := float32(localZoom.Peek())
+				z := float32(localZoom.Peek()) * v.pinchVisualScale()
 				img := r
 				img.X += float32(pan.x) - img.W*(z-1)/2
 				img.Y += float32(pan.y) - img.H*(z-1)/2
@@ -2533,7 +2544,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 				p.Image(v.texture, img, ui.Contain)
 				a.drawLocalCursor(p, img)
 			} else if v.bitmap != nil {
-				z := float32(localZoom.Peek())
+				z := float32(localZoom.Peek()) * v.pinchVisualScale()
 				img := r
 				img.X += float32(pan.x) - img.W*(z-1)/2
 				img.Y += float32(pan.y) - img.H*(z-1)/2
@@ -2547,11 +2558,15 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 			}
 		})
 		area.OnPinch(func(p ui.Pinch) {
-			v.blockUntil = ctx.Now().Add(300 * time.Millisecond)
+			if a.twoFinger.isActive() {
+				return
+			}
 			if full {
 				a.pad.release(ctx.Now(), true)
 			}
-			zoom(max(localZoom.Peek(), v.zoom) * float64(p.Scale))
+			pan = point{}
+			localZoom.Set(1)
+			a.handlePinchFallback(float64(p.Scale), ctx.Now())
 		})
 		if full {
 			a.fullscreenPad(area)
@@ -2672,6 +2687,8 @@ func (a *app) fullscreenPad(area ui.Element) {
 	pad := &a.pad
 	ctx := ui.Current()
 	hudVisible := false
+	var pressGestureGen uint64
+	var pressAccepted bool
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		more := pad.frame(frame.Now)
 		nowVisible := pad.switching || pad.SwitchCancelActive
@@ -2687,6 +2704,8 @@ func (a *app) fullscreenPad(area ui.Element) {
 			a.padLoop = nil
 		}
 		pad.release(ctx.Now(), true)
+		pad.fullscreenCanvas = false
+		pad.disallowHoldSwitcher = false
 		pad.released = time.Time{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
@@ -2694,8 +2713,9 @@ func (a *app) fullscreenPad(area ui.Element) {
 	area.OnPointer(func(e ui.PointerEvent) {
 		now := ctx.Now()
 		a.lastActivity = now
-		if !a.hasControl() || a.reconnecting || now.Before(a.suppressUntil) || a.desktop.blockScroll(now) {
+		if !a.hasControl() || a.reconnecting || now.Before(a.blackoutWakeUntil) {
 			if e.Kind == ui.PointerRelease || e.Kind == ui.PointerCancel {
+				pressAccepted = false
 				pad.release(now, true)
 				if hudVisible {
 					hudVisible = false
@@ -2705,21 +2725,46 @@ func (a *app) fullscreenPad(area ui.Element) {
 			}
 			return
 		}
+		// Touch-generation filtering replaces brute-force 180-300ms global
+		// suppressUntil/blockUntil windows: only block while a multi-finger
+		// gesture is actively down or if this press was superseded by one.
+		multiActive := a.twoFinger.isActive() || pad.threeFingerDragging
 		pos := point{float64(e.X), float64(e.Y)}
 		switch e.Kind {
 		case ui.PointerPress:
+			if multiActive {
+				pressAccepted = false
+				return
+			}
+			pressAccepted = true
+			pressGestureGen = a.gestureGen
 			a.setTools("")
 			bounds := area.Bounds()
 			pad.size = point{float64(bounds.W), float64(bounds.H)}
+			pad.fullscreenCanvas = true
+			pad.disallowHoldSwitcher = true
+			pad.zoomScale = max(1, a.desktop.zoom)
 			pad.press(pos, now)
 			pad.activeDir = ""
 			pad.edge = false
 		case ui.PointerMove:
+			if !pressAccepted || multiActive || pressGestureGen != a.gestureGen {
+				if pad.down {
+					pad.release(now, true)
+				}
+				pressAccepted = false
+				return
+			}
 			if pad.down {
+				pad.zoomScale = max(1, a.desktop.zoom)
 				pad.move(pos, now)
 			}
 		case ui.PointerRelease, ui.PointerCancel:
-			pad.release(now, e.Kind == ui.PointerCancel)
+			canceled := e.Kind == ui.PointerCancel || !pressAccepted || multiActive || pressGestureGen != a.gestureGen
+			pressAccepted = false
+			if pad.down || canceled {
+				pad.release(now, canceled)
+			}
 		}
 		if pad.switching || pad.SwitchCancelActive || hudVisible {
 			hudVisible = pad.switching || pad.SwitchCancelActive
@@ -4173,7 +4218,11 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 	}
 
 	// Compact status / mirror preview strip (no OS keyboard focus).
-	ui.Box().KeepFocus().Style(s.Width(s.Fill), s.MinHeight(26), s.Padding(2, 2, 4, 2), s.Align(s.Stretch), s.Justify(s.Center)).Children(func() {
+	// When secure input or screen-locked banner is already shown above, suppress
+	// the redundant secondary status text unless modifiers or preedit are active.
+	statusStrip := ui.Box().KeepFocus().Style(s.Width(s.Fill), s.Align(s.Stretch), s.Justify(s.Center))
+	a.attachSwipeDownDismiss(statusStrip)
+	statusStrip.Children(func() {
 		ui.DynamicOn(func() [5]string {
 			a.revision.Get()
 			if a.mirrorTick != nil {
@@ -4189,7 +4238,9 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 			}
 			mirrorText := ""
 			mirrorState := "direct"
-			if a.isMirrorEditing() {
+			if a.mirror.screenLocked {
+				mirrorState = "locked"
+			} else if a.isMirrorEditing() {
 				mirrorState = "mirror"
 				if a.text != nil {
 					mirrorText = a.text.Get()
@@ -4201,32 +4252,35 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 		}, func(st [5]string) {
 			th := remotePalette(ctx.Theme().Dark)
 			mirrorState, mirrorText, preedit, lastSent, mods := st[0], st[1], st[2], st[3], st[4]
-			switch {
-			case mods != "":
-				ui.Text(t("armed", mods)).Style(s.Width(s.Fill), s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
-			case mirrorState == "mirror":
-				display := mirrorText
-				if preedit != "" {
-					if display != "" {
-						display += " " + preedit
-					} else {
-						display = preedit
-					}
-				}
-				if display == "" {
-					ui.Text(t("hint")).Style(s.Width(s.Fill), s.FontSize(15), s.TextColor(th.TextMuted), s.MaxLines(1))
-				} else {
-					ui.Text(display).Style(s.Width(s.Fill), s.FontSize(15), s.LineHeight(1.35), s.TextColor(th.Text), s.MaxLines(3), s.Ellipsis("…"))
-				}
-			case preedit != "":
-				ui.Text(preedit).Style(s.Width(s.Fill), s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
-			case mirrorState == "secure":
-				ui.Text(t("directSecure")).Style(s.Width(s.Fill), s.FontSize(14), s.TextColor(th.WarningText), s.MaxLines(1))
-			case lastSent != "":
-				ui.Text(t("directSent", lastSent)).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
-			default:
-				ui.Text(t("directHint")).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1))
+			if (mirrorState == "secure" || mirrorState == "locked") && mods == "" && preedit == "" {
+				return
 			}
+			ui.Box().KeepFocus().Style(s.Width(s.Fill), s.MinHeight(26), s.Padding(2, 2, 4, 2), s.Align(s.Stretch), s.Justify(s.Center)).Children(func() {
+				switch {
+				case mods != "":
+					ui.Text(t("armed", mods)).Style(s.Width(s.Fill), s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+				case mirrorState == "mirror":
+					display := mirrorText
+					if preedit != "" {
+						if display != "" {
+							display += " " + preedit
+						} else {
+							display = preedit
+						}
+					}
+					if display == "" {
+						ui.Text(t("hint")).Style(s.Width(s.Fill), s.FontSize(15), s.TextColor(th.TextMuted), s.MaxLines(1))
+					} else {
+						ui.Text(display).Style(s.Width(s.Fill), s.FontSize(15), s.LineHeight(1.35), s.TextColor(th.Text), s.MaxLines(3), s.Ellipsis("…"))
+					}
+				case preedit != "":
+					ui.Text(preedit).Style(s.Width(s.Fill), s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+				case lastSent != "":
+					ui.Text(t("directSent", lastSent)).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+				default:
+					ui.Text(t("directHint")).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1))
+				}
+			})
 		})
 	})
 

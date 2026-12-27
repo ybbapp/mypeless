@@ -396,6 +396,7 @@ func (a *app) sendKeyboard(lost string) {
 	}
 	if a.isBuiltinKeyboardActive() {
 		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+			a.noteSecureFieldSubmit()
 			a.consumeOnceModifiers()
 			a.pad.haptic.Success()
 		}

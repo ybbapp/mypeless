@@ -67,11 +67,27 @@ enum KeyboardHeightPreset: String, CaseIterable, Equatable, Sendable {
         return KeyboardHeightPreset(rawValue: normalized) ?? defaultPreset
     }
 
-    func metrics(isCompactHeight: Bool, isSecure: Bool) -> Metrics {
+    func metrics(isCompactHeight: Bool, isSecure: Bool, isPadLandscape: Bool = false) -> Metrics {
         let topInset: CGFloat
         let baseStrip: CGFloat
         let bodyHeight: CGFloat
-        if isCompactHeight {
+        if isPadLandscape {
+            topInset = 2
+            switch self {
+            case .compact:
+                baseStrip = 34
+                bodyHeight = 180
+            case .standard:
+                baseStrip = 36
+                bodyHeight = 196
+            case .tall:
+                baseStrip = 36
+                bodyHeight = 212
+            case .extra:
+                baseStrip = 36
+                bodyHeight = 228
+            }
+        } else if isCompactHeight {
             topInset = 0
             switch self {
             case .compact:
