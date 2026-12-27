@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
@@ -624,5 +625,296 @@ func TestAudioVolumeBindingsAndReadSystemVolume(t *testing.T) {
 	}
 	if _, err := makeAPI(7, map[audioPropertyAddress]any{}).readSystemVolume(); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("unsupported volume err = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestSessionScreenLockBinding(t *testing.T) {
+	api, err := loadSessionAPI()
+	if err != nil {
+		t.Fatalf("loadSessionAPI() failed: %v", err)
+	}
+	if api.copyCurrentDictionary == nil {
+		t.Fatal("expected CGSessionCopyCurrentDictionary binding")
+	}
+}
+
+func TestASCIIKeySpecMapping(t *testing.T) {
+	tests := []struct {
+		r     rune
+		code  uint16
+		shift bool
+		ok    bool
+	}{
+		{'a', 0, false, true},
+		{'A', 0, true, true},
+		{'z', 6, false, true},
+		{'Z', 6, true, true},
+		{'1', 18, false, true},
+		{'!', 18, true, true},
+		{'@', 19, true, true},
+		{'_', 27, true, true},
+		{'+', 24, true, true},
+		{':', 41, true, true},
+		{'"', 39, true, true},
+		{'?', 44, true, true},
+		{'~', 50, true, true},
+		{' ', 49, false, true},
+		{'\n', 36, false, true},
+		{'\r', 36, false, true},
+		{'\t', 48, false, true},
+		{'-', 27, false, true},
+		{'/', 44, false, true},
+		{'中', 0, false, false},
+		{'😀', 0, false, false},
+	}
+	for _, tc := range tests {
+		code, shift, ok := asciiKeySpec(tc.r)
+		if ok != tc.ok || code != tc.code || shift != tc.shift {
+			t.Fatalf("asciiKeySpec(%q) = (code=%d shift=%v ok=%v), want (code=%d shift=%v ok=%v)",
+				tc.r, code, shift, ok, tc.code, tc.shift, tc.ok)
+		}
+	}
+}
+
+func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
+	ctx := t.Context()
+	type keyEv struct {
+		tap      uint32
+		code     uint16
+		down     bool
+		flags    uint64
+		userData int64
+		unicode  []uint16
+	}
+	nextRef := uintptr(200)
+	live := map[uintptr]*keyEv{}
+	var posted []keyEv
+	locked := false
+	secureInput := false
+	failCreateKey := false
+	held := cgFlagMaskCommand | cgFlagMaskDeviceLeftCmd
+
+	desk := &macDesktop{
+		api: &macAPI{
+			axTrusted:          func() bool { return true },
+			isSecureEventInput: func() bool { return secureInput },
+			release:            func(ref uintptr) { delete(live, ref) },
+			createKey: func(_ uintptr, code uint16, down bool) uintptr {
+				if failCreateKey {
+					return 0
+				}
+				nextRef++
+				live[nextRef] = &keyEv{code: code, down: down}
+				return nextRef
+			},
+			setFlags: func(ev uintptr, flags uint64) {
+				if e := live[ev]; e != nil {
+					e.flags = flags
+				}
+			},
+			setInt: func(ev uintptr, field uint32, val int64) {
+				if e := live[ev]; e != nil && field == cgEventSourceUserData {
+					e.userData = val
+				}
+			},
+			setUnicode: func(ev uintptr, n uintptr, ptr *uint16) {
+				if e := live[ev]; e != nil && n > 0 && ptr != nil {
+					e.unicode = append([]uint16(nil), unsafe.Slice(ptr, int(n))...)
+				}
+			},
+			postEvent: func(tap uint32, ev uintptr) {
+				if e := live[ev]; e != nil {
+					cp := *e
+					cp.tap = tap
+					posted = append(posted, cp)
+				}
+			},
+		},
+		screenLockedFn: func() bool { return locked },
+	}
+	desk.mouse.heldMods = held
+	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
+
+	// 1. Unlocked session: ASCII uses virtual keyCodes + Shift on kCGHIDEventTap (0);
+	// CRLF collapses to a single Enter; non-ASCII falls back to Unicode string on HID tap.
+	if err := b.TypeRemoteText(ctx, "aA!\r\n中😀"); err != nil {
+		t.Fatalf("TypeRemoteText failed: %v", err)
+	}
+	// Expect down+up for: 'a', 'A', '!', '\n', and Unicode chunk "中😀" => 10 events.
+	if len(posted) != 10 {
+		t.Fatalf("posted %d events, want 10: %+v", len(posted), posted)
+	}
+	for i, e := range posted {
+		if e.tap != cgEventTapHID {
+			t.Fatalf("event[%d] tap=%d, want kCGHIDEventTap (%d)", i, e.tap, cgEventTapHID)
+		}
+		if e.userData != domain.InjectedEventMarker {
+			t.Fatalf("event[%d] userData=%#x, want %#x", i, e.userData, domain.InjectedEventMarker)
+		}
+	}
+	if posted[0].code != 0 || posted[0].flags != held {
+		t.Fatalf("'a' event = %+v, want code=0 flags=%#x", posted[0], held)
+	}
+	if posted[2].code != 0 || posted[2].flags != (held|cgFlagMaskShift) {
+		t.Fatalf("'A' event = %+v, want code=0 flags=%#x", posted[2], held|cgFlagMaskShift)
+	}
+	if posted[4].code != 18 || posted[4].flags != (held|cgFlagMaskShift) {
+		t.Fatalf("'!' event = %+v, want code=18 flags=%#x", posted[4], held|cgFlagMaskShift)
+	}
+	if posted[6].code != 36 || posted[6].flags != held {
+		t.Fatalf("CRLF event = %+v, want single Enter code=36", posted[6])
+	}
+	wantUnicode := utf16.Encode([]rune("中😀"))
+	if posted[8].code != 0 || !slices.Equal(posted[8].unicode, wantUnicode) {
+		t.Fatalf("Unicode event = %+v, want code=0 units=%v", posted[8], wantUnicode)
+	}
+	if !desk.mouse.needsCursorWake.Load() {
+		t.Fatal("expected TypeRemoteText to set needsCursorWake")
+	}
+
+	// 2. Dictation InjectText STILL rejects AXSecureTextField with ErrSecureField,
+	// whereas TypeRemoteText does NOT route through InjectText / ErrSecureField.
+	dictationBridge, _ := newVerifyingTestBridge(pasteTarget{pid: 42, secureField: true})
+	if _, err := dictationBridge.InjectText(ctx, domain.InjectionRequest{Text: "secret", Method: domain.OutputAuto}); !errors.Is(err, domain.ErrSecureField) {
+		t.Fatalf("dictation InjectText on secure field = %v, want ErrSecureField", err)
+	}
+
+	// 3. Locked screen returns ErrScreenLocked + ErrSecureInput and posts nothing.
+	posted = nil
+	locked = true
+	if err := b.TypeRemoteText(ctx, "pass"); !errors.Is(err, domain.ErrScreenLocked) || !errors.Is(err, domain.ErrSecureInput) {
+		t.Fatalf("locked TypeRemoteText err = %v, want ErrScreenLocked + ErrSecureInput", err)
+	}
+	if len(posted) != 0 {
+		t.Fatalf("locked TypeRemoteText posted %d events, want 0", len(posted))
+	}
+
+	// 4. Event creation failure while IsSecureEventInputEnabled wraps ErrSecureInput.
+	locked = false
+	secureInput = true
+	failCreateKey = true
+	if err := b.TypeRemoteText(ctx, "a"); !errors.Is(err, domain.ErrSecureInput) {
+		t.Fatalf("secure input failure err = %v, want ErrSecureInput", err)
+	}
+}
+
+func TestMouseSubpixelAccumulationPersistentSourceAndWarpWake(t *testing.T) {
+	ctx := t.Context()
+	type mouseEv struct {
+		source   uintptr
+		tap      uint32
+		kind     uint32
+		pos      point
+		dx, dy   int64
+		userData int64
+	}
+	const wantSource uintptr = 0x501
+	var sourceCalls int
+	var posted []mouseEv
+	var warped []point
+	nextRef := uintptr(300)
+	live := map[uintptr]*mouseEv{}
+	cursor := point{100, 100}
+
+	desk := &macDesktop{api: &macAPI{
+		axTrusted: func() bool { return true },
+		createSource: func(state int32) uintptr {
+			sourceCalls++
+			if state == cgEventSourceStateHIDSystem {
+				return wantSource
+			}
+			return 0
+		},
+		release: func(ref uintptr) { delete(live, ref) },
+		postEvent: func(tap uint32, ev uintptr) {
+			if e := live[ev]; e != nil {
+				cp := *e
+				cp.tap = tap
+				posted = append(posted, cp)
+			}
+		},
+	}}
+	desk.mouse.api = &mouseAPI{
+		create:   func(uintptr) uintptr { return 1 },
+		location: func(uintptr) point { return cursor },
+		displays: func(_ uint32, _ *uint32, count *uint32) int32 { *count = 1; return 0 },
+		bounds:   func(uint32) displayRect { return displayRect{0, 0, 500, 500} },
+		mouse: func(src uintptr, kind uint32, pos point, _ uint32) uintptr {
+			nextRef++
+			live[nextRef] = &mouseEv{source: src, kind: kind, pos: pos}
+			return nextRef
+		},
+		setInt: func(ev uintptr, field uint32, val int64) {
+			e := live[ev]
+			if e == nil {
+				return
+			}
+			switch field {
+			case 4:
+				e.dx = val
+			case 5:
+				e.dy = val
+			case cgEventSourceUserData:
+				e.userData = val
+			}
+		},
+		warp: func(pos point) int32 {
+			warped = append(warped, pos)
+			cursor = pos
+			return 0
+		},
+	}
+	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
+
+	// 1. Subpixel moves accumulate across calls before emitting a (1,1) event.
+	if err := b.MoveMouse(ctx, 0.2, 0.2); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MoveMouse(ctx, 0.2, 0.2); err != nil {
+		t.Fatal(err)
+	}
+	if len(posted) != 0 {
+		t.Fatalf("expected subpixel moves <0.5 to accumulate silently, got %+v", posted)
+	}
+	if err := b.MoveMouse(ctx, 0.2, 0.2); err != nil {
+		t.Fatal(err)
+	}
+	if len(posted) != 1 || posted[0].dx != 1 || posted[0].dy != 1 || posted[0].source != wantSource || posted[0].tap != cgEventTapHID {
+		t.Fatalf("unexpected accumulated move event: %+v", posted)
+	}
+
+	// 2. First subpixel move after keyboard injection must emit a non-zero wake move.
+	posted = nil
+	desk.mouse.needsCursorWake.Store(true)
+	if err := b.MoveMouse(ctx, 0.2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(posted) != 1 || posted[0].dx != 1 || posted[0].userData != domain.InjectedEventMarker || posted[0].source != wantSource {
+		t.Fatalf("expected non-zero wake move after typing, got %+v", posted)
+	}
+	if desk.mouse.needsCursorWake.Load() {
+		t.Fatal("expected needsCursorWake cleared after wake move")
+	}
+
+	// 3. WarpCursor resets subpixel residual and immediately posts kCGEventMouseMoved with marker.
+	posted = nil
+	desk.mouse.fracX, desk.mouse.fracY = 0.4, 0.4
+	if err := b.WarpCursor(ctx, 250, 300); err != nil {
+		t.Fatal(err)
+	}
+	if len(warped) != 1 || warped[0] != (point{250, 300}) {
+		t.Fatalf("warped = %+v, want [{250 300}]", warped)
+	}
+	if len(posted) != 1 || posted[0].kind != 5 || posted[0].pos != (point{250, 300}) ||
+		posted[0].userData != domain.InjectedEventMarker || posted[0].source != wantSource || posted[0].tap != cgEventTapHID {
+		t.Fatalf("expected warp wake mouseMoved event, got %+v", posted)
+	}
+	if desk.mouse.fracX != 0 || desk.mouse.fracY != 0 {
+		t.Fatalf("expected subpixel remainder reset on warp, got (%v, %v)", desk.mouse.fracX, desk.mouse.fracY)
+	}
+
+	// 4. Persistent CGEventSource created exactly once across all calls.
+	if sourceCalls != 1 {
+		t.Fatalf("expected persistent CGEventSource created once, got %d", sourceCalls)
 	}
 }

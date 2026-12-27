@@ -9,9 +9,29 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+type cursorShapeTracker struct {
+	mu   sync.Mutex
+	last domain.ScreenCursorShape
+}
+
+func (t *cursorShapeTracker) resolve(hasCursor bool, shape domain.ScreenCursorShape) domain.ScreenCursorShape {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !hasCursor {
+		if t.last == "" {
+			return domain.ScreenCursorArrow
+		}
+		return t.last
+	}
+	norm := domain.NormalizeScreenCursorShape(shape)
+	t.last = norm
+	return norm
+}
+
 var cursorShapeCache struct {
-	once   sync.Once
-	shapes []struct {
+	once    sync.Once
+	tracker cursorShapeTracker
+	shapes  []struct {
 		cursor objc.ID
 		shape  domain.ScreenCursorShape
 	}
@@ -48,21 +68,22 @@ func initCursorShapes() {
 }
 
 // currentCursorShape inspects NSCursor.currentSystemCursor and maps known
-// system cursors to compact protocol shape tokens, falling back to arrow.
+// system cursors to compact protocol shape tokens. Transient nil cursors
+// (cur == 0) retain the last valid shape instead of flashing back to arrow.
 func currentCursorShape() domain.ScreenCursorShape {
 	defer autoreleasePool()()
 	initCursorShapes()
 	nsCursor := class("NSCursor")
 	if nsCursor == 0 {
-		return domain.ScreenCursorArrow
+		return cursorShapeCache.tracker.resolve(false, "")
 	}
 	cur := send[objc.ID](nsCursor, "currentSystemCursor")
 	if cur == 0 {
-		return domain.ScreenCursorArrow
+		return cursorShapeCache.tracker.resolve(false, "")
 	}
 	for _, entry := range cursorShapeCache.shapes {
 		if cur == entry.cursor {
-			return entry.shape
+			return cursorShapeCache.tracker.resolve(true, entry.shape)
 		}
 	}
 	// Compare image references when system wraps cursor instances.
@@ -70,9 +91,9 @@ func currentCursorShape() domain.ScreenCursorShape {
 	if curImg != 0 {
 		for _, entry := range cursorShapeCache.shapes {
 			if send[objc.ID](entry.cursor, "image") == curImg {
-				return entry.shape
+				return cursorShapeCache.tracker.resolve(true, entry.shape)
 			}
 		}
 	}
-	return domain.ScreenCursorArrow
+	return cursorShapeCache.tracker.resolve(true, domain.ScreenCursorArrow)
 }

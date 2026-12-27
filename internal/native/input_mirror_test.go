@@ -183,6 +183,7 @@ func TestUTF16AndRuneRangeConversions(t *testing.T) {
 
 type fakeInputMirrorAX struct {
 	trusted        bool
+	locked         bool
 	frontPID       int32
 	frontAppName   string
 	frontBundleID  string
@@ -233,6 +234,8 @@ func (f *fakeInputMirrorAX) allocRef() uintptr {
 }
 
 func (f *fakeInputMirrorAX) axTrusted() bool { return f.trusted }
+
+func (f *fakeInputMirrorAX) screenLocked() bool { return f.locked }
 
 func (f *fakeInputMirrorAX) createSystemWide() uintptr { return f.allocRef() }
 
@@ -671,4 +674,33 @@ func TestInputMirrorExcludesDOMPlaceholderAndUnreflectedWrite(t *testing.T) {
 	if !errors.Is(err, domain.ErrInputMirrorReadOnly) || post.Active {
 		t.Fatalf("expected ErrInputMirrorReadOnly and inactive snapshot on unreflected write, got err=%v snap=%+v", err, post)
 	}
+}
+
+func TestInputMirrorScreenLocked(t *testing.T) {
+	ctx := context.Background()
+	ax := newFakeInputMirrorAX()
+	ax.hasFocused = false
+	ax.locked = true
+
+	snap, err := readFocusedInputWithAX(ctx, ax)
+	if err != nil {
+		t.Fatalf("readFocusedInputWithAX locked error: %v", err)
+	}
+	if !snap.ScreenLocked || snap.Active {
+		t.Fatalf("expected ScreenLocked=true Active=false, got %+v", snap)
+	}
+
+	ax.hasFocused = true
+	snap, err = readFocusedInputWithAX(ctx, ax)
+	if err != nil {
+		t.Fatalf("readFocusedInputWithAX locked focused error: %v", err)
+	}
+	if !snap.ScreenLocked {
+		t.Fatalf("expected ScreenLocked=true on focused element, got %+v", snap)
+	}
+
+	if _, err := writeFocusedInputWithAX(ctx, ax, domain.InputMirrorEdit{Text: "x", SelStart: 1, SelEnd: 1}); !errors.Is(err, domain.ErrScreenLocked) {
+		t.Fatalf("writeFocusedInputWithAX locked err = %v, want ErrScreenLocked", err)
+	}
+	ax.assertNoLeaks(t)
 }

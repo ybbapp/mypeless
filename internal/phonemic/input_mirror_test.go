@@ -454,3 +454,35 @@ func TestInputMirrorStopHasNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", before, after)
 	}
 }
+
+func TestInputMirrorScreenLockedTransitionPushedWhenInactive(t *testing.T) {
+	desk := &fakeMirrorDesktop{
+		snap: domain.InputMirrorSnapshot{Active: false, ScreenLocked: false},
+	}
+	c := &inputMirrorCoordinator{pollInterval: 10 * time.Millisecond}
+	c.SetBackend(desk)
+
+	sent := make(chan string, 8)
+	c.Start(context.Background(), func(payload string) error {
+		sent <- payload
+		return nil
+	})
+	defer c.Stop()
+
+	// Lock screen while no input field is focused: must emit screenLocked=true.
+	desk.setSnap(domain.InputMirrorSnapshot{Active: false, ScreenLocked: true})
+	msg1, wire1 := decodeMirrorMessage(t, waitForMsg(t, sent, time.Second))
+	if !msg1.ScreenLocked || wire1["screenLocked"] != true {
+		t.Fatalf("expected screenLocked=true on wire, got msg=%+v wire=%+v", msg1, wire1)
+	}
+
+	// Unlock screen: must emit update with screenLocked omitted (omitempty).
+	desk.setSnap(domain.InputMirrorSnapshot{Active: false, ScreenLocked: false})
+	msg2, wire2 := decodeMirrorMessage(t, waitForMsg(t, sent, time.Second))
+	if msg2.ScreenLocked {
+		t.Fatalf("expected ScreenLocked=false after unlock, got %+v", msg2)
+	}
+	if _, present := wire2["screenLocked"]; present {
+		t.Fatalf("expected screenLocked omitted when false, got wire=%+v", wire2)
+	}
+}

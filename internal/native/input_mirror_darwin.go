@@ -48,8 +48,48 @@ var loadInputMirrorAPI = sync.OnceValues(func() (*inputMirrorAPI, error) {
 	return api, nil
 })
 
+type sessionAPI struct {
+	copyCurrentDictionary func() uintptr
+}
+
+var loadSessionAPI = sync.OnceValues(func() (*sessionAPI, error) {
+	cg, err := loadFramework("CoreGraphics")
+	if err != nil {
+		return nil, err
+	}
+	api := new(sessionAPI)
+	purego.RegisterLibFunc(&api.copyCurrentDictionary, cg, "CGSessionCopyCurrentDictionary")
+	return api, nil
+})
+
+func isSessionScreenLockedWith(api *macAPI, sAPI *sessionAPI) bool {
+	if sAPI == nil || sAPI.copyCurrentDictionary == nil || api == nil || api.release == nil {
+		return false
+	}
+	defer autoreleasePool()()
+	dict := sAPI.copyCurrentDictionary()
+	if dict == 0 {
+		return false
+	}
+	defer api.release(dict)
+	val := send[objc.ID](objc.ID(dict), "objectForKey:", nsString("CGSSessionScreenIsLocked"))
+	if val == 0 {
+		return false
+	}
+	return send[bool](val, "boolValue")
+}
+
+func isSessionScreenLocked(api *macAPI) bool {
+	sAPI, err := loadSessionAPI()
+	if err != nil {
+		return false
+	}
+	return isSessionScreenLockedWith(api, sAPI)
+}
+
 type inputMirrorAX interface {
 	axTrusted() bool
+	screenLocked() bool
 	createSystemWide() uintptr
 	frontmostApp() (pid int32, appName, bundleID string)
 	appInfoForPID(pid int32) (appName, bundleID string)
@@ -74,6 +114,10 @@ type macInputMirrorAX struct {
 
 func (m macInputMirrorAX) axTrusted() bool {
 	return m.api != nil && m.api.axTrusted != nil && m.api.axTrusted()
+}
+
+func (m macInputMirrorAX) screenLocked() bool {
+	return isSessionScreenLocked(m.api)
 }
 
 func (m macInputMirrorAX) createSystemWide() uintptr {
@@ -474,11 +518,14 @@ func readFocusedInputWithAX(ctx context.Context, ax inputMirrorAX) (domain.Input
 	if !ax.axTrusted() {
 		return domain.InputMirrorSnapshot{}, domain.ErrPermissionRequired
 	}
+	locked := ax.screenLocked()
 	elem, appName, bundleID := acquireFocusedElement(ax)
 	if elem != 0 {
 		defer ax.release(elem)
 	}
-	return readInputMirrorElement(ax, elem, appName, bundleID), nil
+	snap := readInputMirrorElement(ax, elem, appName, bundleID)
+	snap.ScreenLocked = locked
+	return snap, nil
 }
 
 func writeFocusedInputWithAX(ctx context.Context, ax inputMirrorAX, edit domain.InputMirrorEdit) (domain.InputMirrorSnapshot, error) {
@@ -491,6 +538,9 @@ func writeFocusedInputWithAX(ctx context.Context, ax inputMirrorAX, edit domain.
 	}
 	if !ax.axTrusted() {
 		return domain.InputMirrorSnapshot{}, domain.ErrPermissionRequired
+	}
+	if ax.screenLocked() {
+		return domain.InputMirrorSnapshot{}, errors.Join(domain.ErrScreenLocked, domain.ErrSecureInput)
 	}
 
 	elem, appName, bundleID := acquireFocusedElement(ax)

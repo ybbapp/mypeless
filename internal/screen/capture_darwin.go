@@ -153,6 +153,7 @@ type capture struct {
 	pixel            uintptr // last ready-to-encode buffer (outW x outH)
 	rawPixel         uintptr // last captured source buffer (capW x capH)
 	lens             *lensCompositor
+	lastLens         *domain.ScreenCursorLens // lens coordinates of the last rendered video frame
 	lastFrame        time.Time
 	lastContentAt    time.Time
 	settleStep       int
@@ -500,8 +501,10 @@ func (run *capture) watchCursor() {
 			bounds := rect{X: run.origin.X, Y: run.origin.Y, Width: run.camera.width, Height: run.camera.height}
 			var lens *domain.ScreenCursorLens
 			if run.camera.cropped() {
-				layout := run.camera.ComputeLens(pos.X-run.origin.X, pos.Y-run.origin.Y, run.capW, run.capH, run.status.Width, run.status.Height, 0)
-				lens = normalizedLens(layout, run.capW, run.capH, run.status.Width, run.status.Height)
+				// Use the exact lens geometry of the most recently rendered
+				// video frame so the simulated cursor stays locked to the image
+				// instead of drifting against stale/updated camera coordinates.
+				lens = cloneCursorLens(run.lastLens)
 			}
 			run.frames.Unlock()
 
@@ -575,6 +578,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 	run.origin = cgPoint{bounds.X, bounds.Y}
 	run.camera.width, run.camera.height = bounds.Width, bounds.Height
 	run.camera.initialized = false
+	run.lastLens = nil
 	run.cacheRaw(0)
 	var oldEnc *encoder
 	if next.Width != run.status.Width || next.Height != run.status.Height {
@@ -680,6 +684,9 @@ func (service *streamer) SetZoom(zoom float64, follow bool) {
 	}
 	run.frames.Lock()
 	run.camera.setZoom(zoom, follow)
+	if !run.camera.cropped() {
+		run.lastLens = nil
+	}
 	run.status.Zoom, run.status.FollowCursor = run.camera.zoom, follow
 	nextCapW, nextCapH := captureSize(run.width, run.height, run.status.Width, run.status.Height, run.camera.cropped())
 	needReconfig := nextCapW != run.capW || nextCapH != run.capH
@@ -780,6 +787,7 @@ func (run *capture) processFrameLocked(srcPixel uintptr, now time.Time) {
 			}
 			if run.lens != nil {
 				if rendered, err := run.lens.Render(srcPixel, layout); err == nil && rendered != 0 {
+					run.lastLens = normalizedLens(layout, pw, ph, outW, outH)
 					run.cache(rendered)
 					run.submit()
 					return
@@ -787,6 +795,7 @@ func (run *capture) processFrameLocked(srcPixel uintptr, now time.Time) {
 			}
 		}
 	}
+	run.lastLens = nil
 	if pw == outW && ph == outH {
 		run.cache(srcPixel)
 		run.submit()
@@ -877,6 +886,7 @@ func (run *capture) close() error {
 	outputs.Delete(run.delegate)
 	run.frames.Lock()
 	run.closed = true
+	run.lastLens = nil
 	run.cache(0)
 	run.cacheRaw(0)
 	if run.lens != nil {

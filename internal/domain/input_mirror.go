@@ -14,11 +14,16 @@ const MaxInputMirrorRunes = 4000
 // Accessibility but does not permit direct AXValue writes.
 var ErrInputMirrorReadOnly = errors.New("focused input is read-only")
 
+// ErrScreenLocked indicates the desktop session is locked and macOS blocks
+// synthetic user-space input injection.
+var ErrScreenLocked = errors.New("screen is locked")
+
 type InputMirrorSnapshot struct {
-	Active    bool   `json:"active"`
-	Editable  bool   `json:"editable"`
-	Secure    bool   `json:"secure,omitempty"`
-	Text      string `json:"text"`
+	Active       bool   `json:"active"`
+	Editable     bool   `json:"editable"`
+	Secure       bool   `json:"secure,omitempty"`
+	ScreenLocked bool   `json:"screenLocked,omitempty"`
+	Text         string `json:"text"`
 	SelStart  int    `json:"selStart"` // Unicode rune offset
 	SelEnd    int    `json:"selEnd"`   // Unicode rune offset (>= SelStart)
 	AppName   string `json:"appName,omitempty"`

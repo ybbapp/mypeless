@@ -88,6 +88,14 @@ func (desk *fakeRemote) TypeRemoteText(_ context.Context, text string) error {
 	if text == "slow" {
 		<-desk.resume
 	}
+	switch text {
+	case "err-locked":
+		return errors.Join(domain.ErrScreenLocked, domain.ErrSecureInput)
+	case "err-secure-input":
+		return domain.ErrSecureInput
+	case "err-secure-field":
+		return domain.ErrSecureField
+	}
 	return nil
 }
 func (desk *fakeRemote) PasteFile(_ context.Context, path, mime string) error {
@@ -1173,4 +1181,50 @@ func TestRemoteVolumeStateBroadcastAndFallback(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	})
+}
+
+func TestRemoteTextErrorFeedbackCodes(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	desk := &fakeRemote{calls: make(chan string, 16), resume: make(chan struct{})}
+	defer close(desk.resume)
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	remoteErrs := make(chan string, 8)
+	phone := newSender(t)
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var p struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(data.Data, &p) == nil && p.Type == "remote-error" {
+			remoteErrs <- p.Code
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.Control && state.RemoteEnabled
+	})
+
+	cases := []struct {
+		text     string
+		wantCode string
+	}{
+		{"err-locked", "screen_locked"},
+		{"err-secure-input", "secure_input"},
+		{"err-secure-field", "secure_field"},
+	}
+	for _, tc := range cases {
+		if err := phone.control.SendText(fmt.Sprintf(`{"type":"text","text":%q}`, tc.text)); err != nil {
+			t.Fatal(err)
+		}
+		if got := receive(t, loop.ctx, desk.calls); got != tc.text {
+			t.Fatalf("TypeRemoteText call = %q, want %q", got, tc.text)
+		}
+		if got := receive(t, loop.ctx, remoteErrs); got != tc.wantCode {
+			t.Fatalf("text=%q remote-error code = %q, want %q", tc.text, got, tc.wantCode)
+		}
+	}
 }

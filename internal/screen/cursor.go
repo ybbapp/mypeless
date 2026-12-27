@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	defaultCursorEmitInterval = 8 * time.Millisecond // ~120 Hz max
-	cursorPosEpsilon          = 0.0004
+	defaultCursorEmitInterval       = 8 * time.Millisecond // ~120 Hz max
+	defaultCursorShapeDebounce      = 25 * time.Millisecond
+	defaultCursorShapeStableSamples = 2
+	cursorPosEpsilon                = 0.0004
 )
 
 // normalizeCursorPos maps a global CoreGraphics pointer coordinate into
@@ -47,6 +49,14 @@ func normalizedLens(layout lensLayout, capW, capH, outW, outH int) *domain.Scree
 	}
 }
 
+func cloneCursorLens(l *domain.ScreenCursorLens) *domain.ScreenCursorLens {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	return &cp
+}
+
 func sameLens(a, b *domain.ScreenCursorLens) bool {
 	if a == nil && b == nil {
 		return true
@@ -66,28 +76,77 @@ func sameLens(a, b *domain.ScreenCursorLens) bool {
 
 // cursorEmitter throttles and deduplicates separated cursor updates so the
 // control DataChannel stays quiet when the pointer is idle while still delivering
-// immediate shape/visibility/display transitions.
+// immediate visibility/display transitions and debounced shape changes.
 type cursorEmitter struct {
-	minInterval time.Duration
-	hasLast     bool
-	last        domain.ScreenCursorState
-	lastAt      time.Time
+	minInterval        time.Duration
+	shapeDebounce      time.Duration
+	shapeStableSamples int
+
+	hasLast bool
+	last    domain.ScreenCursorState
+	lastAt  time.Time
+
+	hasPendingShape bool
+	pendingShape    domain.ScreenCursorShape
+	pendingSince    time.Time
+	pendingCount    int
 }
 
 func (e *cursorEmitter) reset() {
 	e.hasLast = false
 	e.last = domain.ScreenCursorState{}
 	e.lastAt = time.Time{}
+	e.clearPendingShape()
+}
+
+func (e *cursorEmitter) clearPendingShape() {
+	e.hasPendingShape = false
+	e.pendingShape = ""
+	e.pendingSince = time.Time{}
+	e.pendingCount = 0
+}
+
+func (e *cursorEmitter) debounceShape(raw domain.ScreenCursorShape, now time.Time) domain.ScreenCursorShape {
+	if raw == e.last.Shape {
+		e.clearPendingShape()
+		return e.last.Shape
+	}
+	debounce := e.shapeDebounce
+	if debounce <= 0 {
+		debounce = defaultCursorShapeDebounce
+	}
+	minSamples := e.shapeStableSamples
+	if minSamples <= 0 {
+		minSamples = defaultCursorShapeStableSamples
+	}
+	if !e.hasPendingShape || e.pendingShape != raw {
+		e.hasPendingShape = true
+		e.pendingShape = raw
+		e.pendingSince = now
+		e.pendingCount = 1
+	} else {
+		e.pendingCount++
+	}
+	if e.pendingCount >= minSamples && now.Sub(e.pendingSince) >= debounce {
+		e.clearPendingShape()
+		return raw
+	}
+	return e.last.Shape
 }
 
 func (e *cursorEmitter) shouldEmit(next domain.ScreenCursorState, now time.Time) bool {
 	next.Shape = domain.NormalizeScreenCursorShape(next.Shape)
+	next.Lens = cloneCursorLens(next.Lens)
 	if !e.hasLast {
 		e.hasLast = true
 		e.last = next
 		e.lastAt = now
+		e.clearPendingShape()
 		return true
 	}
+	// Debounce transient shape oscillations; Visible, DisplayID, and Lens stay 0ms immediate.
+	next.Shape = e.debounceShape(next.Shape, now)
+
 	stateChanged := next.DisplayID != e.last.DisplayID ||
 		next.Visible != e.last.Visible ||
 		next.Shape != e.last.Shape ||

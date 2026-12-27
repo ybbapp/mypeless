@@ -11,7 +11,13 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-const cgConfigureForSession uint32 = 1
+const (
+	cgConfigureForSession uint32 = 1
+	cgEventTapHID         uint32 = 0
+	cgEventMouseMoved     uint32 = 5
+	cgEventSourceUserData uint32 = 42
+	cgEventSourceStateHID int32  = 1
+)
 
 var displayCtrl struct {
 	beginConfig    func(*uintptr) int32
@@ -20,6 +26,11 @@ var displayCtrl struct {
 	setEnabled     func(uintptr, uint32, bool) int32
 	isBuiltin      func(uint32) bool
 	warpCursor     func(cgPoint) int32
+	createSource   func(int32) uintptr
+	createMouse    func(uintptr, uint32, cgPoint, uint32) uintptr
+	setInt         func(uintptr, uint32, int64)
+	postEvent      func(uint32, uintptr)
+	cfRelease      func(uintptr)
 }
 
 var loadDisplayCtrl = sync.OnceValue(func() error {
@@ -30,11 +41,20 @@ var loadDisplayCtrl = sync.OnceValue(func() error {
 	if err != nil {
 		return err
 	}
+	cf, err := framework("CoreFoundation")
+	if err != nil {
+		return err
+	}
 	purego.RegisterLibFunc(&displayCtrl.beginConfig, handle, "CGBeginDisplayConfiguration")
 	purego.RegisterLibFunc(&displayCtrl.completeConfig, handle, "CGCompleteDisplayConfiguration")
 	purego.RegisterLibFunc(&displayCtrl.cancelConfig, handle, "CGCancelDisplayConfiguration")
 	purego.RegisterLibFunc(&displayCtrl.isBuiltin, handle, "CGDisplayIsBuiltin")
 	purego.RegisterLibFunc(&displayCtrl.warpCursor, handle, "CGWarpMouseCursorPosition")
+	purego.RegisterLibFunc(&displayCtrl.createSource, handle, "CGEventSourceCreate")
+	purego.RegisterLibFunc(&displayCtrl.createMouse, handle, "CGEventCreateMouseEvent")
+	purego.RegisterLibFunc(&displayCtrl.setInt, handle, "CGEventSetIntegerValueField")
+	purego.RegisterLibFunc(&displayCtrl.postEvent, handle, "CGEventPost")
+	purego.RegisterLibFunc(&displayCtrl.cfRelease, cf, "CFRelease")
 	// CGSConfigureDisplayEnabled is an undocumented private CoreGraphics /
 	// SkyLight symbol used for session-scoped soft-disconnection of physical displays.
 	if _, symErr := purego.Dlsym(handle, "CGSConfigureDisplayEnabled"); symErr == nil {
@@ -46,6 +66,35 @@ var loadDisplayCtrl = sync.OnceValue(func() error {
 	}
 	return nil
 })
+
+func warpAndWakeCursor(x, y float64) {
+	if loadDisplayCtrl() != nil || displayCtrl.warpCursor == nil {
+		return
+	}
+	pos := cgPoint{X: x, Y: y}
+	if displayCtrl.warpCursor(pos) != 0 {
+		return
+	}
+	if displayCtrl.createMouse == nil || displayCtrl.postEvent == nil || displayCtrl.cfRelease == nil {
+		return
+	}
+	var src uintptr
+	if displayCtrl.createSource != nil {
+		src = displayCtrl.createSource(cgEventSourceStateHID)
+		if src != 0 {
+			defer displayCtrl.cfRelease(src)
+		}
+	}
+	ev := displayCtrl.createMouse(src, cgEventMouseMoved, pos, 0)
+	if ev == 0 {
+		return
+	}
+	defer displayCtrl.cfRelease(ev)
+	if displayCtrl.setInt != nil {
+		displayCtrl.setInt(ev, cgEventSourceUserData, domain.InjectedEventMarker)
+	}
+	displayCtrl.postEvent(cgEventTapHID, ev)
+}
 
 func (service *streamer) listDisplaysLocked(activeID uint32) []domain.ScreenDisplay {
 	if loadGraphics() != nil {
@@ -164,10 +213,10 @@ func (service *streamer) SelectDisplay(targetID uint32) error {
 	run := service.current
 	service.mu.Unlock()
 
-	if loadDisplayCtrl() == nil && displayCtrl.warpCursor != nil {
+	if loadDisplayCtrl() == nil {
 		b := graphics.bounds(targetID)
 		if b.Width > 0 && b.Height > 0 {
-			_ = displayCtrl.warpCursor(cgPoint{X: b.X + b.Width/2, Y: b.Y + b.Height/2})
+			warpAndWakeCursor(b.X+b.Width/2, b.Y+b.Height/2)
 		}
 	}
 	if run != nil {
