@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 internal class IMERecording(
-    private val route: ComputeRoute,
+    private val route: ComputeRoute?,
     private val app: String,
     private val phone: String,
     private val canRecord: Boolean,
@@ -19,7 +19,8 @@ internal class IMERecording(
     private val started: (Boolean) -> Unit,
     private val preview: (String) -> Unit,
     private val finishing: () -> Unit,
-    private val onEvent: (VoiceStreamEvent) -> Unit
+    private val onEvent: (VoiceStreamEvent) -> Unit,
+    private val proxySubmit: ((ByteArray) -> VoiceFinalResult?)? = null
 ) {
     private val stopped = CountDownLatch(1)
     private val previewing = AtomicBoolean()
@@ -34,24 +35,25 @@ internal class IMERecording(
     }
 
     fun run(): VoiceFinalResult {
-        val shared = runCatching { route.shared("start") }.getOrNull()
-        if (shared?.optBoolean("shared") == true) {
+        val directRoute = route
+        val shared = if (directRoute != null) runCatching { directRoute.shared("start") }.getOrNull() else null
+        if (directRoute != null && shared?.optBoolean("shared") == true) {
             val id = shared.getString("sessionId")
             try {
                 started(true)
                 val deadline = SystemClock.elapsedRealtime() + 60000
                 while (!stopped.await(1200, TimeUnit.MILLISECONDS) && SystemClock.elapsedRealtime() < deadline) {
                     requestPreview {
-                        val response = route.shared("preview", id)
+                        val response = directRoute.shared("preview", id)
                         if (!response.optBoolean("active", true)) stop()
                         response.optString("text")
                     }
                 }
                 check(!cancelled && !cancelHandle.cancelled)
                 finishing()
-                return route.sharedStop(id, cancelHandle, onEvent)
+                return directRoute.sharedStop(id, cancelHandle, onEvent)
             } catch (error: Exception) {
-                runCatching { route.shared("cancel", id) }
+                runCatching { directRoute.shared("cancel", id) }
                 throw error
             }
         }
@@ -60,7 +62,12 @@ internal class IMERecording(
         val audio = capture()
         check(!cancelled && !cancelHandle.cancelled && audio.isNotEmpty())
         finishing()
-        return route.dictateStream(audio, app, phone, cancelHandle, onEvent)
+        if (proxySubmit != null) {
+            val proxied = proxySubmit.invoke(audio)
+            if (proxied != null && proxied.text.isNotBlank()) return proxied
+        }
+        check(directRoute != null) { "Host offline" }
+        return directRoute.dictateStream(audio, app, phone, cancelHandle, onEvent)
     }
 
     // A slow preview may skip snapshots, never block AudioRecord.read or queue stale audio.
@@ -95,8 +102,11 @@ internal class IMERecording(
                 check(count > 0)
                 bytes.write(buffer, 0, count)
                 if (bytes.size() >= nextPreview && !previewing.get()) {
-                    val snapshot = bytes.toByteArray()
-                    requestPreview { route.dictatePreview(snapshot, app, phone) }
+                    val directRoute = route
+                    if (directRoute != null) {
+                        val snapshot = bytes.toByteArray()
+                        requestPreview { directRoute.dictatePreview(snapshot, app, phone) }
+                    }
                     nextPreview = bytes.size() + 38400
                 }
             }

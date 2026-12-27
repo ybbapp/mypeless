@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,9 +35,7 @@ func compareRoutes(a, b hostRoute) int {
 }
 
 func (remote *app) sortedHosts() []string {
-	links := slices.Clone(remote.recent)
-	slices.SortStableFunc(links, func(a, b string) int { return compareRoutes(remote.found[a], remote.found[b]) })
-	return links
+	return remote.sortCandidatesWithFound(remote.recent, remote.found)
 }
 
 func (remote *app) hostStatus(link string) string {
@@ -203,8 +200,28 @@ func (remote *app) watchHosts() {
 			}
 			remote.window.Update(func() {
 				if ctx.Err() == nil {
+					prevBest := remote.preferredHostLink()
+					prevOnline := false
+					for _, r := range remote.found {
+						if r.online {
+							prevOnline = true
+							break
+						}
+					}
 					remote.found = found
 					remote.routes.Set(remote.routes.Peek() + 1)
+					newBest := remote.preferredHostLink()
+					newOnline := false
+					for _, r := range found {
+						if r.online {
+							newOnline = true
+							break
+						}
+					}
+					if newBest != prevBest || newOnline != prevOnline {
+						remote.syncIME()
+					}
+					remote.maybeAutoSwitchHost(found)
 				}
 			})
 			select {

@@ -423,6 +423,8 @@ func signedOffer(key ed25519.PrivateKey, challenge, sdp, deviceName string) sign
 
 type client struct {
 	pack                        *packLink
+	proxy                       computeProxyClient
+	sendRawControl              func(string) error
 	video                       atomic.Pointer[screenFeed]
 	control, input, audio, file *webrtc.DataChannel
 }
@@ -998,15 +1000,38 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 					if local != nil && other != nil {
 						peer.pack = &packLink{link: room.origin + "/m#" + room.code, code: imepack.Code(other.SDP, local.SDP), send: peer.control.SendText}
 					}
+					peer.sendRawControl = peer.control.SendText
 					opened(peer)
 				})
 			}
 		})
 	}
+	defer peer.proxy.closeAll()
 	peer.control.OnMessage(func(data webrtc.DataChannelMessage) {
 		if job, ok := packMessage(data.Data, data.IsString); ok {
 			notify(event{Type: "ime-frame", pack: job})
 			return
+		}
+		if data.IsString {
+			var peek struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(data.Data, &peek) == nil {
+				switch peek.Type {
+				case "compute-proxy-event":
+					var ev computeProxyEvent
+					if json.Unmarshal(data.Data, &ev) == nil {
+						peer.proxy.handleEvent(ev)
+					}
+					return
+				case "compute-proxy-result":
+					var res computeProxyResult
+					if json.Unmarshal(data.Data, &res) == nil {
+						peer.proxy.handleResult(res)
+					}
+					return
+				}
+			}
 		}
 		var message event
 		if data.IsString && json.Unmarshal(data.Data, &message) == nil {

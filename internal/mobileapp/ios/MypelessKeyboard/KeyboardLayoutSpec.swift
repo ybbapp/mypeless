@@ -545,6 +545,17 @@ enum HostVoiceBridgeSpec {
         notificationName("mypeless.ime.voice.state", isBeta: isBeta)
     }
 
+    static let proxyRequestAccount = "proxyReq"
+    static let proxyStateAccount = "proxyState"
+
+    static func proxyRequestNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.proxy.request", isBeta: isBeta)
+    }
+
+    static func proxyResponseNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.proxy.response", isBeta: isBeta)
+    }
+
     static func isArmed(payload: [String: Any]?, now: TimeInterval) -> Bool {
         guard let payload,
               payload["armed"] as? Bool == true,

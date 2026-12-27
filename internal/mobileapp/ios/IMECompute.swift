@@ -45,10 +45,56 @@ enum IMEStore {
 
     static let captureBegin = ("mypeless.ime.capture.begin" + channelSuffix) as CFString
     static let captureEnd = ("mypeless.ime.capture.end" + channelSuffix) as CFString
+    static let configUpdatedNotification = ("mypeless.ime.config.updated" + channelSuffix) as CFString
 
     static func notifyCapture(_ active: Bool) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName(active ? captureBegin : captureEnd), nil, nil, true)
+    }
+
+    static func notifyConfigUpdated() {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(configUpdatedNotification), nil, nil, true)
+    }
+
+    static func tokenID(_ token: String) -> String {
+        guard !token.isEmpty else { return "" }
+        return SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func legacyBase64TokenID(_ token: String) -> String {
+        guard !token.isEmpty else { return "" }
+        return Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()
+    }
+
+    static func matchesHostID(_ token: String, id: String?) -> Bool {
+        guard let id, !id.isEmpty, !token.isEmpty else { return false }
+        let lower = id.lowercased()
+        return tokenID(token) == lower || legacyBase64TokenID(token) == id
+    }
+
+    // Store large audio payloads strictly in an App Group temporary file (never Shared Keychain).
+    static func writeTempProxyAudio(_ data: Data, id: String) -> URL? {
+        guard let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
+            return nil
+        }
+        let dir = container.appendingPathComponent("proxy-audio", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safe = id.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+            guard !safe.isEmpty else { return nil }
+            let url = dir.appendingPathComponent("\(safe).pcm")
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    static func removeTempProxyAudio(_ path: String?) {
+        guard let path, !path.isEmpty else { return }
+        try? FileManager.default.removeItem(atPath: path)
     }
 
     private static let service = "com.ybbapp.mypeless.ime.config" + channelSuffix
@@ -677,6 +723,31 @@ struct IMEEndpoint {
     func precedes(_ other: Self) -> Bool {
         if local != other.local { return local }
         return (milliseconds, index) < (other.milliseconds, other.index)
+    }
+
+    var tokenID: String {
+        guard let token = config["computeToken"] as? String else { return "" }
+        return IMEStore.tokenID(token)
+    }
+
+    static func rankEndpoints(
+        _ endpoints: [IMEEndpoint],
+        pinnedID: String? = nil,
+        activeHostID: String? = nil
+    ) -> [IMEEndpoint] {
+        endpoints.sorted { a, b in
+            if let pinnedID, !pinnedID.isEmpty {
+                let aPin = a.config["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: pinnedID) } ?? false
+                let bPin = b.config["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: pinnedID) } ?? false
+                if aPin != bPin { return aPin }
+            }
+            if let activeHostID, !activeHostID.isEmpty {
+                let aAct = a.config["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false
+                let bAct = b.config["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false
+                if aAct != bAct { return aAct }
+            }
+            return a.precedes(b)
+        }
     }
 
     // Match a directly attached Wi-Fi/Ethernet subnet, excluding VPN tunnels.

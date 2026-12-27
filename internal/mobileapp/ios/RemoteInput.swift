@@ -933,6 +933,31 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
     }
 
+    private let hostStateLock = NSLock()
+    private var liveHostConnected = false
+    private var liveHostCanProxy = false
+    private var liveActiveHostID = ""
+    private var liveHostName = ""
+    private var liveConnectedIP = ""
+
+    fileprivate var canProxyCompute: Bool {
+        hostStateLock.withLock { liveHostConnected && liveHostCanProxy }
+    }
+
+    fileprivate var activeHostIDSnapshot: String {
+        hostStateLock.withLock { liveActiveHostID }
+    }
+
+    private func updateLiveHostState(_ args: [String: Any]) {
+        hostStateLock.withLock {
+            liveHostConnected = args["connected"] as? Bool == true
+            liveHostCanProxy = args["canProxy"] as? Bool == true
+            liveActiveHostID = (args["activeHostID"] as? String ?? "").lowercased()
+            liveHostName = args["hostName"] as? String ?? ""
+            liveConnectedIP = args["connectedIP"] as? String ?? ""
+        }
+    }
+
     private func saveIMEConfig(_ config: [String: Any]) throws {
         var prefUpdates = [String: Any]()
         if let preview = config["clipboardPreview"] as? Bool {
@@ -945,6 +970,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             try? saveIMEPrefs(prefUpdates)
         }
         try IMEStore.save((config["ip"] as? String ?? "").isEmpty ? nil : config)
+        IMEStore.notifyConfigUpdated()
     }
 
     private func loadIMEConfig() -> [String: Any]? { IMEStore.load() }
@@ -1077,6 +1103,21 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         var selected: [String: Any]?
         if let preferredToken, !preferredToken.isEmpty {
             selected = hostList.first(where: { $0["computeToken"] as? String == preferredToken })
+        }
+        if selected == nil {
+            let liveID = activeHostIDSnapshot
+            if !liveID.isEmpty {
+                selected = hostList.first(where: {
+                    guard let token = $0["computeToken"] as? String else { return false }
+                    return IMEStore.matchesHostID(token, id: liveID)
+                })
+            }
+        }
+        if selected == nil, let cfgActive = config["activeHostID"] as? String, !cfgActive.isEmpty {
+            selected = hostList.first(where: {
+                guard let token = $0["computeToken"] as? String else { return false }
+                return IMEStore.matchesHostID(token, id: cfgActive)
+            })
         }
         if selected == nil {
             selected = hostList.first
@@ -1347,6 +1388,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 return
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
+            case "syncHostState": updateLiveHostState(args)
+            case "computeProxyResponse": hostVoiceBridge.handleComputeProxyResponse(args)
             case "saveIMEPrefs": try saveIMEPrefs(args)
             case "loadIMEPrefs": return reply(.success(loadIMEPrefs()))
             case "showBuiltinKeyboard": embeddedKeyboard.show(args: args)
@@ -2099,6 +2142,10 @@ private final class HostVoiceBridge {
     private static let cancelNotification = ("mypeless.ime.voice.cancel" + channelSuffix) as CFString
     private static let skipPolishNotification = ("mypeless.ime.voice.skipPolish" + channelSuffix) as CFString
     private static let stateNotification = ("mypeless.ime.voice.state" + channelSuffix) as CFString
+    private static let proxyRequestNotification = ("mypeless.ime.proxy.request" + channelSuffix) as CFString
+    private static let proxyResponseNotification = ("mypeless.ime.proxy.response" + channelSuffix) as CFString
+    private static let proxyRequestAccount = "proxyReq"
+    private static let proxyStateAccount = "proxyState"
 
     private static let armedAccount = "voiceArmed"
     private static let commandAccount = "voiceCmd"
@@ -2153,6 +2200,9 @@ private final class HostVoiceBridge {
     private var lastPreviewAt = Date.distantPast
     private var previewTask: IMERouteTask?
     private var submitTask: IMERouteTask?
+    private var activeProxyID: String?
+    private var proxyCallbacks: [String: (onEvent: (IMEStreamEvent) -> Void, onDone: (IMEStreamResult?, String?) -> Void)] = [:]
+    private var proxySeq = 0
     private var stateSeq = 0
 
     private var heartbeatTimer: Timer?
@@ -2205,7 +2255,7 @@ private final class HostVoiceBridge {
         observing = true
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = Unmanaged.passUnretained(self).toOpaque()
-        for event in [Self.pingNotification, Self.startNotification, Self.stopNotification, Self.cancelNotification, Self.skipPolishNotification] {
+        for event in [Self.pingNotification, Self.startNotification, Self.stopNotification, Self.cancelNotification, Self.skipPolishNotification, Self.proxyRequestNotification] {
             CFNotificationCenterAddObserver(center, observer, { _, obs, name, _, _ in
                 guard let obs, let name else { return }
                 let bridge = Unmanaged<HostVoiceBridge>.fromOpaque(obs).takeUnretainedValue()
@@ -2708,9 +2758,163 @@ private final class HostVoiceBridge {
         }
     }
 
+    func handleComputeProxyResponse(_ args: [String: Any]) {
+        guard let id = args["id"] as? String, !id.isEmpty else { return }
+        let kind = args["type"] as? String ?? ""
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let cb = self.proxyCallbacks[id] else { return }
+            if kind == "event" {
+                if let phase = args["phase"] as? String, !phase.isEmpty {
+                    let raw = (args["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let model = (args["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    cb.onEvent(.phase(name: phase, rawText: raw, aiModel: model))
+                } else if let delta = args["delta"] as? String, !delta.isEmpty {
+                    cb.onEvent(.delta(delta))
+                }
+                return
+            }
+            self.proxyCallbacks.removeValue(forKey: id)
+            if args["ok"] as? Bool == true {
+                let text = args["text"] as? String ?? ""
+                let raw = (args["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let model = (args["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let polished = args["polished"] as? Bool ?? false
+                cb.onDone(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: args, telemetry: IMEStreamTelemetry()), nil)
+            } else {
+                cb.onDone(nil, args["error"] as? String ?? "compute_failed")
+            }
+        }
+    }
+
+    private func sendComputeProxy(
+        id: String,
+        op: String,
+        text: String? = nil,
+        audio: Data? = nil,
+        audioPath: String? = nil,
+        onEvent: @escaping (IMEStreamEvent) -> Void,
+        onDone: @escaping (IMEStreamResult?, String?) -> Void
+    ) {
+        var payload: [String: Any] = [
+            "id": id,
+            "op": op,
+            "scene": "auto",
+            "appName": "Mypeless Keyboard",
+            "deviceName": mypelessDeviceName()
+        ]
+        if let text { payload["text"] = text }
+        if let audioPath, !audioPath.isEmpty {
+            payload["audioPath"] = audioPath
+            payload["format"] = "pcm16"
+        } else if let audio, !audio.isEmpty {
+            if let tmp = IMEStore.writeTempProxyAudio(audio, id: id) {
+                payload["audioPath"] = tmp.path
+                payload["format"] = "pcm16"
+            } else {
+                payload["audio"] = audio.base64EncodedString()
+                payload["format"] = "pcm16"
+            }
+        }
+        proxyCallbacks[id] = (onEvent: onEvent, onDone: onDone)
+        PluginHost.emit("remoteinput", "computeProxyRequest", payload)
+    }
+
+    private func handleExternalProxyRequest() {
+        storeQueue.async { [weak self] in
+            let req = IMEStore.load(Self.proxyRequestAccount)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let req, let id = req["id"] as? String, !id.isEmpty else { return }
+                let op = req["op"] as? String ?? ""
+                let audioPath = req["audioPath"] as? String
+                if op == "cancel" {
+                    IMEStore.removeTempProxyAudio(audioPath)
+                    self.proxyCallbacks.removeValue(forKey: id)
+                    PluginHost.emit("remoteinput", "computeProxyRequest", ["id": id, "op": "cancel"])
+                    return
+                }
+                guard self.owner?.canProxyCompute == true else {
+                    IMEStore.removeTempProxyAudio(audioPath)
+                    self.publishProxyState(["id": id, "type": "result", "ok": false, "error": "host_offline"])
+                    return
+                }
+                // Immediate ack so the keyboard knows the host is alive within 300ms.
+                self.publishProxyState(["id": id, "type": "ack", "ok": true])
+                var lastDelta = Date.distantPast
+                var draft = ""
+                var raw = ""
+                var model = ""
+                self.sendComputeProxy(
+                    id: id,
+                    op: op,
+                    text: req["text"] as? String,
+                    audioPath: audioPath,
+                    onEvent: { [weak self] event in
+                        guard let self else { return }
+                        switch event {
+                        case .phase(let name, let rawText, let aiModel):
+                            if let rawText, !rawText.isEmpty { raw = rawText }
+                            if let aiModel, !aiModel.isEmpty { model = aiModel }
+                            self.publishProxyState([
+                                "id": id, "type": "event", "phase": name,
+                                "rawText": raw, "aiModel": model
+                            ])
+                        case .delta(let chunk):
+                            draft += chunk
+                            let now = Date()
+                            if now.timeIntervalSince(lastDelta) >= 0.10 {
+                                lastDelta = now
+                                self.publishProxyState([
+                                    "id": id, "type": "event", "phase": "polishing",
+                                    "rawText": raw, "aiModel": model, "draft": draft
+                                ])
+                            }
+                        }
+                    },
+                    onDone: { [weak self] result, err in
+                        IMEStore.removeTempProxyAudio(audioPath)
+                        guard let self else { return }
+                        if let result, !result.text.isEmpty {
+                            self.publishProxyState([
+                                "id": id, "type": "result", "ok": true,
+                                "text": result.text,
+                                "rawText": result.rawText ?? raw,
+                                "aiModel": result.aiModel ?? model,
+                                "polished": result.polished
+                            ])
+                        } else {
+                            self.publishProxyState([
+                                "id": id, "type": "result", "ok": false,
+                                "error": err ?? "compute_failed"
+                            ])
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private func publishProxyState(_ payload: [String: Any]) {
+        proxySeq &+= 1
+        var enriched = payload
+        enriched["seq"] = proxySeq
+        enriched["time"] = Date().timeIntervalSince1970
+        storeQueue.async {
+            try? IMEStore.save(enriched, account: Self.proxyStateAccount)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(Self.proxyResponseNotification),
+                nil, nil, true
+            )
+        }
+    }
+
     private func handleDarwinCommand(_ rawName: String) {
         if rawName == (Self.pingNotification as String) {
             handleVoicePing()
+            return
+        }
+        if rawName == (Self.proxyRequestNotification as String) {
+            handleExternalProxyRequest()
             return
         }
         storeQueue.async { [weak self] in
@@ -2887,6 +3091,11 @@ private final class HostVoiceBridge {
         }
 
         guard sendToCompute else {
+            if let pid = activeProxyID {
+                activeProxyID = nil
+                proxyCallbacks.removeValue(forKey: pid)
+                PluginHost.emit("remoteinput", "computeProxyRequest", ["id": pid, "op": "cancel"])
+            }
             activeSessionID = nil
             activeConfig = nil
             activeContext = ""
@@ -2939,7 +3148,7 @@ private final class HostVoiceBridge {
         refreshCardUI(overrideSubtitle: "电脑正在转写与润色…")
 
         var lastDeltaPublish = Date.distantPast
-        submitTask = IMECompute().sendStream(config, audio: audioData, onEvent: { [weak self] event in
+        let handleStreamEvent: (IMEStreamEvent) -> Void = { [weak self] event in
             guard let self, self.activeSessionID == sid else { return }
             switch event {
             case .phase(let name, let rawText, let aiModel):
@@ -2976,10 +3185,8 @@ private final class HostVoiceBridge {
                                            rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
                 }
             }
-        }, onTelemetry: { [weak self] patch in
-            guard let self, self.activeSessionID == sid else { return }
-            self.currentTelemetry.merge(patch)
-        }, done: { [weak self] result in
+        }
+        let finishSubmission: (IMEStreamResult?) -> Void = { [weak self] result in
             guard let self, self.activeSessionID == sid else { return }
             let fallbackRaw = self.currentRawText.isEmpty ? self.liveText : self.currentRawText
             let fallbackModel = self.currentAIModel
@@ -2988,6 +3195,7 @@ private final class HostVoiceBridge {
             }
             let finalTelemetry = self.currentTelemetry
             self.submitTask = nil
+            self.activeProxyID = nil
             self.activeSessionID = nil
             self.activeConfig = nil
             self.activeContext = ""
@@ -3032,7 +3240,33 @@ private final class HostVoiceBridge {
                 self.syncLiveActivity(phase: self.isArmed ? .armed : nil)
                 self.refreshCardUI()
             }
-        })
+        }
+        let submitDirectHTTP: () -> Void = { [weak self] in
+            guard let self, self.activeSessionID == sid else { return }
+            self.submitTask = IMECompute().sendStream(config, audio: audioData, onEvent: handleStreamEvent, onTelemetry: { [weak self] patch in
+                guard let self, self.activeSessionID == sid else { return }
+                self.currentTelemetry.merge(patch)
+            }, done: finishSubmission)
+        }
+        if owner?.canProxyCompute == true {
+            let pid = "voice-\(sid)"
+            activeProxyID = pid
+            sendComputeProxy(id: pid, op: "dictate", audio: audioData, onEvent: handleStreamEvent) { [weak self] result, err in
+                guard let self, self.activeSessionID == sid else { return }
+                self.activeProxyID = nil
+                if let result, !result.text.isEmpty {
+                    finishSubmission(result)
+                    return
+                }
+                if err == "host_offline" || err == "send_failed" || err == "session_closed" {
+                    submitDirectHTTP()
+                    return
+                }
+                finishSubmission(nil)
+            }
+        } else {
+            submitDirectHTTP()
+        }
     }
 
     private func skipPolishSession() {

@@ -550,6 +550,7 @@ func (s *Service) closePeer(old *peer) {
 	s.mu.Unlock()
 	old.cancel()
 	old.fileRx.close()
+	s.computeProxy.cancelForPeer(old)
 	s.syncRemote()
 	extra := ""
 	if summary := candidatePairSummary(old.pc); summary != "" {
@@ -1061,6 +1062,7 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 			return
 		}
 		exempt := msg.Type == "mouse-up" ||
+			msg.Type == "compute-proxy" ||
 			(msg.Type == "screen" && msg.Action == "stop") ||
 			(msg.Type == "app-switch" && (msg.Action == "commit" || msg.Action == "cancel"))
 		allowed := exempt || p.controlRate.allow(time.Now(), 60)
@@ -1070,6 +1072,10 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 			if msg.Type == "dictation" {
 				s.replayCaption(dc, msg.Action)
 			}
+			return
+		}
+		if msg.Type == "compute-proxy" {
+			s.handleComputeProxy(room, p, dc, msg.ComputeProxy)
 			return
 		}
 		if msg.Type == "screen" || msg.Type == "screen-stats" || msg.Type == "screen-select" {

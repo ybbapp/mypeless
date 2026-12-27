@@ -61,7 +61,26 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var hosts = [[String: Any]]()
     private var routes = [IMEEndpoint]()
     private var choice: Int?
-    private var route: IMEEndpoint? { routes.first { choice == nil || $0.index == choice } }
+    private var pinnedChoiceID: String?
+    private var activeHostID: String?
+    private var hostSelectionMode = "followHost"
+    private var lastConfigRevision = -1
+    private var proxyRequestID: String?
+    private var proxyAudioPath: String?
+    private var proxyPingTimer: Timer?
+    private var proxyAcked = false
+    private var proxyFallback: (() -> Void)?
+    private var proxyOnEvent: ((IMEStreamEvent) -> Void)?
+    private var proxyOnDone: ((IMEStreamResult?) -> Void)?
+    private var lastProxySeq = -1
+    private var proxyLastDraft = ""
+    private var route: IMEEndpoint? {
+        let ranked = IMEEndpoint.rankEndpoints(routes, pinnedID: pinnedChoiceID, activeHostID: activeHostID)
+        if let choice, let pinned = ranked.first(where: { $0.index == choice }) {
+            return pinned
+        }
+        return ranked.first
+    }
     private var discovery: IMERouteTask?
     private var submission: IMERouteTask?
     private var retry: Timer?
@@ -358,9 +377,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeSyncedClipboardUpdated, object: nil) }
         }, SyncedClipboardStore.updatedNotification, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeConfigUpdated, object: nil) }
+        }, IMEStore.configUpdatedNotification, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyResponse, object: nil) }
+        }, HostVoiceBridgeSpec.proxyResponseNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleSyncedClipboardUpdated), name: .imeSyncedClipboardUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleConfigUpdatedNotification), name: .imeConfigUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleProxyResponseNotification), name: .imeProxyResponse, object: nil)
         loadSupplementaryLexicon()
     }
 
@@ -413,10 +440,16 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.12
 
         syncContextAssociation(allowDuringSelfEdit: true)
-        choice = nil
-        hosts = []
-        host = nil
-        routes = []
+        // Preserve in-process warm route cache across keyboard dismiss/reappear to avoid amnesia re-probes.
+        if !hasFullAccess {
+            host = nil
+            routes = []
+            hosts = []
+            choice = nil
+            pinnedChoiceID = nil
+        } else if host == nil, let cached = route?.config {
+            host = cached
+        }
 
         updateHeights()
         render()
@@ -488,13 +521,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         drawerOpen = false
         candidateExpanded = false
         closeCapture()
+        cancelActiveProxyRequest()
         phase = .idle
         needsVoiceArm = false
         liveText = ""
-        host = nil
-        routes = []
-        choice = nil
-        hosts = []
+        // Keep cached host/routes/hosts/choice warm across dismissals; only cancel in-flight probes above.
         lastProbedClipCount = nil
         autofillDismissedInDocument = false
         clearSyncedClipboardDisplay()
@@ -528,6 +559,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             let prefs = IMEStore.load("prefs")
             var loadedHosts = [[String: Any]]()
             var loadedChoice: Int?
+            var loadedPinnedID: String?
+            var loadedActiveID: String?
+            var loadedMode = "followHost"
+            var loadedRevision = -1
             var armed = false
             if fullAccess {
                 armed = HostVoiceBridgeSpec.isArmed(
@@ -541,10 +576,23 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     item["deviceID"] = config["deviceID"]
                     return item
                 }
-                if let id = IMEStore.load("keyboardChoice")?["id"] as? String {
+                loadedActiveID = (config["activeHostID"] as? String).flatMap { $0.isEmpty ? nil : $0.lowercased() }
+                if let mode = config["selectionMode"] as? String, !mode.isEmpty {
+                    loadedMode = mode
+                }
+                if let rev = config["revision"] as? Int {
+                    loadedRevision = rev
+                }
+                if let saved = IMEStore.load("keyboardChoice"),
+                   let id = saved["id"] as? String, !id.isEmpty,
+                   (saved["mode"] as? String ?? "pinned") == "pinned" {
+                    loadedPinnedID = id
                     loadedChoice = loadedHosts.firstIndex {
                         guard let token = $0["computeToken"] as? String else { return false }
-                        return Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString() == id
+                        return IMEStore.matchesHostID(token, id: id)
+                    }
+                    if loadedChoice == nil {
+                        loadedPinnedID = nil
                     }
                 }
             }
@@ -580,8 +628,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
 
                 if fullAccess && self.hasFullAccess {
+                    let prevActive = self.activeHostID
+                    let prevHostsCount = self.hosts.count
                     self.hosts = loadedHosts
+                    self.activeHostID = loadedActiveID
+                    self.hostSelectionMode = loadedMode
+                    self.lastConfigRevision = loadedRevision
                     self.choice = loadedChoice
+                    self.pinnedChoiceID = loadedPinnedID
+                    if self.pinnedChoiceID == nil, prevActive != loadedActiveID {
+                        self.host = self.route?.config
+                    } else if self.host == nil || prevHostsCount == 0 {
+                        self.host = self.route?.config
+                    }
                     self.refreshRoutes()
                     self.triggerDomainSync(hostConfig: self.host)
                     if self.phase == .idle && !self.showingVoice {
@@ -2106,21 +2165,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         var rows = [DrawerPanelView.HostRow]()
         let autoOnline = route != nil
+        let autoTitle = choice != nil ? "已固定 · 恢复自动跟随" : "自动（跟随宿主 · 局域网优先）"
         rows.append(DrawerPanelView.HostRow(
             index: nil,
-            title: "自动（局域网优先）",
+            title: autoTitle,
             detail: autoOnline ? "已就绪" : (discovery != nil ? "探测中…" : "离线"),
             dotColor: autoOnline ? Palette.mint : (discovery != nil ? Palette.amber : Palette.rgb(0x94a3b8)),
             selected: choice == nil
         ))
         for (i, item) in hosts.enumerated() {
             let title = item["hostName"] as? String ?? "电脑"
+            let isHostActive = item["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false
             let detail: String
             let dotColor: UIColor
             if let r = routes.first(where: { $0.index == i }) {
                 let net = r.local ? "局域网" : "远程"
                 let ai = r.ai == true ? " · AI" : (r.ai == false ? " · 无AI" : "")
-                detail = "\(net) \(r.milliseconds)ms\(ai)"
+                let tag = (choice == nil && isHostActive) ? "宿主 · " : ""
+                detail = "\(tag)\(net) \(r.milliseconds)ms\(ai)"
                 dotColor = Palette.mint
             } else if discovery != nil {
                 detail = "探测中…"
@@ -2139,15 +2201,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func selectHost(_ index: Int?) {
         guard phase == .idle else { return }
         let payload: [String: Any]?
+        let newPinnedID: String?
         if let index, let token = hosts[index]["computeToken"] as? String {
-            payload = ["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()]
+            let tid = IMEStore.tokenID(token)
+            newPinnedID = tid
+            payload = ["id": tid, "mode": "pinned"]
         } else {
+            newPinnedID = nil
             payload = nil
         }
         storeQueue.async {
             try? IMEStore.save(payload, account: "keyboardChoice")
         }
         choice = index
+        pinnedChoiceID = newPinnedID
         fallback = false
         liveTelemetryPatch = IMEStreamTelemetry()
         host = route?.config
@@ -2160,6 +2227,158 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         retry?.invalidate()
         refreshRoutes()
+    }
+
+    @objc private func handleConfigUpdatedNotification() {
+        guard visible, hasFullAccess else { return }
+        storeQueue.async { [weak self] in
+            guard let config = IMEStore.load() else { return }
+            let loadedHosts = (config["hosts"] as? [[String: Any]] ?? [config]).map {
+                var item = $0
+                item["deviceID"] = config["deviceID"]
+                return item
+            }
+            let loadedActiveID = (config["activeHostID"] as? String).flatMap { $0.isEmpty ? nil : $0.lowercased() }
+            let loadedMode = (config["selectionMode"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "followHost"
+            let loadedRev = config["revision"] as? Int ?? -1
+            var loadedPinnedID: String?
+            var loadedChoice: Int?
+            if let saved = IMEStore.load("keyboardChoice"),
+               let id = saved["id"] as? String, !id.isEmpty,
+               (saved["mode"] as? String ?? "pinned") == "pinned" {
+                loadedPinnedID = id
+                loadedChoice = loadedHosts.firstIndex {
+                    guard let token = $0["computeToken"] as? String else { return false }
+                    return IMEStore.matchesHostID(token, id: id)
+                }
+                if loadedChoice == nil { loadedPinnedID = nil }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.hasFullAccess else { return }
+                let revChanged = loadedRev != self.lastConfigRevision || loadedActiveID != self.activeHostID
+                self.hosts = loadedHosts
+                self.activeHostID = loadedActiveID
+                self.hostSelectionMode = loadedMode
+                self.lastConfigRevision = loadedRev
+                self.choice = loadedChoice
+                self.pinnedChoiceID = loadedPinnedID
+                if self.pinnedChoiceID == nil {
+                    self.host = self.route?.config
+                }
+                if revChanged {
+                    self.discovery?.cancel()
+                    self.discovery = nil
+                    self.refreshRoutes()
+                }
+                if self.drawerOpen {
+                    self.refreshDrawerHosts()
+                    self.refreshDrawerTopStrip()
+                } else {
+                    self.updateStatusDot()
+                    self.updatePolish()
+                }
+            }
+        }
+    }
+
+    private func cancelActiveProxyRequest() {
+        proxyPingTimer?.invalidate()
+        proxyPingTimer = nil
+        proxyAcked = false
+        proxyFallback = nil
+        proxyOnEvent = nil
+        proxyOnDone = nil
+        let oldID = proxyRequestID
+        let oldPath = proxyAudioPath
+        proxyRequestID = nil
+        proxyAudioPath = nil
+        if let oldID {
+            let cancelNotif = HostVoiceBridgeSpec.proxyRequestNotification(isBeta: Self.isBetaChannel) as CFString
+            storeQueue.async {
+                IMEStore.removeTempProxyAudio(oldPath)
+                try? IMEStore.save(["id": oldID, "op": "cancel", "time": Date().timeIntervalSince1970],
+                                   account: HostVoiceBridgeSpec.proxyRequestAccount)
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(cancelNotif),
+                    nil, nil, true
+                )
+            }
+        } else if let oldPath {
+            storeQueue.async { IMEStore.removeTempProxyAudio(oldPath) }
+        }
+    }
+
+    @objc private func handleProxyResponseNotification() {
+        guard visible, let activeID = proxyRequestID else { return }
+        storeQueue.async { [weak self] in
+            let state = IMEStore.load(HostVoiceBridgeSpec.proxyStateAccount)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.proxyRequestID == activeID, let state else { return }
+                guard (state["id"] as? String) == activeID else { return }
+                let seq = state["seq"] as? Int ?? 0
+                guard seq >= self.lastProxySeq else { return }
+                self.lastProxySeq = seq
+                let kind = state["type"] as? String ?? ""
+                if kind == "ack" {
+                    self.proxyAcked = true
+                    self.proxyPingTimer?.invalidate()
+                    self.proxyPingTimer = nil
+                    return
+                }
+                if kind == "event" {
+                    self.proxyAcked = true
+                    self.proxyPingTimer?.invalidate()
+                    self.proxyPingTimer = nil
+                    let phaseName = state["phase"] as? String ?? ""
+                    let raw = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let model = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    if let draft = state["draft"] as? String, !draft.isEmpty {
+                        if draft.hasPrefix(self.proxyLastDraft) {
+                            let delta = String(draft.dropFirst(self.proxyLastDraft.count))
+                            self.proxyLastDraft = draft
+                            if !delta.isEmpty {
+                                self.proxyOnEvent?(.delta(delta))
+                            }
+                        } else {
+                            self.proxyLastDraft = draft
+                            self.proxyOnEvent?(.delta(draft))
+                        }
+                    } else if !phaseName.isEmpty {
+                        self.proxyOnEvent?(.phase(name: phaseName, rawText: raw, aiModel: model))
+                    }
+                    return
+                }
+                if kind == "result" {
+                    let oldPath = self.proxyAudioPath
+                    let fallback = self.proxyFallback
+                    let onDone = self.proxyOnDone
+                    let acked = self.proxyAcked
+                    self.proxyPingTimer?.invalidate(); self.proxyPingTimer = nil
+                    self.proxyRequestID = nil
+                    self.proxyAudioPath = nil
+                    self.proxyFallback = nil
+                    self.proxyOnEvent = nil
+                    self.proxyOnDone = nil
+                    self.proxyAcked = false
+                    self.storeQueue.async { IMEStore.removeTempProxyAudio(oldPath) }
+                    if state["ok"] as? Bool == true {
+                        let text = state["text"] as? String ?? ""
+                        let raw = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        let model = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        let polished = state["polished"] as? Bool ?? false
+                        onDone?(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: state, telemetry: IMEStreamTelemetry()))
+                    } else {
+                        let err = state["error"] as? String ?? ""
+                        if (!acked || err == "host_offline" || err == "session_closed" || err == "send_failed"), let fallback {
+                            fallback()
+                        } else {
+                            onDone?(nil)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func polishFromDrawer() {
@@ -2458,6 +2677,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         generation += 1
         expiry?.invalidate()
         invalidateVoiceTimers()
+        cancelActiveProxyRequest()
         submission?.cancel(); submission = nil
         buffered = nil
         let clearActions = inlineTracker.cancel(
@@ -3015,6 +3235,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let model = voicePopQueue.aiModel
         generation += 1
         invalidateVoiceTimers()
+        cancelActiveProxyRequest()
         submission?.cancel(); submission = nil
         hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
         if let sid = hostBridgeSessionID {
@@ -3043,6 +3264,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         generation += 1
         expiry?.invalidate()
         invalidateVoiceTimers()
+        cancelActiveProxyRequest()
         submission?.cancel(); submission = nil
         buffered = nil
         if phase != .idle { closeCapture() }
@@ -3140,6 +3362,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         generation += 1
         expiry?.invalidate()
         invalidateVoiceTimers()
+        cancelActiveProxyRequest()
         submission?.cancel(); submission = nil
         buffered = nil
         let clearActions = inlineTracker.cancel(
@@ -3230,7 +3453,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func submit(text: String? = nil, pcm: Data? = nil, shared: String? = nil) {
-        guard let host, hasFullAccess else { fail("请检查完全访问权限"); return }
+        guard hasFullAccess else { fail("请检查完全访问权限"); return }
+        if shared != nil && host == nil { fail("请检查电脑连接"); return }
         generation += 1
         let current = generation, context = origin
         let isTextPolish = text != nil
@@ -3315,11 +3539,71 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 self.finishVoiceDelivery(finalText: result.text, rawText: raw, aiModel: model, polished: result.polished)
             }
         }
-        if let shared {
-            submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
-        } else {
-            submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
+        let runDirect: () -> Void = { [weak self] in
+            guard let self, self.generation == current else { return }
+            guard let host = self.host else {
+                self.phase = .idle
+                self.fail("请检查电脑连接")
+                return
+            }
+            if let shared {
+                self.submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
+            } else {
+                self.submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
+            }
         }
+        if shared == nil {
+            // Try Phase 2 host compute proxy first (300ms ping ack); PCM strictly uses App Group temp file.
+            cancelActiveProxyRequest()
+            let pid = "kb-\(UUID().uuidString)"
+            var tempURL: URL?
+            if let pcm {
+                tempURL = IMEStore.writeTempProxyAudio(pcm, id: pid)
+                if tempURL == nil {
+                    // Without App Group container, never write PCM into Shared Keychain; fall back directly.
+                    runDirect()
+                    return
+                }
+            }
+            var reqPayload: [String: Any] = [
+                "id": pid,
+                "op": text != nil ? "polish" : "dictate",
+                "scene": "auto",
+                "appName": "Mypeless Keyboard",
+                "deviceName": mypelessDeviceName(),
+                "time": Date().timeIntervalSince1970
+            ]
+            if let text { reqPayload["text"] = text }
+            if let tempURL { reqPayload["audioPath"] = tempURL.path; reqPayload["format"] = "pcm16" }
+            proxyRequestID = pid
+            proxyAudioPath = tempURL?.path
+            proxyAcked = false
+            lastProxySeq = -1
+            proxyLastDraft = ""
+            proxyOnEvent = handleEvent
+            proxyOnDone = complete
+            proxyFallback = { [weak self] in
+                guard let self, self.generation == current else { return }
+                runDirect()
+            }
+            let reqNotif = HostVoiceBridgeSpec.proxyRequestNotification(isBeta: Self.isBetaChannel) as CFString
+            storeQueue.async {
+                try? IMEStore.save(reqPayload, account: HostVoiceBridgeSpec.proxyRequestAccount)
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(reqNotif),
+                    nil, nil, true
+                )
+            }
+            proxyPingTimer = Timer.scheduledTimer(withTimeInterval: HostVoiceBridgeSpec.pingTimeoutSeconds, repeats: false) { [weak self] _ in
+                guard let self, self.generation == current, self.proxyRequestID == pid, !self.proxyAcked else { return }
+                let fb = self.proxyFallback
+                self.cancelActiveProxyRequest()
+                fb?()
+            }
+            return
+        }
+        runDirect()
     }
 
     private func fail(_ reason: String) {
@@ -3367,6 +3651,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func selectedHostConfig() -> [String: Any]? {
         if let host { return host }
         if let choice, hosts.indices.contains(choice) { return hosts[choice] }
+        if let activeHostID,
+           let matched = hosts.first(where: { $0["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false }) {
+            return matched
+        }
         return hosts.first
     }
 
@@ -4110,4 +4398,6 @@ private extension Notification.Name {
     static let imeReady = Notification.Name("mypeless.ime.result")
     static let imeHostVoiceState = Notification.Name("mypeless.ime.voice.state")
     static let imeSyncedClipboardUpdated = Notification.Name("mypeless.ime.clipboard.updated")
+    static let imeConfigUpdated = Notification.Name("mypeless.ime.config.updated")
+    static let imeProxyResponse = Notification.Name("mypeless.ime.proxy.response")
 }

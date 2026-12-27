@@ -1094,7 +1094,10 @@ func (remote *app) preferences() {
 			metaParts = append(metaParts, ver)
 			ui.Text(strings.Join(metaParts, " · ")).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1), s.Ellipsis("…"))
 		})
-		button("断开连接", remote.disconnect).Style(
+		button("断开连接", func() {
+			remote.userDisconnected = true
+			remote.disconnect()
+		}).Style(
 			s.Height(34), s.Basis(82), s.Grow(0), s.NoShrink(true),
 			s.Radius(radiusControl), s.FontSize(13),
 			s.Background(th.DangerSoft), s.BorderColor(th.Danger.Alpha(0.28)), s.TextColor(th.DangerText),
@@ -1348,7 +1351,12 @@ func (remote *app) sessionAlerts() {
 		return controlView{remote.reconnecting, remote.hasControl(), c.IsRequester, remote.motion.enabled, c.ControllerName, c.ConnectedCount, remote.remaining(context.Now()), remote.clusterRevision, c.PendingRequest}
 	}, func() {
 		if remote.reconnecting {
-			row(func() { button("断开连接", remote.disconnect) })
+			row(func() {
+				button("断开连接", func() {
+					remote.userDisconnected = true
+					remote.disconnect()
+				})
+			})
 			return
 		}
 		state := remote.control
@@ -2006,12 +2014,7 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 								}
 								ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
 									remote.lastActivity = ctx.Now()
-									remote.hostMenuOpen = false
-									if isCurrent && !remote.reconnecting {
-										remote.refresh()
-										return
-									}
-									remote.openPairing(targetLink)
+									remote.selectHostFromMenu(targetLink)
 								}).Style(
 									s.Width(s.Fill), s.Height(50), s.Padding(0, 12), s.Gap(10),
 									s.Radius(radiusControl), s.Background(rowBg), s.Align(s.Center), s.NoShrink(true),
@@ -2027,7 +2030,57 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 										ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 											drawIcon(p, r, "check", th.AccentText)
 										})
+									} else if remote.isManualHost(targetLink) {
+										lang := domain.Language(ctx.Locale())
+										if lang == "" {
+											lang = domain.LanguageChinese
+										}
+										ui.Box().Style(s.Padding(2, 6), s.Radius(radiusPill), s.Background(th.AccentSoft), s.NoShrink(true)).Children(func() {
+											ui.Text(i18n.T(lang, "mobile.host.mode.manualShort")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
+										})
 									}
+								})
+							}
+						})
+					}
+					if len(remote.recent) > 0 {
+						lang := domain.Language(ctx.Locale())
+						if lang == "" {
+							lang = domain.LanguageChinese
+						}
+						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 6), s.Background(dividerColor))
+						isAuto := remote.hostSelectionMode() == hostSelectModeAuto
+						autoBg := s.Transparent
+						if isAuto {
+							autoBg = activeBg
+						}
+						autoLabel := i18n.T(lang, "mobile.host.mode.auto")
+						autoSub := i18n.T(lang, "mobile.host.mode.autoHint")
+						if !isAuto {
+							autoSub = i18n.T(lang, "mobile.host.mode.manualShort") + " · " + i18n.T(lang, "mobile.host.mode.restoreAuto")
+						}
+						ui.Row().KeepFocus().Role(ui.RoleButton).Label(autoLabel).OnClick(func() {
+							remote.lastActivity = ctx.Now()
+							remote.pad.haptic.Selection()
+							remote.restoreAutoHostSelection()
+						}).Style(
+							s.Width(s.Fill), s.Height(38), s.Padding(0, 12), s.Gap(8),
+							s.Radius(radiusControl), s.Background(autoBg), s.Align(s.Center), s.NoShrink(true),
+							s.Pressed(s.Scale(.98)),
+							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+						).Children(func() {
+							dotCol := th.TextMuted.Alpha(.48)
+							if isAuto {
+								dotCol = th.Accent
+							}
+							ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(dotCol), s.NoShrink(true))
+							ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(1)).Children(func() {
+								ui.Text(autoLabel).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+								ui.Text(autoSub).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.Ellipsis("…"))
+							})
+							if isAuto {
+								ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+									drawIcon(p, r, "check", th.AccentText)
 								})
 							}
 						})

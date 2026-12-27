@@ -2020,5 +2020,13 @@
   "caption.telemetry.toggle": "Caption telemetry",
   "caption.telemetry.toggleDetails": "Toggle caption telemetry details",
   "caption.telemetry.details": "Caption telemetry details",
-  "caption.telemetry.hint": "Show subtle engine, latency, and memory metrics along the caption edge. Tap to expand details."
+  "caption.telemetry.hint": "Show subtle engine, latency, and memory metrics along the caption edge. Tap to expand details.",
+  "mobile.host.mode.auto": "Auto-select",
+  "mobile.host.mode.autoShort": "Auto",
+  "mobile.host.mode.autoHint": "Automatically connects to the lowest-latency online computer on your LAN",
+  "mobile.host.mode.manualShort": "Pinned",
+  "mobile.host.mode.restoreAuto": "Restore auto-select",
+  "mobile.ime.mode.followHost": "Following host",
+  "mobile.ime.mode.pinned": "Pinned",
+  "mobile.ime.mode.restoreFollow": "Follow host automatically"
 }

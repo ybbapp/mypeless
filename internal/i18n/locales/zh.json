@@ -2020,5 +2020,13 @@
   "caption.telemetry.toggle": "字幕性能观测",
   "caption.telemetry.toggleDetails": "展开或收起字幕性能详情",
   "caption.telemetry.details": "字幕性能详情",
-  "caption.telemetry.hint": "在字幕底缘显示轻量引擎、延迟与内存微指标，轻点可展开详情。"
+  "caption.telemetry.hint": "在字幕底缘显示轻量引擎、延迟与内存微指标，轻点可展开详情。",
+  "mobile.host.mode.auto": "自动选择",
+  "mobile.host.mode.autoShort": "自动",
+  "mobile.host.mode.autoHint": "自动连接局域网延迟最低的在线电脑",
+  "mobile.host.mode.manualShort": "已固定",
+  "mobile.host.mode.restoreAuto": "恢复自动选择",
+  "mobile.ime.mode.followHost": "跟随宿主",
+  "mobile.ime.mode.pinned": "已固定",
+  "mobile.ime.mode.restoreFollow": "恢复自动跟随"
 }

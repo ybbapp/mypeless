@@ -782,6 +782,7 @@ func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP 
 		remote.found = make(map[string]hostRoute)
 	}
 	remote.found[link] = hostRoute{online: true, sameSubnet: true, latency: time.Millisecond}
+	remote.syncIME()
 	remote.routes.Set(remote.routes.Peek() + 1)
 
 	if remote.lan.onIMESync != nil {
@@ -1118,6 +1119,7 @@ func (remote *app) applyApprovedLANPairing(dev lanDevice, activeIP string, fallb
 	}
 	meta.ComputePort = computePort(port)
 	remote.hostsMeta[canonical] = meta
+	remote.syncIME()
 
 	if remote.lan.persistMeta != nil {
 		remote.lan.persistMeta(remote.hostsMeta)

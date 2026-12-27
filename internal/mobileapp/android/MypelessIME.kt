@@ -7,6 +7,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -38,6 +39,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -162,10 +164,43 @@ class MypelessIME : InputMethodService() {
     private lateinit var scroll: ScrollView
 
     private var choice = ""
+    private var activeHostID = ""
+    private var hostSelectionMode = "followHost"
     private var routes = listOf<ComputeRoute>()
     private var online = listOf<ComputeRoute>()
     private var pending = 0
     @Volatile private var scan = 0
+
+    private val configPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "config" || key == "keyboardChoice") {
+            main.post {
+                choice = prefs.getString("keyboardChoice", "").orEmpty()
+                discover()
+            }
+        }
+    }
+
+    private val hostBridgeListener = object : HostComputeBridge.Listener {
+        override fun onConfigUpdated(config: JSONObject) {
+            main.post {
+                activeHostID = config.optString("activeHostID").lowercase()
+                hostSelectionMode = config.optString("selectionMode").ifBlank { "followHost" }
+                discover()
+            }
+        }
+
+        override fun onHostStateUpdated(connected: Boolean, canProxy: Boolean, activeHostID: String) {
+            main.post {
+                if (activeHostID.isNotEmpty()) {
+                    this@MypelessIME.activeHostID = activeHostID.lowercase()
+                }
+                if (::keyboard.isInitialized) {
+                    if (drawerVisible) renderDrawer()
+                    refreshTopStrip()
+                }
+            }
+        }
+    }
 
     private enum class DrawerSubPage {
         GRID,
@@ -303,6 +338,9 @@ class MypelessIME : InputMethodService() {
         super.onCreate()
         runCatching { clipboard?.addPrimaryClipChangedListener(clipListener) }
         SyncedClipboardStore.addListener(syncedClipListener)
+        runCatching { prefs.registerOnSharedPreferenceChangeListener(configPrefListener) }
+        HostComputeBridge.addListener(hostBridgeListener)
+        activeHostID = HostComputeBridge.activeHostID
         lexiconWorker.execute { ensureUserLexiconOnBackground() }
         // Wire lexicon boosting & associations strictly onto PinyinInput's worker thread so
         // the IME main thread never blocks on UserLexiconStore's FileChannel.lock()/fd.sync().
@@ -709,6 +747,8 @@ class MypelessIME : InputMethodService() {
         voiceRevertOffer = null
         clearInlineSuggestions(refresh = false)
         runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
+        runCatching { prefs.unregisterOnSharedPreferenceChangeListener(configPrefListener) }
+        HostComputeBridge.removeListener(hostBridgeListener)
         SyncedClipboardStore.removeListener(syncedClipListener)
         clearSyncedClipboardState()
         clearSensitiveClipCache()
@@ -772,9 +812,19 @@ class MypelessIME : InputMethodService() {
 
     private fun discover() {
         val ticket = ++scan
-        routes = readIMEConfig(this)?.let(::computeRoutes).orEmpty()
+        val snap = readIMEConfigSnapshot(this)
+        routes = snap?.routes.orEmpty()
+        if (snap != null) {
+            if (snap.activeHostID.isNotEmpty()) activeHostID = snap.activeHostID
+            hostSelectionMode = snap.selectionMode
+        } else if (HostComputeBridge.activeHostID.isNotEmpty()) {
+            activeHostID = HostComputeBridge.activeHostID
+        }
         if (routes.none { it.id == choice }) choice = ""
-        online = emptyList()
+        // Keep warm online cache while refreshing asynchronously to avoid amnesia on keyboard reappear.
+        val validIDs = routes.map { it.id }.toSet()
+        online = rankComputeRoutes(online.filter { it.id in validIDs }, choice, activeHostID)
+        val refreshed = mutableListOf<ComputeRoute>()
         pending = routes.size
         for (route in routes) {
             probes.execute {
@@ -783,7 +833,18 @@ class MypelessIME : InputMethodService() {
                 main.post {
                     if (ticket != scan) return@post
                     pending--
-                    if (ok) online = (online + route).sortedBy { it.latency }.distinctBy { it.id }
+                    if (ok) {
+                        refreshed.removeAll { it.id == route.id && it.ip == route.ip }
+                        refreshed.add(route)
+                        online = rankComputeRoutes(
+                            (online.filterNot { it.id == route.id } + route).distinctBy { it.id },
+                            choice,
+                            activeHostID
+                        )
+                    } else if (pending == 0) {
+                        val aliveIDs = refreshed.map { it.id }.toSet()
+                        online = rankComputeRoutes(online.filter { it.id in aliveIDs }, choice, activeHostID)
+                    }
                     if (::keyboard.isInitialized) {
                         if (drawerVisible) renderDrawer()
                         refreshTopStrip()
@@ -793,13 +854,20 @@ class MypelessIME : InputMethodService() {
         }
     }
 
-    private fun target() = online.firstOrNull { choice.isEmpty() || it.id == choice }
+    private fun target(): ComputeRoute? {
+        val ranked = rankComputeRoutes(online, choice, activeHostID)
+        if (choice.isNotEmpty()) {
+            ranked.firstOrNull { it.id == choice }?.let { return it }
+        }
+        return ranked.firstOrNull()
+    }
 
     private fun hostShortTitle(): String {
         val route = activeRoute ?: target()
         val name = routes.firstOrNull { it.id == choice }?.name
         return when {
             route != null -> route.name + " ▾"
+            HostComputeBridge.isProxyReady() -> HostComputeBridge.hostName.ifBlank { "电脑" } + " ▾"
             routes.isEmpty() -> "配对电脑 ▾"
             pending > 0 -> "探测中…"
             else -> (name ?: "电脑") + "离线 ▾"
@@ -811,6 +879,7 @@ class MypelessIME : InputMethodService() {
         val name = routes.firstOrNull { it.id == choice }?.name
         return when {
             route != null -> "${route.name} · 在线"
+            HostComputeBridge.isProxyReady() -> "${HostComputeBridge.hostName.ifBlank { "电脑" }} · 在线"
             routes.isEmpty() -> "未配对电脑"
             pending > 0 -> "探测电脑中…"
             else -> "${name ?: "电脑"} · 离线"
@@ -819,7 +888,7 @@ class MypelessIME : InputMethodService() {
 
     private fun hostStatusColor(): Int = with(keyboard) {
         when {
-            activeRoute != null || target() != null -> statusOnline
+            activeRoute != null || target() != null || HostComputeBridge.isProxyReady() -> statusOnline
             routes.isNotEmpty() && pending > 0 -> statusScanning
             else -> statusOffline
         }
@@ -2066,7 +2135,8 @@ class MypelessIME : InputMethodService() {
                 renderDrawer()
                 refreshTopStrip()
             }
-            panelButton(controls, "自动 · 局域网优先", weight = 2.1f, highlighted = choice.isEmpty()) {
+            val autoLabel = if (choice.isNotEmpty()) "已固定 · 恢复自动跟随" else "自动 · 跟随宿主"
+            panelButton(controls, autoLabel, weight = 2.1f, highlighted = choice.isEmpty()) {
                 chooseHost("")
             }
             panelButton(controls, "刷新", weight = 0.9f) {
@@ -2444,7 +2514,24 @@ class MypelessIME : InputMethodService() {
         val editor = currentInputEditorInfo ?: return
         if (password(editor)) return voice("密码框不支持远程输入")
         val connection = currentInputConnection ?: return
-        val route = activeRoute ?: target() ?: return voice("请先选择在线电脑")
+        val proxyReady = HostComputeBridge.isProxyReady()
+        val route = activeRoute ?: target()
+        if (route == null && !proxyReady) {
+            if (pending > 0) {
+                voice("正在连接电脑…")
+                val waitTicket = generation
+                main.postDelayed({
+                    if (generation != waitTicket || busy) return@postDelayed
+                    if (activeRoute != null || target() != null || HostComputeBridge.isProxyReady()) {
+                        startVoice(polish)
+                    } else if (pending == 0) {
+                        voice("请先选择在线电脑")
+                    }
+                }, 450L)
+                return
+            }
+            return voice("请先选择在线电脑")
+        }
 
         dismissVoiceRevertOffer(refresh = false)
         val selection = runCatching { connection.getSelectedText(0)?.toString().orEmpty() }.getOrDefault("")
@@ -2547,12 +2634,24 @@ class MypelessIME : InputMethodService() {
                     if (listening) stop()
                 }
             },
-            onEvent = onStreamEvent
+            onEvent = onStreamEvent,
+            proxySubmit = if (proxyReady) { audio ->
+                HostComputeBridge.submitDictate(audio, app, phone, cancelHandle, onStreamEvent)
+            } else null
         )
         recording = capture
         thread(name = "mypeless-voice-stream") {
             val response = runCatching {
-                capture?.run() ?: route.polishStream(inputText, app, phone, cancelHandle, onStreamEvent)
+                if (capture != null) {
+                    capture.run()
+                } else {
+                    if (proxyReady) {
+                        val proxied = HostComputeBridge.submitPolish(inputText, app, phone, cancelHandle, onStreamEvent)
+                        if (proxied != null && proxied.text.isNotBlank()) return@runCatching proxied
+                    }
+                    check(route != null) { "Host offline" }
+                    route.polishStream(inputText, app, phone, cancelHandle, onStreamEvent)
+                }
             }
             update {
                 recording = null

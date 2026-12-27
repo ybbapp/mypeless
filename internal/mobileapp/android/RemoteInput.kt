@@ -259,6 +259,7 @@ class RemoteInput : MyGoPlugin {
             edit.putString("config", config.toString())
         }
         edit.apply()
+        HostComputeBridge.notifyConfigUpdated(config)
     }
 
     private fun loadIMEConfig() = readIMEConfig(PluginHost.context)
@@ -571,6 +572,8 @@ class RemoteInput : MyGoPlugin {
                 }
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
+                "syncHostState" -> HostComputeBridge.updateHostState(args)
+                "computeProxyResponse" -> HostComputeBridge.handleProxyResponse(args)
                 "saveIMEPrefs" -> saveIMEPrefs(args)
                 "loadIMEPrefs" -> return reply.success(loadIMEPrefs())
                 "showBuiltinKeyboard" -> embeddedKeyboard.show(args)

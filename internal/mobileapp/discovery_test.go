@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestScanAndOpenPairing(t *testing.T) {
@@ -126,9 +128,12 @@ func TestSwitchPairedRoom(t *testing.T) {
 	view.remote.routes.Set(1)
 	view.Frame()
 	view.bounds("在线 · 7 ms")
-	// Tapping outside (trackpad area) closes the dropdown cleanly without triggering trackpad click.
+	// Tapping outside (below dropdown inside trackpad area) closes the dropdown cleanly without triggering trackpad click.
 	msgCount := len(view.messages)
-	view.tap(view.bounds("触控板").Center())
+	pad := view.bounds("触控板")
+	popup := view.bounds("设备切换弹窗")
+	outside := ui.Point{X: pad.Center().X, Y: min(pad.Y+pad.H-12, popup.Y+popup.H+24)}
+	view.tap(outside)
 	if view.remote.hostMenuOpen || len(view.messages) != msgCount {
 		t.Fatalf("tapping outside should dismiss dropdown without sending trackpad command: open=%v msgs=%+v", view.remote.hostMenuOpen, view.messages)
 	}

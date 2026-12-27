@@ -71,6 +71,10 @@ type app struct {
 	micReason                              string
 	recent                                 []string
 	hostsMeta                              map[string]recentHost
+	hostSelect                             hostSelectionPref
+	saveHostSelectionFn                    func(hostSelectionPref)
+	syncHostStateFn                        func(map[string]any)
+	userDisconnected                       bool
 	ime                                    imeState
 	scanner                                *camera.Camera
 	scanPending                            bool
@@ -269,6 +273,7 @@ func Open() {
 	initConnLog()
 	remote.power = make(chan powerState, 1)
 	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)
+	remote.loadHostSelection(mygo.Secrets.Get)
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
 	remote.ime.selected = string(selected)
 	remote.handset = newHandsetMode(remote)
@@ -302,7 +307,11 @@ func Open() {
 		remote.syncWatch()
 	}
 	if len(remote.recent) > 0 {
-		remote.link.Set(remote.recent[0])
+		initial := remote.preferredHostLink()
+		if initial == "" {
+			initial = remote.recent[0]
+		}
+		remote.link.Set(initial)
 		remote.pair()
 	}
 	plugin := mygo.Native("remoteinput")
@@ -448,6 +457,15 @@ func Open() {
 	offLAN := plugin.On("lanDevices", func(raw []byte) {
 		remote.handleLANDevices(raw)
 	})
+	offComputeProxy := plugin.On("computeProxyRequest", func(raw []byte) {
+		var req computeProxyNativeRequest
+		if json.Unmarshal(raw, &req) != nil || req.ID == "" {
+			return
+		}
+		go remote.runComputeProxyRequest(context.Background(), req, func(payload map[string]any) {
+			_ = plugin.Call(context.Background(), "computeProxyResponse", payload, nil)
+		})
+	})
 	offBuiltinKbdMetrics := plugin.On("builtinKeyboardMetrics", func(raw []byte) {
 		remote.handleBuiltinKeyboardMetrics(raw)
 	})
@@ -495,6 +513,7 @@ func Open() {
 		remote.ime.updates = nil
 		offBackground()
 		offLAN()
+		offComputeProxy()
 		offBuiltinKbdMetrics()
 		offBuiltinKbdEvent()
 		offAudio()
@@ -720,11 +739,12 @@ func (remote *app) refresh() {
 }
 
 type recentHost struct {
-	HostName    string   `json:"hostName,omitempty"`
-	OS          string   `json:"os,omitempty"`
-	ConnectedIP string   `json:"connectedIP,omitempty"`
-	LocalIPs    []string `json:"localIPs,omitempty"`
-	ComputePort int      `json:"computePort,omitempty"`
+	HostName        string   `json:"hostName,omitempty"`
+	OS              string   `json:"os,omitempty"`
+	ConnectedIP     string   `json:"connectedIP,omitempty"`
+	LocalIPs        []string `json:"localIPs,omitempty"`
+	ComputePort     int      `json:"computePort,omitempty"`
+	LastConnectedAt int64    `json:"lastConnectedAt,omitempty"`
 }
 
 func recentHostEqual(a, b recentHost) bool {
@@ -732,13 +752,20 @@ func recentHostEqual(a, b recentHost) bool {
 		a.OS == b.OS &&
 		a.ConnectedIP == b.ConnectedIP &&
 		a.ComputePort == b.ComputePort &&
+		a.LastConnectedAt == b.LastConnectedAt &&
 		slices.Equal(a.LocalIPs, b.LocalIPs)
 }
 
+const (
+	maxMergedLocalIPs   = 12
+	reservedTailscaleIP = 2
+)
+
 func mergeLocalIPs(primary string, incoming, existing []string) []string {
-	var v4, v6 []string
-	seen := make(map[string]struct{})
-	add := func(raw string) {
+	var primaryCanon string
+	var lanV4, tsV4, otherV4, v6 []string
+	seen := make(map[string]struct{}, maxMergedLocalIPs)
+	add := func(raw string, isPrimary bool) {
 		ip := net.ParseIP(strings.TrimSpace(raw))
 		if ip == nil || !localIP(ip) {
 			return
@@ -748,24 +775,73 @@ func mergeLocalIPs(primary string, incoming, existing []string) []string {
 			return
 		}
 		seen[canon] = struct{}{}
+		if isPrimary {
+			primaryCanon = canon
+		}
 		if ip.To4() != nil {
-			v4 = append(v4, canon)
+			switch {
+			case isCGNATIP(ip):
+				tsV4 = append(tsV4, canon)
+			case isUsableLANIP(ip):
+				lanV4 = append(lanV4, canon)
+			default:
+				otherV4 = append(otherV4, canon)
+			}
 		} else {
 			v6 = append(v6, canon)
 		}
 	}
-	add(primary)
+	add(primary, true)
 	for _, raw := range incoming {
-		add(raw)
+		add(raw, false)
 	}
-	if len(incoming) == 0 {
-		for _, raw := range existing {
-			add(raw)
+	for _, raw := range existing {
+		add(raw, false)
+	}
+
+	// Preserve up to reservedTailscaleIP Tailscale addresses across Wi-Fi changes.
+	out := make([]string, 0, min(maxMergedLocalIPs, len(seen)))
+	emitted := make(map[string]struct{}, maxMergedLocalIPs)
+	push := func(ip string) {
+		if ip == "" || len(out) >= maxMergedLocalIPs {
+			return
+		}
+		if _, ok := emitted[ip]; ok {
+			return
+		}
+		emitted[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	push(primaryCanon)
+	var keepTS []string
+	for _, ip := range tsV4 {
+		if _, ok := emitted[ip]; ok {
+			continue
+		}
+		if len(keepTS) < reservedTailscaleIP {
+			keepTS = append(keepTS, ip)
 		}
 	}
-	out := append(v4, v6...)
-	if len(out) > 6 {
-		out = out[:6]
+	lanBudget := maxMergedLocalIPs - len(out) - len(keepTS)
+	for _, group := range [][]string{lanV4, otherV4, v6} {
+		for _, ip := range group {
+			if lanBudget <= 0 {
+				break
+			}
+			if _, ok := emitted[ip]; ok {
+				continue
+			}
+			push(ip)
+			lanBudget--
+		}
+	}
+	for _, ip := range keepTS {
+		push(ip)
+	}
+	for _, group := range [][]string{lanV4, tsV4, otherV4, v6} {
+		for _, ip := range group {
+			push(ip)
+		}
 	}
 	return out
 }
@@ -878,6 +954,7 @@ func (remote *app) disconnect() {
 	remote.resetPeer()
 	remote.hostMenuOpen = false
 	remote.connected, remote.connecting, remote.settings = false, false, false
+	remote.syncHostState()
 	remote.syncVolumeControl()
 	remote.syncPower()
 	remote.status = ""
@@ -1125,6 +1202,7 @@ func (remote *app) startPairing(room pairing, hint, discovered directTarget) {
 	remote.room = room
 	remote.directHint = hint
 	remote.discoveredHint = discovered
+	remote.userDisconnected = false
 	remote.connecting = true
 	remote.syncPower()
 	remote.dial()
@@ -1177,6 +1255,9 @@ func (remote *app) dial() {
 			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result", "touchbar-state", "input-mirror-state", "clipboard-sync", "clipboard-history":
 				post(func() {
 					remote.receive(message)
+					if message.Type == "control-state" || message.Type == "host-info" {
+						remote.syncHostState()
+					}
 					if message.Type != "caption" && message.Type != "volume-state" && message.Type != "touchbar-state" && message.Type != "input-mirror-state" && message.Type != "clipboard-sync" && message.Type != "clipboard-history" {
 						remote.refresh()
 					}
@@ -1185,9 +1266,18 @@ func (remote *app) dial() {
 		}, func(peer *client) {
 			post(func() {
 				if !remote.connected {
-					remote.remember(room.origin + "/m#" + room.code)
+					link := room.origin + "/m#" + room.code
+					if remote.hostsMeta == nil {
+						remote.hostsMeta = make(map[string]recentHost)
+					}
+					meta := remote.hostsMeta[link]
+					meta.LastConnectedAt = unixMillis(remote.now())
+					remote.hostsMeta[link] = meta
+					remote.remember(link)
 				}
 				remote.peer, remote.connected, remote.connecting = peer, true, false
+				remote.syncIME()
+				remote.syncHostState()
 				remote.packRefresh(false)
 				remote.resetBackoff()
 				remote.reconnecting, remote.status = false, ""

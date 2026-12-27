@@ -21,17 +21,38 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
+const (
+	imeSelectionFollowHost = "followHost"
+	imeSelectionPinned     = "pinned"
+)
+
+type imeRoute struct {
+	IP           string `json:"ip"`
+	Port         int    `json:"port"`
+	Kind         string `json:"kind"` // "lan", "tailscale", "other"
+	LastVerified bool   `json:"lastVerified,omitempty"`
+}
+
 type imeConfig struct {
-	Hosts        []imeConfig `json:"hosts,omitempty"`
-	HostName     string      `json:"hostName"`
-	IP           string      `json:"ip"`
-	IPs          []string    `json:"ips,omitempty"`
-	ComputePort  int         `json:"computePort"`
-	RoomCode     string      `json:"roomCode"`
-	ComputeToken string      `json:"computeToken"`
-	DeviceID     string      `json:"deviceID"`
+	Hosts           []imeConfig `json:"hosts,omitempty"`
+	HostName        string      `json:"hostName"`
+	IP              string      `json:"ip"`
+	IPs             []string    `json:"ips,omitempty"`
+	ComputePort     int         `json:"computePort"`
+	RoomCode        string      `json:"roomCode"`
+	ComputeToken    string      `json:"computeToken"`
+	DeviceID        string      `json:"deviceID"`
+	ActiveHostID    string      `json:"activeHostID,omitempty"`
+	SelectionMode   string      `json:"selectionMode,omitempty"`
+	Revision        int         `json:"revision,omitempty"`
+	UpdatedAt       int64       `json:"updatedAt,omitempty"`
+	LastVerifiedIP  string      `json:"lastVerifiedIP,omitempty"`
+	LastConnectedAt int64       `json:"lastConnectedAt,omitempty"`
+	Routes          []imeRoute  `json:"routes,omitempty"`
 }
 
 type imeUpdate struct {
@@ -59,6 +80,42 @@ func computeToken(code string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func hostTokenID(token string) string {
+	if token == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(digest[:])
+}
+
+func classifyRouteKind(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	switch {
+	case isCGNATIP(ip):
+		return "tailscale"
+	case isUsableLANIP(ip):
+		return "lan"
+	default:
+		return "other"
+	}
+}
+
+func buildIMERoutes(ips []string, port int, verifiedIP string) []imeRoute {
+	if len(ips) == 0 {
+		return nil
+	}
+	routes := make([]imeRoute, 0, len(ips))
+	for _, ip := range ips {
+		routes = append(routes, imeRoute{
+			IP:           ip,
+			Port:         port,
+			Kind:         classifyRouteKind(ip),
+			LastVerified: verifiedIP != "" && ip == verifiedIP,
+		})
+	}
+	return routes
+}
+
 func (remote *app) computeHost(link string) imeConfig {
 	meta := remote.hostsMeta[link]
 	room, err := parsePairing(link)
@@ -66,12 +123,44 @@ func (remote *app) computeHost(link string) imeConfig {
 	if err != nil || len(ips) == 0 {
 		return imeConfig{}
 	}
-	return imeConfig{HostName: meta.HostName, IP: ips[0], IPs: ips, ComputePort: computePort(meta.ComputePort), RoomCode: room.code, ComputeToken: computeToken(room.code)}
+	port := computePort(meta.ComputePort)
+	token := computeToken(room.code)
+	verified := strings.TrimSpace(meta.ConnectedIP)
+	if verified == "" {
+		verified = ips[0]
+	}
+	return imeConfig{
+		HostName:        meta.HostName,
+		IP:              ips[0],
+		IPs:             ips,
+		ComputePort:     port,
+		RoomCode:        room.code,
+		ComputeToken:    token,
+		LastVerifiedIP:  verified,
+		LastConnectedAt: meta.LastConnectedAt,
+		Routes:          buildIMERoutes(ips, port, verified),
+	}
+}
+
+func (remote *app) imeSelectionMode() string {
+	if remote.ime.selected != "" && slices.Contains(remote.recent, remote.ime.selected) {
+		return imeSelectionPinned
+	}
+	return imeSelectionFollowHost
 }
 
 func (remote *app) imeHost() string {
 	if slices.Contains(remote.recent, remote.ime.selected) {
 		return remote.ime.selected
+	}
+	// Follow the host App's active connected room first, then best ranked host.
+	if current := remote.currentRoomLink(); current != "" && remote.connected && slices.Contains(remote.recent, current) {
+		if remote.computeHost(current).IP != "" {
+			return current
+		}
+	}
+	if best := remote.preferredHostLink(); best != "" && remote.computeHost(best).IP != "" {
+		return best
 	}
 	for _, link := range remote.recent {
 		if remote.computeHost(link).IP != "" {
@@ -95,7 +184,17 @@ func (remote *app) syncIME() {
 	case <-state.updates:
 	default:
 	}
-	config := remote.computeHost(remote.imeHost())
+	activeLink := remote.imeHost()
+	config := remote.computeHost(activeLink)
+	mode := remote.imeSelectionMode()
+	config.ActiveHostID = hostTokenID(config.ComputeToken)
+	config.SelectionMode = mode
+	config.Revision = state.revision
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	config.UpdatedAt = now.UnixMilli()
 	for _, link := range remote.recent {
 		candidate := remote.computeHost(link)
 		if candidate.IP == "" {
@@ -103,6 +202,10 @@ func (remote *app) syncIME() {
 		}
 		if config.IP == "" {
 			config = candidate
+			config.ActiveHostID = hostTokenID(candidate.ComputeToken)
+			config.SelectionMode = mode
+			config.Revision = state.revision
+			config.UpdatedAt = now.UnixMilli()
 		}
 		candidate.RoomCode = ""
 		config.Hosts = append(config.Hosts, candidate)
@@ -606,9 +709,36 @@ func (remote *app) imeSettings() {
 
 	// Card 3: 输入法算力主机
 	settingsCard(th, func() {
+		lang := domain.Language(ui.Current().Locale())
+		if lang == "" {
+			lang = domain.LanguageChinese
+		}
+		imeMode := remote.imeSelectionMode()
+		modeText := i18n.T(lang, "mobile.ime.mode.followHost")
+		if imeMode == imeSelectionPinned {
+			modeText = i18n.T(lang, "mobile.ime.mode.pinned")
+		}
+		restoreText := i18n.T(lang, "mobile.ime.mode.restoreFollow")
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 			ui.Text("输入法算力主机").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
-			ui.Text("仅用于系统键盘").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				badgeBg, badgeFg := ctrlBg, th.TextMuted
+				if imeMode == imeSelectionFollowHost {
+					badgeBg, badgeFg = th.AccentSoft, th.AccentText
+				}
+				ui.Box().Style(s.Padding(2, 8), s.Radius(radiusPill), s.Background(badgeBg), s.NoShrink(true)).Children(func() {
+					ui.Text(modeText).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(badgeFg), s.MaxLines(1))
+				})
+				if imeMode == imeSelectionPinned {
+					ui.Box().Role(ui.RoleButton).Label(restoreText).OnClick(func() {
+						remote.ime.selected = ""
+						remote.syncIME()
+						remote.refresh()
+					}).Style(s.Padding(2, 8), s.Radius(radiusPill), s.Background(th.AccentSoft), s.NoShrink(true)).Children(func() {
+						ui.Text(restoreText).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
+					})
+				}
+			})
 		})
 		selected := remote.imeHost()
 		if len(remote.recent) > 0 {

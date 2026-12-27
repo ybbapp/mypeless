@@ -5,7 +5,9 @@ import android.net.Uri
 import android.util.Patterns
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
@@ -87,10 +89,87 @@ internal fun computeRoutes(config: JSONObject): List<ComputeRoute> {
     }.distinctBy { it.id to it.ip }
 }
 
+internal data class IMEConfigSnapshot(
+    val raw: JSONObject,
+    val activeHostID: String,
+    val selectionMode: String,
+    val revision: Int,
+    val lastVerifiedIP: String,
+    val routes: List<ComputeRoute>
+)
+
+internal fun readIMEConfigSnapshot(context: Context): IMEConfigSnapshot? {
+    val raw = readIMEConfig(context) ?: return null
+    val activeID = raw.optString("activeHostID").lowercase()
+    val mode = raw.optString("selectionMode").ifBlank { "followHost" }
+    val rev = raw.optInt("revision", -1)
+    val verified = raw.optString("lastVerifiedIP")
+    return IMEConfigSnapshot(
+        raw = raw,
+        activeHostID = activeID,
+        selectionMode = mode,
+        revision = rev,
+        lastVerifiedIP = verified,
+        routes = computeRoutes(raw)
+    )
+}
+
+internal fun isSameSubnetLAN(ip: String): Boolean {
+    val target = runCatching { InetAddress.getByName(ip) }.getOrNull() as? Inet4Address ?: return false
+    val targetBytes = target.address
+    return runCatching {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            val name = iface.name.orEmpty().lowercase()
+            if (!iface.isUp || iface.isLoopback) continue
+            if (name.startsWith("tun") || name.startsWith("wg") || name.startsWith("ppp") || name.startsWith("rmnet")) continue
+            for (ia in iface.interfaceAddresses) {
+                val local = ia.address as? Inet4Address ?: continue
+                val prefix = ia.networkPrefixLength.toInt().coerceIn(0, 32)
+                if (prefix == 0) continue
+                val localBytes = local.address
+                var remaining = prefix
+                var match = true
+                for (i in 0..3) {
+                    if (remaining <= 0) break
+                    val mask = if (remaining >= 8) 0xFF else ((0xFF shl (8 - remaining)) and 0xFF)
+                    if ((targetBytes[i].toInt() and mask) != (localBytes[i].toInt() and mask)) {
+                        match = false
+                        break
+                    }
+                    remaining -= 8
+                }
+                if (match) return@runCatching true
+            }
+        }
+        false
+    }.getOrDefault(false)
+}
+
+internal fun rankComputeRoutes(
+    online: List<ComputeRoute>,
+    pinnedID: String,
+    activeHostID: String
+): List<ComputeRoute> {
+    val pin = pinnedID.lowercase()
+    val active = activeHostID.lowercase()
+    return online.sortedWith(
+        compareBy<ComputeRoute>(
+            { if (pin.isNotEmpty() && it.id.lowercase() == pin) 0 else 1 },
+            { if (active.isNotEmpty() && it.id.lowercase() == active) 0 else 1 },
+            { if (it.sameSubnet) 0 else 1 },
+            { it.latency }
+        )
+    )
+}
+
 internal class ComputeRoute(val name: String, val ip: String, private val port: Int,
                             private val token: String, private val device: String) {
     val id = digest(token)
     var latency = 0L
+        private set
+    @Volatile var sameSubnet = false
         private set
 
     private fun open(path: String, timeout: Int): HttpURLConnection {
@@ -121,6 +200,7 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
         val start = System.nanoTime()
         requestJson("ping", timeout = 2000)
         latency = (System.nanoTime() - start) / 1_000_000
+        sameSubnet = isSameSubnetLAN(ip)
     }
 
     fun shared(action: String, session: String = ""): JSONObject {

@@ -82,6 +82,7 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 			s.recording.disconnect()
 		}
 		old.fileRx.close()
+		s.computeProxy.cancelForPeer(old)
 		s.silenceLocked()
 	}
 	if next == nil || old == nil || old.deviceID != next.deviceID {

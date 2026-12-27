@@ -124,6 +124,7 @@ class KeepAliveService : Service() {
             }
             actualMic = foregroundMic == true
             state = State.RUNNING
+            HostComputeBridge.setKeepAliveActive(true)
             if (wake == null) {
                 wake = requireNotNull(getSystemService(PowerManager::class.java))
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mypeless:Remote")
@@ -149,6 +150,7 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         state = State.STOPPED
         actualMic = false
+        HostComputeBridge.setKeepAliveActive(false)
         foregroundStarted = false
         foregroundMic = null
         foregroundFgsType = null

@@ -1,6 +1,10 @@
 package i18n
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -60,5 +64,40 @@ func TestDetectUILanguageEnvFallbackWhenSourceEmpty(t *testing.T) {
 	t.Setenv("LC_ALL", "fr_FR.UTF-8")
 	if got := DetectUILanguage(); got != domain.LanguageEnglish {
 		t.Fatalf("LC_ALL fallback = %q", got)
+	}
+}
+
+func TestLocaleCatalogKeysAligned(t *testing.T) {
+	readKeys := func(name string) []string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("locales", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		keys := make([]string, 0, len(m))
+		for k, v := range m {
+			if v == "" {
+				t.Errorf("%s has empty value for key %q", name, k)
+			}
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	zh := readKeys("zh.json")
+	en := readKeys("en.json")
+	for _, k := range zh {
+		if !slices.Contains(en, k) {
+			t.Errorf("key %q present in zh.json but missing in en.json", k)
+		}
+	}
+	for _, k := range en {
+		if !slices.Contains(zh, k) {
+			t.Errorf("key %q present in en.json but missing in zh.json", k)
+		}
 	}
 }

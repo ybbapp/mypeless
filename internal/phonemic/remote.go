@@ -723,6 +723,7 @@ type remoteCommand struct {
 	ClipPush                    clipboardPushCommand
 	ClipSyncMode                domain.ClipboardSyncMode
 	IMEDecode                   imeDecodeCommand
+	ComputeProxy                computeProxyCommand
 	SelectX, SelectY            float64
 	SelectW, SelectH            float64
 }
@@ -738,10 +739,13 @@ func (values fields) take(name string, target any) bool {
 func parseControl(data []byte) (remoteCommand, bool) {
 	var values fields
 	var msg remoteCommand
-	if len(data) > maxExtendedControlBytes || json.Unmarshal(data, &values) != nil || !values.take("type", &msg.Type) {
+	if len(data) > maxComputeProxyControlBytes || json.Unmarshal(data, &values) != nil || !values.take("type", &msg.Type) {
 		return msg, false
 	}
-	if len(data) > 4096 && msg.Type != "clipboard-push" && msg.Type != "input-mirror-edit" {
+	if len(data) > maxExtendedControlBytes && msg.Type != "compute-proxy" {
+		return msg, false
+	}
+	if len(data) > 4096 && msg.Type != "clipboard-push" && msg.Type != "input-mirror-edit" && msg.Type != "compute-proxy" {
 		return msg, false
 	}
 	valid := false
@@ -1009,6 +1013,10 @@ func parseControl(data []byte) (remoteCommand, bool) {
 				}
 			}
 		}
+	case "compute-proxy":
+		var ok bool
+		msg.ComputeProxy, ok = parseComputeProxy(values)
+		return msg, ok
 	}
 	return msg, valid && len(values) == 0
 }

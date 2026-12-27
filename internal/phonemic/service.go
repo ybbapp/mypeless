@@ -55,6 +55,7 @@ type Service struct {
 	secrets              domain.SecretStore
 	access               deviceStore
 	compute              ComputeBackend
+	computeProxy         computeProxyManager
 	keepaliveInterval    time.Duration
 	controlHandoverDelay time.Duration
 	hostInfo             func() (string, []string)
