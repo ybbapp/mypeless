@@ -11,6 +11,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -543,7 +544,49 @@ func (remote *app) content() {
 				})
 			}
 		})
+		remote.debugFooter()
 		remote.hostDropdown(size)
+	})
+}
+
+func (remote *app) debugFooter() {
+	if buildinfo.IsRelease() {
+		return
+	}
+	ui.Show(func() bool {
+		return !remote.keyboardOpen.Get()
+	}, func() {
+		text := func() string {
+			remote.captionTick.Get()
+			remote.revision.Get()
+			return remote.debugFooterText()
+		}
+		ui.Show(func() bool { return text() != "" }, func() {
+			ui.Row().
+				Label("debug-footer").
+				PassThrough(true).
+				Style(
+					s.Position(s.Absolute),
+					s.Left(12),
+					s.Right(12),
+					s.Bottom(0),
+					s.Height(10),
+					s.ZIndex(5),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+				).
+				Children(func() {
+					ui.Text(text).PassThrough(true).Style(
+						s.FontSize(9),
+						s.FontFeatures("tnum"),
+						s.TextColor(s.Palette.TextMuted.Alpha(0.55)),
+						s.SingleLine(true),
+						s.MaxLines(1),
+						s.Ellipsis("…"),
+					)
+				})
+		})
 	})
 }
 
@@ -1227,29 +1270,31 @@ func (remote *app) preferences() {
 		})
 		ui.Text(i18n.T(lang, "screen.transport.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 	})
-	ui.Column().Style(
-		s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
-		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
-		s.Radius(radiusCard), s.NoShrink(true),
-	).Children(func() {
-		telemetryOn := remote.captionTelemetryEnabled()
-		state := "关"
-		if telemetryOn {
-			state = "开"
-		}
-		row(func() {
-			btn := button("字幕性能观测 · "+state, func() {
-				remote.setCaptionTelemetryEnabled(!remote.captionTelemetryEnabled())
-			}).Label("字幕性能观测").Style(
-				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
-				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
-			)
+	if buildinfo.IsDebug() {
+		ui.Column().Style(
+			s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
+			s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+			s.Radius(radiusCard), s.NoShrink(true),
+		).Children(func() {
+			telemetryOn := remote.captionTelemetryEnabled()
+			state := "关"
 			if telemetryOn {
-				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+				state = "开"
 			}
+			row(func() {
+				btn := button("字幕性能观测 · "+state, func() {
+					remote.setCaptionTelemetryEnabled(!remote.captionTelemetryEnabled())
+				}).Label("字幕性能观测").Style(
+					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+				)
+				if telemetryOn {
+					btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+				}
+			})
+			ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 		})
-		ui.Text("字幕底缘显示轻量引擎、延迟与内存微指标，轻点可展开详情。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
-	})
+	}
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 
 	if len(remote.control.Devices) > 0 {
@@ -1694,11 +1739,6 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 		return float32(n-vis) * (captionLineHeightFor(isTabletMemo.Get()) + captionLineGap)
 	}, ui.Smooth)
 
-	showTelemetry := func() bool {
-		remote.captionTick.Get()
-		return remote.captionTelemetryEnabled() && remote.captionAnim.telemetry != nil && !remote.captionAnim.telemetry.IsEmpty()
-	}
-
 	ui.Column().Label("实时字幕栏").Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(slateControlBg), s.BorderWidth(1), s.BorderColor(slateBorderSubtle), s.Radius(radiusSubrow), s.Gap(6), s.NoShrink(true)).Children(func() {
 
 		cap := &remote.captionAnim
@@ -1851,75 +1891,6 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 						return s.Translate(0, -scrollY.Get())
 					}),
 				).Children(renderLines)
-			})
-		})
-
-		// Quiet single-line micro-metrics footer (~55% muted ink, 10.5pt tabular nums).
-		ui.Show(showTelemetry, func() {
-			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(slateBorderSubtle), s.NoShrink(true))
-			ui.ButtonBase().Label("字幕性能指标").OnClick(func() {
-				remote.captionTelemetryExpanded = !remote.captionTelemetryExpanded
-				remote.bumpCaption()
-			}).Style(
-				s.Width(s.Fill),
-				s.Direction(s.Horizontal),
-				s.Align(s.Center),
-				s.Justify(s.Start),
-				s.Height(18),
-				s.Gap(4),
-				s.NoShrink(true),
-			).Children(func() {
-				ui.DynamicOn(func() string {
-					remote.captionTick.Get()
-					segs := formatMobileTelemetrySegments(cap.phase, cap.telemetry)
-					var b strings.Builder
-					for i, seg := range segs {
-						if i > 0 {
-							b.WriteByte('|')
-						}
-						if seg.warn {
-							b.WriteByte('!')
-						}
-						b.WriteString(seg.text)
-					}
-					return b.String()
-				}, func(_ string) {
-					segs := formatMobileTelemetrySegments(cap.phase, cap.telemetry)
-					for i, seg := range segs {
-						if i > 0 {
-							ui.Text("·").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted.Alpha(0.4)), s.NoWrap(true), s.MaxLines(1), s.NoShrink(true))
-						}
-						col := s.Palette.TextMuted.Alpha(0.75)
-						if seg.warn {
-							col = s.Hex("#D97706").Alpha(0.88)
-						}
-						ui.Text(seg.text).Style(
-							s.FontSize(10.5),
-							s.FontFeatures("tnum"),
-							s.TextColor(col),
-							s.NoWrap(true),
-							s.MaxLines(1),
-							s.NoShrink(true),
-						)
-					}
-				})
-			})
-			ui.Show(func() bool {
-				remote.captionTick.Get()
-				return remote.captionTelemetryExpanded
-			}, func() {
-				ui.Text(func() string {
-					remote.captionTick.Get()
-					return formatMobileTelemetryDetail(cap.telemetry)
-				}).Label("字幕性能详情").Style(
-					s.Width(s.Fill),
-					s.FontSize(10),
-					s.FontFeatures("tnum"),
-					s.TextColor(s.Palette.TextMuted.Alpha(0.72)),
-					s.SingleLine(true),
-					s.MaxLines(1),
-					s.Ellipsis("…"),
-				)
 			})
 		})
 	})

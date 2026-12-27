@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 )
@@ -188,6 +189,9 @@ func formatPhoneScreenCodec(codec string) string {
 }
 
 func formatPhoneScreenInfo(st domain.PhoneMicState) string {
+	if buildinfo.IsRelease() {
+		return ""
+	}
 	var parts []string
 	if codec := formatPhoneScreenCodec(st.ScreenCodec); codec != "" {
 		parts = append(parts, codec)

@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
@@ -32,10 +33,7 @@ const (
 )
 
 func currentVersion() string {
-	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
-		return v
-	}
-	return appVersion
+	return buildinfo.ResolveVersion(mygo.App.Version(), appVersion)
 }
 
 func main() {

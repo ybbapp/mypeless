@@ -10,17 +10,17 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 )
 
 const mobileVersion = "0.3.104"
 
 func currentMobileVersion() string {
+	var appVer string
 	if mygo.App != nil {
-		if v := strings.TrimSpace(mygo.App.Version()); v != "" {
-			return v
-		}
+		appVer = mygo.App.Version()
 	}
-	return mobileVersion
+	return buildinfo.ResolveVersion(appVer, mobileVersion)
 }
 
 type requirements struct {

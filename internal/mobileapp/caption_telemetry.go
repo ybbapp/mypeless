@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -29,7 +30,30 @@ type captionTelemetryPref struct {
 }
 
 func (remote *app) captionTelemetryEnabled() bool {
-	return !remote.captionTelemetryDisabled
+	return buildinfo.IsDebug() && !remote.captionTelemetryDisabled
+}
+
+func (remote *app) debugFooterText() string {
+	var model string
+	var memMB int
+	var latMS int64
+	if remote.captionTelemetryEnabled() {
+		if tel := remote.captionAnim.telemetry; tel != nil && !tel.IsEmpty() {
+			model = strings.TrimSpace(tel.STTModel)
+			if model == "" {
+				model = strings.TrimSpace(tel.STTEngine)
+			}
+			memMB = tel.STTMemMB
+			latMS = tel.STTLatencyMS
+			if latMS <= 0 {
+				latMS = tel.STTFirstMS
+			}
+		}
+	}
+	if model == "" {
+		model = strings.TrimSpace(remote.captionAnim.sttModel)
+	}
+	return buildinfo.FormatDebugFooter(model, memMB, latMS, currentMobileVersion())
 }
 
 func (remote *app) loadCaptionTelemetryPref(data []byte) {

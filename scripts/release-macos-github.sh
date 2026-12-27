@@ -7,6 +7,7 @@ set -euo pipefail
 # update-<target>.json manifests LAST so live clients never read a manifest
 # whose archive URL is not yet available.
 cd "$(dirname "$0")/.."
+export BUILD_MODE=release
 
 if ! command -v gh >/dev/null 2>&1; then
     echo "Error: gh CLI is required for GitHub Releases publishing." >&2
@@ -175,13 +176,13 @@ run_platform_job() {
     case "$name" in
         macos)
             # The packager resolves the local identity and enforces explicit notarization.
-            ALLOW_ADHOC_SIGN=0 ./scripts/package-macos.sh
+            BUILD_MODE=release ALLOW_ADHOC_SIGN=0 ./scripts/package-macos.sh
             ;;
         windows)
-            REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
+            BUILD_MODE=release REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
             ;;
         android)
-            ./scripts/build-android.sh
+            BUILD_MODE=release ./scripts/build-android.sh
             ;;
         *)
             echo "Error: unknown build job: $name" >&2

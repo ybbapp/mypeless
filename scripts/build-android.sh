@@ -29,6 +29,8 @@ if [[ -z "$version" ]]; then
     echo "Error: failed to read version from mygo.json" >&2
     exit 1
 fi
+# shellcheck source=scripts/build-env.sh
+source scripts/build-env.sh "$version"
 
 if [[ -z "${JAVA_HOME:-}" ]]; then
     for candidate in \

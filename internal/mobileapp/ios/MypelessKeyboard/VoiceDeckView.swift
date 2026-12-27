@@ -1510,7 +1510,8 @@ final class VoiceDeckView: UIView {
         let fullAI = VoiceDeckTelemetryFormatter.formatAIHUD(
             telemetry: state.telemetry,
             isConnected: state.isConnected,
-            maxCols: 0
+            maxCols: 0,
+            includeSessionMetrics: VoiceDeckTelemetryFormatter.isDebugBuild
         )
         let fullSTTW = sttChrome + ceil((fullSTT as NSString).size(withAttributes: [.font: sttLabel.font as Any]).width)
         let fullAIW = aiChrome + ceil((fullAI.text as NSString).size(withAttributes: [.font: aiLabel.font as Any]).width)
@@ -1542,7 +1543,8 @@ final class VoiceDeckView: UIView {
         let aiResult = VoiceDeckTelemetryFormatter.formatAIHUD(
             telemetry: state.telemetry,
             isConnected: state.isConnected,
-            maxCols: aiCols
+            maxCols: aiCols,
+            includeSessionMetrics: VoiceDeckTelemetryFormatter.isDebugBuild
         )
         if aiResult.isActive && aiResult.text.hasPrefix("✦") {
             let attr = NSMutableAttributedString(string: aiResult.text, attributes: [

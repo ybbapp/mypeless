@@ -1571,16 +1571,25 @@ enum VoiceDeckTelemetryFormatter {
         return full
     }
 
+    static var isDebugBuild: Bool {
+        let mode = (Bundle.main.object(forInfoDictionaryKey: "MypelessBuildMode") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return mode != "release"
+    }
+
     // Mirrors desktop canvas_line.go formatCodexHUD 4-tier progressive width adaptation:
     // Tier 1 (wide):          ✦ GPT-6 Luna · Codex · 3 轮 · 4.8k · 96%
     // Tier 2 (medium):        ✦ GPT-6 Luna · 3 轮 · 4.8k · 96%
     // Tier 3 (medium-narrow): ✦ GPT-6 Luna · 96%
     // Tier 4 (narrow):        ✦ GPT-6 Luna
+    // Release builds keep only the model name and hide turns/tokens/cache%.
     // Strictly distinguishes aiSessionCachePct == -1 (unknown -> omitted) vs 0 (known -> "0%").
     static func formatAIHUD(
         telemetry: VoiceDeckRouteTelemetry,
         isConnected: Bool,
-        maxCols: Int = 44
+        maxCols: Int = 44,
+        includeSessionMetrics: Bool = isDebugBuild
     ) -> AIHUDResult {
         if telemetry.aiConfigured == false {
             return AIHUDResult(text: "仅转写", isActive: false)
@@ -1620,6 +1629,11 @@ enum VoiceDeckTelemetryFormatter {
                 return AIHUDResult(text: wide, isActive: true)
             }
             return AIHUDResult(text: isConnected ? "AI 状态未知" : "仅转写", isActive: false)
+        }
+
+        if !includeSessionMetrics {
+            let label = modelOnly.isEmpty ? identityWithProv : modelOnly
+            return AIHUDResult(text: "✦ \(label)", isActive: true)
         }
 
         let turnsText = telemetry.aiSessionTurns > 0 ? "\(telemetry.aiSessionTurns) 轮" : ""

@@ -41,9 +41,11 @@ import (
 )
 
 const (
-	appVersion      = "0.3.104"
-	hostProtocolVer = 2
+	defaultAppVersion = "0.3.104"
+	hostProtocolVer   = 2
 )
+
+var appVersion = buildinfo.ResolveVersion(defaultAppVersion)
 
 func main() {
 	args := os.Args[1:]

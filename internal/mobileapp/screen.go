@@ -17,6 +17,7 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
@@ -784,7 +785,7 @@ func (a *app) screenQualityShortName() string {
 func (a *app) screenQualityBadge(detailed bool) string {
 	name := a.screenQualityShortName()
 	st := a.desktop.state
-	if detailed && st.Active && st.Width > 0 && st.FPS > 0 {
+	if detailed && buildinfo.IsDebug() && st.Active && st.Width > 0 && st.FPS > 0 {
 		longEdge := max(st.Width, st.Height)
 		return fmt.Sprintf("%s %d·%d", name, longEdge, st.FPS)
 	}

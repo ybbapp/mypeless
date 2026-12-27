@@ -51,7 +51,7 @@ macos-install-beta: macos-beta ## Install the signed Beta app
 	ditto "build/darwin-$(ARCH)-beta/Mypeless Beta.app" "/Applications/Mypeless Beta.app"
 
 macos-release: ## Build, Developer ID sign, and notarize macOS .app and .zip (set BUILD_DMG=1 for .dmg)
-	RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
+	BUILD_MODE=release RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
 
 macos-install: macos ## Build, sign, and install /Applications/Mypeless.app
 	rm -rf /Applications/Mypeless.app
@@ -94,7 +94,7 @@ web-deploy-beta: web-version-sync ## Deploy the Beta Worker
 	cd web/stream && npx wrangler deploy --env beta
 
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
-	./scripts/release-macos-github.sh
+	BUILD_MODE=release ./scripts/release-macos-github.sh
 
 .PHONY: ime-fetch ime-build ime-check
 IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
