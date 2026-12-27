@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	capsuleWindowWidth         = 520
+	capsuleWindowWidth         = 600
 	capsuleCompactHeight       = 78
 	capsuleSubtitle1LineHeight = 138
 	capsuleSubtitle2LineHeight = 160
@@ -92,7 +92,18 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 	if cs.Phase == domain.CapsuleListening && cs.VisualNotice.Key != "" {
 		h += 30
 	}
+	if capsuleShowsTelemetryBar(cs) {
+		h += capsuleTelemetryBarH
+	}
 	return capsuleWindowWidth, h
+}
+
+func desiredCapsuleSizeForSnapshot(snap domain.AppSnapshot) (width, height int) {
+	w, h := desiredCapsuleSize(snap.Capsule)
+	if !snap.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBar(snap.Capsule) {
+		h -= capsuleTelemetryBarH
+	}
+	return w, h
 }
 
 // CapsuleWindowOptions returns the MyGo window configuration for the floating
@@ -346,7 +357,7 @@ func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
 		cw.setPaperEditing(false)
 	}
 	shouldShow := shouldShowCapsuleWindow(snap)
-	width, height := desiredCapsuleSize(snap.Capsule)
+	width, height := desiredCapsuleSizeForSnapshot(snap)
 	cw.present(shouldShow, width, height)
 }
 

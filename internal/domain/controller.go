@@ -61,9 +61,38 @@ type LiveRevision struct {
 	NewText  string `json:"newText,omitempty"`
 }
 
+// CaptionTelemetry carries lightweight, cross-device observability metrics for
+// the active caption or capsule surface. All fields use omitempty so legacy
+// clients and cloud-only paths incur zero unnecessary payload overhead.
+// Compatible with Mac sglang-omni, Apple Speech, cloud STT, and future iOS
+// local WhisperKit (ComputeHost: "local", STTBackend: "ANE").
+type CaptionTelemetry struct {
+	STTEngine       string  `json:"sttEngine,omitempty"`
+	STTBackend      string  `json:"sttBackend,omitempty"`
+	STTModel        string  `json:"sttModel,omitempty"`
+	ComputeHost     string  `json:"computeHost,omitempty"` // "local" | "mac" | "cloud"
+	AudioDurationMS int64   `json:"audioDurationMs,omitempty"`
+	STTFirstMS      int64   `json:"sttFirstMs,omitempty"`
+	STTLatencyMS    int64   `json:"sttLatencyMs,omitempty"`
+	STTRTF          float32 `json:"sttRtf,omitempty"`
+	LLMTTFTMS       int64   `json:"llmTtftMs,omitempty"`
+	LLMLatencyMS    int64   `json:"llmLatencyMs,omitempty"`
+	LLMTokensPerSec float64 `json:"llmTokensPerSec,omitempty"`
+	STTMemMB        int     `json:"sttMemMb,omitempty"`
+	STTMemPeakMB    int     `json:"sttMemPeakMb,omitempty"`
+}
+
+// IsEmpty reports whether no meaningful telemetry metric has been populated.
+func (t CaptionTelemetry) IsEmpty() bool {
+	return t.STTEngine == "" && t.STTBackend == "" && t.STTModel == "" &&
+		t.STTFirstMS <= 0 && t.STTLatencyMS <= 0 && t.STTRTF <= 0 &&
+		t.LLMTTFTMS <= 0 && t.LLMLatencyMS <= 0 && t.STTMemMB <= 0
+}
+
 type CapsuleState struct {
-	LiveRevision      *LiveRevision   `json:"liveRevision,omitempty"`
-	Canvas            *SubtitleCanvas `json:"canvas,omitempty"`
+	LiveRevision      *LiveRevision     `json:"liveRevision,omitempty"`
+	Canvas            *SubtitleCanvas   `json:"canvas,omitempty"`
+	Telemetry         *CaptionTelemetry `json:"telemetry,omitempty"`
 	Phase             CapsulePhase
 	Stage             CapsuleStage `json:"stage,omitempty"`
 	StageStartedAt    time.Time    `json:"stageStartedAt,omitempty"`
@@ -119,6 +148,10 @@ func (s AppSnapshot) Clone() AppSnapshot {
 	if s.Capsule.LiveRevision != nil {
 		rev := *s.Capsule.LiveRevision
 		s.Capsule.LiveRevision = &rev
+	}
+	if s.Capsule.Telemetry != nil {
+		tel := *s.Capsule.Telemetry
+		s.Capsule.Telemetry = &tel
 	}
 	if s.Sync.LastErrorArgs != nil {
 		s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)

@@ -16,11 +16,11 @@ import (
 
 const (
 	capsulePaperLineH           = 20
-	capsulePaperMaxVisibleLines = 7
-	capsulePaperMaxVisibleH     = 141 // exact 7-line viewport (7*19 + 6*1 + 2 = 141) so scrolled bottom never half-clips a top line
+	capsulePaperMaxVisibleLines = 9
+	capsulePaperMaxVisibleH     = 181 // exact 9-line viewport so scrolled bottom never half-clips a top line
 	capsulePaperEditMaxVisibleH = capsulePaperMaxVisibleLines * capsulePaperLineH
 	capsulePaperChromeH         = 50  // header (18) + divider (1) + 2*gap (8) + vpad (11) + border (2) + outer gap (10)
-	capsuleTypewriterMaxHeight  = 373 // 182 + 50 + 141, cleanly under 380px with generous shadow room
+	capsuleTypewriterMaxHeight  = 413 // 182 + 50 + 181
 	paperEditDebounceDelay      = 400 * time.Millisecond
 )
 

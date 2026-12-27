@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -1030,6 +1031,13 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 	speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+	var sawSTTFinalMetric atomic.Bool
+	speechCtx = c.withSTTMetricsObserver(speechCtx, rec.settings.STT, rec.engine, func() bool {
+		return c.procActive && c.procGen == procGen
+	}, func() {
+		sawSTTFinalMetric.Store(true)
+	})
+	sttStarted := c.now()
 	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
 		rec.stream.cancel()
 	} else if rec.stream != nil {
@@ -1042,9 +1050,16 @@ func (c *Controller) runDictationPipeline(
 			setStage(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
 		}
 		speechCtx, cancelSpeech = context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+		speechCtx = c.withSTTMetricsObserver(speechCtx, rec.settings.STT, rec.engine, func() bool {
+			return c.procActive && c.procGen == procGen
+		}, func() {
+			sawSTTFinalMetric.Store(true)
+		})
+		sttStarted = c.now()
 		trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
 		cancelSpeech()
 	}
+	sttElapsed := c.now().Sub(sttStarted)
 	if isCancelled() {
 		return
 	}
@@ -1086,6 +1101,13 @@ func (c *Controller) runDictationPipeline(
 	}
 	if rec.canvas == nil {
 		c.snapshot.Capsule.PartialText = processedText
+	}
+	if !sawSTTFinalMetric.Load() {
+		c.applySTTDurationFallbackLocked(rec.settings.STT, rec.engine, sttElapsed, buf.Duration)
+	} else if buf.Duration > 0 && (c.snapshot.Capsule.Telemetry == nil || c.snapshot.Capsule.Telemetry.AudioDurationMS <= 0) {
+		tel := cloneCaptionTelemetry(c.ensureCapsuleTelemetryLocked(rec.settings.STT, rec.engine))
+		tel.AudioDurationMS = buf.Duration.Milliseconds()
+		c.snapshot.Capsule.Telemetry = tel
 	}
 	c.publishLocked()
 	c.mu.Unlock()

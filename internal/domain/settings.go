@@ -364,8 +364,9 @@ type Settings struct {
 	ProtectClipboard      bool                     `json:"protectClipboard"`
 	OpenAtLogin           bool                     `json:"openAtLogin"`
 	StartMinimized        bool                     `json:"startMinimized"`
-	HideCapsuleWhenIdle   bool                     `json:"hideCapsuleWhenIdle"`
-	HideTrayIcon          bool                     `json:"hideTrayIcon,omitempty"`
+	HideCapsuleWhenIdle     bool                     `json:"hideCapsuleWhenIdle"`
+	HideCaptionTelemetry    bool                     `json:"hideCaptionTelemetry,omitempty"`
+	HideTrayIcon            bool                     `json:"hideTrayIcon,omitempty"`
 	DefaultSceneID        string                   `json:"defaultSceneId,omitempty"`
 	PolishInstructions    string                   `json:"polishInstructions,omitempty"`
 	ContextAdaptation     bool                     `json:"contextAdaptation"`
@@ -388,6 +389,11 @@ func (s Settings) LiveCanvasEnabled() bool {
 		return !s.CodexDisableLiveCanvas
 	}
 	return s.LiveCanvas
+}
+
+// CaptionTelemetryEnabled reports whether the subtle caption telemetry bar is shown.
+func (s Settings) CaptionTelemetryEnabled() bool {
+	return !s.HideCaptionTelemetry
 }
 
 // EffectiveCodexContextPolicy resolves the Codex live-canvas context reuse policy.

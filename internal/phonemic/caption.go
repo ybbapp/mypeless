@@ -22,8 +22,9 @@ type CaptionUpdate struct {
 	AIProvider    string `json:"aiProvider,omitempty"`
 	STTModel      string `json:"sttModel,omitempty"`
 	AutoPolish    bool                   `json:"autoPolish,omitempty"`
-	CanSkipPolish bool                   `json:"canSkipPolish"`
-	Canvas        *domain.SubtitleCanvas `json:"canvas,omitempty"`
+	CanSkipPolish bool                     `json:"canSkipPolish"`
+	Canvas        *domain.SubtitleCanvas   `json:"canvas,omitempty"`
+	Telemetry     *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 }
 
 func (s *Service) SendCaption(update CaptionUpdate) error {

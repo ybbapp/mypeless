@@ -57,6 +57,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Capsul
 		snapSig, levels := subscribeSnapshots(c, ctrl)
 		stageElapsed := bindStageElapsed(c, snapSig)
 		paperState := newPaperEditState(c, ctrl, h)
+		telemetryExpanded := ui.NewSignal(false)
 
 		ui.Watch(func() domain.Theme {
 			return snapSig.Get().Settings.Theme
@@ -206,13 +207,13 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Capsul
 							style.BorderWidth(1),
 							style.BorderColor(border),
 							style.Shadow(capsuleElevationShadows),
-							style.MaxWidth(480),
+							style.MaxWidth(560),
 							style.NoShrink(true),
 						}
 						if manualCopy {
-							attrs = append(attrs, style.MinWidth(440))
-						} else if expanded {
 							attrs = append(attrs, style.MinWidth(460))
+						} else if expanded {
+							attrs = append(attrs, style.MinWidth(500))
 						}
 						return style.Of(attrs...)
 					})).
@@ -249,6 +250,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Capsul
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							}
 						})
+						renderCapsuleTelemetryBar(tr, snapSig, lang, telemetryExpanded)
 					})
 			})
 	}
@@ -1204,7 +1206,7 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 					if spec.modelFitFn != nil {
 						rowW := float32(metaRowSize.Get().Width)
 						if rowW <= 0 {
-							rowW = 432
+							rowW = 532
 						}
 						tagW := float32(visualTextCols(spec.tagText()))*6.2 + 24
 						budget := min(220, max(64, rowW-tagW-42))

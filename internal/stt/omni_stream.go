@@ -144,6 +144,10 @@ type omniStreamSession struct {
 	pieceLanguage   string
 	activePieceDone chan struct{}
 	releaseOnce     sync.Once
+	startedAt       time.Time
+	firstAudioAt    time.Time
+	firstPartialMS  int64
+	lastSegmentAt   time.Time
 }
 
 func dialOmniWS(ctx context.Context, client *http.Client, ep OmniEndpoint, langHint string, bias omniContextBias, reason string) (*websocket.Conn, string, error) {
@@ -246,6 +250,7 @@ func (e *Omni) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 		pieceDone:      make(chan struct{}),
 		reconnectWake:  make(chan struct{}, 1),
 		reconnectDone:  make(chan struct{}),
+		startedAt:      time.Now(),
 	}
 	if conn != nil {
 		s.attachWSLocked(conn, sessionID, 0, false)
@@ -494,6 +499,9 @@ func (s *omniStreamSession) PushAudio(chunk domain.AudioChunk) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if s.firstAudioAt.IsZero() {
+		s.firstAudioAt = time.Now()
+	}
 	s.audio = append(s.audio, pcm...)
 	select {
 	case s.pieceWake <- struct{}{}:
@@ -632,9 +640,52 @@ func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *we
 			text := s.previewTextLocked()
 			cb := s.onPartial
 			finished := s.finished
+			var metrics *domain.STTMetrics
 			if ok && strings.TrimSpace(ev.Text) != "" {
+				now := time.Now()
 				s.wsReceivedSegment = true
 				s.streamedBytes = s.wsSentBytes - s.queued
+				refStart := s.firstAudioAt
+				if refStart.IsZero() {
+					refStart = s.startedAt
+				}
+				if s.firstPartialMS == 0 && !refStart.IsZero() {
+					s.firstPartialMS = max(1, now.Sub(refStart).Milliseconds())
+				}
+				stepRef := s.lastSegmentAt
+				if stepRef.IsZero() {
+					stepRef = refStart
+				}
+				stepMS := int64(0)
+				if !stepRef.IsZero() {
+					stepMS = max(1, now.Sub(stepRef).Milliseconds())
+				}
+				s.lastSegmentAt = now
+				audioDur := omniPCMDuration(make([]byte, s.audioStart+len(s.audio)))
+				var pid int
+				var modelName string
+				if s.lease != nil {
+					ep := s.lease.Endpoint()
+					pid = ep.PID
+					modelName = configValue(ep.Model, ep.ModelID)
+				}
+				if modelName == "" {
+					modelName = s.spec.ID
+				}
+				memMB, memPeakMB := SampleProcessMemoryMB(pid)
+				metrics = &domain.STTMetrics{
+					Engine:          "sglang-omni",
+					Backend:         "MLX",
+					Model:           modelName,
+					ComputeHost:     "local",
+					AudioDurationMS: audioDur.Milliseconds(),
+					FirstMS:         s.firstPartialMS,
+					LatencyMS:       stepMS,
+					RTF:             computeRTF(time.Duration(stepMS)*time.Millisecond, audioDur),
+					MemMB:           memMB,
+					MemPeakMB:       memPeakMB,
+					Partial:         true,
+				}
 				select {
 				case s.segmentWake <- struct{}{}:
 				default:
@@ -642,6 +693,9 @@ func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *we
 				s.reconnectFailed = 0
 			}
 			s.mu.Unlock()
+			if metrics != nil {
+				domain.EmitSTTMetrics(s.ctx, *metrics)
+			}
 			if ok && !finished && cb != nil {
 				cb(domain.PartialTranscript{
 					Text:     text,
@@ -976,6 +1030,40 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), tailSec, tailSkippedSilent, s.langHint, lang, sessionReused)
 	fullText := joinOmniParts(append(texts, tailText))
 	result, err := transcription(fullText, lang)
+	if err == nil && (usedPreview || tailSkippedSilent || len(tail) == 0) {
+		s.mu.Lock()
+		firstMS := s.firstPartialMS
+		totalAudioDur := omniPCMDuration(make([]byte, s.audioStart+len(s.audio)))
+		var pid int
+		var modelName string
+		if s.lease != nil {
+			ep := s.lease.Endpoint()
+			pid = ep.PID
+			modelName = configValue(ep.Model, ep.ModelID)
+		}
+		if modelName == "" {
+			modelName = s.spec.ID
+		}
+		ref := s.lastSegmentAt
+		if ref.IsZero() {
+			ref = s.startedAt
+		}
+		s.mu.Unlock()
+		took := time.Since(ref)
+		memMB, memPeakMB := SampleProcessMemoryMB(pid)
+		domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+			Engine:          "sglang-omni",
+			Backend:         "MLX",
+			Model:           modelName,
+			ComputeHost:     "local",
+			AudioDurationMS: totalAudioDur.Milliseconds(),
+			FirstMS:         firstMS,
+			LatencyMS:       max(1, took.Milliseconds()),
+			RTF:             computeRTF(took, totalAudioDur),
+			MemMB:           memMB,
+			MemPeakMB:       memPeakMB,
+		})
+	}
 	return result, done > 0 && err == nil, err
 }
 

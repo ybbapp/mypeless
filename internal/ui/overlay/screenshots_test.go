@@ -170,7 +170,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			STTRoute:    "local",
 			STTModel:    "Apple Speech",
 		},
-	}, capsuleWindowHeight, "局域网手机麦")
+	}, capsuleWindowHeight, "发布节奏")
 
 	renderShot("capsule-listening-subtitle-light", domain.AppSnapshot{
 		Settings: enLight,
@@ -185,7 +185,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			STTRoute:    "cloud",
 			STTModel:    "whisper-1",
 		},
-	}, capsuleWindowHeight, "streaming subtitles")
+	}, capsuleWindowHeight, "microphone support.")
 
 	// 3b. Listening + 3-Line Scrolled Subtitles + AI Model Badge (Dark & Light)
 	zhDarkAI := zhDark

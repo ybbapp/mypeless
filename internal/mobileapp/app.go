@@ -87,6 +87,9 @@ type app struct {
 	captionAnim                            captionState
 	captionTick                            *ui.Signal[int]
 	captionLoop                            *ui.FrameLoop
+	captionTelemetryDisabled               bool
+	captionTelemetryExpanded               bool
+	captionExpanded                        bool
 	prefs                                  preferences
 	room                                   pairing
 	directHint, discoveredHint, lastDirect directTarget
@@ -257,6 +260,9 @@ func Open() {
 	}
 	data, _ := mygo.Secrets.Get("mobile-prefs")
 	remote.loadPreferences(data)
+	if telData, err := mygo.Secrets.Get(captionTelemetryPrefKey); err == nil {
+		remote.loadCaptionTelemetryPref(telData)
+	}
 	initConnLog()
 	remote.power = make(chan powerState, 1)
 	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)

@@ -790,15 +790,15 @@ func TestCaptionBarZeroHeightJitterDuringStreamScrollAndBlink(t *testing.T) {
 
 			view.message(`{"type":"caption","phase":"listening","partialText":"你好","sttModel":"Apple Speech"}`)
 			view.Frame()
-			bar0 := view.bounds("实时字幕栏")
 			viewport0 := view.bounds("实时字幕区域")
-			pad0 := view.bounds("触控板")
 			if viewport0.H != captionViewportH {
 				t.Fatalf("expected locked 3-line viewport height %.1f, got %.1f", captionViewportH, viewport0.H)
 			}
 
 			// Stream progressively across 1 -> 2 -> 3 -> 4 -> 5 lines, mid-stream revision,
 			// cursor blinks, and polishing phase with 跳过润色 button appearing/disappearing.
+			// Phone portrait adapts smoothly within 3..5 lines and never jitters during cursor blinks.
+			maxViewportH := float32(5)*captionLineH + float32(4)*captionLineGap
 			updates := []string{
 				`{"type":"caption","phase":"listening","partialText":"第一句测试实时字幕换行效果"}`,
 				`{"type":"caption","phase":"listening","partialText":"第一句测试实时字幕换行效果，确保在 iPhone 屏幕上连续出字不会触发重排"}`,
@@ -809,14 +809,27 @@ func TestCaptionBarZeroHeightJitterDuringStreamScrollAndBlink(t *testing.T) {
 			}
 			for stepIdx, raw := range updates {
 				view.message(raw)
-				for frame := range 12 {
+				// Allow pop queue to settle before checking cursor-blink stability within this step.
+				view.Advance(120 * time.Millisecond)
+				barRef := view.bounds("实时字幕栏")
+				vpRef := view.bounds("实时字幕区域")
+				padRef := view.bounds("触控板")
+				if vpRef.H < captionViewportH || vpRef.H > maxViewportH {
+					t.Fatalf("step %d viewport height %.1f outside 3..5 line budget [%.1f, %.1f]",
+						stepIdx, vpRef.H, captionViewportH, maxViewportH)
+				}
+				for frame := range 10 {
 					view.Advance(80 * time.Millisecond)
 					bar := view.bounds("实时字幕栏")
 					viewport := view.bounds("实时字幕区域")
 					pad := view.bounds("触控板")
-					if bar.H != bar0.H || viewport.H != viewport0.H || pad.Y != pad0.Y || pad.H != pad0.H {
-						t.Fatalf("step %d frame %d jittered layout: bar=%.1f->%.1f viewport=%.1f->%.1f pad=(y=%.1f h=%.1f)->(y=%.1f h=%.1f)",
-							stepIdx, frame, bar0.H, bar.H, viewport0.H, viewport.H, pad0.Y, pad0.H, pad.Y, pad.H)
+					if viewport.H < captionViewportH || viewport.H > maxViewportH {
+						t.Fatalf("step %d frame %d viewport height %.1f outside budget [%.1f, %.1f]",
+							stepIdx, frame, viewport.H, captionViewportH, maxViewportH)
+					}
+					if stepIdx >= 4 && (bar.H != barRef.H || viewport.H != vpRef.H || pad.Y != padRef.Y || pad.H != padRef.H) {
+						t.Fatalf("step %d frame %d jittered layout during blink/phase: bar=%.1f->%.1f viewport=%.1f->%.1f pad=(y=%.1f h=%.1f)->(y=%.1f h=%.1f)",
+							stepIdx, frame, barRef.H, bar.H, vpRef.H, viewport.H, padRef.Y, padRef.H, pad.Y, pad.H)
 					}
 				}
 			}

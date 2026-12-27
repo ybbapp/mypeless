@@ -63,6 +63,9 @@ func effectiveStreamOptions(settings domain.Settings, opts domain.TranscribeOpti
 
 func (c *Controller) startDictationStream(rec *recordingSession, engine domain.StreamingSTTEngine, samples <-chan domain.AudioChunk) *dictationStream {
 	ctx, stop := context.WithCancel(context.Background())
+	ctx = c.withSTTMetricsObserver(ctx, rec.settings.STT, rec.engine, func() bool {
+		return c.rec == rec && !rec.cancelled
+	}, nil)
 	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
 	streamOpts := effectiveStreamOptions(rec.settings, rec.options)
 	c.setCapsuleStageLocked(domain.StageSTTConnecting, sttStageDetail(rec.settings.STT, rec.engine))

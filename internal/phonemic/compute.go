@@ -39,20 +39,36 @@ type ComputeTelemetryBackend interface {
 	ComputeTelemetry() domain.ComputeTelemetry
 }
 
+// ComputeCaptionTelemetryBackend optionally exposes unified caption telemetry
+// over HTTP /compute responses without altering domain.ComputeTelemetry.
+type ComputeCaptionTelemetryBackend interface {
+	CaptionTelemetrySnapshot() *domain.CaptionTelemetry
+}
+
 type computeHUD struct {
-	STTLabel             string `json:"sttLabel,omitempty"`
-	AISessionTurns       int    `json:"aiSessionTurns,omitempty"`
-	AISessionInputTokens int    `json:"aiSessionInputTokens,omitempty"`
-	AISessionCachePct    int    `json:"aiSessionCachePct"`
+	STTLabel             string                   `json:"sttLabel,omitempty"`
+	AISessionTurns       int                      `json:"aiSessionTurns,omitempty"`
+	AISessionInputTokens int                      `json:"aiSessionInputTokens,omitempty"`
+	AISessionCachePct    int                      `json:"aiSessionCachePct"`
+	Telemetry            *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 }
 
 func latestHUD(backend ComputeBackend) *computeHUD {
-	source, ok := backend.(ComputeTelemetryBackend)
-	if !ok {
-		return nil
+	var hud *computeHUD
+	if source, ok := backend.(ComputeTelemetryBackend); ok {
+		t := source.ComputeTelemetry()
+		hud = &computeHUD{STTLabel: t.STTLabel, AISessionTurns: t.AISessionTurns, AISessionInputTokens: t.AISessionInputTokens, AISessionCachePct: t.AISessionCachePct}
 	}
-	t := source.ComputeTelemetry()
-	return &computeHUD{t.STTLabel, t.AISessionTurns, t.AISessionInputTokens, t.AISessionCachePct}
+	if ct, ok := backend.(ComputeCaptionTelemetryBackend); ok {
+		if tel := ct.CaptionTelemetrySnapshot(); tel != nil && !tel.IsEmpty() {
+			if hud == nil {
+				hud = &computeHUD{AISessionCachePct: -1}
+			}
+			copied := *tel
+			hud.Telemetry = &copied
+		}
+	}
+	return hud
 }
 
 // RemoteCapsuleNotifier is an optional ComputeBackend extension that synchronizes
@@ -367,21 +383,29 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			sharedMicActive := s.sharedMicActiveLocked(room)
 			s.mu.Unlock()
 			remoteEnabled, injectEnabled := s.remoteInjectInfo()
+			var pingTel *domain.CaptionTelemetry
+			if ct, ok := backend.(ComputeCaptionTelemetryBackend); ok {
+				if tel := ct.CaptionTelemetrySnapshot(); tel != nil && !tel.IsEmpty() {
+					copied := *tel
+					pingTel = &copied
+				}
+			}
 			_ = out.Encode(struct {
 				domain.ComputeTelemetry
-				OK              bool               `json:"ok"`
-				HostName        string             `json:"hostName"`
-				OS              string             `json:"os"`
-				Version         string             `json:"version"`
-				STTEngine       domain.STTProvider `json:"sttEngine"`
-				RemoteEnabled   bool               `json:"remoteEnabled"`
-				InjectEnabled   bool               `json:"injectEnabled"`
-				SharedMicActive bool               `json:"sharedMicActive"`
+				OK              bool                     `json:"ok"`
+				HostName        string                   `json:"hostName"`
+				OS              string                   `json:"os"`
+				Version         string                   `json:"version"`
+				STTEngine       domain.STTProvider       `json:"sttEngine"`
+				RemoteEnabled   bool                     `json:"remoteEnabled"`
+				InjectEnabled   bool                     `json:"injectEnabled"`
+				SharedMicActive bool                     `json:"sharedMicActive"`
+				Telemetry       *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 			}{
 				ComputeTelemetry: telemetry,
 				OK:               true, HostName: host, OS: runtime.GOOS, Version: version,
 				STTEngine: engine, RemoteEnabled: remoteEnabled, InjectEnabled: injectEnabled,
-				SharedMicActive: sharedMicActive,
+				SharedMicActive: sharedMicActive, Telemetry: pingTel,
 			})
 			return
 		}
@@ -476,6 +500,9 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				frame["aiSessionTurns"] = hud.AISessionTurns
 				frame["aiSessionInputTokens"] = hud.AISessionInputTokens
 				frame["aiSessionCachePct"] = hud.AISessionCachePct
+				if hud.Telemetry != nil {
+					frame["telemetry"] = hud.Telemetry
+				}
 			}
 			write(status, frame)
 		}

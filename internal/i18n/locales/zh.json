@@ -2003,5 +2003,9 @@
   "screen.select.tooSmall": "拖动框选更大的区域 · Esc 或右键取消",
   "screen.select.limitReached": "本次最多附 3 张截图",
   "screen.select.captureFailed": "无法截取画面，请检查屏幕录制权限",
-  "screen.select.visualCount": "已附 %[1]v 张截图"
+  "screen.select.visualCount": "已附 %[1]v 张截图",
+  "caption.telemetry.toggle": "字幕性能观测",
+  "caption.telemetry.toggleDetails": "展开或收起字幕性能详情",
+  "caption.telemetry.details": "字幕性能详情",
+  "caption.telemetry.hint": "在字幕底缘显示轻量引擎、延迟与内存微指标，轻点可展开详情。"
 }

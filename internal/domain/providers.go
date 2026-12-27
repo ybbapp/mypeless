@@ -26,6 +26,37 @@ func EmitLLMUsage(ctx context.Context, usage LLMCallUsage) {
 	}
 }
 
+// STTMetrics carries runtime timing and memory metrics reported by an STT
+// engine for a streaming update or final transcription.
+type STTMetrics struct {
+	Engine          string
+	Backend         string
+	Model           string
+	ComputeHost     string
+	AudioDurationMS int64
+	FirstMS         int64
+	LatencyMS       int64
+	RTF             float32
+	MemMB           int
+	MemPeakMB       int
+	Partial         bool
+}
+
+type sttMetricsObserverKey struct{}
+
+// WithSTTMetricsObserver attaches a callback that receives STT latency, RTF,
+// and process memory samples without changing the STTEngine interface.
+func WithSTTMetricsObserver(ctx context.Context, fn func(STTMetrics)) context.Context {
+	return context.WithValue(ctx, sttMetricsObserverKey{}, fn)
+}
+
+// EmitSTTMetrics notifies any STT metrics observer attached to ctx.
+func EmitSTTMetrics(ctx context.Context, metrics STTMetrics) {
+	if observe, _ := ctx.Value(sttMetricsObserverKey{}).(func(STTMetrics)); observe != nil {
+		observe(metrics)
+	}
+}
+
 type TranscribeOptions struct {
 	Config            STTConfig
 	ContextualStrings []string

@@ -143,17 +143,48 @@ func speechHelper() string {
 
 func (*AppleSpeech) PreferBatch() bool { return speechHelper() != "" }
 
-func analyzeSpeech(ctx context.Context, helper, path string, opts domain.TranscribeOptions) (domain.Transcription, bool) {
+func analyzeSpeech(ctx context.Context, helper, path string, opts domain.TranscribeOptions, audioDur time.Duration) (domain.Transcription, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	started := time.Now()
 	cmd := exec.CommandContext(ctx, helper, "transcribe", path, appleRecognitionLocale(opts.Config))
 	words, _ := json.Marshal(append([]string{}, opts.ContextualStrings...))
 	cmd.Stdin = bytes.NewReader(words)
-	data, err := cmd.Output()
-	var result struct{ Status, Text, Language string }
-	if err != nil || json.Unmarshal(data, &result) != nil || result.Status != "ok" || strings.TrimSpace(result.Text) == "" {
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
 		return domain.Transcription{}, false
 	}
+	memMB, memPeakMB := SampleProcessMemoryMB(cmd.Process.Pid)
+	err := cmd.Wait()
+	if cmd.ProcessState != nil {
+		if ru, ok := cmd.ProcessState.Sys().(*syscall.Rusage); ok && ru != nil && ru.Maxrss > 0 {
+			// On macOS, rusage.Maxrss is reported in bytes.
+			maxRSSMB := int((uint64(ru.Maxrss) + bytesPerMB/2) / bytesPerMB)
+			if maxRSSMB > memPeakMB {
+				memPeakMB = maxRSSMB
+			}
+			if memMB == 0 {
+				memMB = maxRSSMB
+			}
+		}
+	}
+	var result struct{ Status, Text, Language string }
+	if err != nil || json.Unmarshal(out.Bytes(), &result) != nil || result.Status != "ok" || strings.TrimSpace(result.Text) == "" {
+		return domain.Transcription{}, false
+	}
+	took := time.Since(started)
+	domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+		Engine:          "Apple Speech",
+		Backend:         "On-Device",
+		Model:           "SpeechAnalyzer",
+		ComputeHost:     "local",
+		AudioDurationMS: audioDur.Milliseconds(),
+		LatencyMS:       took.Milliseconds(),
+		RTF:             computeRTF(took, audioDur),
+		MemMB:           memMB,
+		MemPeakMB:       memPeakMB,
+	})
 	return domain.Transcription{Text: strings.TrimSpace(result.Text), Language: strings.ReplaceAll(result.Language, "_", "-")}, true
 }
 
@@ -181,7 +212,7 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 	}
 	defer os.Remove(path)
 	if helper := speechHelper(); helper != "" {
-		if result, ok := analyzeSpeech(ctx, helper, path, opts); ok {
+		if result, ok := analyzeSpeech(ctx, helper, path, opts, audio.Duration); ok {
 			return result, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -189,6 +220,7 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 		}
 	}
 
+	started := time.Now()
 	results := make(chan speechResult, 1)
 	task, err := classes.startTask(ctx, path, opts, results)
 	if err != nil {
@@ -202,6 +234,21 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 	case result := <-results:
 		if err := ctx.Err(); err != nil {
 			return domain.Transcription{}, err
+		}
+		if result.err == nil {
+			took := time.Since(started)
+			backend := "On-Device"
+			if !opts.Config.RequireOnDevice {
+				backend = "System"
+			}
+			domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+				Engine:          "Apple Speech",
+				Backend:         backend,
+				ComputeHost:     "local",
+				AudioDurationMS: audio.Duration.Milliseconds(),
+				LatencyMS:       took.Milliseconds(),
+				RTF:             computeRTF(took, audio.Duration),
+			})
 		}
 		return result.transcription, result.err
 	}
@@ -231,7 +278,7 @@ func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptio
 	defer queue.Send(appleSelector("release"))
 	queue.Send(appleSelector("setMaxConcurrentOperationCount:"), 1)
 	recognizer.Send(appleSelector("setQueue:"), queue)
-	stream := &appleSpeechStream{done: make(chan struct{}), opts: opts}
+	stream := &appleSpeechStream{done: make(chan struct{}), opts: opts, ctx: ctx, startedAt: time.Now()}
 	if onPartial != nil {
 		stream.partials = make(chan domain.PartialTranscript, 1)
 	}
@@ -275,6 +322,8 @@ type appleSpeechStream struct {
 	nativeMu    sync.Mutex
 	task        speechTask
 	opts        domain.TranscribeOptions
+	ctx         context.Context
+	startedAt   time.Time
 	stopContext func() bool
 	dsp         *audio.DSPProcessor
 	dspRate     int
@@ -287,6 +336,10 @@ type appleSpeechStream struct {
 	stitcher       speechStitcher
 	last           domain.Transcription
 	lastChanged    time.Time
+	firstAudioAt   time.Time
+	firstPartialMS int64
+	totalSamples   int64
+	sampleRate     int
 	tailUpdates    chan struct{}
 	outcome        speechResult
 	done           chan struct{}
@@ -337,6 +390,15 @@ func (stream *appleSpeechStream) PushAudio(chunk domain.AudioChunk) error {
 	if err != nil || buffer == 0 {
 		return err
 	}
+	stream.resultMu.Lock()
+	if stream.firstAudioAt.IsZero() {
+		stream.firstAudioAt = time.Now()
+	}
+	if chunk.Format.Channels > 0 && chunk.Format.SampleRate > 0 {
+		stream.sampleRate = chunk.Format.SampleRate
+		stream.totalSamples += int64(len(chunk.Samples) / chunk.Format.Channels)
+	}
+	stream.resultMu.Unlock()
 	defer buffer.Send(appleSelector("release"))
 	stream.task.request.Send(appleSelector("appendAudioPCMBuffer:"), buffer)
 	return nil
@@ -364,6 +426,7 @@ func (stream *appleSpeechStream) Finish(ctx context.Context) (domain.Transcripti
 		wait, settled := stream.tailWait(endedAt)
 		if settled {
 			stream.closeNative(context.Canceled)
+			stream.emitFinalMetrics(ctx, endedAt)
 			return stream.outcome.transcription, stream.outcome.err
 		}
 		var deadline <-chan time.Time
@@ -377,6 +440,7 @@ func (stream *appleSpeechStream) Finish(ctx context.Context) (domain.Transcripti
 			return domain.Transcription{}, ctx.Err()
 		case <-stream.done:
 			stream.closeNative(nil)
+			stream.emitFinalMetrics(ctx, endedAt)
 			return stream.outcome.transcription, stream.outcome.err
 		case <-updates:
 		case <-deadline:
@@ -522,6 +586,35 @@ func (stream *appleSpeechStream) completeLocked(err error, fallback bool) {
 	close(stream.done)
 }
 
+func (stream *appleSpeechStream) emitFinalMetrics(ctx context.Context, endedAt time.Time) {
+	if stream.outcome.err != nil {
+		return
+	}
+	stream.resultMu.Lock()
+	firstMS := stream.firstPartialMS
+	rate := stream.sampleRate
+	samples := stream.totalSamples
+	stream.resultMu.Unlock()
+	var audioDur time.Duration
+	if rate > 0 && samples > 0 {
+		audioDur = time.Duration(samples) * time.Second / time.Duration(rate)
+	}
+	took := time.Since(endedAt)
+	backend := "On-Device"
+	if !stream.opts.Config.RequireOnDevice {
+		backend = "System"
+	}
+	domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+		Engine:          "Apple Speech",
+		Backend:         backend,
+		ComputeHost:     "local",
+		AudioDurationMS: audioDur.Milliseconds(),
+		FirstMS:         firstMS,
+		LatencyMS:       max(1, took.Milliseconds()),
+		RTF:             computeRTF(took, audioDur),
+	})
+}
+
 func (stream *appleSpeechStream) record(generation uint64, obs speechObservation, err error, benign bool) {
 	stream.resultMu.Lock()
 	defer stream.resultMu.Unlock()
@@ -546,7 +639,42 @@ func (stream *appleSpeechStream) record(generation uint64, obs speechObservation
 		}
 		if text := stream.stitcher.Combined(); text != stream.last.Text {
 			stream.last = domain.Transcription{Text: text, Language: obs.Language}
+			ref := stream.firstAudioAt
+			if ref.IsZero() {
+				ref = stream.startedAt
+			}
+			if stream.firstPartialMS == 0 && !ref.IsZero() {
+				stream.firstPartialMS = max(1, now.Sub(ref).Milliseconds())
+			}
+			stepRef := stream.lastChanged
+			if stepRef.IsZero() {
+				stepRef = ref
+			}
+			stepMS := int64(0)
+			if !stepRef.IsZero() {
+				stepMS = max(1, now.Sub(stepRef).Milliseconds())
+			}
+			var audioDur time.Duration
+			if stream.sampleRate > 0 && stream.totalSamples > 0 {
+				audioDur = time.Duration(stream.totalSamples) * time.Second / time.Duration(stream.sampleRate)
+			}
 			stream.lastChanged = now
+			if stream.ctx != nil && !ending {
+				backend := "On-Device"
+				if !stream.opts.Config.RequireOnDevice {
+					backend = "System"
+				}
+				domain.EmitSTTMetrics(stream.ctx, domain.STTMetrics{
+					Engine:          "Apple Speech",
+					Backend:         backend,
+					ComputeHost:     "local",
+					AudioDurationMS: audioDur.Milliseconds(),
+					FirstMS:         stream.firstPartialMS,
+					LatencyMS:       stepMS,
+					RTF:             computeRTF(time.Duration(stepMS)*time.Millisecond, audioDur),
+					Partial:         true,
+				})
+			}
 			select {
 			case stream.tailUpdates <- struct{}{}:
 			default:

@@ -414,7 +414,7 @@ func formatRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.A
 
 const (
 	capsuleTranscriptMaxLines = 3
-	capsuleTranscriptMaxCols  = 60
+	capsuleTranscriptMaxCols  = 70
 	capsuleTranscriptLineH    = 20
 	capsuleTranscriptLineGap  = 2
 )
