@@ -142,7 +142,7 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 
 			deckChrome := float32(182)
 			if padLandscape {
-				deckChrome = 56
+				deckChrome = 62
 			}
 			totalBottom := deckChrome + max(float32(0), in.BuiltinKeyboardH)
 			maxStage := max(min(float32(120), availH*0.36), availH-totalBottom)
@@ -217,9 +217,9 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 	// Distinguish tablets (iPad / Android tablet landscape, shortEdge >= 560dp)
 	// from wide phones (iPhone SE / iPhone 17 / Android phone landscape).
 	if shortEdge >= 560 {
-		// Tablets use an airy, pared-down 2-column side rail (~104-116dp) for
-		// high-frequency controls while maximizing horizontal Mac canvas width.
-		railW := float32(math.Round(float64(min(float32(116), max(float32(104), vw*0.094)))))
+		// Tablets use an airy, pared-down 2-column side rail (~112-124dp) with
+		// generous thumb targets while keeping wide horizontal Mac canvas.
+		railW := float32(math.Round(float64(min(float32(124), max(float32(112), vw*0.10)))))
 		out := fullscreenLayout{
 			Mode:        fullscreenDockSideRail,
 			MirrorHand:  in.MirrorHand,

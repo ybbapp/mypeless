@@ -909,14 +909,26 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 		t.Fatalf("dual zoom buttons overlapped or merged: toggle=%+v level=%+v", zoomToggle, zoomLevel)
 	}
 
-	// 2. Single-row 48pt compact control bar sits cleanly above the 196pt keyboard with ZERO clipping,
+	// 2. Single-row 54pt spacious control bar sits cleanly above the 196pt keyboard with ZERO clipping,
+	//    features an enlarged Return key (64x42pt) and enlarged modifier/tool buttons (>=38x40pt),
 	//    and the elastic stage reclaims >= 420pt of height (no 44pt truncation!).
 	bar := v.bounds("iPad紧凑键盘控制条")
 	stage := v.bounds("桌面画面")
 	hideBtn := v.bounds("收起键盘")
 	retBtn := v.bounds("回车")
-	if bar.H < 47 || bar.H > 49 {
-		t.Fatalf("expected 48pt single-row iPad keyboard bar, got H=%.1f (%+v)", bar.H, bar)
+	cmdBtn := v.bounds("⌘")
+	pasteBtn := v.bounds("粘贴")
+	if bar.H < 53 || bar.H > 55 {
+		t.Fatalf("expected 54pt single-row iPad keyboard bar, got H=%.1f (%+v)", bar.H, bar)
+	}
+	if retBtn.W < 60 || retBtn.H < 40 {
+		t.Fatalf("expected enlarged iPad keyboard Return button (>=60x40pt), got %+v", retBtn)
+	}
+	if hideBtn.W < 38 || hideBtn.H < 38 || cmdBtn.W < 38 || cmdBtn.H < 38 || pasteBtn.W < 38 || pasteBtn.H < 38 {
+		t.Fatalf("expected enlarged iPad keyboard bar buttons (>=38pt), got hide=%+v cmd=%+v paste=%+v", hideBtn, cmdBtn, pasteBtn)
+	}
+	if retBtn.X+retBtn.W > bar.X+bar.W+0.5 {
+		t.Fatalf("iPad keyboard Return button overflowed bar: ret=%+v bar=%+v", retBtn, bar)
 	}
 	kbdTopY := float32(820 - 20 - 196)
 	if bar.Y+bar.H > kbdTopY+1 || hideBtn.Y+hideBtn.H > kbdTopY+1 || retBtn.Y+retBtn.H > kbdTopY+1 {
@@ -928,6 +940,17 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 	if stage.Y+stage.H > bar.Y+1 {
 		t.Fatalf("stage overlapped iPad compact keyboard bar: stage=%+v bar=%+v", stage, bar)
 	}
+
+	// Verify 1024pt narrow iPad landscape also fits the entire enlarged keyboard bar without overflow.
+	v.Resize(1024, 768)
+	v.Frame()
+	narrowBar := v.bounds("iPad紧凑键盘控制条")
+	narrowRet := v.bounds("回车")
+	if narrowRet.W < 60 || narrowRet.H < 40 || narrowRet.X+narrowRet.W > narrowBar.X+narrowBar.W+0.5 {
+		t.Fatalf("1024pt iPad landscape keyboard Return overflowed or shrunk: ret=%+v bar=%+v", narrowRet, narrowBar)
+	}
+	v.Resize(1180, 820)
+	v.Frame()
 
 	// 3. Deduplicated i18n secure micro-badge: shows single compact "🔒 密码" (<=96pt),
 	//    NEVER verbose/truncated text or duplicate "Built-in keyboard · secure input".
@@ -944,14 +967,24 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 		t.Fatalf("fullscreen focus overlay must not render while keyboard is open: %v", v.Texts())
 	}
 
-	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail!
+	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail
+	//    with a prominent full-width Return button (>=95x48pt) and spacious core buttons (>=44pt tall).
 	handle := v.bounds("键盘下拉收起条")
 	v.Drag(handle.Center(), ui.Point{X: handle.Center().X, Y: handle.Center().Y + 44})
 	v.Frame()
 	if v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "voice" {
 		t.Fatalf("expected downward swipe >=36pt to dismiss keyboard: open=%v mode=%s", v.remote.keyboardOpen.Peek(), v.remote.composerModeValue())
 	}
-	v.bounds("侧边控轨")
+	rail := v.bounds("侧边控轨")
+	railRet := v.bounds("回车")
+	railKbd := v.bounds("展开键盘")
+	railEsc := v.bounds("Esc")
+	if railRet.W < 95 || railRet.H < 48 {
+		t.Fatalf("expected prominent full-width iPad SideRail Return button (>=95x48pt), got %+v (rail=%+v)", railRet, rail)
+	}
+	if railKbd.H < 44 || railEsc.H < 44 {
+		t.Fatalf("expected enlarged iPad SideRail core buttons (>=44pt tall), got kbd=%+v esc=%+v", railKbd, railEsc)
+	}
 }
 
 func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T) {
