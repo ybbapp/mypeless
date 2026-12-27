@@ -96,13 +96,14 @@ func (f *UpdateFeed) Subscribe(ctx context.Context) <-chan updater.UpdateSnapsho
 type Page string
 
 const (
-	PageHome     Page = "home"
-	PageHistory  Page = "history"
-	PageScenes   Page = "scenes"
-	PageSettings Page = "settings"
-	PagePolish   Page = "polish"
-	PageAgent    Page = "agent"
-	PageSystem   Page = "system"
+	PageHome         Page = "home"
+	PageHistory      Page = "history"
+	PageScenes       Page = "scenes"
+	PageSettings     Page = "settings"
+	PagePolish       Page = "polish"
+	PagePhonePairing Page = "phone_pairing"
+	PageAgent        Page = "agent"
+	PageSystem       Page = "system"
 )
 
 // Navigator allows external callers (such as the system tray) to switch
@@ -343,6 +344,8 @@ type MainViewOptions struct {
 	MicMonitor            MicLevelMonitor
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
+	PairNotifier          *PairNotifier
+	IsWindowVisible       func() bool
 	Omni                  OmniService
 	Profile               ProfileService
 	AgentCLI              AgentCLIService
@@ -416,9 +419,13 @@ type appState struct {
 	audioDevsLoaded *mygoui.Signal[bool]
 	audioQuery      atomic.Uint64
 
-	phoneState   *mygoui.Signal[domain.PhoneMicState]
-	phoneDevices *mygoui.Signal[[]phonemic.Device]
-	phoneBusy    *mygoui.Signal[bool]
+	phoneState       *mygoui.Signal[domain.PhoneMicState]
+	phoneDevices     *mygoui.Signal[[]phonemic.Device]
+	phoneBusy        *mygoui.Signal[bool]
+	pairNotifier     *PairNotifier
+	pendingPairItems *mygoui.Signal[[]PendingPairItem]
+	pairBanner       *mygoui.Signal[*PendingPairItem]
+	pairBannerTimer  func()
 
 	micTesting    *mygoui.Signal[bool]
 	micLevel      *mygoui.Signal[float32]
@@ -479,6 +486,9 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	} else if startPage == PagePolish {
 		startPage = PageSettings
 		startSoundTarget = "polish"
+	} else if startPage == PagePhonePairing {
+		startPage = PageSettings
+		startSoundTarget = "phoneMic"
 	}
 
 	if opts.Trial == nil {
@@ -560,6 +570,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		phoneState:          mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
 		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
 		phoneBusy:           mygoui.NewSignal(false),
+		pendingPairItems:    mygoui.NewSignalFunc([]PendingPairItem(nil), pendingPairItemsEqual),
+		pairBanner:          mygoui.NewSignalFunc((*PendingPairItem)(nil), func(a, b *PendingPairItem) bool { return a == b }),
 		micTesting:          mygoui.NewSignal(false),
 		micLevel:            mygoui.NewSignal(float32(0)),
 		micPeak:             mygoui.NewSignal(float32(0)),
@@ -629,6 +641,21 @@ func (s *appState) mount() {
 			s.configTab.Set(0)
 			s.soundTarget = "polish"
 			s.page.Set(PageSettings)
+			return
+		}
+		if p == PagePhonePairing {
+			s.configTab.Set(0)
+			s.soundTarget = "phoneMic"
+			s.page.Set(PageSettings)
+			return
+		}
+		if p == PageSettings && s.configTab.Peek() == 0 {
+			s.dismissPairBanner()
+		}
+	})
+	watchChange(s.configTab.Get, func(tab int) {
+		if tab == 0 && s.page.Peek() == PageSettings {
+			s.dismissPairBanner()
 		}
 	})
 	watchChange(s.settingsDirty.Get, func(dirty bool) {
@@ -667,6 +694,10 @@ func (s *appState) mount() {
 					s.openConfigCenter(0, "polish")
 					return
 				}
+				if p == PagePhonePairing {
+					s.openPhonePairing()
+					return
+				}
 				s.page.Set(p)
 			})
 		})
@@ -695,7 +726,15 @@ func (s *appState) mount() {
 		}()
 	}
 
+	var unsubPair func()
 	mygoui.OnCleanup(func() {
+		if unsubPair != nil {
+			unsubPair()
+		}
+		if s.pairBannerTimer != nil {
+			s.pairBannerTimer()
+			s.pairBannerTimer = nil
+		}
 		for _, cancel := range s.toastTimers {
 			cancel()
 		}
@@ -709,6 +748,41 @@ func (s *appState) mount() {
 	})
 
 	s.watchPhoneMic()
+	if s.opts.PairNotifier != nil {
+		s.pairNotifier = s.opts.PairNotifier
+		unsubPair = s.pairNotifier.Subscribe(
+			func(items []PendingPairItem) {
+				s.post(func() { s.applyPendingPairItems(items) })
+			},
+			func(item PendingPairItem) {
+				s.post(func() { s.handleFirstSeenPair(item) })
+			},
+		)
+	} else if s.opts.PhoneMic != nil {
+		s.pairNotifier = NewPairNotifier(PairNotifierOptions{
+			PhoneMic:   s.opts.PhoneMic,
+			Translator: s.tr,
+			Language: func() domain.Language {
+				if s.ctrl != nil {
+					if l := s.ctrl.Snapshot().Settings.Language; l != "" {
+						return l
+					}
+				}
+				return i18n.DetectUILanguage()
+			},
+			Sink: noopPairNotificationSink{},
+			Now:  s.opts.Now,
+		})
+		unsubPair = s.pairNotifier.Subscribe(
+			func(items []PendingPairItem) {
+				s.post(func() { s.applyPendingPairItems(items) })
+			},
+			func(item PendingPairItem) {
+				s.post(func() { s.handleFirstSeenPair(item) })
+			},
+		)
+		s.pairNotifier.Start(s.ctx)
+	}
 
 	if s.opts.WatchAudioDevices != nil {
 		devCh := s.opts.WatchAudioDevices(s.ctx)
@@ -1398,6 +1472,76 @@ func (s *appState) openSound(target string) {
 }
 
 func (s *appState) openMicSettings() { s.openSound("mic") }
+
+func (s *appState) openPhonePairing() {
+	s.dismissPairBanner()
+	s.soundTarget = "phoneMic"
+	s.configTab.Set(0)
+	s.page.Set(PageSettings)
+	// Bump settingsRevision so if the user is already on Config Center tab 0,
+	// the phone pairing card still re-runs scroll-into-view and highlight.
+	s.settingsRevision.Set(s.settingsRevision.Peek() + 1)
+}
+
+func (s *appState) markPairResolved(deviceID string) {
+	if s.pairNotifier != nil {
+		s.pairNotifier.MarkResolved(deviceID)
+	}
+	if cur := s.pairBanner.Peek(); cur != nil && cur.DeviceID == strings.TrimSpace(deviceID) {
+		s.dismissPairBanner()
+	}
+}
+
+func (s *appState) applyPendingPairItems(items []PendingPairItem) {
+	s.pendingPairItems.Set(items)
+	if cur := s.pairBanner.Peek(); cur != nil {
+		found := false
+		for _, it := range items {
+			if it.DeviceID == cur.DeviceID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.dismissPairBanner()
+		}
+	}
+}
+
+func (s *appState) handleFirstSeenPair(item PendingPairItem) {
+	if s.uiCtx == nil || s.ctx.Err() != nil {
+		return
+	}
+	visible := s.uiCtx.WindowActive().Peek()
+	if s.opts.IsWindowVisible != nil {
+		visible = s.opts.IsWindowVisible()
+	}
+	onPairingPage := s.page.Peek() == PageSettings && s.configTab.Peek() == 0
+	if !visible || onPairingPage {
+		return
+	}
+	cp := item
+	if s.pairBannerTimer != nil {
+		s.pairBannerTimer()
+		s.pairBannerTimer = nil
+	}
+	s.pairBanner.Set(&cp)
+	s.pairBannerTimer = s.uiCtx.After(8*time.Second, func() {
+		if cur := s.pairBanner.Peek(); cur != nil && cur.DeviceID == cp.DeviceID {
+			s.dismissPairBanner()
+		}
+	})
+}
+
+func (s *appState) dismissPairBanner() {
+	if s.pairBannerTimer != nil {
+		s.pairBannerTimer()
+		s.pairBannerTimer = nil
+	}
+	if s.pairBanner.Peek() != nil {
+		s.pairBanner.Set(nil)
+	}
+}
 
 func (s *appState) listProviders() []domain.ProviderProfile {
 	_ = s.providersRev.Get()

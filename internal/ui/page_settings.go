@@ -324,6 +324,91 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		s.settingsDirty.Set(true)
 	})
 
+	renderPhoneSection := func() {
+		if s.opts.PhoneMic == nil {
+			return
+		}
+		wrap := mygoui.Column().Style(style.Width(style.Fill))
+		if s.soundTarget == "phoneMic" {
+			s.soundTarget = ""
+			wrap.ScrollIntoView(mygoui.ScrollIntoViewOptions{Align: style.Start})
+			highlight := mygoui.NewSignal(true)
+			mygoui.OnCleanup(s.uiCtx.After(1100*time.Millisecond, func() { highlight.Set(false) }))
+			wrap.Style(
+				style.Radius(14),
+				style.BorderWidth(2),
+				style.Dynamic(func() style.Attr {
+					if highlight.Get() {
+						return style.BorderColor(style.Palette.Accent)
+					}
+					return style.BorderColor(style.Transparent)
+				}),
+			)
+		}
+		wrap.Children(func() {
+			renderPhoneMicPanel(s, lang, true, qrExpanded)
+		})
+	}
+
+	hoistPhone := s.opts.PhoneMic != nil && len(s.pendingPairItems.Peek()) > 0
+	if s.opts.PhoneMic != nil && !hoistPhone {
+		mygoui.DynamicOn(func() int {
+			return len(s.pendingPairItems.Get())
+		}, func(count int) {
+			icons := getIcons()
+			if count > 0 {
+				mygoui.Row().Style(
+					style.Width(style.Fill),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Padding(10, 14),
+					style.Radius(12),
+					style.BorderWidth(1),
+					style.Gap(10),
+					style.Dynamic(func() style.Attr {
+						fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+						return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(.38)))
+					}),
+				).Children(func() {
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0)).Children(func() {
+						mygoui.Icon(icons.phone).Style(style.Width(15), style.Height(15), style.NoShrink(true))
+						mygoui.Text(t(s.tr, lang, "pair.notify.entryTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+						mygoui.Text(t(s.tr, lang, "pair.notify.entryPending", count)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+					})
+					mygoui.PrimaryButton(t(s.tr, lang, "dock.review")).
+						Label(t(s.tr, lang, "dock.review")).
+						Style(style.Padding(4, 12), style.NoShrink(true)).
+						OnClick(s.openPhonePairing)
+				})
+				return
+			}
+			mygoui.Row().Style(
+				style.Width(style.Fill),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Padding(8, 12),
+				style.Radius(10),
+				style.BorderWidth(1),
+				style.BorderColor(style.Palette.Border),
+				style.Background(style.Palette.Surface),
+				style.Gap(10),
+			).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Icon(icons.phone).Style(style.Width(14), style.Height(14), style.NoShrink(true))
+					mygoui.Text(t(s.tr, lang, "pair.notify.entryTitle")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+					mygoui.Text(t(s.tr, lang, "pair.notify.entryHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+				})
+				mygoui.Button(t(s.tr, lang, "dock.review")).
+					Label(t(s.tr, lang, "pair.notify.entryTitle")).
+					Style(style.Padding(3, 10), style.NoShrink(true)).
+					OnClick(s.openPhonePairing)
+			})
+		})
+	}
+	if hoistPhone {
+		renderPhoneSection()
+	}
+
 	// Card 1: Minimal Microphone Card
 	soundCard(s, "mic").Children(func() {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
@@ -358,7 +443,9 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		draftSwitch(s, "settings.autoStopOnSilence", draft.AutoStopOnSilence, func(c *domain.Settings, v bool) { c.AutoStopOnSilence = v })
 	})
 
-	renderPhoneMicPanel(s, lang, true, qrExpanded)
+	if !hoistPhone {
+		renderPhoneSection()
+	}
 
 	// Card 2: Speech Recognition (pure selector: zero API Key inputs, zero BaseURL inputs)
 	sttOnDeviceSig := mygoui.NewSignal(draft.STT.RequireOnDevice)

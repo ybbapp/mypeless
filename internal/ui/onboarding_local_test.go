@@ -315,7 +315,7 @@ func TestLANPairingSendAndReceiveUI(t *testing.T) {
 
 	// 1. Send mode -> displays 6-digit spaced Menlo code and countdown.
 	waitFor(t, tt, "lan pairing card visible", func() bool {
-		return tt.HasText("局域网快速配对") && tt.HasText("发送本机配置")
+		return tt.HasText("电脑间配置同步配对") && tt.HasText("发送本机配置")
 	})
 	syncClick(t, tt, "发送本机配置")
 	waitFor(t, tt, "6-digit code displayed", func() bool {

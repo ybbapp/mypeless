@@ -72,6 +72,14 @@ func dockNotices(s *appState, lang domain.Language) []notice {
 		}
 		items = append(items, notice{title, toneDanger, label("update.retry"), retry, "", nil})
 	}
+	if pending := s.pendingPairItems.Get(); len(pending) > 0 {
+		first := pending[0].DisplayName()
+		title := label("dock.notice.pair.single", first)
+		if len(pending) > 1 {
+			title = label("dock.notice.pair.multiple", first, len(pending))
+		}
+		items = append(items, notice{title, toneAccent, label("dock.review"), s.openPhonePairing, "", nil})
+	}
 	st := s.permStatus.Get()
 	snap := s.snap.Get()
 	var basic, global bool
@@ -108,7 +116,83 @@ func dockNotices(s *appState, lang domain.Language) []notice {
 	return items
 }
 
+func renderPairNotifyBanner(s *appState, lang domain.Language) {
+	icons := getIcons()
+	mygoui.DynamicOn(func() string {
+		item := s.pairBanner.Get()
+		if item == nil {
+			return ""
+		}
+		return item.DeviceID + "|" + item.DisplayName()
+	}, func(key string) {
+		if key == "" {
+			return
+		}
+		item := mygoui.Untrack(s.pairBanner.Peek)
+		if item == nil {
+			return
+		}
+		title := t(s.tr, lang, "dock.notice.pair.single", item.DisplayName())
+		action := t(s.tr, lang, "pair.notify.bannerAction")
+		mygoui.Overlay(func() {
+			fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+			mygoui.Row().Style(
+				style.Position(style.Absolute),
+				style.Top(12),
+				style.Left(0),
+				style.Right(0),
+				style.Justify(style.Center),
+				style.ZIndex(220),
+			).Children(func() {
+				mygoui.Row().Style(
+					style.Align(style.Center),
+					style.Gap(10),
+					style.Padding(8, 12),
+					style.Radius(12),
+					style.Background(style.LightDark(style.RGBA(255, 255, 255, 0.98), style.RGBA(26, 30, 39, 0.97))),
+					style.BorderWidth(1),
+					style.BorderColor(fg.Alpha(.38)),
+					style.Shadow(toastFloatingShadows),
+					style.MaxWidth(440),
+				).Children(func() {
+					mygoui.Box().Style(
+						style.Width(26),
+						style.Height(26),
+						style.Radius(8),
+						style.Align(style.Center),
+						style.Justify(style.Center),
+						style.NoShrink(true),
+						style.Background(bg),
+						style.TextColor(fg),
+					).Children(func() {
+						mygoui.Icon(icons.phone).Style(style.Width(14), style.Height(14))
+					})
+					mygoui.ButtonBase().
+						Label(title).
+						OnClick(s.openPhonePairing).
+						Style(style.Grow(1), style.Width(0), style.Cursor(style.CursorPointer)).
+						Children(func() {
+							mygoui.Text(title).Style(style.FontSize(12.5), style.FontWeight(style.Medium), style.SingleLine(true))
+						})
+					mygoui.PrimaryButton(action).
+						Label(action).
+						Style(style.Padding(4, 10), style.FontSize(11.5), style.NoShrink(true)).
+						OnClick(s.openPhonePairing)
+					mygoui.ButtonBase().
+						Label(t(s.tr, lang, "common.close")).
+						OnClick(s.dismissPairBanner).
+						Style(style.Width(22), style.Height(22), style.Radius(11), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer)).
+						Children(func() {
+							mygoui.Icon(icons.close).Style(style.Width(12), style.Height(12))
+						})
+				})
+			})
+		})
+	})
+}
+
 func renderDock(s *appState, lang domain.Language) {
+	renderPairNotifyBanner(s, lang)
 	placement := mygoui.Placement{Side: mygoui.SideRight, Align: style.End, Offset: 8}
 	mygoui.Column().Style(style.Padding(0, 12), style.NoShrink(true)).Children(func() {
 		mygoui.DynamicOn(func() string {
