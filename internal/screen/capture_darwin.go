@@ -160,20 +160,25 @@ type streamer struct {
 	onCursor         atomic.Pointer[func(domain.ScreenCursorState)]
 	pendingBWE       atomic.Int64
 	bweQueued        atomic.Bool
+	clientCapsSet    bool
+	clientZeroCopy   bool
+	clientRefreshHz  int
+	clientHEVCMain10 bool
 }
 
 type capture struct {
-	frames           sync.Mutex
-	closed           bool
-	owner            *streamer
-	stream, delegate objc.ID
-	queue            uintptr
-	width, height    int
-	capW, capH       int
-	policy           adaptive
-	status           domain.ScreenStreamStatus
-	videoProfile     HEVCProfile
-	encoder          *encoder
+	frames                sync.Mutex
+	closed                bool
+	owner                 *streamer
+	stream, delegate      objc.ID
+	queue                 uintptr
+	width, height         int
+	capW, capH            int
+	policy                adaptive
+	status                domain.ScreenStreamStatus
+	videoProfile          HEVCProfile
+	hevcMain10Unsupported bool
+	encoder               *encoder
 	pixel            uintptr // last ready-to-encode buffer (outW x outH)
 	rawPixel         uintptr // last captured source buffer (capW x capH)
 	lens             *lensCompositor
@@ -335,12 +340,40 @@ func (service *streamer) Start(ctx context.Context, codec domain.ScreenCodec, on
 	return service.StartWithLevel(ctx, codec, 40, onSample, onStatus)
 }
 
+func initialHEVCProfile(codec domain.ScreenCodec, clientMain10 bool) HEVCProfile {
+	if codec == domain.ScreenCodecHEVC && clientMain10 {
+		return HEVCMain10
+	}
+	return HEVCMain8
+}
+
+func applyStatsUpdate(run *capture, stats domain.ScreenClientStats, now time.Time, switchProfile func(HEVCProfile) (switched bool, unsupported bool)) (bool, adaptiveAction) {
+	if run.status.Codec == domain.ScreenCodecHEVC && !run.hevcMain10Unsupported {
+		want := chooseProfile(stats, false, stats.HEVCMain10)
+		if want == H264Fallback {
+			want = HEVCMain8
+		}
+		if want != run.videoProfile {
+			switched, unsupported := switchProfile(want)
+			if unsupported && want == HEVCMain10 {
+				run.hevcMain10Unsupported = true
+			}
+			if switched {
+				run.policy.resetGrace(now)
+				return true, adaptiveNone
+			}
+		}
+	}
+	return false, run.policy.step(now, stats)
+}
+
 func (service *streamer) StartWithLevel(ctx context.Context, codec domain.ScreenCodec, level int, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if service.current != nil {
 		return domain.ErrBusy
 	}
+	service.pendingBWE.Store(0)
 	camera := service.initial
 	service.initial = zoomCamera{}
 	maxEdge := service.initialMaxEdge
@@ -387,8 +420,13 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	defer release(display)
 	activeID := send[uint32](display, "displayID")
 	physW, physH := displayPixelSize(activeID, send[int](display, "width"), send[int](display, "height"))
-	run := &capture{owner: service, displayID: activeID, width: physW, height: physH, policy: newAdaptive(), onSample: onSample, onStatus: onStatus, settleStep: len(postStopSettleDelays), videoProfile: HEVCMain8}
+	initialProfile := initialHEVCProfile(codec, service.clientHEVCMain10)
+	run := &capture{owner: service, displayID: activeID, width: physW, height: physH, policy: newAdaptive(), onSample: onSample, onStatus: onStatus, settleStep: len(postStopSettleDelays), videoProfile: initialProfile}
 	run.policy.setDisplayHz(displayRefreshHz(activeID))
+	if service.clientCapsSet {
+		run.policy.setClientVideoCaps(service.clientZeroCopy, service.clientRefreshHz)
+	}
+	run.policy.resetGrace(time.Now())
 	run.tracker.Reset(activeID)
 	if codec == domain.ScreenCodecH264 {
 		run.policy.limitH264(level)
@@ -418,6 +456,9 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	run.videoProfile = run.encoder.profileToHEVC()
+	if initialProfile == HEVCMain10 && run.videoProfile != HEVCMain10 {
+		run.hevcMain10Unsupported = true
+	}
 	log.Printf("screen: start display=%d codec=%s profile=%s size=%dx%d fps=%d tier=%d cap=%dx%d", activeID, run.status.Codec, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS, run.status.Tier, run.capW, run.capH)
 	run.encoder.setIdle(run.encoderIdle)
 	defer func() {
@@ -677,6 +718,7 @@ func (run *capture) switchDisplay(targetID uint32) {
 	}
 	next.Displays = run.owner.listDisplaysLocked(resolvedID)
 	run.status = next
+	run.policy.resetGrace(time.Now())
 	run.pending.Store(true)
 	run.frames.Unlock()
 	if oldEnc != nil {
@@ -1006,6 +1048,7 @@ func (service *streamer) stop(expected *capture) error {
 		return nil
 	}
 	service.current = nil
+	service.pendingBWE.Store(0)
 	service.releaseSleepAssertionLocked()
 	hasDisabled := len(service.disabledDisplays) > 0
 	service.mu.Unlock()
@@ -1050,41 +1093,49 @@ func (service *streamer) RequestKeyframe() {
 func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	service.clientCapsSet = true
+	service.clientZeroCopy = stats.ZeroCopy
+	service.clientRefreshHz = stats.MaxRefreshHz
+	service.clientHEVCMain10 = stats.HEVCMain10
 	run := service.current
 	if run == nil {
 		return
 	}
-	if run.status.Codec == domain.ScreenCodecHEVC {
-		want := chooseProfile(stats, false, stats.HEVCMain10)
-		if want == H264Fallback {
-			want = HEVCMain8
-		}
-		if want != run.videoProfile {
-			var oldEnc *encoder
-			run.frames.Lock()
-			if !run.closed {
-				if replacement, err := newEncoderWithFallback(run.status, run.onSample, run.fail, want); err == nil {
-					oldEnc = run.encoder
-					prevProfile := run.videoProfile
-					replacement.setIdle(run.encoderIdle)
-					run.encoder = replacement
-					run.videoProfile = replacement.profileToHEVC()
-					if run.videoProfile != prevProfile {
-						log.Printf("screen: switched HEVC profile %s -> %s (size=%dx%d fps=%d)", prevProfile, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS)
-					}
-					run.pending.Store(true)
-					run.submit()
+	now := time.Now()
+	switchedProfile, action := applyStatsUpdate(run, stats, now, func(want HEVCProfile) (bool, bool) {
+		var oldEnc *encoder
+		switched, unsupported := false, false
+		run.frames.Lock()
+		if !run.closed {
+			if replacement, err := newEncoderWithFallback(run.status, run.onSample, run.fail, want); err == nil {
+				oldEnc = run.encoder
+				prevProfile := run.videoProfile
+				replacement.setIdle(run.encoderIdle)
+				run.encoder = replacement
+				run.videoProfile = replacement.profileToHEVC()
+				if run.videoProfile != prevProfile {
+					switched = true
+					log.Printf("screen: switched HEVC profile %s -> %s (size=%dx%d fps=%d)", prevProfile, run.videoProfile, run.status.Width, run.status.Height, run.status.FPS)
 				} else {
-					log.Printf("screen: HEVC profile %s unavailable, retaining previous encoder: %v", want, err)
+					unsupported = true
 				}
-			}
-			run.frames.Unlock()
-			if oldEnc != nil {
-				oldEnc.close()
+				run.pending.Store(true)
+				run.submit()
+			} else {
+				unsupported = true
+				log.Printf("screen: HEVC profile %s unavailable, retaining previous encoder: %v", want, err)
 			}
 		}
+		run.frames.Unlock()
+		if oldEnc != nil {
+			oldEnc.close()
+		}
+		return switched, unsupported
+	})
+	if switchedProfile {
+		return
 	}
-	switch run.policy.step(time.Now(), stats) {
+	switch action {
 	case adaptiveTierChanged:
 		run.adjust()
 	case adaptiveBitrateOnly:
@@ -1145,8 +1196,23 @@ func (service *streamer) applyBWESync(bps int) {
 func (service *streamer) SetClientVideoCaps(zeroCopy bool, maxRefreshHz int) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	service.clientCapsSet = true
+	service.clientZeroCopy = zeroCopy
+	service.clientRefreshHz = maxRefreshHz
 	if service.current != nil {
 		service.current.policy.setClientVideoCaps(zeroCopy, maxRefreshHz)
+	}
+}
+
+func (service *streamer) SetClientCaps(stats domain.ScreenClientStats) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	service.clientCapsSet = true
+	service.clientZeroCopy = stats.ZeroCopy
+	service.clientRefreshHz = stats.MaxRefreshHz
+	service.clientHEVCMain10 = stats.HEVCMain10
+	if service.current != nil {
+		service.current.policy.setClientVideoCaps(stats.ZeroCopy, stats.MaxRefreshHz)
 	}
 }
 
@@ -1189,6 +1255,7 @@ func (run *capture) adjust() {
 		return
 	}
 	run.status = next
+	run.policy.resetGrace(time.Now())
 	run.pending.Store(true)
 	run.submit()
 	run.frames.Unlock()

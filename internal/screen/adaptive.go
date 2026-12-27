@@ -16,12 +16,20 @@ var tiers = [...]struct{ edge, fps, hevc, h264 int }{
 	{3200, 60, 26000000, 36000000},
 }
 
+const (
+	adaptiveGraceWindow = 4 * time.Second
+	adaptiveStaticFPS   = 4.0
+)
+
 type adaptive struct {
 	tier, ceiling, h264Ceiling, blocks int
 	displayHz                          int
+	manualMaxEdge                      int
+	severeStreak                       int
 	bitrateScale                       float64
 	sent                               *frameWindow
 	changed, stable, lastReport, burst time.Time
+	graceUntil                         time.Time
 	losses                             int
 	bweBitrate                         int
 	bweReference                       int
@@ -31,6 +39,22 @@ type adaptive struct {
 	fpsCap                             int
 }
 
+func (policy *adaptive) resetGrace(now time.Time) {
+	policy.changed = now
+	policy.graceUntil = now.Add(adaptiveGraceWindow)
+	policy.stable = time.Time{}
+	policy.lastReport = now
+	policy.severeStreak = 0
+}
+
+func (policy *adaptive) inGrace(now time.Time) bool {
+	return !policy.graceUntil.IsZero() && now.Before(policy.graceUntil)
+}
+
+func (policy *adaptive) isManual() bool {
+	return policy.manualMaxEdge > 0
+}
+
 // applyBWE folds a GCC estimate into the continuous bitrate scale. Estimates
 // are smoothed and bounded so a quiet desktop cannot be mistaken for loss of
 // capacity while still allowing congestion to reduce bitrate quickly.
@@ -38,7 +62,7 @@ func (policy *adaptive) applyBWE(now time.Time, estimate int, sentFPS float64) b
 	if estimate <= 0 {
 		return false
 	}
-	if sentFPS < 1 && policy.bweBitrate > 0 && estimate < policy.bweBitrate/2 {
+	if sentFPS < adaptiveStaticFPS {
 		return false
 	}
 	const minBWE = 800_000
@@ -56,7 +80,11 @@ func (policy *adaptive) applyBWE(now time.Time, estimate int, sentFPS float64) b
 	policy.bweBitrate, policy.bweAt = estimate, now
 	base := max(1, policy.bweReference)
 	scale := float64(estimate) / float64(base)
-	scale = min(1.0, max(0.55, scale))
+	minScale := 0.55
+	if policy.isManual() {
+		minScale = 0.70
+	}
+	scale = min(1.0, max(minScale, scale))
 	if abs(scale-policy.bitrateScale) < 0.02 {
 		return false
 	}
@@ -136,6 +164,8 @@ func (policy *adaptive) applyMaxEdge(maxEdge int) bool {
 	if maxEdge <= 0 {
 		return false
 	}
+	policy.manualMaxEdge = maxEdge
+	policy.severeStreak = 0
 	wantCeiling := 3
 	wantFloor := 2
 	switch {
@@ -244,7 +274,8 @@ const (
 
 func (policy *adaptive) lower(now time.Time) bool {
 	policy.stable = time.Time{}
-	if policy.tier == 0 || now.Sub(policy.changed) < 3*time.Second {
+	policy.severeStreak = 0
+	if policy.tier == 0 || policy.inGrace(now) || now.Sub(policy.changed) < 3*time.Second {
 		return false
 	}
 	policy.tier--
@@ -255,11 +286,18 @@ func (policy *adaptive) lower(now time.Time) bool {
 
 func (policy *adaptive) loss(now time.Time) bool {
 	policy.stable = time.Time{}
+	if policy.inGrace(now) {
+		return false
+	}
 	if now.Sub(policy.burst) > time.Second {
 		policy.burst, policy.losses = now, 0
 	}
 	policy.losses++
-	return policy.losses >= 3 && policy.lower(now)
+	threshold := 3
+	if policy.isManual() {
+		threshold = 5
+	}
+	return policy.losses >= threshold && policy.lower(now)
 }
 
 func (policy *adaptive) update(now time.Time, stats domain.ScreenClientStats) bool {
@@ -274,20 +312,57 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 	}
 	if now.Sub(policy.lastReport) > 3*time.Second {
 		policy.stable = time.Time{}
+		policy.severeStreak = 0
 	}
 	policy.lastReport = now
+	// During startup/switch/wake/profile grace window, hold steady so the
+	// encoder, WebRTC, and BWE stabilize without spurious downgrades.
+	if policy.inGrace(now) {
+		policy.stable = time.Time{}
+		policy.severeStreak = 0
+		return adaptiveNone
+	}
 	sentFPS := policy.sent.fps(now)
-	if stats.Dropped >= 3 || stats.RTTMs > 90 || (sentFPS >= 15 && stats.FPS >= 0 && stats.FPS < sentFPS*.45) {
+	staticCadence := sentFPS < adaptiveStaticFPS
+	severe := !staticCadence && (stats.Dropped >= 3 || stats.RTTMs > 90 || (sentFPS >= 15 && stats.FPS >= 0 && stats.FPS < sentFPS*.45))
+	if severe {
+		if policy.isManual() {
+			policy.severeStreak++
+			if policy.severeStreak < 2 {
+				policy.stable = time.Time{}
+				next := max(0.65, policy.bitrateScale*0.85)
+				if next < policy.bitrateScale-0.02 {
+					policy.bitrateScale = next
+					return adaptiveBitrateOnly
+				}
+				return adaptiveNone
+			}
+		}
 		if policy.lower(now) {
 			return adaptiveTierChanged
 		}
 		return adaptiveNone
 	}
+	policy.severeStreak = 0
 	// Mild Wi-Fi jitter: trim bitrate smoothly in-place without flashing resolution.
+	// On low-motion / static / lock-screen keepalive (<4 fps), ignore transient RTT
+	// and stray drop spikes so waking or unlocking never crushes image quality.
 	mildLag := sentFPS >= 15 && stats.FPS >= 0 && stats.FPS < sentFPS*.65
-	if stats.Dropped >= 1 || stats.RTTMs >= 65 || mildLag {
+	var mild bool
+	if !staticCadence {
+		if policy.isManual() {
+			mild = stats.Dropped >= 2 || stats.RTTMs >= 80 || mildLag
+		} else {
+			mild = stats.Dropped >= 1 || stats.RTTMs >= 65 || mildLag
+		}
+	}
+	if mild {
 		policy.stable = time.Time{}
-		next := max(0.55, policy.bitrateScale*0.85)
+		floor, factor := 0.55, 0.85
+		if policy.isManual() {
+			floor, factor = 0.70, 0.90
+		}
+		next := max(floor, policy.bitrateScale*factor)
 		if next < policy.bitrateScale-0.02 {
 			policy.bitrateScale = next
 			return adaptiveBitrateOnly
@@ -297,14 +372,18 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 	// ScreenCaptureKit is event-driven: quiet desktops often send <4 fps.
 	// Allow upgrading whenever LAN RTT is low, zero frames dropped, and the
 	// client keeps up with the actual sent cadence.
-	keepingUp := sentFPS < 4 || (stats.FPS >= 0 && stats.FPS >= sentFPS*.85)
+	keepingUp := sentFPS < adaptiveStaticFPS || (stats.FPS >= 0 && stats.FPS >= sentFPS*.85)
 	if stats.Dropped > 0 || stats.RTTMs >= 50 || !keepingUp {
 		policy.stable = time.Time{}
 		return adaptiveNone
 	}
 	// Recover continuous bitrate scale smoothly before stepping up resolution.
 	if policy.bitrateScale < 0.99 {
-		policy.bitrateScale = min(1.0, policy.bitrateScale+0.15)
+		stepUp := 0.15
+		if policy.isManual() {
+			stepUp = 0.30
+		}
+		policy.bitrateScale = min(1.0, policy.bitrateScale+stepUp)
 		return adaptiveBitrateOnly
 	}
 	if policy.tier >= policy.ceiling {
@@ -314,7 +393,11 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 	if policy.stable.IsZero() {
 		policy.stable = now
 	}
-	if now.Sub(policy.stable) < 2*time.Second {
+	requiredStable := 2 * time.Second
+	if policy.isManual() {
+		requiredStable = time.Second
+	}
+	if now.Sub(policy.stable) < requiredStable {
 		return adaptiveNone
 	}
 	policy.tier++

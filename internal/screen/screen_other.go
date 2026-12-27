@@ -25,3 +25,4 @@ func (unsupported) RequestKeyframe()                     {}
 func (unsupported) UpdateStats(domain.ScreenClientStats) {}
 func (unsupported) ApplyBWE(int)                         {}
 func (unsupported) SetClientVideoCaps(bool, int)         {}
+func (unsupported) SetClientCaps(domain.ScreenClientStats) {}

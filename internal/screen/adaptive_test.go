@@ -61,22 +61,29 @@ func TestTiers(t *testing.T) {
 func TestAdaptive(t *testing.T) {
 	policy := newAdaptive()
 	now := time.Now()
+	recordActive := func(at time.Time) {
+		for frame := range 40 {
+			policy.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
+		}
+	}
 	update := func(second int, stats domain.ScreenClientStats, want bool) {
 		t.Helper()
-		if policy.update(now.Add(time.Duration(second)*time.Second), stats) != want {
+		at := now.Add(time.Duration(second) * time.Second)
+		if policy.update(at, stats) != want {
 			t.Fatal(second, policy)
 		}
 	}
 	good := domain.ScreenClientStats{FPS: 45, RTTMs: 12}
+	recordActive(now)
 	// Single stray drop must NOT falsely downgrade; >=3 drops lowers tier.
 	update(0, domain.ScreenClientStats{FPS: 45, Dropped: 1, RTTMs: 12}, false)
+	recordActive(now.Add(1 * time.Second))
 	update(1, domain.ScreenClientStats{FPS: 45, Dropped: 3, RTTMs: 12}, true)
 	// Cooldown prevents immediate second downgrade.
+	recordActive(now.Add(2 * time.Second))
 	update(2, domain.ScreenClientStats{FPS: 30, RTTMs: 95}, false)
 	// Severe decode lag under active stream lowers tier once cooldown passes.
-	for frame := range 40 {
-		policy.sent.record(now.Add(4*time.Second - time.Duration(frame)*time.Second/20))
-	}
+	recordActive(now.Add(4 * time.Second))
 	update(4, domain.ScreenClientStats{FPS: 8}, true)
 	if policy.tier != 0 {
 		t.Fatalf("expected tier 0, got %d", policy.tier)
@@ -116,11 +123,128 @@ func TestStaticScreenAndPacing(t *testing.T) {
 	if !policy.update(now, domain.ScreenClientStats{FPS: 6.0}) || policy.sent.fps(now.Add(2*time.Second)) != 0 {
 		t.Fatal("bad congestion threshold or window")
 	}
-	if policy.update(now.Add(5*time.Second), domain.ScreenClientStats{}) || !policy.update(now.Add(6*time.Second), domain.ScreenClientStats{FPS: -1, RTTMs: 91}) {
-		t.Fatal("static screen RTT")
+	// Static / idle cadence (<4 fps) must ignore transient RTT spikes and stray drops.
+	staticAt := now.Add(6 * time.Second)
+	policy.sent.record(staticAt.Add(-500 * time.Millisecond)) // 0.5 fps keepalive
+	if act := policy.step(staticAt, domain.ScreenClientStats{FPS: 0.5, RTTMs: 120, Dropped: 1}); act != adaptiveNone {
+		t.Fatalf("static keepalive must ignore RTT/drop spike, got %v tier=%d scale=%.2f", act, policy.tier, policy.bitrateScale)
+	}
+	if act := policy.step(staticAt.Add(time.Second), domain.ScreenClientStats{FPS: -1, RTTMs: 91, Dropped: 3}); act != adaptiveNone {
+		t.Fatalf("static screen RTT/drop spike must not downgrade, got %v tier=%d scale=%.2f", act, policy.tier, policy.bitrateScale)
 	}
 	if skipFrame(now, now.Add(38*time.Millisecond), 24, false) || !skipFrame(now, now.Add(30*time.Millisecond), 24, false) {
 		t.Fatal("SCK jitter tolerance")
+	}
+}
+
+func TestAdaptiveGraceWindow(t *testing.T) {
+	policy := newAdaptive()
+	policy.tier = 3
+	now := time.Now()
+	policy.resetGrace(now)
+	for sec := 0; sec <= 3; sec++ {
+		at := now.Add(time.Duration(sec) * time.Second)
+		for frame := range 40 {
+			policy.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
+		}
+		if act := policy.step(at, domain.ScreenClientStats{FPS: 5, Dropped: 5, RTTMs: 150}); act != adaptiveNone {
+			t.Fatalf("grace window sec=%d must hold steady, got %v", sec, act)
+		}
+		for range 5 {
+			if policy.loss(at) {
+				t.Fatalf("grace window sec=%d must ignore PLI loss downgrade", sec)
+			}
+		}
+	}
+	if policy.tier != 3 || policy.bitrateScale != 1.0 {
+		t.Fatalf("expected tier=3 scale=1.0 during grace, got tier=%d scale=%.2f", policy.tier, policy.bitrateScale)
+	}
+	after := now.Add(4100 * time.Millisecond)
+	for frame := range 40 {
+		policy.sent.record(after.Add(-time.Duration(frame) * time.Second / 20))
+	}
+	if act := policy.step(after, domain.ScreenClientStats{FPS: 5, Dropped: 5, RTTMs: 150}); act != adaptiveTierChanged || policy.tier != 2 {
+		t.Fatalf("expected downgrade after grace window, got act=%v tier=%d", act, policy.tier)
+	}
+}
+
+func TestAdaptiveStaticKeepaliveProtection(t *testing.T) {
+	policy := newAdaptive()
+	policy.tier = 4
+	policy.ceiling = 4
+	base := time.Now()
+	// 0.5 fps keepalive (1 frame every 2s) and low-motion 3 fps (<4 fps).
+	for _, gap := range []time.Duration{2 * time.Second, 350 * time.Millisecond} {
+		p := newAdaptive()
+		p.tier = 4
+		p.ceiling = 4
+		at := base
+		if gap == 2*time.Second {
+			p.sent.record(at.Add(-200 * time.Millisecond))
+		} else {
+			for i := range 6 {
+				p.sent.record(at.Add(-time.Duration(i) * gap))
+			}
+		}
+		if fps := p.sent.fps(at); fps >= adaptiveStaticFPS {
+			t.Fatalf("expected sentFPS < 4, got %.2f", fps)
+		}
+		for i, stats := range []domain.ScreenClientStats{
+			{FPS: 0.5, RTTMs: 150},
+			{FPS: 0.5, RTTMs: 95, Dropped: 1},
+			{FPS: 1, RTTMs: 70, Dropped: 2},
+			{FPS: 0.5, RTTMs: 200, Dropped: 3},
+		} {
+			if act := p.step(at.Add(time.Duration(i)*time.Second), stats); act != adaptiveNone {
+				t.Fatalf("gap=%v stats=%+v triggered %v", gap, stats, act)
+			}
+		}
+		if p.tier != 4 || p.bitrateScale != 1.0 {
+			t.Fatalf("gap=%v expected tier=4 scale=1.0, got tier=%d scale=%.2f", gap, p.tier, p.bitrateScale)
+		}
+	}
+}
+
+func TestAdaptiveManualPresetResilience(t *testing.T) {
+	policy := newAdaptive()
+	policy.applyMaxEdge(2560)
+	policy.tier = 4
+	now := time.Now()
+	recordActive := func(at time.Time) {
+		for frame := range 40 {
+			policy.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
+		}
+	}
+	// Single stray drop and moderate RTT jitter do not touch manual preset.
+	recordActive(now)
+	if act := policy.step(now, domain.ScreenClientStats{FPS: 45, Dropped: 1, RTTMs: 75}); act != adaptiveNone {
+		t.Fatalf("manual preset should ignore mild jitter, got %v", act)
+	}
+	// First severe congestion trims bitrate in-place without dropping tier.
+	at1 := now.Add(time.Second)
+	recordActive(at1)
+	if act := policy.step(at1, domain.ScreenClientStats{FPS: 45, Dropped: 4, RTTMs: 120}); act != adaptiveBitrateOnly || policy.tier != 4 {
+		t.Fatalf("first severe report in manual mode should trim bitrate only, got act=%v tier=%d", act, policy.tier)
+	}
+	// Second consecutive severe report falls back one tier as safety net.
+	at2 := now.Add(2 * time.Second)
+	recordActive(at2)
+	if act := policy.step(at2, domain.ScreenClientStats{FPS: 45, Dropped: 4, RTTMs: 120}); act != adaptiveTierChanged || policy.tier != 3 {
+		t.Fatalf("sustained severe congestion in manual mode should drop tier, got act=%v tier=%d", act, policy.tier)
+	}
+	// Clean reports rapidly recover bitrate and climb back to tier 4.
+	at3 := now.Add(3 * time.Second)
+	recordActive(at3)
+	if act := policy.step(at3, domain.ScreenClientStats{FPS: 45, RTTMs: 8}); act != adaptiveBitrateOnly || policy.bitrateScale < 0.99 {
+		t.Fatalf("expected rapid bitrate recovery, got act=%v scale=%.2f", act, policy.bitrateScale)
+	}
+	at4 := now.Add(4 * time.Second)
+	recordActive(at4)
+	policy.step(at4, domain.ScreenClientStats{FPS: 45, RTTMs: 8})
+	at5 := now.Add(5 * time.Second)
+	recordActive(at5)
+	if act := policy.step(at5, domain.ScreenClientStats{FPS: 45, RTTMs: 8}); act != adaptiveTierChanged || policy.tier != 4 {
+		t.Fatalf("expected manual preset recovery to tier 4, got act=%v tier=%d", act, policy.tier)
 	}
 }
 
@@ -153,8 +277,17 @@ func TestContinuousBitrateAdjustment(t *testing.T) {
 	}
 
 	now := time.Now()
-	// Mild single drop trims bitrate in-place WITHOUT changing resolution tier.
-	if act := policy.step(now, domain.ScreenClientStats{FPS: 60, Dropped: 1, RTTMs: 12}); act != adaptiveBitrateOnly {
+	recordActive := func(p *adaptive, at time.Time) {
+		for frame := range 40 {
+			p.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
+		}
+	}
+	// Manual preset ignores a single stray drop; Dropped>=2 trims bitrate in-place WITHOUT changing tier.
+	recordActive(&policy, now)
+	if act := policy.step(now, domain.ScreenClientStats{FPS: 60, Dropped: 1, RTTMs: 12}); act != adaptiveNone {
+		t.Fatalf("manual preset should ignore single stray drop, got %v", act)
+	}
+	if act := policy.step(now, domain.ScreenClientStats{FPS: 60, Dropped: 2, RTTMs: 12}); act != adaptiveBitrateOnly {
 		t.Fatalf("expected in-place bitrate trim, got %v", act)
 	}
 	if policy.tier != 5 || policy.bitrateScale >= 1.0 {
@@ -162,9 +295,19 @@ func TestContinuousBitrateAdjustment(t *testing.T) {
 	}
 	// Clean reports recover bitrateScale smoothly back to 1.0.
 	for i := 1; i <= 3; i++ {
-		policy.step(now.Add(time.Duration(i)*time.Second), domain.ScreenClientStats{FPS: 60, Dropped: 0, RTTMs: 8})
+		at := now.Add(time.Duration(i) * time.Second)
+		recordActive(&policy, at)
+		policy.step(at, domain.ScreenClientStats{FPS: 60, Dropped: 0, RTTMs: 8})
 	}
 	if policy.bitrateScale < 0.99 {
 		t.Fatalf("expected bitrateScale recovered to 1.0, got %.2f", policy.bitrateScale)
+	}
+
+	// Auto mode trims bitrate in-place on a single drop under active stream.
+	auto := newAdaptive()
+	auto.tier = 3
+	recordActive(&auto, now)
+	if act := auto.step(now, domain.ScreenClientStats{FPS: 60, Dropped: 1, RTTMs: 12}); act != adaptiveBitrateOnly || auto.tier != 3 || auto.bitrateScale >= 1.0 {
+		t.Fatalf("expected auto in-place bitrate trim, got act=%v tier=%d scale=%.2f", act, auto.tier, auto.bitrateScale)
 	}
 }

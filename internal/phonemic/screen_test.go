@@ -401,3 +401,253 @@ func TestScreenOnSampleDoesNotBlockOnRemoteMu(t *testing.T) {
 		t.Fatal("UpdateStats holding remote.mu deadlocked with onSample")
 	}
 }
+
+type startupRaceScreen struct {
+	fakeScreen
+	mu             sync.Mutex
+	starting       chan struct{}
+	releaseStart   chan struct{}
+	qualities      []int
+	zooms          []struct {
+		zoom   float64
+		follow bool
+	}
+	cursorSeps     []bool
+	capsHistory    []domain.ScreenClientStats
+	updateCalls    atomic.Int32
+	bweCalls       []int
+	onSample       func(domain.ScreenSample)
+}
+
+func (f *startupRaceScreen) Start(_ context.Context, codec domain.ScreenCodec, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
+	f.mu.Lock()
+	f.onSample = onSample
+	f.mu.Unlock()
+	if f.starting != nil {
+		select {
+		case f.starting <- struct{}{}:
+		default:
+		}
+	}
+	if f.releaseStart != nil {
+		<-f.releaseStart
+	}
+	f.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 720, FPS: 30, Tier: 2}
+	f.notify = onStatus
+	onStatus(f.status)
+	return nil
+}
+
+func (f *startupRaceScreen) Stop() error {
+	f.stops.Add(1)
+	f.status = domain.ScreenStreamStatus{}
+	if f.notify != nil {
+		f.notify(f.status)
+	}
+	return nil
+}
+
+func (f *startupRaceScreen) SetQuality(maxEdge int) {
+	f.mu.Lock()
+	f.qualities = append(f.qualities, maxEdge)
+	f.mu.Unlock()
+}
+
+func (f *startupRaceScreen) SetZoom(zoom float64, follow bool) {
+	f.mu.Lock()
+	f.zooms = append(f.zooms, struct {
+		zoom   float64
+		follow bool
+	}{zoom, follow})
+	f.status.Zoom, f.status.FollowCursor = zoom, follow
+	notify := f.notify
+	st := f.status
+	f.mu.Unlock()
+	if st.Active && notify != nil {
+		notify(st)
+	}
+}
+
+func (f *startupRaceScreen) SetCursorSeparation(enabled bool) {
+	f.mu.Lock()
+	f.cursorSeps = append(f.cursorSeps, enabled)
+	f.status.CursorSep = enabled
+	f.mu.Unlock()
+}
+
+func (f *startupRaceScreen) SetCursorCallback(func(domain.ScreenCursorState)) {}
+
+func (f *startupRaceScreen) SetClientCaps(stats domain.ScreenClientStats) {
+	f.mu.Lock()
+	f.capsHistory = append(f.capsHistory, stats)
+	f.mu.Unlock()
+}
+
+func (f *startupRaceScreen) UpdateStats(domain.ScreenClientStats) {
+	f.updateCalls.Add(1)
+}
+
+func (f *startupRaceScreen) ApplyBWE(bps int) {
+	f.mu.Lock()
+	f.bweCalls = append(f.bweCalls, bps)
+	f.mu.Unlock()
+}
+
+func setupScreenPeer(t *testing.T, streamer domain.ScreenStreamer) (*loopback, *sender) {
+	t.Helper()
+	loop := newLoopback(t)
+	loop.svc.SetScreenStreamer(streamer)
+	loop.svc.SetRemoteState(true, true)
+	phone := newSender(t)
+	if _, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, loop.svc, func(state domain.PhoneMicState) bool { return state.Control })
+	return loop, phone
+}
+
+func TestZoomQualityCachedDuringStartup(t *testing.T) {
+	fake := &startupRaceScreen{
+		starting:     make(chan struct{}, 1),
+		releaseStart: make(chan struct{}),
+	}
+	fake.permission.Store(true)
+	loop, phone := setupScreenPeer(t, fake)
+
+	// Send start, wait until Start() is executing (screen.cancel != nil && !screen.running()).
+	if err := phone.control.SendText(`{"type":"screen","action":"start","zoom":1,"follow":false,"maxEdge":1920}`); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, loop.ctx, fake.starting)
+
+	// Send zoom+maxEdge AND screen-stats during startup initialization window.
+	if err := phone.control.SendText(`{"type":"screen","action":"zoom","zoom":2.2,"follow":true,"cursorSep":true,"maxEdge":2560}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := phone.control.SendText(`{"type":"screen-stats","fps":0,"dropped":0,"rttMs":0,"width":0,"height":0,"zeroCopy":true,"maxRefreshHz":120,"hevcMain10":true}`); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until dispatchScreen has processed both messages.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		loop.svc.remote.mu.Lock()
+		cached := loop.svc.remote.screen.pendingQuality == 2560 && loop.svc.remote.screen.lastCaps.HEVCMain10
+		loop.svc.remote.mu.Unlock()
+		if cached {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fake.updateCalls.Load() != 0 {
+		t.Fatalf("UpdateStats must not run before screen.running(), got %d", fake.updateCalls.Load())
+	}
+
+	// Complete startup and verify pending quality/zoom/cursorSep are all applied.
+	close(fake.releaseStart)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		done := len(fake.qualities) >= 2 && fake.qualities[len(fake.qualities)-1] == 2560 &&
+			len(fake.zooms) >= 2 && fake.zooms[len(fake.zooms)-1].zoom == 2.2 && fake.zooms[len(fake.zooms)-1].follow &&
+			len(fake.cursorSeps) >= 2 && fake.cursorSeps[len(fake.cursorSeps)-1]
+		fake.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	t.Fatalf("pending zoom/quality/cursorSep dropped during startup: qualities=%v zooms=%v cursorSeps=%v",
+		fake.qualities, fake.zooms, fake.cursorSeps)
+}
+
+func TestZoomQualityAndCapsBeforeStart(t *testing.T) {
+	fake := &startupRaceScreen{}
+	fake.permission.Store(true)
+	loop, phone := setupScreenPeer(t, fake)
+
+	// Client sends caps and zoom+maxEdge BEFORE start arrives (out-of-order race).
+	if err := phone.control.SendText(`{"type":"screen-stats","fps":0,"dropped":0,"rttMs":0,"width":0,"height":0,"zeroCopy":true,"maxRefreshHz":120,"hevcMain10":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := phone.control.SendText(`{"type":"screen","action":"zoom","zoom":2.0,"follow":true,"maxEdge":3200}`); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		loop.svc.remote.mu.Lock()
+		cached := loop.svc.remote.screen.pendingQuality == 3200 && loop.svc.remote.screen.lastCaps.HEVCMain10
+		loop.svc.remote.mu.Unlock()
+		if cached {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fake.updateCalls.Load() != 0 {
+		t.Fatalf("UpdateStats must not run before start, got %d", fake.updateCalls.Load())
+	}
+
+	// Stale in-flight start arrives with older maxEdge/zoom.
+	if err := phone.control.SendText(`{"type":"screen","action":"start","zoom":1,"follow":false,"maxEdge":1920}`); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, loop.ctx, loop.svc, func(state domain.PhoneMicState) bool { return state.ScreenSharing })
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.qualities) == 0 || fake.qualities[len(fake.qualities)-1] != 3200 {
+		t.Fatalf("expected pre-start quality 3200 to win over stale start, got %v", fake.qualities)
+	}
+	if len(fake.zooms) == 0 || fake.zooms[len(fake.zooms)-1].zoom != 2.0 || !fake.zooms[len(fake.zooms)-1].follow {
+		t.Fatalf("expected pre-start zoom (2.0, true) to win over stale start, got %v", fake.zooms)
+	}
+	gotCaps := false
+	for _, c := range fake.capsHistory {
+		if c.HEVCMain10 && c.ZeroCopy && c.MaxRefreshHz == 120 {
+			gotCaps = true
+		}
+	}
+	if !gotCaps {
+		t.Fatalf("expected pre-start client caps cached on streamer, got %+v", fake.capsHistory)
+	}
+}
+
+func TestClearScreenResetsGlobalBWE(t *testing.T) {
+	fake := &startupRaceScreen{}
+	fake.permission.Store(true)
+	loop, phone := setupScreenPeer(t, fake)
+
+	// Poison global BWE from a simulated prior session/lock-screen.
+	latestBWEBitrate.Store(900_000)
+
+	if err := phone.control.SendText(`{"type":"screen","action":"start"}`); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, loop.ctx, loop.svc, func(state domain.PhoneMicState) bool { return state.ScreenSharing })
+	if got := latestBWEBitrate.Load(); got != 0 {
+		t.Fatalf("expected new session start to clear stale global BWE, got %d", got)
+	}
+	// First sample of the new session must not receive the stale 900kbps value.
+	fake.mu.Lock()
+	sampleFn := fake.onSample
+	fake.mu.Unlock()
+	if sampleFn != nil {
+		sampleFn(domain.ScreenSample{Data: []byte{0, 0, 0, 1, 0x65}, Duration: 33 * time.Millisecond, Keyframe: true})
+	}
+	fake.mu.Lock()
+	bweCount := len(fake.bweCalls)
+	fake.mu.Unlock()
+	if bweCount != 0 {
+		t.Fatalf("expected no stale ApplyBWE call on new session first frame, got %v", fake.bweCalls)
+	}
+
+	// Simulate mid-session BWE update, then stop/clear and verify global BWE is cleared.
+	latestBWEBitrate.Store(1_100_000)
+	loop.svc.StopScreenShare()
+	if got := latestBWEBitrate.Load(); got != 0 {
+		t.Fatalf("expected clearScreenLocked to reset global BWE to 0, got %d", got)
+	}
+}

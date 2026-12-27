@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -309,6 +310,11 @@ func (service *streamer) HandleSystemWake(hasActiveSession bool) error {
 		},
 		refreshAndKeyframe: func() {
 			if run != nil {
+				service.mu.Lock()
+				if service.current == run {
+					run.policy.resetGrace(time.Now())
+				}
+				service.mu.Unlock()
 				service.publishStatusWithDisplays(run)
 				run.pending.Store(true)
 				run.flushKeyframe()
