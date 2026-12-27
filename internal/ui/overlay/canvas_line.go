@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -609,6 +610,15 @@ func formatCodexHUD(tr *i18n.Translator, lang domain.Language, snap domain.AppSn
 	}
 
 	out.CanReset = true
+	if buildinfo.IsRelease() {
+		if out.Model != "" {
+			out.Provider = ""
+			out.Full = out.Model
+			return out
+		}
+		out.Full = out.Provider
+		return out
+	}
 	turns := tr.T(lang, "capsule.canvasTurns", status.TurnCount)
 	if status.TurnCount == 1 {
 		turns = tr.T(lang, "capsule.canvasTurnOne")

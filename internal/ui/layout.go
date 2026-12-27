@@ -278,6 +278,7 @@ func renderWorkspace(s *appState) {
 					})
 				})
 				renderSavePill(s, lang)
+				renderDebugFooter(s)
 			})
 		})
 		renderAddProviderDialog(s, lang)

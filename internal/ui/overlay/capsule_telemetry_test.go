@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -166,4 +167,86 @@ func TestCapsuleTelemetryBarVisibilityAndToggle(t *testing.T) {
 	waitUntil(t, tester, time.Second, func() bool {
 		return !tester.HasText("1.42 GB")
 	})
+}
+
+func TestCapsuleDebugReleaseMode(t *testing.T) {
+	origMode, origTime, origVer := buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version = origMode, origTime, origVer
+	})
+
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+	tel := &domain.CaptionTelemetry{
+		STTEngine:    "sglang-omni",
+		STTBackend:   "MLX",
+		STTModel:     "Qwen3-ASR-1.7B-4bit",
+		STTLatencyMS: 142,
+		STTMemMB:     1454,
+	}
+	cs := domain.CapsuleState{
+		Phase:       domain.CapsuleListening,
+		PartialText: "测试字幕模式切换",
+		Telemetry:   tel,
+	}
+	noTelCS := cs
+	noTelCS.Telemetry = nil
+	_, hNoTel := desiredCapsuleSize(noTelCS)
+
+	// Debug mode shows version + build time on the telemetry bar.
+	buildinfo.BuildMode = "debug"
+	buildinfo.Version = "0.3.104"
+	buildinfo.BuildTime = "261227-1743"
+	if !capsuleShowsTelemetryBar(cs) {
+		t.Fatal("debug mode must show telemetry bar")
+	}
+	_, hDebug := desiredCapsuleSize(cs)
+	if hDebug != hNoTel+capsuleTelemetryBarH {
+		t.Fatalf("debug height=%d, want %d", hDebug, hNoTel+capsuleTelemetryBarH)
+	}
+	ctrl := newFakeController(domain.AppSnapshot{Settings: settings, Capsule: cs})
+	debugTester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, float32(hDebug), ui.TesterOptions{Dark: true})
+	waitUntil(t, debugTester, time.Second, func() bool {
+		return debugTester.HasText("Qwen3-ASR 1.7B (MLX)") && debugTester.HasText("0.3.104") && debugTester.HasText("261227-1743")
+	})
+
+	// Release mode omits telemetry bar entirely (zero height) and hides Codex metrics.
+	buildinfo.BuildMode = "release"
+	if capsuleShowsTelemetryBar(cs) {
+		t.Fatal("release mode must hide telemetry bar")
+	}
+	_, hRelease := desiredCapsuleSize(cs)
+	if hRelease != hNoTel {
+		t.Fatalf("release height=%d, want %d (zero telemetry height)", hRelease, hNoTel)
+	}
+	releaseTester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, float32(hRelease), ui.TesterOptions{Dark: true})
+	releaseTester.Frame()
+	if releaseTester.HasText("261227-1743") || releaseTester.HasText("1.42 GB") || releaseTester.HasText("142ms") {
+		t.Fatalf("release capsule leaked telemetry: %v", releaseTester.Texts())
+	}
+
+	// Codex HUD keeps model name & reset capability, hides turns/tokens/cache%.
+	snap := domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Canvas: &domain.SubtitleCanvas{
+				AgentStatus: domain.AgentCanvasStatus{
+					Driver:        "codex",
+					Model:         "happeny/gpt-6-luna",
+					TurnCount:     3,
+					ContextTokens: 1400,
+					CacheHitPct:   96,
+				},
+			},
+		},
+	}
+	hud := formatCodexHUD(&i18n.Translator{}, domain.LanguageChinese, snap, 285)
+	if !hud.Active || !hud.CanReset || hud.Model != "GPT-6 Luna" || hud.Full != "GPT-6 Luna" {
+		t.Fatalf("release codex HUD = %+v, want model-only with CanReset=true", hud)
+	}
+	if hud.hasMetrics() {
+		t.Fatalf("release codex HUD must hide turns/tokens/cache%%: %+v", hud)
+	}
 }

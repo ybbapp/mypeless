@@ -126,6 +126,8 @@ if [[ "$NOTARIZE" == "1" || "$RELEASE_SIGN" == "1" ]]; then
 fi
 
 version=$(plutil -extract version raw mygo.json)
+# shellcheck source=scripts/build-env.sh
+source scripts/build-env.sh "$version"
 arch=$(go env GOHOSTARCH)
 
 if [[ "$CHANNEL" == stable && -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
@@ -202,7 +204,7 @@ if [[ "$CHANNEL" == beta ]]; then
         plutil -remove updates mygo.json
         plutil -convert json mygo.json
         pkg=github.com/ybbapp/mypeless/internal/buildinfo
-        MYGO_LDFLAGS="-X $pkg.Channel=beta -X $pkg.StreamURL=https://mypeless-beta.ybbapp.com"
+        MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X $pkg.Channel=beta -X $pkg.StreamURL=https://mypeless-beta.ybbapp.com"
         MYGO_LDFLAGS+=" -X $pkg.BundleID=$bundle_id -X '$pkg.AppName=$app_name'"
         MYGO_LDFLAGS+=" -X '$pkg.DataDirName=$app_name' -X $pkg.ProfileDirName=.mypeless-beta"
         export MYGO_LDFLAGS

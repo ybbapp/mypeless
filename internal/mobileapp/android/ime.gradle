@@ -31,6 +31,14 @@ def dist = new File(System.getenv('IME_DIST') ?: new File(cache, 'mypeless/ime/v
 gradle.beforeProject { project ->
     project.pluginManager.withPlugin('com.android.application') {
         def android = project.extensions.getByName('android')
+        def buildMode = System.getenv('MYPELESS_BUILD_MODE') ?: 'debug'
+        def buildTime = System.getenv('MYPELESS_BUILD_TIME') ?: ''
+        def gitCommit = System.getenv('MYPELESS_GIT_COMMIT') ?: ''
+        android.defaultConfig {
+            resValue 'string', 'mypeless_build_mode', buildMode
+            resValue 'string', 'mypeless_build_time', buildTime
+            resValue 'string', 'mypeless_git_commit', gitCommit
+        }
         android.androidResources { noCompress += 'pack' }
         def hasAnyPack = ['base-zh.pack', 'base-en.pack', 'assoc-zh.pack'].any { new File(dist, it).isFile() }
         if (hasAnyPack) {

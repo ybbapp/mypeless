@@ -298,8 +298,10 @@ if [[ "$include_live_activity" == "1" ]]; then
         exit 1
     fi
 fi
+# shellcheck source=scripts/build-env.sh
+source scripts/build-env.sh
 meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" <<'PY'
-import json, pathlib, plistlib, sys
+import json, os, pathlib, plistlib, sys
 work = pathlib.Path(sys.argv[1])
 channel = sys.argv[4]
 include_live = sys.argv[5] == '1'
@@ -328,7 +330,10 @@ info = plistlib.loads(pathlib.Path('internal/mobileapp/ios/MypelessKeyboard/Info
 if channel == 'beta':
     info['CFBundleDisplayName'] = 'Mypeless 语音 Beta'
 info.update(CFBundleShortVersionString=config['version'], CFBundleVersion=config['ios']['buildNumber'],
-            CFBundleIdentifier=config['identifier'] + '.keyboard')
+            CFBundleIdentifier=config['identifier'] + '.keyboard',
+            MypelessBuildMode=os.environ.get('MYPELESS_BUILD_MODE', 'debug'),
+            MypelessBuildTime=os.environ.get('MYPELESS_BUILD_TIME', ''),
+            MypelessGitCommit=os.environ.get('MYPELESS_GIT_COMMIT', ''))
 (work / 'MypelessKeyboard.appex/Info.plist').write_bytes(plistlib.dumps(info))
 if include_live:
     live_dir = work / 'MypelessLiveActivity.appex'

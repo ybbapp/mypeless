@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -105,6 +106,13 @@ func formatTelemetrySegments(phase domain.CapsulePhase, tel *domain.CaptionTelem
 		})
 	}
 
+	if ver := strings.TrimLeft(strings.TrimSpace(buildinfo.Version), "vV"); ver != "" {
+		segs = append(segs, telemetrySegment{text: ver})
+	}
+	if bt := strings.TrimSpace(buildinfo.BuildTime); bt != "" {
+		segs = append(segs, telemetrySegment{text: bt})
+	}
+
 	return segs
 }
 
@@ -152,7 +160,7 @@ func formatTelemetryDetailLine(tel *domain.CaptionTelemetry) string {
 }
 
 func capsuleShowsTelemetryBar(cs domain.CapsuleState) bool {
-	if capsuleNeedsManualCopy(cs) || cs.Telemetry == nil || cs.Telemetry.IsEmpty() {
+	if buildinfo.IsRelease() || capsuleNeedsManualCopy(cs) || cs.Telemetry == nil || cs.Telemetry.IsEmpty() {
 		return false
 	}
 	switch cs.Phase {
@@ -164,7 +172,13 @@ func capsuleShowsTelemetryBar(cs domain.CapsuleState) bool {
 }
 
 func renderCapsuleTelemetryBar(tr *i18n.Translator, snapSig *ui.Signal[domain.AppSnapshot], lang func() domain.Language, expanded *ui.Signal[bool]) {
+	if buildinfo.IsRelease() {
+		return
+	}
 	visible := func() bool {
+		if buildinfo.IsRelease() {
+			return false
+		}
 		s := snapSig.Get()
 		return s.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBar(s.Capsule)
 	}

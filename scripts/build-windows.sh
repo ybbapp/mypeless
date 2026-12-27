@@ -9,6 +9,8 @@ if [[ -z "$version" ]]; then
     echo "Error: failed to read version from mygo.json" >&2
     exit 1
 fi
+# shellcheck source=scripts/build-env.sh
+source scripts/build-env.sh "$version"
 
 if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     updater_key_file="${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/update-keys/mygo-update.key"

@@ -61,6 +61,9 @@ Options:
 
 Environment variables:
   CHANNEL                   stable (default) or beta
+  BUILD_MODE                debug (default) or release
+  BUILD_TIME                Optional explicit build timestamp (default: YYMMDD-HHMM in debug)
+  BUILD_TIME_FORMAT         Optional date(1) format (default: %y%m%d-%H%M)
   INCLUDE_WATCH             1 (default) or 0
   ALLOW_PROVISIONING_UPDATES 0 (default) or 1
   WATCH_DEVICE_UDID         Explicit Apple Watch UDID for profile lookup and direct watchOS install
@@ -123,6 +126,8 @@ if [[ -z "$version" || -z "$build_number" || -z "$bundle_id" ]]; then
     echo "Error: failed to read version/buildNumber/identifier from mygo.json" >&2
     exit 1
 fi
+# shellcheck source=scripts/build-env.sh
+source scripts/build-env.sh "$version"
 slug="mypeless-remote"
 if [[ "$channel" == "beta" ]]; then
     bundle_id="${bundle_id%.beta}.beta"

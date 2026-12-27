@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -130,5 +132,80 @@ func TestMobileCaptionTelemetryPrefDefaultAndRoundTrip(t *testing.T) {
 	a.loadCaptionTelemetryPref(on)
 	if !a.captionTelemetryEnabled() {
 		t.Fatal("expected telemetry enabled after loading true")
+	}
+}
+
+func TestMobileDebugReleaseMode(t *testing.T) {
+	origMode, origTime, origVer := buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version = origMode, origTime, origVer
+	})
+	buildinfo.Version = "0.3.104"
+	buildinfo.BuildTime = "261227-1743"
+
+	// Debug mode: footer at bottom, no duplicate bar inside captionBar, setting toggle visible, quality numeric suffix visible.
+	buildinfo.BuildMode = "debug"
+	view := render(t, func(remote *app) {
+		remote.desktop.state = screenState{Active: true, Width: 1280, Height: 800, FPS: 60}
+	})
+	view.message(`{"type":"caption","phase":"listening","partialText":"测试字幕调试底栏","telemetry":{"sttEngine":"sglang-omni","sttBackend":"MLX","sttModel":"Qwen3-ASR-1.7B-4bit","sttLatencyMs":142,"sttMemMb":1454}}`)
+	view.Frame()
+	if got := view.remote.screenQualityBadge(true); got != "自动 1280·60" {
+		t.Fatalf("debug screenQualityBadge(true) = %q", got)
+	}
+	r, ok := view.Find("debug-footer")
+	if !ok || r.H <= 0 || r.H > 16 {
+		t.Fatalf("expected compact debug-footer in debug mode, got ok=%v rect=%+v", ok, r)
+	}
+	if !view.HasText("Qwen3-ASR 1.7B · 1.4G · 142ms · 0.3.104 · 261227-1743") {
+		t.Fatalf("missing debug footer text: %v", view.Texts())
+	}
+	if _, dup := view.Find("字幕性能指标"); dup {
+		t.Fatalf("captionBar must not duplicate micro-metrics bar in main page")
+	}
+	view.click("设置")
+	if !view.HasText("字幕性能观测") {
+		t.Fatalf("debug settings must show 字幕性能观测 toggle: %v", view.Texts())
+	}
+
+	// Degraded debug footer without inference data.
+	degraded := render(t, nil)
+	degraded.Frame()
+	if !degraded.HasText("0.3.104 · 261227-1743") {
+		t.Fatalf("degraded debug footer missing: %v", degraded.Texts())
+	}
+
+	// Release mode: zero debug footer, no settings toggle, no quality numeric suffix, clean overlay card.
+	buildinfo.BuildMode = "release"
+	rel := render(t, func(remote *app) {
+		remote.desktop.state = screenState{Active: true, Width: 1280, Height: 800, FPS: 60}
+	})
+	rel.message(`{"type":"caption","phase":"polishing","partialText":"测试发布态字幕","canSkipPolish":true,"telemetry":{"sttEngine":"sglang-omni","sttBackend":"MLX","sttModel":"Qwen3-ASR-1.7B-4bit","sttLatencyMs":142,"sttMemMb":1454}}`)
+	rel.Frame()
+	if rel.remote.captionTelemetryEnabled() {
+		t.Fatal("release mode must disable captionTelemetryEnabled")
+	}
+	if got := rel.remote.screenQualityBadge(true); got != "自动" {
+		t.Fatalf("release screenQualityBadge(true) = %q, want 自动", got)
+	}
+	if _, found := rel.Find("debug-footer"); found {
+		t.Fatal("release mode must not render debug-footer")
+	}
+	if rel.HasText("261227-1743") || rel.HasText("1.4G") || rel.HasText("142ms") {
+		t.Fatalf("release main page leaked debug text: %v", rel.Texts())
+	}
+	// Fullscreen overlay card keeps status + body + skip button, omits micro-metrics.
+	rel.remote.desktop.open = true
+	rel.remote.refresh()
+	rel.Advance(500 * time.Millisecond)
+	if !rel.HasText("跳过") || !rel.HasText("测试发布态字幕") {
+		t.Fatalf("release overlay card missing subtitle/skip: %v", rel.Texts())
+	}
+	if _, found := rel.Find("字幕性能指标"); found {
+		t.Fatal("release overlay card must not render 字幕性能指标")
+	}
+	rel.click("设置")
+	if rel.HasText("字幕性能观测") {
+		t.Fatalf("release settings must hide 字幕性能观测 toggle: %v", rel.Texts())
 	}
 }
