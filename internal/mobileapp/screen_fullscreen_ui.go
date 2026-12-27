@@ -436,7 +436,9 @@ func (a *app) renderFullscreenTopStage(
 			ui.Show(func() bool {
 				return !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard" && computeLayout().BottomDeckH >= 204
 			}, func() {
-				ui.Box().Label("全屏底栏").Style(s.Width(s.Fill), s.NoShrink(true)).Children(a.unifiedTouchBarDeck)
+				ui.Box().Label("全屏底栏").Style(s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+					a.renderTouchBarDeck(true)
+				})
 			})
 			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(a.remoteActions)
 		})
@@ -798,7 +800,7 @@ func (a *app) fullscreenCenterStageColumn(bottomStrip fullscreenBottomStripMode)
 			s.Background(s.Hex("#050810")),
 		).Children(func() {
 			if bottomStrip == fullscreenStripDual {
-				a.unifiedTouchBarDeck()
+				a.renderTouchBarDeck(true)
 			} else {
 				a.fullscreenSingleRowOLEDDeck()
 			}

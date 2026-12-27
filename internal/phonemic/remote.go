@@ -875,7 +875,14 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	case "media":
 		if values.take("action", &msg.Action) {
 			switch domain.RemoteMediaAction(msg.Action) {
-			case domain.RemotePlayPause, domain.RemoteVolumeUp, domain.RemoteVolumeDown, domain.RemoteMute:
+			case domain.RemotePlayPause,
+				domain.RemoteVolumeUp,
+				domain.RemoteVolumeDown,
+				domain.RemoteMute,
+				domain.RemoteMediaPrev,
+				domain.RemoteMediaNext,
+				domain.RemoteBrightnessUp,
+				domain.RemoteBrightnessDown:
 				valid = true
 			}
 		}

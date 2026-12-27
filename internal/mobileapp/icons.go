@@ -256,6 +256,152 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 	case "folder":
 		p := new(ui.Path).MoveTo(cx-8.5, cy-5.5).LineTo(cx-2, cy-5.5).LineTo(cx, cy-3.2).LineTo(cx+8.5, cy-3.2).LineTo(cx+8.5, cy+6).LineTo(cx-8.5, cy+6).Close()
 		painter.StrokePath(p, 1.8, color)
+	case "arrow-down":
+		painter.Line(cx, cy-4.5, cx, cy+4.2, 1.8, color)
+		head := new(ui.Path).MoveTo(cx-3.4, cy+0.8).LineTo(cx, cy+4.4).LineTo(cx+3.4, cy+0.8)
+		painter.StrokePath(head, 1.8, color)
+	case "chevron-up":
+		p := new(ui.Path).MoveTo(cx-4.5, cy+2).LineTo(cx, cy-2.5).LineTo(cx+4.5, cy+2)
+		painter.StrokePath(p, 1.9, color)
+	case "chevron-right":
+		p := new(ui.Path).MoveTo(cx-2.2, cy-4.8).LineTo(cx+2.4, cy).LineTo(cx-2.2, cy+4.8)
+		painter.StrokePath(p, 1.9, color)
+	case "rotate-ccw":
+		arc := new(ui.Path).MoveTo(cx-4.5, cy-2.2).
+			CubeTo(cx-3.4, cy-5.2, cx+1.8, cy-6, cx+4.4, cy-2.8).
+			CubeTo(cx+6.2, cy+0.2, cx+4.8, cy+4.6, cx+0.8, cy+5.2).
+			CubeTo(cx-2.2, cy+5.6, cx-4.6, cy+3.6, cx-5.0, cy+1.2)
+		painter.StrokePath(arc, 1.65, color)
+		head := new(ui.Path).MoveTo(cx-1.6, cy-2.2).LineTo(cx-4.9, cy-2.0).LineTo(cx-4.6, cy-5.2)
+		painter.StrokePath(head, 1.65, color)
+	case "file-search":
+		painter.Border(ui.Rect{X: cx - 5.4, Y: cy - 5.8, W: 7.8, H: 10.6}, color, 1.55, 1.6)
+		painter.StrokePath(new(ui.Path).Circle(cx+2.2, cy+2.0, 2.5), 1.55, color)
+		strokeLine(painter, cx+4.0, cy+3.8, cx+6.0, cy+5.8, 1.65, color)
+	case "command":
+		painter.Border(ui.Rect{X: cx - 2.0, Y: cy - 2.0, W: 4.0, H: 4.0}, color, 1.45, 0.5)
+		painter.Border(ui.Rect{X: cx - 5.4, Y: cy - 5.4, W: 3.4, H: 3.4}, color, 1.45, 1.7)
+		painter.Border(ui.Rect{X: cx + 2.0, Y: cy - 5.4, W: 3.4, H: 3.4}, color, 1.45, 1.7)
+		painter.Border(ui.Rect{X: cx - 5.4, Y: cy + 2.0, W: 3.4, H: 3.4}, color, 1.45, 1.7)
+		painter.Border(ui.Rect{X: cx + 2.0, Y: cy + 2.0, W: 3.4, H: 3.4}, color, 1.45, 1.7)
+	case "code":
+		left := new(ui.Path).MoveTo(cx-2.6, cy-3.6).LineTo(cx-5.8, cy).LineTo(cx-2.6, cy+3.6)
+		right := new(ui.Path).MoveTo(cx+2.6, cy-3.6).LineTo(cx+5.8, cy).LineTo(cx+2.6, cy+3.6)
+		painter.StrokePath(left, 1.65, color)
+		painter.StrokePath(right, 1.65, color)
+		strokeLine(painter, cx+1.0, cy-4.4, cx-1.0, cy+4.4, 1.55, color)
+	case "terminal":
+		prompt := new(ui.Path).MoveTo(cx-5.4, cy-3.4).LineTo(cx-1.8, cy).LineTo(cx-5.4, cy+3.4)
+		painter.StrokePath(prompt, 1.75, color)
+		strokeLine(painter, cx+0.4, cy+3.6, cx+5.6, cy+3.6, 1.75, color)
+	case "redo":
+		arc := new(ui.Path).MoveTo(cx+6.5, cy-2).LineTo(cx-1.5, cy-2).QuadTo(cx-7.5, cy-2, cx-7.5, cy+2.5).QuadTo(cx-7.5, cy+6.5, cx-1.5, cy+6.5).LineTo(cx+3, cy+6.5)
+		painter.StrokePath(arc, 1.9, color)
+		head := new(ui.Path).MoveTo(cx+3, cy-5.8).LineTo(cx+7, cy-2).LineTo(cx+3, cy+1.8)
+		painter.StrokePath(head, 1.9, color)
+	case "eraser":
+		body := new(ui.Path).MoveTo(cx-1.6, cy-4.8).LineTo(cx+5.2, cy-0.6).LineTo(cx+1.6, cy+4.6).LineTo(cx-4.2, cy+4.6).LineTo(cx-5.4, cy+1.8).Close()
+		painter.StrokePath(body, 1.6, color)
+		strokeLine(painter, cx-5.2, cy+4.8, cx+5.4, cy+4.8, 1.6, color)
+	case "arrow-right-to-line":
+		strokeLine(painter, cx-5.6, cy, cx+2.0, cy, 1.7, color)
+		head := new(ui.Path).MoveTo(cx-0.8, cy-3.2).LineTo(cx+2.4, cy).LineTo(cx-0.8, cy+3.2)
+		painter.StrokePath(head, 1.7, color)
+		strokeLine(painter, cx+5.0, cy-4.2, cx+5.0, cy+4.2, 1.75, color)
+	case "folder-plus":
+		p := new(ui.Path).MoveTo(cx-5.8, cy-4.0).LineTo(cx-1.5, cy-4.0).LineTo(cx, cy-2.4).LineTo(cx+5.8, cy-2.4).LineTo(cx+5.8, cy+4.6).LineTo(cx-5.8, cy+4.6).Close()
+		painter.StrokePath(p, 1.55, color)
+		strokeLine(painter, cx-2.2, cy+1.1, cx+2.2, cy+1.1, 1.55, color)
+		strokeLine(painter, cx, cy-1.1, cx, cy+3.3, 1.55, color)
+	case "pencil":
+		strokeLine(painter, cx-4.8, cy+4.8, cx+3.8, cy-3.8, 1.75, color)
+		strokeLine(painter, cx+1.8, cy-4.8, cx+4.8, cy-1.8, 1.65, color)
+		tip := new(ui.Path).MoveTo(cx-5.2, cy+5.2).LineTo(cx-2.4, cy+4.4).LineTo(cx-4.4, cy+2.4).Close()
+		painter.FillPath(tip, color)
+	case "app-window":
+		painter.Border(ui.Rect{X: cx - 5.8, Y: cy - 4.8, W: 11.6, H: 9.6}, color, 1.6, 1.8)
+		strokeLine(painter, cx-5.6, cy-1.8, cx+5.6, cy-1.8, 1.45, color)
+	case "check-square":
+		painter.Border(ui.Rect{X: cx - 5.2, Y: cy - 5.2, W: 10.4, H: 10.4}, color, 1.6, 2.0)
+		chk := new(ui.Path).MoveTo(cx-2.8, cy+0.2).LineTo(cx-0.6, cy+2.4).LineTo(cx+3.0, cy-2.2)
+		painter.StrokePath(chk, 1.7, color)
+	case "skip-back":
+		painter.Fill(ui.Rect{X: cx - 6.2, Y: cy - 4.8, W: 2.0, H: 9.6}, color, 0.9)
+		tri := new(ui.Path).MoveTo(cx+5.4, cy-4.8).LineTo(cx-2.2, cy).LineTo(cx+5.4, cy+4.8).Close()
+		painter.FillPath(tri, color)
+	case "skip-forward":
+		tri := new(ui.Path).MoveTo(cx-5.4, cy-4.8).LineTo(cx+2.2, cy).LineTo(cx-5.4, cy+4.8).Close()
+		painter.FillPath(tri, color)
+		painter.Fill(ui.Rect{X: cx + 4.2, Y: cy - 4.8, W: 2.0, H: 9.6}, color, 0.9)
+	case "rewind":
+		t1 := new(ui.Path).MoveTo(cx-0.4, cy-4.4).LineTo(cx-6.0, cy).LineTo(cx-0.4, cy+4.4).Close()
+		t2 := new(ui.Path).MoveTo(cx+5.8, cy-4.4).LineTo(cx+0.2, cy).LineTo(cx+5.8, cy+4.4).Close()
+		painter.FillPath(t1, color)
+		painter.FillPath(t2, color)
+	case "fast-forward":
+		t1 := new(ui.Path).MoveTo(cx-5.8, cy-4.4).LineTo(cx-0.2, cy).LineTo(cx-5.8, cy+4.4).Close()
+		t2 := new(ui.Path).MoveTo(cx+0.4, cy-4.4).LineTo(cx+6.0, cy).LineTo(cx+0.4, cy+4.4).Close()
+		painter.FillPath(t1, color)
+		painter.FillPath(t2, color)
+	case "maximize":
+		tl := new(ui.Path).MoveTo(cx-5.2, cy-1.8).LineTo(cx-5.2, cy-5.2).LineTo(cx-1.8, cy-5.2)
+		tr := new(ui.Path).MoveTo(cx+1.8, cy-5.2).LineTo(cx+5.2, cy-5.2).LineTo(cx+5.2, cy-1.8)
+		bl := new(ui.Path).MoveTo(cx-5.2, cy+1.8).LineTo(cx-5.2, cy+5.2).LineTo(cx-1.8, cy+5.2)
+		br := new(ui.Path).MoveTo(cx+1.8, cy+5.2).LineTo(cx+5.2, cy+5.2).LineTo(cx+5.2, cy+1.8)
+		painter.StrokePath(tl, 1.65, color)
+		painter.StrokePath(tr, 1.65, color)
+		painter.StrokePath(bl, 1.65, color)
+		painter.StrokePath(br, 1.65, color)
+	case "languages":
+		// Compact 文 / A translation glyph
+		strokeLine(painter, cx-5.8, cy-3.6, cx-0.2, cy-3.6, 1.55, color)
+		strokeLine(painter, cx-3.0, cy-5.4, cx-3.0, cy-3.6, 1.55, color)
+		strokeLine(painter, cx-1.2, cy-3.6, cx-5.2, cy+2.4, 1.5, color)
+		strokeLine(painter, cx-4.6, cy-1.4, cx-0.8, cy+2.4, 1.5, color)
+		aGlyph := new(ui.Path).MoveTo(cx+0.4, cy+5.2).LineTo(cx+3.2, cy-1.6).LineTo(cx+6.0, cy+5.2)
+		painter.StrokePath(aGlyph, 1.55, color)
+		strokeLine(painter, cx+1.5, cy+2.8, cx+4.9, cy+2.8, 1.45, color)
+	case "monitor":
+		painter.Border(ui.Rect{X: cx - 5.8, Y: cy - 4.8, W: 11.6, H: 7.8}, color, 1.6, 1.6)
+		strokeLine(painter, cx, cy+3.0, cx, cy+5.2, 1.6, color)
+		strokeLine(painter, cx-3.2, cy+5.2, cx+3.2, cy+5.2, 1.6, color)
+	case "upload":
+		strokeLine(painter, cx, cy+1.8, cx, cy-5.0, 1.65, color)
+		head := new(ui.Path).MoveTo(cx-2.8, cy-2.2).LineTo(cx, cy-5.2).LineTo(cx+2.8, cy-2.2)
+		painter.StrokePath(head, 1.65, color)
+		tray := new(ui.Path).MoveTo(cx-4.8, cy+0.8).LineTo(cx-4.8, cy+4.2).QuadTo(cx-4.8, cy+5.2, cx-3.8, cy+5.2).LineTo(cx+3.8, cy+5.2).QuadTo(cx+4.8, cy+5.2, cx+4.8, cy+4.2).LineTo(cx+4.8, cy+0.8)
+		painter.StrokePath(tray, 1.65, color)
+	case "brightness-down":
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 2.7), 1.65, color)
+		for i := range 8 {
+			a := float64(i) * math.Pi / 4
+			cos, sin := float32(math.Cos(a)), float32(math.Sin(a))
+			strokeLine(painter, cx+cos*4.6, cy+sin*4.6, cx+cos*5.8, cy+sin*5.8, 1.6, color)
+		}
+	case "brightness-up":
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 3.6), 1.75, color)
+		for i := range 8 {
+			a := float64(i) * math.Pi / 4
+			cos, sin := float32(math.Cos(a)), float32(math.Sin(a))
+			strokeLine(painter, cx+cos*5.6, cy+sin*5.6, cx+cos*8.0, cy+sin*8.0, 1.75, color)
+		}
+	case "screenshot":
+		tl := new(ui.Path).MoveTo(cx-6.0, cy-2.2).LineTo(cx-6.0, cy-5.2).LineTo(cx-3.0, cy-5.2)
+		tr := new(ui.Path).MoveTo(cx+3.0, cy-5.2).LineTo(cx+6.0, cy-5.2).LineTo(cx+6.0, cy-2.2)
+		bl := new(ui.Path).MoveTo(cx-6.0, cy+2.2).LineTo(cx-6.0, cy+5.2).LineTo(cx-3.0, cy+5.2)
+		br := new(ui.Path).MoveTo(cx+3.0, cy+5.2).LineTo(cx+6.0, cy+5.2).LineTo(cx+6.0, cy+2.2)
+		painter.StrokePath(tl, 1.65, color)
+		painter.StrokePath(tr, 1.65, color)
+		painter.StrokePath(bl, 1.65, color)
+		painter.StrokePath(br, 1.65, color)
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 2.0), 1.5, color)
+	case "lock":
+		painter.Border(ui.Rect{X: cx - 4.8, Y: cy - 0.8, W: 9.6, H: 6.8}, color, 1.65, 1.8)
+		shackle := new(ui.Path).MoveTo(cx-2.8, cy-0.8).LineTo(cx-2.8, cy-3.2).
+			CubeTo(cx-2.8, cy-5.8, cx+2.8, cy-5.8, cx+2.8, cy-3.2).
+			LineTo(cx+2.8, cy-0.8)
+		painter.StrokePath(shackle, 1.65, color)
+		painter.FillPath(new(ui.Path).Circle(cx, cy+2.5, 1.1), color)
 	}
 }
 

@@ -249,7 +249,18 @@ func (*bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaAction
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	code := map[domain.RemoteMediaAction]uint16{domain.RemotePlayPause: 0xb3, domain.RemoteVolumeUp: 0xaf, domain.RemoteVolumeDown: 0xae, domain.RemoteMute: 0xad}[action]
+	switch action {
+	case domain.RemoteBrightnessUp, domain.RemoteBrightnessDown:
+		return errors.ErrUnsupported
+	}
+	code := map[domain.RemoteMediaAction]uint16{
+		domain.RemotePlayPause:  0xb3,
+		domain.RemoteVolumeUp:   0xaf,
+		domain.RemoteVolumeDown: 0xae,
+		domain.RemoteMute:       0xad,
+		domain.RemoteMediaNext:  0xb0,
+		domain.RemoteMediaPrev:  0xb1,
+	}[action]
 	if code == 0 {
 		return domain.ErrInvalidConfig
 	}

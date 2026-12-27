@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/touchbar"
 )
 
 func receiveJSON(t *testing.T, a *app, raw string) {
@@ -19,9 +22,14 @@ func receiveJSON(t *testing.T, a *app, raw string) {
 	a.receive(msg)
 }
 
-func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
+func TestUnifiedSlateTouchBarDeckControlStripAndCollapse(t *testing.T) {
+	var savedPrefs []byte
 	v := render(t, func(remote *app) {
 		remote.prefs.Theme = "light"
+		remote.touchBar.savePrefsFn = func(data []byte) error {
+			savedPrefs = append([]byte(nil), data...)
+			return nil
+		}
 		remote.pad.apps = []application{
 			{PID: 10, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
 			{PID: 20, BundleID: "com.apple.Terminal", Name: "Terminal"},
@@ -29,27 +37,26 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	})
 	a := v.remote
 
-	// 1. Default/fallback renders App Switcher tabs + clean standard Mac shortcuts + collapsed Control Strip.
-	for _, label := range []string{"Safari", "Terminal", "复制", "粘贴", "撤销", "查找", "聚焦", "调度", "展开控制条", "播放/暂停", "系统静音"} {
+	// 1. Default/fallback renders App Switcher tabs + curated 5-item general actions + compact Control Strip + collapse toggle.
+	for _, label := range []string{"Safari", "Terminal", "收起快捷栏", "聚焦", "查找", "保存", "AI 润色", "AI 翻译", "展开控制条", "播放/暂停", "系统静音", "截屏"} {
 		v.bounds(label)
 	}
-	// Must NOT contain removed capsule / AI / dual-row / clipboard / file-drop clutter.
-	for _, forbidden := range []string{"Touch Bar · 通用", "AI 润色", "AI 翻译", "同步剪贴板", "看屏", "传图"} {
+	// Must NOT contain removed duplicate shortcuts or old mode-cycling clutter.
+	for _, forbidden := range []string{"Touch Bar · 通用", "同步剪贴板", "看屏", "传图"} {
 		if _, found := v.Find(forbidden); found {
-			t.Fatalf("unexpected clutter item %q in OLED Touch Bar", forbidden)
+			t.Fatalf("unexpected clutter item %q in Touch Bar", forbidden)
 		}
 	}
 
-	// Verify pure-black OLED enclosure (#0B0D10) even in Light theme, with apps directly above Touch Bar keys.
+	// 3A: Light theme must render adaptive light Slate surface (NO harsh #0B0D10 pure-black brick).
 	safariRect := v.bounds("Safari")
-	copyRect := v.bounds("复制")
-	if safariRect.Y >= copyRect.Y {
-		t.Fatalf("expected app switcher tier above Touch Bar keys: safari=%+v copy=%+v", safariRect, copyRect)
+	spotRect := v.bounds("聚焦")
+	if safariRect.Y >= spotRect.Y {
+		t.Fatalf("expected app switcher tier above Touch Bar keys: safari=%+v spot=%+v", safariRect, spotRect)
 	}
-	// Sample OLED background gap between upper and lower tier (should be very dark pure-black OLED).
-	oledPx := v.Image().RGBAAt(int(copyRect.X), int(safariRect.Y+safariRect.H+1))
-	if oledPx.R > 45 || oledPx.G > 45 || oledPx.B > 50 {
-		t.Fatalf("expected pure-black OLED enclosure in light theme, got %+v", oledPx)
+	deckPx := v.Image().RGBAAt(int(spotRect.X), int(safariRect.Y+safariRect.H+2))
+	if deckPx.R < 200 || deckPx.G < 200 || deckPx.B < 200 {
+		t.Fatalf("expected light Slate adaptive surface in light theme (no black OLED brick), got %+v", deckPx)
 	}
 
 	// Clicking app tab sends activate-app.
@@ -58,13 +65,17 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 		t.Fatalf("expected activate-app Terminal, got %+v", got)
 	}
 
-	// Clicking fallback 复制 sends cmd+c.
-	v.click("复制")
-	if got := v.last(); got.Type != "key" || got.Key != "c" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
-		t.Fatalf("expected cmd+c for 复制, got %+v", got)
+	// Clicking curated 聚焦 sends cmd+space; AI 润色 sends touchbar-action ai/polish_selection.
+	v.click("聚焦")
+	if got := v.last(); got.Type != "key" || got.Key != "space" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+space for 聚焦, got %+v", got)
+	}
+	v.click("AI 润色")
+	if got := v.last(); got.Type != "touchbar-action" || got.Kind != "ai" || got.Action != domain.TouchBarAIPolishSelection {
+		t.Fatalf("expected touchbar-action ai/polish_selection for AI 润色, got %+v", got)
 	}
 
-	// Collapsed Control Strip: 播放/暂停 -> media play-pause; 系统静音 -> triggerVolumeMedia("mute") + Volume HUD.
+	// Compact Control Strip: 播放/暂停 -> media play-pause; 系统静音 -> triggerVolumeMedia("mute"); 截屏 -> cmd+shift+4.
 	v.click("播放/暂停")
 	if got := v.last(); got.Type != "media" || got.Action != "play-pause" {
 		t.Fatalf("expected media play-pause, got %+v", got)
@@ -76,8 +87,12 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	if !a.volumeHUD.visible || a.volumeHUD.action != "mute" {
 		t.Fatalf("expected Volume HUD visible after mute button, got %+v", a.volumeHUD)
 	}
+	v.click("截屏")
+	if got := v.last(); got.Type != "key" || got.Key != "4" || !slices.Equal(got.Modifiers, []string{"cmd", "shift"}) {
+		t.Fatalf("expected cmd+shift+4 for 截屏, got %+v", got)
+	}
 
-	// 2. Apply remote touchbar-state for Safari (renders appItems; ignores mypelessItems clutter).
+	// 2. Apply remote touchbar-state for Safari.
 	receiveJSON(t, a, `{
 		"type":"touchbar-state",
 		"enabled":true,
@@ -86,44 +101,66 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 		"profileId":"browser",
 		"profileName":"浏览器",
 		"appItems":[
-			{"id":"new-tab","label":"新标签","icon":"plus","kind":"key","key":"t","modifiers":["cmd"]},
-			{"id":"long-title","label":"超长标签名称测试","short":"短名","kind":"key","key":"r","modifiers":["cmd"]},
-			{"id":"play","label":"播放暂停","kind":"media","action":"play-pause"}
+			{"id":"browser.back","label":"后退","icon":"arrow-left","kind":"key","key":"[","modifiers":["cmd"]},
+			{"id":"long-title","label":"超长标签名称测试","short":"短名","icon":"refresh-cw","kind":"key","key":"r","modifiers":["cmd"]}
 		],
-		"mypelessItems":[
-			{"id":"ai-tr","label":"翻译选中","kind":"ai","action":"translate_selection","accent":true},
-			{"id":"clip","label":"剪贴板","kind":"action","action":"clipboard_sync"}
-		]
+		"mypelessItems":[]
 	}`)
 	v.Frame()
 
-	v.bounds("新标签")
+	v.bounds("后退")
 	v.bounds("超长标签名称测试")
 	if !v.HasText("短名") {
 		t.Fatalf("expected short label rendered for >6 rune title, texts=%v", v.Texts())
 	}
-	if _, found := v.Find("翻译选中"); found {
-		t.Fatal("mypeless AI items must not render in authentic MacBook OLED Touch Bar")
-	}
-	if _, found := v.Find("Touch Bar · Safari"); found {
-		t.Fatal("mode-cycling capsule must be removed")
+	v.click("后退")
+	if got := v.last(); got.Type != "key" || got.Key != "[" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected key cmd+[ for 后退, got %+v", got)
 	}
 
-	v.click("新标签")
-	if got := v.last(); got.Type != "key" || got.Key != "t" || !slices.Equal(got.Modifiers, []string{"cmd"}) {
-		t.Fatalf("expected key cmd+t, got %+v", got)
-	}
-
-	// 3. Expand Control Strip: replaces lower Touch Bar row cleanly and sends Mission Control / Spaces / Media / Volume commands.
+	// 3. Expand native Mac Control Strip: Brightness / Volume (with live % sync) / Media Prev-Play-Next / System Controls.
+	// Use a wide viewport so all 13 expanded Control Strip buttons are directly clickable without scrolling.
+	v.Resize(900, 844)
+	v.Frame()
+	receiveJSON(t, a, `{"type":"volume-state","level":0.65,"muted":false}`)
+	v.Frame()
 	v.click("展开控制条")
 	if !a.touchBar.stripExpanded {
 		t.Fatal("expected stripExpanded=true after clicking 展开控制条")
 	}
-	if _, found := v.Find("新标签"); found {
+	if _, found := v.Find("后退"); found {
 		t.Fatal("expanded Control Strip must replace app Touch Bar row")
 	}
-	for _, label := range []string{"收起控制条", "调度", "⌃←", "⌃→", "播放/暂停", "音量减", "音量加", "系统静音"} {
+	if !v.HasText("65%") {
+		t.Fatalf("expected live volume percentage 65%% in expanded Control Strip, texts=%v", v.Texts())
+	}
+	for _, label := range []string{"收起控制条", "亮度减", "亮度加", "音量减", "音量加", "系统静音", "上一曲", "播放/暂停", "下一曲", "调度", "⌃←", "⌃→", "截屏", "锁屏"} {
 		v.bounds(label)
+	}
+
+	v.click("亮度减")
+	if got := v.last(); got.Type != "media" || got.Action != string(domain.RemoteBrightnessDown) {
+		t.Fatalf("expected media brightness_down, got %+v", got)
+	}
+	v.click("亮度加")
+	if got := v.last(); got.Type != "media" || got.Action != string(domain.RemoteBrightnessUp) {
+		t.Fatalf("expected media brightness_up, got %+v", got)
+	}
+	v.click("上一曲")
+	if got := v.last(); got.Type != "media" || got.Action != string(domain.RemoteMediaPrev) {
+		t.Fatalf("expected media prev, got %+v", got)
+	}
+	v.click("下一曲")
+	if got := v.last(); got.Type != "media" || got.Action != string(domain.RemoteMediaNext) {
+		t.Fatalf("expected media next, got %+v", got)
+	}
+	v.click("音量减")
+	if got := v.last(); got.Type != "media" || got.Action != "vol-down" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-down" {
+		t.Fatalf("expected vol-down with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
+	}
+	v.click("音量加")
+	if got := v.last(); got.Type != "media" || got.Action != "vol-up" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-up" {
+		t.Fatalf("expected vol-up with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
 	}
 	v.click("调度")
 	if got := v.last(); got.Type != "key" || got.Key != "up" || !slices.Equal(got.Modifiers, []string{"ctrl"}) {
@@ -137,13 +174,13 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	if got := v.last(); got.Type != "key" || got.Key != "right" || !slices.Equal(got.Modifiers, []string{"ctrl"}) {
 		t.Fatalf("expected ctrl+right, got %+v", got)
 	}
-	v.click("音量减")
-	if got := v.last(); got.Type != "media" || got.Action != "vol-down" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-down" {
-		t.Fatalf("expected vol-down with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
+	v.click("截屏")
+	if got := v.last(); got.Type != "key" || got.Key != "4" || !slices.Equal(got.Modifiers, []string{"cmd", "shift"}) {
+		t.Fatalf("expected cmd+shift+4 for 截屏, got %+v", got)
 	}
-	v.click("音量加")
-	if got := v.last(); got.Type != "media" || got.Action != "vol-up" || !a.volumeHUD.visible || a.volumeHUD.action != "vol-up" {
-		t.Fatalf("expected vol-up with Volume HUD, got cmd=%+v hud=%+v", got, a.volumeHUD)
+	v.click("锁屏")
+	if got := v.last(); got.Type != "key" || got.Key != "q" || !slices.Equal(got.Modifiers, []string{"cmd", "ctrl"}) {
+		t.Fatalf("expected cmd+ctrl+q for 锁屏, got %+v", got)
 	}
 
 	// Collapse Control Strip back to app Touch Bar keys.
@@ -151,12 +188,53 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	if a.touchBar.stripExpanded {
 		t.Fatal("expected stripExpanded=false after clicking 收起控制条")
 	}
-	v.bounds("新标签")
+	v.bounds("后退")
 
-	// 4. Disabled touchbar-state hides Touch Bar completely while keeping slim App Switcher row when apps exist.
+	// 4. 2A One-tap Touch Bar collapse + persistence across sessions and resetPeer.
+	v.click("收起快捷栏")
+	if !a.touchBar.collapsed {
+		t.Fatal("expected touchBar.collapsed=true after clicking 收起快捷栏")
+	}
+	if _, found := v.Find("后退"); found {
+		t.Fatal("collapsed Touch Bar must hide lower action row")
+	}
+	if _, found := v.Find("展开控制条"); found {
+		t.Fatal("collapsed Touch Bar must hide Control Strip")
+	}
+	v.bounds("Safari")
+	v.bounds("展开快捷栏")
+	if len(savedPrefs) == 0 {
+		t.Fatal("expected collapse preference to be persisted")
+	}
+
+	// Reload persisted preference in a fresh app instance -> starts collapsed.
+	v2 := render(t, func(remote *app) {
+		remote.touchBar.loadPrefsFn = func() ([]byte, error) {
+			return savedPrefs, nil
+		}
+		remote.pad.apps = []application{
+			{PID: 10, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
+		}
+	})
+	if !v2.remote.touchBar.collapsed {
+		t.Fatal("expected fresh app to restore collapsed=true from persisted prefs")
+	}
+	v2.bounds("展开快捷栏")
+	if _, found := v2.Find("聚焦"); found {
+		t.Fatal("restored collapsed Touch Bar must hide action row")
+	}
+
+	// Re-expand on original app.
+	v.click("展开快捷栏")
+	if a.touchBar.collapsed {
+		t.Fatal("expected touchBar.collapsed=false after clicking 展开快捷栏")
+	}
+	v.bounds("后退")
+
+	// 5. Disabled touchbar-state hides Touch Bar completely while keeping slim App Switcher row when apps exist.
 	receiveJSON(t, a, `{"type":"touchbar-state","enabled":false,"appName":"Safari"}`)
 	v.Frame()
-	if _, found := v.Find("新标签"); found {
+	if _, found := v.Find("后退"); found {
 		t.Fatal("disabled touchbar-state must hide Touch Bar keys")
 	}
 	if _, found := v.Find("展开控制条"); found {
@@ -165,8 +243,8 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	v.bounds("Safari")
 	v.bounds("Terminal")
 
-	// 5. Re-enable + expand, then resetPeer clears remote Touch Bar state & collapses Control Strip back to standard Mac shortcuts.
-	receiveJSON(t, a, `{"type":"touchbar-state","enabled":true,"appName":"Safari","appItems":[{"id":"new-tab","label":"新标签","kind":"key","key":"t","modifiers":["cmd"]}]}`)
+	// 6. Re-enable + expand, then resetPeer clears remote Touch Bar state & collapses Control Strip while preserving user collapse pref.
+	receiveJSON(t, a, `{"type":"touchbar-state","enabled":true,"appName":"Safari","appItems":[{"id":"browser.back","label":"后退","icon":"arrow-left","kind":"key","key":"[","modifiers":["cmd"]}]}`)
 	v.Frame()
 	v.click("展开控制条")
 	a.resetPeer()
@@ -174,7 +252,119 @@ func TestUnifiedOLEDTouchBarDeckAndControlStrip(t *testing.T) {
 	if a.touchBar.hasRemote || a.touchBar.stripExpanded {
 		t.Fatalf("resetPeer must clear remote Touch Bar state and collapse Control Strip: %+v", a.touchBar)
 	}
-	v.bounds("复制")
+	v.bounds("聚焦")
+	v.bounds("展开控制条")
+}
+
+func TestTouchBar100PercentVectorIconCoverage(t *testing.T) {
+	// Collect every icon referenced across all 7 built-in scenes, IDE variants,
+	// Mypeless AI/remote catalog, mobile fallback shortcuts, and Control Strip.
+	var icons []string
+	add := func(src, icon string) {
+		if icon == "" {
+			t.Errorf("%s has empty icon name", src)
+			return
+		}
+		icons = append(icons, icon)
+	}
+
+	for _, p := range touchbar.BuiltinProfiles() {
+		for _, item := range p.Items {
+			add("profile:"+p.ID+"/"+item.ID, item.Icon)
+		}
+	}
+	for variant, items := range touchbar.IDEVariantItems() {
+		for _, item := range items {
+			add("ide-variant:"+variant+"/"+item.ID, item.Icon)
+		}
+	}
+	for _, item := range touchbar.DefaultMypelessItems() {
+		add("mypeless:"+item.ID, item.Icon)
+	}
+	for _, item := range defaultTouchBarShortcuts {
+		add("fallback:"+item.ID, item.Icon)
+	}
+	for _, stripIcon := range []string{
+		"chevron-left", "chevron-up", "chevron-down", "close",
+		"brightness-down", "brightness-up",
+		"vol-down", "vol-up", "vol-mute",
+		"skip-back", "play-pause", "skip-forward",
+		"spaces", "arrow-left", "arrow-right", "screenshot", "lock",
+		"command", "rotate-ccw", "redo", "arrow-right-to-line", "app-window", "arrow-down", "send",
+	} {
+		add("control-strip:"+stripIcon, stripIcon)
+	}
+
+	seen := map[string]bool{}
+	for _, raw := range icons {
+		mapped := mapTouchBarIcon(raw)
+		if mapped == "" {
+			t.Errorf("mapTouchBarIcon(%q) returned empty string (silent text fallback)", raw)
+			continue
+		}
+		if seen[mapped] {
+			continue
+		}
+		seen[mapped] = true
+
+		// Empirically render each mapped icon into a 24x24 tester canvas and assert non-empty vector pixels.
+		tester := ui.NewTester(func() {
+			ui.Box().Style(s.Width(24), s.Height(24), s.Background(s.Hex("#000000"))).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawIcon(p, r, mapped, s.Hex("#FFFFFF"))
+			})
+		}, 24, 24)
+		tester.Frame()
+		img := tester.Image()
+		painted := false
+		for y := 0; y < 24 && !painted; y++ {
+			for x := 0; x < 24; x++ {
+				px := img.RGBAAt(x, y)
+				if px.R > 20 || px.G > 20 || px.B > 20 {
+					painted = true
+					break
+				}
+			}
+		}
+		if !painted {
+			t.Errorf("drawIcon(%q) (from %q) painted 0 pixels", mapped, raw)
+		}
+	}
+}
+
+func TestFullscreenTouchBarPreservesDualZoomAndSlateDarkTheme(t *testing.T) {
+	v := render(t, func(remote *app) {
+		remote.prefs.Theme = "light"
+		remote.pad.apps = []application{
+			{PID: 10, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
+			{PID: 11, BundleID: "com.microsoft.VSCode", Name: "Code"},
+		}
+	})
+	v.Resize(1133, 820)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":4,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+
+	// Dual zoom buttons ("缩放" + "2.2×") must remain intact and distinct.
+	zoomToggle := v.bounds("缩放")
+	zoomLevel := v.bounds("2.2×")
+	if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
+		t.Fatalf("dual zoom controls regressed: toggle=%+v level=%+v", zoomToggle, zoomLevel)
+	}
+
+	// Collapsing Touch Bar in fullscreen shrinks the bottom deck height to prioritize desktop canvas.
+	barBefore := v.bounds("全屏底栏")
+	// Even when phone theme is "light", fullscreen Touch Bar harmonizes with dark desktop backdrop in cool Slate (#11161F).
+	fsDeckPx := v.Image().RGBAAt(int(barBefore.X+12), int(barBefore.Y+10))
+	if fsDeckPx.R > 45 || fsDeckPx.G > 50 || fsDeckPx.B < fsDeckPx.R {
+		t.Fatalf("expected cool Dark Slate fullscreen Touch Bar deck, got %+v", fsDeckPx)
+	}
+	v.click("收起快捷栏")
+	barAfter := v.bounds("全屏底栏")
+	if barAfter.H >= barBefore.H-20 {
+		t.Fatalf("expected collapsing Touch Bar in fullscreen to reclaim >=20pt height: before=%.1f after=%.1f", barBefore.H, barAfter.H)
+	}
+	v.click("展开快捷栏")
 	v.bounds("展开控制条")
 }
 

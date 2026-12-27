@@ -159,7 +159,8 @@ func NormalizeTouchBarModifiers(mods []RemoteModifier) ([]RemoteModifier, bool) 
 func ValidTouchBarMediaAction(action string) bool {
 	switch action {
 	case string(RemotePlayPause), string(RemoteVolumeUp), string(RemoteVolumeDown), string(RemoteMute),
-		TouchBarMediaPrev, TouchBarMediaNext:
+		TouchBarMediaPrev, TouchBarMediaNext,
+		string(RemoteBrightnessUp), string(RemoteBrightnessDown):
 		return true
 	}
 	return false
