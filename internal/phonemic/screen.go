@@ -54,15 +54,6 @@ type wakeRecoverer interface {
 	WakeDisplay() error
 }
 
-func (s *Service) wakeScreenIfAvailable() {
-	s.remote.mu.Lock()
-	w, ok := s.remote.screen.streamer.(wakeRecoverer)
-	s.remote.mu.Unlock()
-	if ok && w != nil {
-		go func() { _ = w.WakeDisplay() }()
-	}
-}
-
 func (s *Service) focusScreenForApp(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -497,9 +488,6 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else if msg.Transport == "webrtc" {
 			screen.transport = "webrtc"
 		}
-		if w, ok := screen.streamer.(wakeRecoverer); ok {
-			go func() { _ = w.WakeDisplay() }()
-		}
 		if cs, ok := screen.streamer.(cursorStreamer); ok {
 			cs.SetCursorSeparation(msg.CursorSep)
 		}
@@ -624,6 +612,13 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 				s.remote.mu.Unlock()
 				sendScreenStateUDP(p, true, true, status, udp, key)
 			}()
+		}
+	}
+	// Wake sleeping displays synchronously before starting capture to avoid
+	// racing SCShareableContent against WindowServer display wake-up.
+	if w, ok := streamer.(wakeRecoverer); ok && ctx.Err() == nil {
+		if wakeErr := w.WakeDisplay(); wakeErr != nil {
+			log.Printf("phonemic: wake display before screen start: %v", wakeErr)
 		}
 	}
 	var err error

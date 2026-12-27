@@ -1,11 +1,13 @@
 package screen
 
 import (
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 )
 
 func TestStreamConfiguration(t *testing.T) {
@@ -132,5 +134,25 @@ func TestLensCompositorDarwin(t *testing.T) {
 	brR, brG, brB := sample(outW-4, outH-4)
 	if brR < 90 || brG < 90 || brR > 210 || brB > 40 {
 		t.Fatalf("background corner expected dimmed YELLOW, got RGB(%d,%d,%d)", brR, brG, brB)
+	}
+}
+
+func TestPowerBindingsAndNSErrorDetail(t *testing.T) {
+	if err := loadPowerAPI(); err != nil {
+		t.Fatalf("loadPowerAPI failed: %v", err)
+	}
+	if powerAPI.declareActivity == nil || powerAPI.createAssertion == nil || powerAPI.releaseAssert == nil {
+		t.Fatalf("expected IOKit assertion symbols bound: declare=%v create=%v release=%v",
+			powerAPI.declareActivity != nil, powerAPI.createAssertion != nil, powerAPI.releaseAssert != nil)
+	}
+	if got := nsErrorDetail(0); got != "" {
+		t.Fatalf("nsErrorDetail(0) = %q, want empty", got)
+	}
+	defer autoreleasePool()()
+	userInfo := send[objc.ID](class("NSDictionary"), "dictionaryWithObject:forKey:", nsStr("display asleep"), nsStr("NSLocalizedDescription"))
+	nsErr := send[objc.ID](class("NSError"), "errorWithDomain:code:userInfo:", nsStr("com.apple.ScreenCaptureKit"), -3807, userInfo)
+	detail := nsErrorDetail(nsErr)
+	if !strings.Contains(detail, "com.apple.ScreenCaptureKit") || !strings.Contains(detail, "-3807") || !strings.Contains(detail, "display asleep") {
+		t.Fatalf("nsErrorDetail unexpected output: %q", detail)
 	}
 }

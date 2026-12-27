@@ -991,14 +991,14 @@ func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T)
 	}
 	v.bounds("侧边控轨")
 
-	// Mac lock-screen state (screenLocked=true) displays clear human-friendly hint explaining macOS security limit.
+	// Mac lock-screen state (screenLocked=true) displays an accurate non-blocking unlock hint.
 	if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":3}`)); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
 	v.bounds("锁屏提示")
-	if !v.HasText("🔒 Mac 已锁屏 · 受系统安全策略限制，请在电脑端输入密码解锁") {
-		t.Fatalf("expected clear lock-screen explanation banner, got %v", v.Texts())
+	if !v.HasText("🔒 电脑处于锁屏界面 · 可直接输入密码尝试解锁") {
+		t.Fatalf("expected non-blocking lock-screen hint banner, got %v", v.Texts())
 	}
 
 	// Mac remote-error codes for screen_locked / secure_input / secure_field surface clear non-technical toasts.
@@ -1006,7 +1006,7 @@ func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T)
 		code string
 		want string
 	}{
-		{"screen_locked", "锁屏状态"},
+		{"screen_locked", "锁屏界面"},
 		{"secure_input", "安全输入保护"},
 		{"secure_field", "密码框"},
 	} {

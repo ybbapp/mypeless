@@ -1,6 +1,7 @@
 package screen
 
 import (
+	"context"
 	"errors"
 	"math"
 	"testing"
@@ -157,9 +158,145 @@ func TestWakeRateLimiter(t *testing.T) {
 	if lim.allow() {
 		t.Fatal("wake assertion within interval should be suppressed")
 	}
-	now = now.Add(8 * time.Second)
+	// When the display is genuinely asleep, bypass the 10s cooldown immediately.
+	if !lim.allowWithAsleep(true) {
+		t.Fatal("wake assertion should bypass cooldown when display is asleep")
+	}
+	now = now.Add(2 * time.Second)
+	if lim.allow() {
+		t.Fatal("awake assertion within new cooldown window should be suppressed")
+	}
+	now = now.Add(9 * time.Second)
 	if !lim.allow() {
 		t.Fatal("wake assertion after interval should be allowed")
+	}
+}
+
+func TestDisplaySleepAssertionRefCountAndNoLeak(t *testing.T) {
+	var created, released []uint32
+	var nextID uint32 = 40
+	failCreate := false
+	a := displaySleepAssertion{
+		create: func(reason string) (uint32, error) {
+			if failCreate {
+				return 0, errors.New("iokit busy")
+			}
+			nextID++
+			created = append(created, nextID)
+			return nextID, nil
+		},
+		release: func(id uint32) error {
+			released = append(released, id)
+			return nil
+		},
+	}
+
+	// Extra release when idle is a no-op.
+	if err := a.Release(); err != nil || len(released) != 0 {
+		t.Fatalf("idle Release err=%v released=%v", err, released)
+	}
+
+	// Failed Acquire leaves refcount at 0 and creates no leak.
+	failCreate = true
+	if err := a.Acquire("test"); err == nil || a.active() || len(created) != 0 {
+		t.Fatalf("failed Acquire err=%v active=%v created=%v", err, a.active(), created)
+	}
+	failCreate = false
+
+	// Overlapping Acquire shares a single OS assertion.
+	if err := a.Acquire("s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Acquire("s2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(created) != 1 || !a.active() {
+		t.Fatalf("expected 1 created assertion, created=%v active=%v", created, a.active())
+	}
+
+	// First Release decrements refcount without releasing OS assertion.
+	if err := a.Release(); err != nil || len(released) != 0 || !a.active() {
+		t.Fatalf("first Release should keep assertion active: err=%v released=%v active=%v", err, released, a.active())
+	}
+
+	// Second Release frees the exact assertion ID once.
+	if err := a.Release(); err != nil || len(released) != 1 || released[0] != created[0] || a.active() {
+		t.Fatalf("second Release mismatch: err=%v created=%v released=%v active=%v", err, created, released, a.active())
+	}
+
+	// Re-acquiring after full release allocates a new ID and releases cleanly.
+	if err := a.Acquire("s3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Release(); err != nil || len(created) != 2 || len(released) != 2 || released[1] != created[1] {
+		t.Fatalf("re-acquire cycle mismatch: created=%v released=%v err=%v", created, released, err)
+	}
+}
+
+func TestWaitForDisplayFastPathAndBoundedWakeRetry(t *testing.T) {
+	// 1. Awake fast path: returns immediately with 0 wake calls.
+	wakes, fetches := 0, 0
+	start := time.Now()
+	got, err := waitForDisplay(
+		t.Context(),
+		500*time.Millisecond,
+		20*time.Millisecond,
+		func() bool { return false },
+		func() error { wakes++; return nil },
+		func(context.Context) (int, error) { fetches++; return 7, nil },
+		func(v int) bool { return v == 0 },
+	)
+	if err != nil || got != 7 || wakes != 0 || fetches != 1 || time.Since(start) > 50*time.Millisecond {
+		t.Fatalf("awake fast path: got=%d err=%v wakes=%d fetches=%d dur=%v", got, err, wakes, fetches, time.Since(start))
+	}
+
+	// 2. Asleep path: wakes synchronously before first fetch and retries until ready.
+	var seq []string
+	got, err = waitForDisplay(
+		t.Context(),
+		300*time.Millisecond,
+		10*time.Millisecond,
+		func() bool { return true },
+		func() error { seq = append(seq, "wake"); return nil },
+		func(context.Context) (int, error) {
+			seq = append(seq, "fetch")
+			if len(seq) < 4 {
+				return 0, errors.New("display still asleep")
+			}
+			return 9, nil
+		},
+		func(v int) bool { return v == 0 },
+	)
+	if err != nil || got != 9 || len(seq) != 4 || seq[0] != "wake" || seq[1] != "fetch" {
+		t.Fatalf("asleep wake path: got=%d err=%v seq=%v", got, err, seq)
+	}
+
+	// 3. Budget exhaustion preserves the real last error.
+	wantErr := errors.New(`domain="com.apple.ScreenCaptureKit" code=-3807`)
+	_, err = waitForDisplay(
+		t.Context(),
+		35*time.Millisecond,
+		10*time.Millisecond,
+		func() bool { return false },
+		func() error { return nil },
+		func(context.Context) (int, error) { return 0, wantErr },
+		func(v int) bool { return v == 0 },
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("exhausted wait err=%v, want %v", err, wantErr)
+	}
+}
+
+func TestShouldSendStaticKeepalive(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	if shouldSendStaticKeepalive(time.Time{}, t0, 2*time.Second) {
+		t.Fatal("zero timestamp must not trigger keepalive")
+	}
+	if shouldSendStaticKeepalive(t0, t0.Add(1500*time.Millisecond), 2*time.Second) {
+		t.Fatal("elapsed < interval must not trigger keepalive")
+	}
+	if !shouldSendStaticKeepalive(t0, t0.Add(2*time.Second), 2*time.Second) {
+		t.Fatal("elapsed >= interval must trigger keepalive")
 	}
 }
 

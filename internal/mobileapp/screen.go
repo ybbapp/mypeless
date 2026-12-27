@@ -146,6 +146,7 @@ type screenFeed struct {
 	caps               mobileVideoCaps
 	udpStarted         atomic.Bool
 	udpActive          atomic.Bool
+	tickInterval       time.Duration
 }
 
 func (f *screenFeed) pushUDP(frame *screenudp.Frame) {
@@ -269,11 +270,16 @@ type screenDecoder interface {
 // Decode away from the UI. Only the newest frame waits for a repaint.
 func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt func() int, wake func(), failed func()) {
 	defer decoder.close()
-	ticker := time.NewTicker(time.Second)
+	interval := f.tickInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	stats := screenStats{ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 	var failures, stalls int
-	var unitsReceived, keyframesReceived int
+	var hasDecodedFrame bool
+	var unitsReceived, prevUnitsReceived, keyframesReceived int
 	var lastUnitW, lastUnitH, lastUnitLen int
 	var lastUnitHEVC bool
 	last := time.Now()
@@ -296,10 +302,16 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			requestKey()
 		case now := <-ticker.C:
 			stats.Dropped = int(min(f.dropped.Swap(0), 100000))
-			if stats.FPS == 0 {
-				stalls++
-			} else {
+			unitsThisTick := unitsReceived - prevUnitsReceived
+			prevUnitsReceived = unitsReceived
+			decodedThisTick := stats.FPS > 0
+			staticScreen := hasDecodedFrame && !decodedThisTick && unitsThisTick == 0
+			if decodedThisTick || staticScreen {
 				stalls = 0
+			} else {
+				// Either the first frame has never arrived, or new video units
+				// arrived without producing a decoded frame.
+				stalls++
 			}
 			stats.FPS = min(240, stats.FPS/now.Sub(last).Seconds())
 			stats.RTT = min(60000, max(0, rtt()))
@@ -307,7 +319,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			report := stats
 			send(command{Type: "screen-stats", screenStats: &report})
 			if stalls >= 6 {
-				log.Printf("screen: decode stalled after %ds (zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d last=%dx%d hevc=%v len=%d)", stalls, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures, unitsReceived, keyframesReceived, lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen)
+				log.Printf("screen: decode stalled after %ds (firstFrame=%v unitsThisTick=%d zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d last=%dx%d hevc=%v len=%d)", stalls, hasDecodedFrame, unitsThisTick, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures, unitsReceived, keyframesReceived, lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen)
 				failed()
 				return
 			}
@@ -326,6 +338,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				if ok {
 					failures = 0
 					f.textureFailures = 0
+					hasDecodedFrame = true
 					if f.setTextureVisible != nil {
 						f.setTextureVisible(true)
 					}
@@ -392,6 +405,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				f.setTextureVisible(false)
 			}
 			failures = 0
+			hasDecodedFrame = true
 			stats.Width, stats.Height = frame.Width, frame.Height
 			stats.FPS++
 			if prev := f.latest.Swap(frame); prev == nil {
@@ -982,7 +996,7 @@ func (a *app) screenFailure(code string) {
 		a.desktop.surface.Repaint()
 	}
 	a.desktop.noticeCode = code
-	a.desktop.notice = "暂时无法获取桌面画面，请确认电脑未锁屏且网络畅通。"
+	a.desktop.notice = i18n.T(domain.LanguageChinese, "screen.unavailable")
 	if code == "decoder" {
 		a.desktop.notice = "画面加载失败，可能是当前画质过高或网络波动。"
 	}
