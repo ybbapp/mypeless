@@ -115,6 +115,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 								renderSettingsPrimaryHotkeyCard(s, lang)
 								renderSettingsAppearanceCard(s, lang)
 								mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() { renderOutputOptions(s, lang) })
+								renderUnattendedCard(s, lang)
 							}
 						case PageAgent:
 							renderAgentPage(s, lang, index)
