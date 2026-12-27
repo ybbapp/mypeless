@@ -419,9 +419,9 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 
 type desktopView struct {
 	state                     screenState
-	open, full, exitLandscape bool
-	collapsed                 bool
+	open, exitLandscape       bool
 	autoOpened                bool
+	userExitedToHome          bool
 	forcedLandscape           bool
 	tabletKnown               bool
 	tablet                    bool
@@ -507,8 +507,12 @@ func (a *app) syncOrientation() {
 		a.requestOrientation("auto")
 		return
 	}
-	if v.open && (v.full || (!v.exitLandscape && (v.forcedLandscape || v.isLandscape()))) {
-		a.requestOrientation("landscape")
+	if v.open {
+		if v.forcedLandscape || (!v.exitLandscape && v.isLandscape()) {
+			a.requestOrientation("landscape")
+			return
+		}
+		a.requestOrientation("auto")
 		return
 	}
 	v.forcedLandscape = false
@@ -527,6 +531,7 @@ func (a *app) handleDeviceOrientation(orientation string, isTablet bool) {
 	switch orientation {
 	case "portrait":
 		v.physicalOrientation = "portrait"
+		v.forcedLandscape = false
 		if !v.isTablet() || !v.isLandscape() {
 			v.exitLandscape = false
 		}
@@ -550,14 +555,12 @@ func (a *app) shouldKeepExitLandscape(viewportLandscape bool) bool {
 	return viewportLandscape
 }
 
-func (a *app) exitFullscreenDesktop(viewportLandscape bool) {
+func (a *app) exitScreenToHome(viewportLandscape bool) {
 	a.dismissKeyboard()
 	a.desktop.vpad.reset()
-	a.desktop.full = false
-	a.desktop.collapsed = false
+	a.desktop.userExitedToHome = true
 	a.desktop.exitLandscape = a.shouldKeepExitLandscape(viewportLandscape)
-	a.restoreOrientationIfForced()
-	a.refresh()
+	a.closeScreen()
 }
 
 func (a *app) openScreen() {
@@ -565,11 +568,14 @@ func (a *app) openScreen() {
 		return
 	}
 	a.desktop.exitLandscape = false
-	if !a.desktop.isTablet() {
+	a.desktop.userExitedToHome = false
+	if !a.desktop.isTablet() && a.desktop.physicalOrientation == "landscape" {
 		a.desktop.forcedLandscape = true
-		a.requestOrientation("landscape")
+	} else {
+		a.desktop.forcedLandscape = false
 	}
 	a.startScreen()
+	a.syncOrientation()
 }
 
 func (a *app) canAutoOpenScreen() bool {
@@ -578,41 +584,31 @@ func (a *app) canAutoOpenScreen() bool {
 		a.connected && !a.reconnecting && a.hasControl() && !a.backgrounded
 }
 
-func (a *app) autoOpenScreen(keepFullInPortrait bool) {
+func (a *app) autoOpenScreen(forceLandscape bool) {
 	v := &a.desktop
 	v.autoOpened = true
-	v.full = keepFullInPortrait
+	v.userExitedToHome = false
 	v.exitLandscape = false
-	if !v.isTablet() {
+	if !v.isTablet() && forceLandscape {
 		v.forcedLandscape = true
-		a.requestOrientation("landscape")
+	} else {
+		v.forcedLandscape = false
 	}
 	a.startScreen()
+	a.syncOrientation()
 }
 
-// maybeAutoOpenScreen proactively opens fullscreen desktop viewing whenever
-// the device is already in landscape (even without a rotation transition) or
-// on a large tablet display, while respecting an explicit manual exit.
+// maybeAutoOpenScreen enters pure screen mode automatically on initial
+// connection readiness, while respecting settings and manual exits to the
+// pure trackpad home page.
 func (a *app) maybeAutoOpenScreen() {
 	v := &a.desktop
-	if !a.canAutoOpenScreen() || v.exitLandscape {
+	if !a.canAutoOpenScreen() || v.userExitedToHome || v.exitLandscape {
 		return
 	}
-	if !v.isTablet() {
-		switch v.physicalOrientation {
-		case "landscape":
-			a.autoOpenScreen(true)
-			return
-		case "portrait":
-			return
-		}
-	}
-	if v.isLandscape() {
-		a.autoOpenScreen(v.isTablet())
-		return
-	}
-	if v.isLargeScreen() && !v.autoOpened {
-		a.autoOpenScreen(true)
+	if !v.autoOpened {
+		forceLandscape := !v.isTablet() && (v.physicalOrientation == "landscape" || v.isLandscape())
+		a.autoOpenScreen(forceLandscape)
 	}
 }
 
@@ -782,6 +778,19 @@ func (a *app) preferredMaxEdge() int {
 			return 2560
 		}
 		return 1920
+	}
+}
+
+func (a *app) screenQualityLabel(lang domain.Language) string {
+	switch a.screenQualityPreset() {
+	case screenQualityUltra:
+		return i18n.T(lang, "screen.quality.ultra")
+	case screenQualityHD:
+		return i18n.T(lang, "screen.quality.hd")
+	case screenQualitySmooth:
+		return i18n.T(lang, "screen.quality.smooth")
+	default:
+		return i18n.T(lang, "screen.quality.auto")
 	}
 }
 
@@ -964,6 +973,7 @@ func (a *app) closeScreen() {
 	a.desktop = desktopView{
 		state:               a.desktop.state,
 		autoOpened:          a.desktop.autoOpened,
+		userExitedToHome:    a.desktop.userExitedToHome,
 		exitLandscape:       keepExitLandscape,
 		tabletKnown:         a.desktop.tabletKnown,
 		tablet:              a.desktop.tablet,
@@ -1236,6 +1246,7 @@ func (a *app) startScreen() {
 		return
 	}
 	a.stopFeed()
+	v.vpad.beginSession(a.currentTime())
 	v.open, v.notice, v.noticeCode = true, "", ""
 	v.state.Active = false
 	a.syncPower()

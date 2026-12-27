@@ -304,12 +304,15 @@ func TestComposerCompactLive(t *testing.T) {
 	for _, draft := range []string{"草稿", "一\n二\n三\n四"} {
 		v.remote.text.Set(draft)
 		v.Advance(100 * time.Millisecond)
-		video, handset, keys, field, send := v.bounds("桌面画面"), v.bounds(v.remote.handset.buttonLabel()), v.bounds("⌘"), v.bounds("文字"), v.bounds("发送")
-		if video.H < 132 || handset.Y+handset.H > video.Y || video.Y+video.H > keys.Y || keys.Y+keys.H > field.Y || send.Y+send.H > 377 {
-			t.Fatal(handset, video, keys, field, send)
+		topBar, video, keys, field, send := v.bounds("全屏顶栏"), v.bounds("桌面画面"), v.bounds("⌘"), v.bounds("文字"), v.bounds("发送")
+		if video.H < 120 || topBar.Y+topBar.H > video.Y+1 || video.Y+video.H > keys.Y+1 || keys.Y+keys.H > field.Y+1 || send.Y+send.H > 377 {
+			t.Fatal(topBar, video, keys, field, send)
 		}
 		if _, found := v.Find("触控板"); found {
-			t.Fatal("compact pad should fold")
+			t.Fatal("pure screen mode must not mount traditional trackpad")
+		}
+		if _, found := v.Find("跨端剪贴板"); found {
+			t.Fatal("top bar clipboard button must hide while keyboard bar is open")
 		}
 	}
 }
@@ -338,7 +341,7 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 	tap("展开键盘")
 	v.Type("甲")
 	editor := v.remote.editor
-	for _, name := range []string{"静音", "解除静音", "看桌面", "缩放", "→", "Tab", "Esc"} {
+	for _, name := range []string{"静音", "解除静音", "→", "Tab", "Esc"} {
 		if name == "→" {
 			v.Scroll(v.bounds("Tab").Center(), 100, 0)
 			v.Advance(300 * time.Millisecond)
@@ -359,12 +362,14 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 			t.Fatal("lost focus at", p)
 		}
 	}
-	tap("全屏")
-	if v.remote.keyboardOpen.Peek() {
-		t.Fatal("fullscreen did not dismiss keyboard")
+	// Tapping 看桌面 enters pure screen mode directly and dismisses the previous keyboard cleanly.
+	tap("看桌面")
+	if !v.remote.desktop.open || v.remote.keyboardOpen.Peek() {
+		t.Fatal("看桌面 did not enter pure screen mode cleanly")
 	}
 	tap("展开键盘")
 	editor = v.remote.editor
+	tap("缩放")
 	tap("⌘")
 	tap("↑")
 	tap("桌面画面")
@@ -377,8 +382,11 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 	if v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.composerModeValue() != "voice" {
 		t.Fatal("fullscreen keyboard stayed open")
 	}
+	// Single-step exit returns straight back to pure trackpad home.
 	tap("退出全屏")
-	tap("关闭桌面")
+	if v.remote.desktop.open {
+		t.Fatal("expected single-step exit to pure trackpad home")
+	}
 	tap("触控板")
 }
 

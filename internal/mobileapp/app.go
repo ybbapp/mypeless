@@ -1390,6 +1390,7 @@ func (remote *app) receive(message event) {
 			remote.dismissKeyboard()
 			remote.clearModifiers()
 			remote.closeScreen()
+			remote.desktop.resetSession()
 			remote.resetVolumeHUD()
 			remote.resetTouchBarAndMirror()
 		}
@@ -1409,6 +1410,7 @@ func (remote *app) receive(message event) {
 		remote.dismissKeyboard()
 		remote.clearModifiers()
 		remote.closeScreen()
+		remote.desktop.resetSession()
 		remote.resetVolumeHUD()
 		remote.resetTouchBarAndMirror()
 		remote.pad.cancelThreeFingerDrag(remote.now())
@@ -1722,7 +1724,7 @@ func (remote *app) isUpdateAutoCheckBlocked() bool {
 	if remote.micLive || remote.micOpening || remote.starting || remote.pendingStart {
 		return true
 	}
-	return remote.desktop.open && remote.desktop.full
+	return remote.desktop.open
 }
 
 func (remote *app) wantMic() bool {

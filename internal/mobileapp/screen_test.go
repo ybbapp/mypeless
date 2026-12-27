@@ -58,15 +58,18 @@ func TestScreenSplit(t *testing.T) {
 	if _, ok := v.Find("看桌面"); ok {
 		t.Fatal("unsupported host")
 	}
-	h := v.bounds("触控板").H
+	v.bounds("触控板")
+	// Receiving availableScreen auto-opens pure screen mode directly (no half-screen preview).
 	v.message(availableScreen)
-	v.click("看桌面")
+	if !v.remote.desktop.open {
+		t.Fatal("expected availableScreen to auto-open pure screen mode")
+	}
 	if msg := v.last(); msg.Action != "start" || msg.Zoom != 2.2 || msg.Follow == nil || !*msg.Follow {
 		t.Fatal(msg)
 	}
-	area, pad := v.bounds("桌面画面"), v.bounds("触控板")
-	if pad.H < 70 || pad.H >= h || area.Y+area.H > pad.Y {
-		t.Fatal(area, pad, h)
+	v.bounds("桌面画面")
+	if _, ok := v.Find("触控板"); ok {
+		t.Fatal("pure screen mode must not show fixed traditional trackpad")
 	}
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":720,"fps":24,"tier":2,"codec":"hevc","zoom":2.2,"follow":true}`)
 	if state := v.remote.desktop.state; !state.Active || state.Codec != "hevc" || state.Width != 1280 || state.Height != 720 || state.FPS != 24 || state.Tier != 2 || state.Zoom != 2.2 || !state.Follow {
@@ -88,10 +91,6 @@ func TestScreenSplit(t *testing.T) {
 	}
 	v.message(`{"type":"caption","phase":"listening","partialText":"实时字幕"}`)
 	v.Advance(200 * time.Millisecond)
-	if v.bounds("触控板").H != pad.H {
-		t.Fatal("caption changed pad height")
-	}
-	v.click("全屏")
 	v.bounds("取消听写")
 	v.click("停止听写")
 	if v.last().Action != "stop" {
@@ -104,22 +103,20 @@ func TestScreenSplit(t *testing.T) {
 	}
 	v.click("展开键盘")
 	v.bounds("文字")
+	// Single-click `<` exits straight back to pure trackpad home (stopping video stream).
 	v.click("退出全屏")
-	v.Resize(844, 390)
-	v.Frame()
-	v.bounds("退出全屏")
-	v.Resize(390, 844)
-	v.Frame()
-	v.click("关闭桌面")
 	if v.last().Action != "stop" || v.remote.desktop.open {
-		t.Fatal(v.last())
+		t.Fatal(v.last(), v.remote.desktop.open)
+	}
+	v.bounds("触控板")
+	if _, ok := v.Find("桌面画面"); ok {
+		t.Fatal("half-screen preview must not remain after exit")
 	}
 }
 
 func TestScreenErrorRetry(t *testing.T) {
 	v := render(t, nil)
 	v.message(availableScreen)
-	v.click("看桌面")
 
 	// 1. Permission error gives full Mac Settings path and explicit action button.
 	v.message(`{"type":"remote-error","code":"screen_permission_required"}`)
@@ -160,28 +157,33 @@ func TestScreenErrorRetry(t *testing.T) {
 func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	v := render(t, nil)
 	v.message(availableScreen)
-	v.click("看桌面")
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 
-	// 1. Enter narrow landscape fullscreen (1-col wing): NO engineering transport toggle in HUD,
+	// 1. Narrow landscape pure screen (1-col wing): NO engineering transport or quality button in HUD,
 	// while BOTH zoom buttons ("缩放" + "2.2×") remain preserved.
-	v.click("全屏")
 	v.Resize(667, 375)
 	v.Frame()
-	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输"} {
+	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输", "画质档位", "切换左右手", "收起或展开浮控"} {
 		if _, ok := v.Find(forbidden); ok {
-			t.Fatalf("fullscreen HUD must not expose engineering transport button %q", forbidden)
+			t.Fatalf("fullscreen HUD must not expose %q", forbidden)
 		}
 	}
 	v.bounds("缩放")
 	v.bounds("2.2×")
 
-	// 2. Exit fullscreen, return to portrait, and open Settings -> toggle "画面传输" between 标准模式 and 极速直连.
+	// 2. Single-click exit returns straight to pure trackpad home; open Settings ->
+	// verify 画面画质, 画面传输, and 全屏左手模式 are all configurable in Settings!
 	v.click("退出全屏")
 	v.Resize(390, 1500)
 	v.Frame()
-	v.click("关闭桌面")
 	v.click("设置")
+	if !v.HasText("画面画质 · 自动") {
+		t.Fatalf("expected settings to show 画面画质 · 自动, got %v", v.Texts())
+	}
+	v.click("画面画质")
+	if v.remote.prefs.ScreenQuality != screenQualityHD || !v.HasText("画面画质 · 超清") {
+		t.Fatalf("expected ScreenQuality=hd after click, got pref=%q texts=%v", v.remote.prefs.ScreenQuality, v.Texts())
+	}
 	if !v.HasText("画面传输 · 标准模式") {
 		t.Fatalf("expected settings to show 画面传输 · 标准模式, got %v", v.Texts())
 	}
@@ -192,6 +194,12 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	if !v.HasText("画面传输 · 极速直连") {
 		t.Fatalf("expected settings to show 画面传输 · 极速直连, got %v", v.Texts())
 	}
+	v.bounds("全屏左手模式 · 关")
+	v.click("全屏左手模式 · 关")
+	if !v.remote.prefs.FullscreenMirrorHand {
+		t.Fatal("expected FullscreenMirrorHand toggled true in Settings")
+	}
+	v.bounds("全屏左手模式 · 开")
 
 	// 3. Reopen desktop and simulate 300ms UDP timeout fallback -> state syncs to webrtc + toast shown.
 	v.click("返回")
@@ -273,7 +281,6 @@ func TestScreenFrames(t *testing.T) {
 			}
 			view := render(t, nil)
 			view.message(availableScreen)
-			view.click("看桌面")
 			view.remote.desktop.present(f.latest.Swap(nil))
 			view.Frame()
 			rect := view.bounds("桌面画面")

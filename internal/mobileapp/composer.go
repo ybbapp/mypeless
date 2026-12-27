@@ -313,29 +313,6 @@ func (a *app) keyboardToggleButton() ui.Element {
 	return kbdBtn
 }
 
-func (a *app) stage() {
-	stage := ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0), s.Overflow(s.Clip), s.Dynamic(func() s.Attr {
-		if a.keyboardOpen.Get() {
-			return s.Gap(0)
-		}
-		return s.Gap(8)
-	}))
-	size := stage.Size()
-	stage.Children(func() {
-		watch(a, func() bool { return a.desktop.open }, func() {
-			if a.desktop.open {
-				a.desktopViewport(false, size)
-			} else {
-				if a.handset != nil {
-					ui.Show(func() bool { return !a.keyboardOpen.Get() || size.Get().Height >= 140 }, func() { a.dynamic(a.handset.banner) })
-				}
-				a.captionSlot(size)
-			}
-			ui.Show(func() bool { return !a.desktop.open || !a.keyboardOpen.Get() || size.Get().Height >= 220 }, a.trackpad)
-		})
-	})
-}
-
 var modifierGlyphs = []string{"⌘", "⌥", "⌃", "⇧"}
 
 func (a *app) modifierHint() string {

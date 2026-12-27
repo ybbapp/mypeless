@@ -108,7 +108,7 @@ func TestVirtualTrackpadQuickTapNoFlashAndTriggers(t *testing.T) {
 	}
 
 	// Trigger by hold >= 90ms without moving.
-	v.reset()
+	v.beginSession(now)
 	v.onPointerPress(ui.Point{X: 400, Y: 300}, stage, true, false, now)
 	_, _ = v.step(now.Add(80*time.Millisecond), false, 1080, 1, stage, true, nil)
 	if v.phase != vpadArmed {
@@ -143,7 +143,7 @@ func TestVirtualTrackpadLingerRelayReanchorAndFadeOut(t *testing.T) {
 		t.Fatalf("during linger expected steady alpha=1: phase=%v alpha=%v repaint=%v more=%v", v.phase, v.alpha, repaint, more)
 	}
 
-	// Relay touch inside/near pad (<=40pt) preserves anchor without jump.
+	// Relay touch inside/near pad (<=40pt) during intro preserves anchor without jump.
 	origAnchor := v.anchor
 	tRelay := tRel.Add(500 * time.Millisecond)
 	v.onPointerPress(ui.Point{X: origAnchor.X + 20, Y: origAnchor.Y - 10}, stage, true, false, tRelay)
@@ -151,8 +151,12 @@ func TestVirtualTrackpadLingerRelayReanchorAndFadeOut(t *testing.T) {
 		t.Fatalf("nearby relay should preserve anchor: phase=%v anchor=%+v orig=%+v reanchoring=%v", v.phase, v.anchor, origAnchor, v.reanchoring)
 	}
 
-	// Distant touch during linger (>40pt outside pad) smoothly re-anchors.
-	tRel2 := tRelay.Add(50 * time.Millisecond)
+	// Distant touch during intro (>40pt outside pad) smoothly re-anchors.
+	v.beginSession(now)
+	v.onPointerPress(ui.Point{X: 300, Y: 300}, stage, true, false, now)
+	v.onPointerMove(ui.Point{X: 320, Y: 300}, stage, true, false, now.Add(16*time.Millisecond))
+	_, _ = v.step(now.Add(150*time.Millisecond), false, 1080, 1, stage, true, nil)
+	tRel2 := now.Add(200 * time.Millisecond)
 	v.onPointerRelease(false, tRel2)
 	farTarget := ui.Point{X: 820, Y: 600}
 	tFar := tRel2.Add(100 * time.Millisecond)
@@ -569,13 +573,216 @@ func TestVirtualTrackpadIPhoneLandscapeFullscreen(t *testing.T) {
 	v.FingerDown(p0)
 	v.FingerMove(ui.Point{X: p0.X + 18, Y: p0.Y})
 	v.Advance(140 * time.Millisecond)
-	if v.remote.desktop.vpad.phase != vpadVisible || v.remote.desktop.vpad.alpha != 1 {
-		t.Fatalf("iPhone landscape swipe should show vpad: phase=%v alpha=%v", v.remote.desktop.vpad.phase, v.remote.desktop.vpad.alpha)
+	if v.remote.desktop.vpad.phase != vpadVisible || v.remote.desktop.vpad.alpha != 1 || !v.remote.desktop.vpad.showPadChrome {
+		t.Fatalf("iPhone landscape swipe should show vpad during intro: phase=%v alpha=%v chrome=%v", v.remote.desktop.vpad.phase, v.remote.desktop.vpad.alpha, v.remote.desktop.vpad.showPadChrome)
 	}
 	padRect := resolveVirtualTrackpadRect(ui.Rect{W: area.W, H: area.H}, v.remote.desktop.vpad.anchor, false)
 	if padRect.W <= 0 || padRect.W > area.W-20 || padRect.H <= 0 || padRect.H > area.H-20 {
 		t.Fatalf("iPhone landscape padRect out of safe bounds: padRect=%+v stage=%+v", padRect, area)
 	}
 	v.FingerUp(ui.Point{X: p0.X + 18, Y: p0.Y})
+}
+
+func TestVirtualTrackpadQuietAfterIntroAndSessionReset(t *testing.T) {
+	stage := ui.Rect{W: 1000, H: 760}
+	t0 := time.Date(2026, 12, 28, 0, 30, 0, 0, time.UTC)
+
+	t.Run("first two valid swipes show intro then go quiet while keeping Edge-Glide", func(t *testing.T) {
+		var v virtualTrackpadState
+		v.beginSession(t0)
+
+		// Quick tap does NOT consume intro moves and does NOT flash.
+		v.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(200*time.Millisecond))
+		v.onPointerRelease(false, t0.Add(240*time.Millisecond))
+		if v.introMoves != 0 || v.introCompleted || v.phase != vpadIdle {
+			t.Fatalf("quick tap must not consume intro: moves=%d done=%v phase=%v", v.introMoves, v.introCompleted, v.phase)
+		}
+
+		// Valid swipe #1 (within 10s) shows full virtual trackpad chrome and fades out cleanly.
+		t1 := t0.Add(1 * time.Second)
+		v.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t1)
+		v.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t1.Add(20*time.Millisecond))
+		_, _ = v.step(t1.Add(150*time.Millisecond), false, 1080, 1, stage, true, nil)
+		if !v.showPadChrome || v.phase != vpadVisible || v.alpha != 1 || v.introMoves != 1 {
+			t.Fatalf("swipe #1 expected full intro chrome: chrome=%v phase=%v alpha=%v moves=%d", v.showPadChrome, v.phase, v.alpha, v.introMoves)
+		}
+		v.onPointerRelease(false, t1.Add(180*time.Millisecond))
+		_, _ = v.step(t1.Add(180*time.Millisecond+vpadLingerDuration), false, 1080, 1, stage, true, nil)
+		_, _ = v.step(t1.Add(180*time.Millisecond+vpadLingerDuration+vpadFadeOutDuration+10*time.Millisecond), false, 1080, 1, stage, true, nil)
+		if v.phase != vpadIdle || v.introMoves != 1 || v.introCompleted {
+			t.Fatalf("after swipe #1 fade expected moves=1 not completed: phase=%v moves=%d done=%v", v.phase, v.introMoves, v.introCompleted)
+		}
+
+		// Valid swipe #2 (within 10s) shows full intro chrome, then marks introCompleted on fade-out.
+		t2 := t0.Add(4 * time.Second)
+		v.onPointerPress(ui.Point{X: 500, Y: 380}, stage, true, false, t2)
+		v.onPointerMove(ui.Point{X: 530, Y: 380}, stage, true, false, t2.Add(20*time.Millisecond))
+		_, _ = v.step(t2.Add(150*time.Millisecond), false, 1080, 1, stage, true, nil)
+		if !v.showPadChrome || v.phase != vpadVisible || v.introMoves != 2 {
+			t.Fatalf("swipe #2 expected full intro chrome: chrome=%v phase=%v moves=%d", v.showPadChrome, v.phase, v.introMoves)
+		}
+		v.onPointerRelease(false, t2.Add(180*time.Millisecond))
+		_, _ = v.step(t2.Add(180*time.Millisecond+vpadLingerDuration), false, 1080, 1, stage, true, nil)
+		_, _ = v.step(t2.Add(180*time.Millisecond+vpadLingerDuration+vpadFadeOutDuration+10*time.Millisecond), false, 1080, 1, stage, true, nil)
+		if !v.introCompleted || v.phase != vpadIdle {
+			t.Fatalf("after swipe #2 fade expected introCompleted=true & idle: done=%v phase=%v", v.introCompleted, v.phase)
+		}
+
+		// Swipe #3 (ordinary pointer move after intro) stays completely silent: NO rectangle popup!
+		t3 := t0.Add(6 * time.Second)
+		v.onPointerPress(ui.Point{X: 450, Y: 380}, stage, true, false, t3)
+		v.onPointerMove(ui.Point{X: 520, Y: 380}, stage, true, false, t3.Add(20*time.Millisecond))
+		repaint, more := v.step(t3.Add(150*time.Millisecond), false, 1080, 1, stage, true, nil)
+		if v.showPadChrome || v.phase != vpadIdle || v.alpha != 0 || repaint || more {
+			t.Fatalf("swipe #3 after intro must stay silent: chrome=%v phase=%v alpha=%v repaint=%v more=%v", v.showPadChrome, v.phase, v.alpha, repaint, more)
+		}
+		v.onPointerRelease(false, t3.Add(180*time.Millisecond))
+
+		// Two-finger scroll and pinch after intro stay silent too.
+		v.onTwoFingerScroll(ui.Point{X: 500, Y: 380}, 0, 24, stage, true, t3.Add(220*time.Millisecond))
+		if v.showPadChrome || v.phase != vpadIdle || v.alpha != 0 {
+			t.Fatalf("two-finger scroll after intro must stay silent: chrome=%v phase=%v alpha=%v", v.showPadChrome, v.phase, v.alpha)
+		}
+		v.onTwoFingerPinch(ui.Point{X: 500, Y: 380}, 1, 2.2, stage, true, t3.Add(260*time.Millisecond))
+		if v.showPadChrome || v.phase != vpadIdle || v.alpha != 0 {
+			t.Fatalf("two-finger pinch after intro must stay silent: chrome=%v phase=%v alpha=%v", v.showPadChrome, v.phase, v.alpha)
+		}
+
+		// Drag Edge-Glide STILL works after intro with showPadChrome=false (edge glow ONLY, no big pad box!).
+		t4 := t0.Add(7 * time.Second)
+		v.onPointerPress(ui.Point{X: 500, Y: 380}, stage, true, false, t4)
+		// Promote stationary press into double-tap drag via step(dragging=true).
+		_, _ = v.step(t4.Add(120*time.Millisecond), true, 1080, 1, stage, true, nil)
+		v.onPointerMove(ui.Point{X: 720, Y: 380}, stage, true, true, t4.Add(140*time.Millisecond))
+		_, _ = v.step(t4.Add(260*time.Millisecond), true, 1080, 1, stage, true, nil)
+		var deltas []point
+		repaint, more = v.step(t4.Add(280*time.Millisecond), true, 1080, 1, stage, true, func(dx, dy float64) {
+			deltas = append(deltas, point{dx, dy})
+		})
+		if v.showPadChrome {
+			t.Fatal("post-intro drag Edge-Glide must keep showPadChrome=false (no big pad box)")
+		}
+		if !repaint || !more || len(deltas) == 0 || deltas[0].x <= 0 || v.edgeGlide[1] <= 0 {
+			t.Fatalf("post-intro drag Edge-Glide must still emit deltas & edge glow: repaint=%v more=%v deltas=%v edges=%v", repaint, more, deltas, v.edgeGlide)
+		}
+		v.onPointerRelease(false, t4.Add(300*time.Millisecond))
+		if v.phase != vpadIdle || v.alpha != 0 {
+			t.Fatalf("post-intro drag release must return immediately to idle: phase=%v alpha=%v", v.phase, v.alpha)
+		}
+
+		// Re-starting session resets intro cleanly.
+		v.beginSession(t0.Add(20 * time.Second))
+		if v.introMoves != 0 || v.introCompleted {
+			t.Fatalf("beginSession must reset intro state: moves=%d done=%v", v.introMoves, v.introCompleted)
+		}
+		v.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(21*time.Second))
+		v.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t0.Add(21*time.Second+20*time.Millisecond))
+		if !v.showPadChrome || v.phase != vpadVisible || v.introMoves != 1 {
+			t.Fatalf("new session should show intro again: chrome=%v phase=%v moves=%d", v.showPadChrome, v.phase, v.introMoves)
+		}
+	})
+
+	t.Run("10s timeout ends intro after first swipe, while delayed first swipe still hints once", func(t *testing.T) {
+		var v virtualTrackpadState
+		v.beginSession(t0)
+
+		// Swipe #1 at t+1s -> intro shows.
+		v.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(1*time.Second))
+		v.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t0.Add(1*time.Second+20*time.Millisecond))
+		v.onPointerRelease(false, t0.Add(1*time.Second+40*time.Millisecond))
+		_, _ = v.step(t0.Add(3*time.Second), false, 1080, 1, stage, true, nil)
+		_, _ = v.step(t0.Add(4*time.Second), false, 1080, 1, stage, true, nil)
+
+		// Swipe #2 at t+12s (>10s) -> timed out, stays quiet!
+		v.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(12*time.Second))
+		v.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t0.Add(12*time.Second+20*time.Millisecond))
+		if v.showPadChrome || v.phase != vpadIdle || !v.introCompleted {
+			t.Fatalf("swipe #2 past 10s must stay silent: chrome=%v phase=%v done=%v", v.showPadChrome, v.phase, v.introCompleted)
+		}
+
+		// Delayed very first swipe (introMoves==0 at t+15s) still hints once, then 2nd swipe is silent.
+		var v2 virtualTrackpadState
+		v2.beginSession(t0)
+		v2.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(15*time.Second))
+		v2.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t0.Add(15*time.Second+20*time.Millisecond))
+		if !v2.showPadChrome || v2.phase != vpadVisible || v2.introMoves != 1 {
+			t.Fatalf("first swipe before any completed move should still hint once: chrome=%v phase=%v moves=%d", v2.showPadChrome, v2.phase, v2.introMoves)
+		}
+		v2.onPointerRelease(false, t0.Add(15*time.Second+40*time.Millisecond))
+		_, _ = v2.step(t0.Add(17*time.Second), false, 1080, 1, stage, true, nil)
+		_, _ = v2.step(t0.Add(18*time.Second), false, 1080, 1, stage, true, nil)
+
+		v2.onPointerPress(ui.Point{X: 400, Y: 380}, stage, true, false, t0.Add(19*time.Second))
+		v2.onPointerMove(ui.Point{X: 430, Y: 380}, stage, true, false, t0.Add(19*time.Second+20*time.Millisecond))
+		if v2.showPadChrome || v2.phase != vpadIdle || !v2.introCompleted {
+			t.Fatalf("second swipe after >10s must stay silent: chrome=%v phase=%v done=%v", v2.showPadChrome, v2.phase, v2.introCompleted)
+		}
+	})
+
+	t.Run("UI integration: reopening screen resets intro and post-intro three-finger Edge-Glide stays active", func(t *testing.T) {
+		v := renderIPadFullscreen(t, nil)
+		area := v.bounds("桌面画面")
+		c := area.Center()
+
+		// Complete 2 valid intro swipes via UI tester.
+		for i := range 2 {
+			v.FingerDown(c)
+			v.FingerMove(ui.Point{X: c.X + 24, Y: c.Y})
+			v.Advance(140 * time.Millisecond)
+			if !v.remote.desktop.vpad.showPadChrome || v.remote.desktop.vpad.phase != vpadVisible {
+				t.Fatalf("intro swipe #%d expected visible chrome: chrome=%v phase=%v", i+1, v.remote.desktop.vpad.showPadChrome, v.remote.desktop.vpad.phase)
+			}
+			v.FingerUp(ui.Point{X: c.X + 24, Y: c.Y})
+			v.Advance(1100 * time.Millisecond)
+		}
+		if !v.remote.desktop.vpad.introCompleted {
+			t.Fatal("expected introCompleted=true after 2 swipes")
+		}
+
+		// 3rd ordinary swipe stays quiet.
+		v.FingerDown(c)
+		v.FingerMove(ui.Point{X: c.X + 24, Y: c.Y})
+		v.Advance(140 * time.Millisecond)
+		if v.remote.desktop.vpad.showPadChrome || v.remote.desktop.vpad.phase != vpadIdle {
+			t.Fatalf("3rd swipe should stay quiet: chrome=%v phase=%v", v.remote.desktop.vpad.showPadChrome, v.remote.desktop.vpad.phase)
+		}
+		v.FingerUp(ui.Point{X: c.X + 24, Y: c.Y})
+
+		// Post-intro three-finger drag Edge-Glide still emits continuous deltas without popping the full box.
+		v.remote.threeFingers(v.remote.now(), "begin", point{})
+		v.Advance(140 * time.Millisecond)
+		for range 5 {
+			v.remote.threeFingers(v.remote.now(), "move", point{45, 0})
+			v.Advance(16 * time.Millisecond)
+		}
+		before := len(v.messages)
+		for range 6 {
+			v.Advance(16 * time.Millisecond)
+		}
+		if len(v.messages) <= before+2 {
+			t.Fatalf("expected post-intro three-finger Edge-Glide deltas: before=%d after=%d", before, len(v.messages))
+		}
+		if v.remote.desktop.vpad.showPadChrome {
+			t.Fatal("post-intro three-finger Edge-Glide must not draw full pad box")
+		}
+		v.remote.threeFingers(v.remote.now(), "end", point{})
+
+		// Exit pure screen and reopen via 看桌面 -> resets intro state cleanly!
+		v.click("退出全屏")
+		v.click("看桌面")
+		v.Frame()
+		if v.remote.desktop.vpad.introMoves != 0 || v.remote.desktop.vpad.introCompleted {
+			t.Fatalf("reopening screen must reset intro: moves=%d done=%v", v.remote.desktop.vpad.introMoves, v.remote.desktop.vpad.introCompleted)
+		}
+		area2 := v.bounds("桌面画面")
+		c2 := area2.Center()
+		v.FingerDown(c2)
+		v.FingerMove(ui.Point{X: c2.X + 24, Y: c2.Y})
+		v.Advance(140 * time.Millisecond)
+		if !v.remote.desktop.vpad.showPadChrome || v.remote.desktop.vpad.phase != vpadVisible {
+			t.Fatalf("reopened session should display intro again: chrome=%v phase=%v", v.remote.desktop.vpad.showPadChrome, v.remote.desktop.vpad.phase)
+		}
+		v.FingerUp(ui.Point{X: c2.X + 24, Y: c2.Y})
+	})
 }
 

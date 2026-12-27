@@ -397,25 +397,24 @@ func TestHandsetToolbarAboveDesktop(t *testing.T) {
 	for _, muted := range []bool{false, true} {
 		view := handsetDesktopView(t, muted)
 		h := view.remote.handset
-		button, watch, video := view.bounds(h.buttonLabel()), view.bounds("看桌面"), view.bounds("桌面画面")
-		if button.Y != watch.Y || button.Y+button.H > video.Y || view.HasText("通话保活") {
-			t.Fatal(button, watch, video, view.Texts())
+		// Pure screen mode shows full desktop stage without home toolbar or handset hint banner.
+		view.bounds("桌面画面")
+		if _, ok := view.Find("看桌面"); ok {
+			t.Fatal("pure screen mode should not render home 看桌面 button")
 		}
-		countHint := func() int {
-			count := 0
-			for _, text := range view.Texts() {
-				if text == h.hint() {
-					count++
-				}
-			}
-			return count
+		if view.HasText(h.hint()) || view.HasText("通话保活") {
+			t.Fatal("pure screen mode should not render handset home banner", view.Texts())
 		}
-		live := countHint()
+		// Exiting pure screen restores pure trackpad home with aligned handset + 看桌面 toolbar & hint.
 		view.remote.desktop.open = false
 		view.remote.revision.Set(view.remote.revision.Peek() + 1)
 		view.Frame()
-		if countHint() != live+1 {
-			t.Fatal("expected exactly one additional hint after closing video", live, view.Texts())
+		button, watch, pad := view.bounds(h.buttonLabel()), view.bounds("看桌面"), view.bounds("触控板")
+		if button.Y != watch.Y || button.Y+button.H > pad.Y || view.HasText("通话保活") {
+			t.Fatal(button, watch, pad, view.Texts())
+		}
+		if !view.HasText(h.hint()) {
+			t.Fatal("expected handset hint after returning to pure trackpad home", view.Texts())
 		}
 	}
 }

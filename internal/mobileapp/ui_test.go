@@ -1508,9 +1508,8 @@ func TestVolumeHUDOverlayTrackpadAndFullscreen(t *testing.T) {
 		t.Fatalf("HUD should auto-hide after 1.2s inactivity, got %v", v.Texts())
 	}
 
-	// 5. Fullscreen desktop stream view also renders the floating volume HUD clearly and auto-hides after 1.2s.
+	// 5. Pure screen mode also renders the floating volume HUD clearly and auto-hides after 1.2s.
 	v.remote.desktop.open = true
-	v.remote.desktop.full = true
 	v.remote.refresh()
 	v.Frame()
 	if !v.remote.handleVolumeKey("volume-up") {
@@ -1606,6 +1605,9 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 	v.Frame()
 	v.message(availableScreen)
 	v.Frame()
+	// Fresh connect auto-opens pure screen mode; exit once to verify pure trackpad home safe areas.
+	v.click("退出全屏")
+	v.Frame()
 
 	// Top header controls must clear 59pt Dynamic Island with comfortable breathing room.
 	for _, label := range []string{"已连接 · Studio Mac", "看桌面", "跨端剪贴板", "静音", "设置"} {
@@ -1662,26 +1664,19 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 		t.Fatalf("iPhone 17 portrait volume HUD collided with Dynamic Island: %+v", hud)
 	}
 
-	// Portrait desktop preview and portrait fullscreen both clear Dynamic Island + Home Indicator.
+	// Tapping 看桌面 enters portrait pure screen mode directly, clearing Dynamic Island + Home Indicator.
 	v.click("看桌面")
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 	v.Frame()
-	previewStage := v.bounds("桌面画面")
-	previewZoom := v.bounds("缩放")
-	previewRatio := v.bounds("2.2×")
-	if previewStage.Y < headerBottom || previewZoom.Y < 59 || previewRatio.Y < 59 {
-		t.Fatalf("iPhone 17 portrait preview violated top safe area: stage=%+v zoom=%+v ratio=%+v", previewStage, previewZoom, previewRatio)
-	}
-
-	v.click("全屏")
 	fsTop := v.bounds("全屏顶栏")
 	fsStage := v.bounds("桌面画面")
 	fsDeck := v.bounds("全屏下控区")
-	if fsTop.Y < 59 || fsStage.Y < fsTop.Y+fsTop.H-0.5 || fsDeck.Y+fsDeck.H > 874-34+0.5 {
-		t.Fatalf("iPhone 17 portrait fullscreen violated safe area: top=%+v stage=%+v deck=%+v", fsTop, fsStage, fsDeck)
+	fsZoom := v.bounds("缩放")
+	fsRatio := v.bounds("2.2×")
+	if fsTop.Y < 59 || fsZoom.Y < 59 || fsRatio.Y < 59 || fsStage.Y < fsTop.Y+fsTop.H-0.5 || fsDeck.Y+fsDeck.H > 874-34+0.5 {
+		t.Fatalf("iPhone 17 portrait pure screen violated safe area: top=%+v stage=%+v deck=%+v", fsTop, fsStage, fsDeck)
 	}
 	v.click("退出全屏")
-	v.click("关闭桌面")
 
 	// Settings page & IME section clear Dynamic Island.
 	v.click("设置")
