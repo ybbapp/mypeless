@@ -8,6 +8,7 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 func TestStreamConfiguration(t *testing.T) {
@@ -154,5 +155,85 @@ func TestPowerBindingsAndNSErrorDetail(t *testing.T) {
 	detail := nsErrorDetail(nsErr)
 	if !strings.Contains(detail, "com.apple.ScreenCaptureKit") || !strings.Contains(detail, "-3807") || !strings.Contains(detail, "display asleep") {
 		t.Fatalf("nsErrorDetail unexpected output: %q", detail)
+	}
+}
+
+func TestInitialHEVCProfileAndHotSwitchGrace(t *testing.T) {
+	if got := initialHEVCProfile(domain.ScreenCodecHEVC, true); got != HEVCMain10 {
+		t.Fatalf("expected HEVCMain10 when client supports Main10, got %v", got)
+	}
+	if got := initialHEVCProfile(domain.ScreenCodecHEVC, false); got != HEVCMain8 {
+		t.Fatalf("expected HEVCMain8 when client lacks Main10, got %v", got)
+	}
+	if got := initialHEVCProfile(domain.ScreenCodecH264, true); got != HEVCMain8 {
+		t.Fatalf("expected default HEVCMain8 for H264, got %v", got)
+	}
+
+	policy := newAdaptive()
+	policy.tier = 3
+	run := &capture{
+		policy:       policy,
+		status:       domain.ScreenStreamStatus{Active: true, Codec: domain.ScreenCodecHEVC, Tier: 3},
+		videoProfile: HEVCMain8,
+	}
+	now := time.Now()
+	for frame := range 40 {
+		run.policy.sent.record(now.Add(-time.Duration(frame) * time.Second / 20))
+	}
+	badStats := domain.ScreenClientStats{FPS: 6, Dropped: 5, RTTMs: 150, HEVCMain10: true}
+	switchCalls := 0
+	switched, action := applyStatsUpdate(run, badStats, now, func(want HEVCProfile) (bool, bool) {
+		switchCalls++
+		if want != HEVCMain10 {
+			t.Fatalf("expected switch to HEVCMain10, got %v", want)
+		}
+		run.videoProfile = HEVCMain10
+		return true, false
+	})
+	if !switched || action != adaptiveNone || switchCalls != 1 {
+		t.Fatalf("expected hot switch to skip step(), got switched=%v action=%v calls=%d", switched, action, switchCalls)
+	}
+	if run.policy.tier != 3 || run.policy.bitrateScale != 1.0 || !run.policy.inGrace(now) {
+		t.Fatalf("expected tier=3 scale=1.0 and grace active after profile switch, got tier=%d scale=%.2f grace=%v",
+			run.policy.tier, run.policy.bitrateScale, run.policy.inGrace(now))
+	}
+	// Within the 4s grace window, severe stats must not downgrade.
+	withinGrace := now.Add(3500 * time.Millisecond)
+	for frame := range 40 {
+		run.policy.sent.record(withinGrace.Add(-time.Duration(frame) * time.Second / 20))
+	}
+	if switched, action = applyStatsUpdate(run, badStats, withinGrace, func(HEVCProfile) (bool, bool) {
+		t.Fatal("unexpected second profile switch")
+		return false, false
+	}); switched || action != adaptiveNone || run.policy.tier != 3 {
+		t.Fatalf("expected hold during grace window, got switched=%v action=%v tier=%d", switched, action, run.policy.tier)
+	}
+	// After the 4s grace window, active severe stats downgrade normally.
+	afterGrace := now.Add(4100 * time.Millisecond)
+	for frame := range 40 {
+		run.policy.sent.record(afterGrace.Add(-time.Duration(frame) * time.Second / 20))
+	}
+	if switched, action = applyStatsUpdate(run, badStats, afterGrace, func(HEVCProfile) (bool, bool) {
+		t.Fatal("unexpected profile switch after grace")
+		return false, false
+	}); switched || action != adaptiveTierChanged || run.policy.tier != 2 {
+		t.Fatalf("expected downgrade after grace window, got switched=%v action=%v tier=%d", switched, action, run.policy.tier)
+	}
+
+	// Unsupported Main10 must only be attempted once per capture session.
+	run2 := &capture{
+		policy:       newAdaptive(),
+		status:       domain.ScreenStreamStatus{Active: true, Codec: domain.ScreenCodecHEVC, Tier: 2},
+		videoProfile: HEVCMain8,
+	}
+	attempts := 0
+	for range 3 {
+		applyStatsUpdate(run2, domain.ScreenClientStats{HEVCMain10: true}, now, func(HEVCProfile) (bool, bool) {
+			attempts++
+			return false, true
+		})
+	}
+	if attempts != 1 || !run2.hevcMain10Unsupported {
+		t.Fatalf("expected single Main10 attempt when unsupported, got attempts=%d flag=%v", attempts, run2.hevcMain10Unsupported)
 	}
 }

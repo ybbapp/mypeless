@@ -74,6 +74,9 @@ func (s *Service) focusScreenForApp(pid int) bool {
 }
 
 type videoCapabilityReceiver interface{ SetClientVideoCaps(bool, int) }
+type clientCapsReceiver interface {
+	SetClientCaps(domain.ScreenClientStats)
+}
 type bweReceiver interface{ ApplyBWE(int) }
 
 func (s *Service) reserveScreen(p *peer) error {
@@ -151,9 +154,74 @@ type screenSession struct {
 	udp          *screenudp.Session
 	udpPtr       *atomic.Pointer[screenudp.Session]
 	udpKey       []byte
-	onSelect     func(x, y, w, h float64)
-	lastCaps     domain.ScreenClientStats
-	lastStatsLog string
+	onSelect       func(x, y, w, h float64)
+	lastCaps       domain.ScreenClientStats
+	lastStatsLog   string
+	pendingQuality int
+	hasPendingZoom bool
+	pendingZoom    float64
+	pendingFollow  bool
+	hasPendingCS   bool
+	pendingCS      bool
+}
+
+func (screen *screenSession) clearPending() {
+	screen.pendingQuality = 0
+	screen.hasPendingZoom = false
+	screen.pendingZoom = 0
+	screen.pendingFollow = false
+	screen.hasPendingCS = false
+	screen.pendingCS = false
+}
+
+func (screen *screenSession) recordPendingZoom(msg remoteCommand) {
+	if msg.MaxEdge > 0 {
+		screen.pendingQuality = msg.MaxEdge
+	}
+	screen.hasPendingZoom = true
+	screen.pendingZoom = msg.Zoom
+	screen.pendingFollow = msg.Follow
+	if msg.HasCursorSep {
+		screen.hasPendingCS = true
+		screen.pendingCS = msg.CursorSep
+	}
+}
+
+func (screen *screenSession) takePending() (hasCS, cs bool, quality int, hasZoom bool, zoom float64, follow bool) {
+	hasCS, cs = screen.hasPendingCS, screen.pendingCS
+	quality = screen.pendingQuality
+	hasZoom, zoom, follow = screen.hasPendingZoom, screen.pendingZoom, screen.pendingFollow
+	screen.clearPending()
+	return hasCS, cs, quality, hasZoom, zoom, follow
+}
+
+func (screen *screenSession) cacheClientCaps(stats domain.ScreenClientStats) {
+	if screen.streamer == nil {
+		return
+	}
+	if caps, ok := screen.streamer.(clientCapsReceiver); ok {
+		caps.SetClientCaps(stats)
+	} else if caps, ok := screen.streamer.(videoCapabilityReceiver); ok {
+		caps.SetClientVideoCaps(stats.ZeroCopy, stats.MaxRefreshHz)
+	}
+}
+
+func applyPendingScreenOptions(streamer domain.ScreenStreamer, hasCS, cs bool, quality int, hasZoom bool, zoom float64, follow bool) {
+	if hasCS {
+		if c, ok := streamer.(cursorStreamer); ok {
+			c.SetCursorSeparation(cs)
+		}
+	}
+	if quality > 0 {
+		if q, ok := streamer.(qualityStreamer); ok {
+			q.SetQuality(quality)
+		}
+	}
+	if hasZoom {
+		if z, ok := streamer.(zoomStreamer); ok {
+			z.SetZoom(zoom, follow)
+		}
+	}
 }
 
 func validNormalizedRect(x, y, w, h float64) bool {
@@ -227,7 +295,16 @@ func (s *Service) syncScreenLocked(current *peer) {
 	screen := &s.remote.screen
 	if screen.peer != current {
 		s.stopScreenLocked()
+		resetLatestBWEBitrate()
 		screen.peer = current
+		screen.lastCaps = domain.ScreenClientStats{}
+		screen.lastStatsLog = ""
+		screen.clearPending()
+		if screen.streamer != nil {
+			if caps, ok := screen.streamer.(clientCapsReceiver); ok {
+				caps.SetClientCaps(domain.ScreenClientStats{})
+			}
+		}
 		if current != nil && screen.streamer != nil {
 			screen.permission = screen.streamer.HasPermission()
 		}
@@ -360,6 +437,8 @@ func (s *Service) clearScreenLocked() bool {
 		screen.udpKey = nil
 	}
 	screen.transport = "webrtc"
+	screen.clearPending()
+	resetLatestBWEBitrate()
 	return true
 }
 
@@ -395,25 +474,26 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		screen.sendState()
 	case msg.Action == "stop":
 		s.stopScreenLocked()
+	case msg.Type == "screen-stats":
+		screen.cacheClientCaps(msg.Stats)
+		if screen.running() {
+			screen.streamer.UpdateStats(msg.Stats)
+		}
+		if screen.lastStatsLog == "" || msg.Stats.ZeroCopy != screen.lastCaps.ZeroCopy || msg.Stats.HEVCMain10 != screen.lastCaps.HEVCMain10 || msg.Stats.HEVCMain444 != screen.lastCaps.HEVCMain444 || msg.Stats.MaxRefreshHz != screen.lastCaps.MaxRefreshHz {
+			screen.lastCaps = msg.Stats
+			screen.lastStatsLog = "logged"
+			log.Printf("phonemic: screen client caps zeroCopy=%v maxRefreshHz=%d hevcMain10=%v hevcMain444=%v (active=%v fps=%.1f)", msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz, msg.Stats.HEVCMain10, msg.Stats.HEVCMain444, screen.running(), msg.Stats.FPS)
+		}
 	case screen.cancel != nil && !screen.running():
+		if msg.Action == "zoom" {
+			screen.recordPendingZoom(msg)
+		}
 		return
 	case msg.Type == "screen-select":
 		if validNormalizedRect(msg.SelectX, msg.SelectY, msg.SelectW, msg.SelectH) && screen.onSelect != nil {
 			fn := screen.onSelect
 			x, y, w, h := msg.SelectX, msg.SelectY, msg.SelectW, msg.SelectH
 			go fn(x, y, w, h)
-		}
-	case msg.Type == "screen-stats":
-		if screen.cancel != nil {
-			if caps, ok := screen.streamer.(videoCapabilityReceiver); ok {
-				caps.SetClientVideoCaps(msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz)
-			}
-			screen.streamer.UpdateStats(msg.Stats)
-		}
-		if screen.lastStatsLog == "" || msg.Stats.ZeroCopy != screen.lastCaps.ZeroCopy || msg.Stats.HEVCMain10 != screen.lastCaps.HEVCMain10 || msg.Stats.HEVCMain444 != screen.lastCaps.HEVCMain444 || msg.Stats.MaxRefreshHz != screen.lastCaps.MaxRefreshHz {
-			screen.lastCaps = msg.Stats
-			screen.lastStatsLog = "logged"
-			log.Printf("phonemic: screen client caps zeroCopy=%v maxRefreshHz=%d hevcMain10=%v hevcMain444=%v (active=%v fps=%.1f)", msg.Stats.ZeroCopy, msg.Stats.MaxRefreshHz, msg.Stats.HEVCMain10, msg.Stats.HEVCMain444, screen.cancel != nil, msg.Stats.FPS)
 		}
 	case msg.Action == "keyframe":
 		if screen.cancel != nil {
@@ -462,6 +542,7 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 			screen.sendState()
 		}
 	case msg.Action == "zoom" && screen.cancel != nil:
+		screen.clearPending()
 		if w, ok := screen.streamer.(wakeRecoverer); ok {
 			go func() { _ = w.WakeDisplay() }()
 		}
@@ -480,7 +561,10 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else {
 			screen.sendState()
 		}
-	case screen.cancel != nil || msg.Action == "zoom":
+	case msg.Action == "zoom":
+		screen.recordPendingZoom(msg)
+		screen.sendState()
+	case screen.cancel != nil:
 		screen.sendState()
 	default:
 		if msg.Transport == "udp_fec" {
@@ -488,16 +572,29 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else if msg.Transport == "webrtc" {
 			screen.transport = "webrtc"
 		}
-		if cs, ok := screen.streamer.(cursorStreamer); ok {
-			cs.SetCursorSeparation(msg.CursorSep)
+		hasCS, pendingCS, pendingQuality, hasZoom, pendingZoom, pendingFollow := screen.takePending()
+		cursorSep := msg.CursorSep
+		if hasCS {
+			cursorSep = pendingCS
 		}
-		if msg.MaxEdge > 0 {
+		maxEdge := msg.MaxEdge
+		if pendingQuality > 0 {
+			maxEdge = pendingQuality
+		}
+		zoom, follow := msg.Zoom, msg.Follow
+		if hasZoom {
+			zoom, follow = pendingZoom, pendingFollow
+		}
+		if cs, ok := screen.streamer.(cursorStreamer); ok {
+			cs.SetCursorSeparation(cursorSep)
+		}
+		if maxEdge > 0 {
 			if q, ok := screen.streamer.(qualityStreamer); ok {
-				q.SetQuality(msg.MaxEdge)
+				q.SetQuality(maxEdge)
 			}
 		}
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
-			zoomer.SetZoom(msg.Zoom, msg.Follow)
+			zoomer.SetZoom(zoom, follow)
 		}
 		s.startScreenLocked(p)
 	}
@@ -526,6 +623,7 @@ func (s *Service) startScreenLocked(p *peer) {
 	}
 	screen.udpPtr.Store(screen.udp)
 	udpPtr := screen.udpPtr
+	resetLatestBWEBitrate()
 	ctx, cancel := context.WithCancel(p.ctx)
 	screen.cancel, screen.permission = cancel, true
 	screen.started = make(chan struct{})
@@ -621,6 +719,19 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 			log.Printf("phonemic: wake display before screen start: %v", wakeErr)
 		}
 	}
+	// Apply any zoom/quality/cursorSep changes that arrived during WakeDisplay
+	// before creating the capture session and encoder.
+	var preHasCS, preCS, preHasZoom, preFollow bool
+	var preQuality int
+	var preZoom float64
+	if ctx.Err() == nil {
+		s.remote.mu.Lock()
+		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
+			preHasCS, preCS, preQuality, preHasZoom, preZoom, preFollow = s.remote.screen.takePending()
+		}
+		s.remote.mu.Unlock()
+		applyPendingScreenOptions(streamer, preHasCS, preCS, preQuality, preHasZoom, preZoom, preFollow)
+	}
 	var err error
 	if limited, ok := streamer.(levelStreamer); ok && video.codec == domain.ScreenCodecH264 {
 		err = limited.StartWithLevel(ctx, video.codec, video.level, onSample, onStatus)
@@ -637,6 +748,19 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		log.Printf("phonemic: screen start failed (codec=%s level=%d): %v", video.codec, video.level, err)
 		screenError(p.control, "screen_unavailable")
 		s.clearScreenLocked()
+		return
+	}
+	// Apply any zoom/quality/cursorSep changes that arrived while Start was in flight.
+	var postHasCS, postCS, postHasZoom, postFollow bool
+	var postQuality int
+	var postZoom float64
+	if ctx.Err() == nil {
+		s.remote.mu.Lock()
+		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
+			postHasCS, postCS, postQuality, postHasZoom, postZoom, postFollow = s.remote.screen.takePending()
+		}
+		s.remote.mu.Unlock()
+		applyPendingScreenOptions(streamer, postHasCS, postCS, postQuality, postHasZoom, postZoom, postFollow)
 	}
 }
 
