@@ -212,7 +212,10 @@ func TestRemoteLoopback(t *testing.T) {
 	if apps := expect("apps"); !apps.Items[0].Active {
 		t.Fatal(apps)
 	}
-	for kind, actions := range map[string][]string{"dictation": {"start", "stop", "cancel", "skip-polish", "quick-commit"}, "media": {"play-pause", "vol-up", "vol-down", "mute"}} {
+	for kind, actions := range map[string][]string{
+		"dictation": {"start", "stop", "cancel", "skip-polish", "quick-commit"},
+		"media":     {"play-pause", "vol-up", "vol-down", "mute", "prev", "next", "brightness_up", "brightness_down"},
+	} {
 		for _, action := range actions {
 			send(control, fmt.Sprintf(`{"type":%q,"action":%q}`, kind, action))
 			called(action)
@@ -1103,14 +1106,16 @@ func TestRemoteVolumeStateBroadcastAndFallback(t *testing.T) {
 			t.Fatalf("unexpected mute volume-state: %+v", pkt)
 		}
 
-		// play-pause does NOT trigger volume-state.
-		sendCtrl(`{"type":"media","action":"play-pause"}`)
-		if got := receive(t, loop.ctx, desk.calls); got != "play-pause" {
-			t.Fatalf("got %q want play-pause", got)
+		// play-pause, prev, next, brightness_up, brightness_down do NOT trigger volume-state.
+		for _, nonVol := range []string{"play-pause", "prev", "next", "brightness_up", "brightness_down"} {
+			sendCtrl(fmt.Sprintf(`{"type":"media","action":%q}`, nonVol))
+			if got := receive(t, loop.ctx, desk.calls); got != nonVol {
+				t.Fatalf("got %q want %q", got, nonVol)
+			}
 		}
 		select {
 		case unexpected := <-volStates:
-			t.Fatalf("play-pause must not emit volume-state: %+v", unexpected)
+			t.Fatalf("non-volume media action must not emit volume-state: %+v", unexpected)
 		case <-time.After(40 * time.Millisecond):
 		}
 

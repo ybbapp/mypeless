@@ -798,6 +798,73 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 	}
 }
 
+func TestSendMediaKeyBrightnessAndTrackControls(t *testing.T) {
+	if _, err := loadMacAPI(); err != nil {
+		t.Fatal(err)
+	}
+	wantCodes := map[domain.RemoteMediaAction]int{
+		domain.RemoteVolumeUp:       nxKeyTypeSoundUp,
+		domain.RemoteVolumeDown:     nxKeyTypeSoundDown,
+		domain.RemoteBrightnessUp:   nxKeyTypeBrightnessUp,
+		domain.RemoteBrightnessDown: nxKeyTypeBrightnessDown,
+		domain.RemoteMute:           nxKeyTypeMute,
+		domain.RemotePlayPause:      nxKeyTypePlay,
+		domain.RemoteMediaNext:      nxKeyTypeNext,
+		domain.RemoteMediaPrev:      nxKeyTypePrevious,
+	}
+	for action, want := range wantCodes {
+		if got, ok := mediaCodes[action]; !ok || got != want {
+			t.Fatalf("mediaCodes[%q] = (%d, %v), want (%d, true)", action, got, ok, want)
+		}
+	}
+
+	trusted := true
+	var postedCount int
+	var markedCount int
+	desk := &macDesktop{api: &macAPI{
+		axTrusted: func() bool { return trusted },
+		setInt: func(_ uintptr, field uint32, val int64) {
+			if field == cgEventSourceUserData && val == domain.InjectedEventMarker {
+				markedCount++
+			}
+		},
+		postEvent: func(tap uint32, cg uintptr) {
+			if tap == 0 && cg != 0 {
+				postedCount++
+			}
+		},
+	}}
+	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
+	ctx := t.Context()
+
+	for _, action := range []domain.RemoteMediaAction{
+		domain.RemoteBrightnessDown,
+		domain.RemoteBrightnessUp,
+		domain.RemoteMediaPrev,
+		domain.RemotePlayPause,
+		domain.RemoteMediaNext,
+		domain.RemoteMute,
+	} {
+		postedCount = 0
+		markedCount = 0
+		if err := b.SendMediaKey(ctx, action); err != nil {
+			t.Fatalf("SendMediaKey(%q) error = %v", action, err)
+		}
+		if postedCount != 2 || markedCount != 2 {
+			t.Fatalf("SendMediaKey(%q) posted=%d marked=%d, want 2 down+up events with InjectedEventMarker", action, postedCount, markedCount)
+		}
+	}
+
+	if err := b.SendMediaKey(ctx, "unsupported_key"); err == nil {
+		t.Fatal("SendMediaKey accepted invalid action")
+	}
+
+	trusted = false
+	if err := b.SendMediaKey(ctx, domain.RemoteBrightnessUp); !errors.Is(err, domain.ErrPermissionRequired) {
+		t.Fatalf("SendMediaKey without AX = %v, want ErrPermissionRequired", err)
+	}
+}
+
 func TestMouseSubpixelAccumulationPersistentSourceAndWarpWake(t *testing.T) {
 	ctx := t.Context()
 	type mouseEv struct {

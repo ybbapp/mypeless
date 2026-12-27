@@ -41,6 +41,61 @@ func mediaItem(id, label, short, icon, action string) domain.TouchBarItem {
 	}
 }
 
+func aiItem(id, label, short, icon, action string) domain.TouchBarItem {
+	return domain.TouchBarItem{
+		ID:     id,
+		Label:  label,
+		Short:  short,
+		Icon:   icon,
+		Kind:   domain.TouchBarKindAI,
+		Action: action,
+		Accent: true,
+		Group:  domain.TouchBarGroupApp,
+	}
+}
+
+var xcodeMatchApps = []string{
+	"com.apple.dt.xcode",
+	"xcode",
+}
+
+var xcodeIDEItems = []domain.TouchBarItem{
+	keyItem("xcode.open_quickly", "快速打开", "快开", "file-search", "o", domain.RemoteCmd, domain.RemoteShift),
+	keyItem("xcode.run", "运行", "运行", "play", "r", domain.RemoteCmd),
+	keyItem("xcode.stop", "停止", "停止", "square-stop", ".", domain.RemoteCmd),
+	keyItem("xcode.comment", "注释", "注释", "code", "/", domain.RemoteCmd),
+	keyItem("xcode.navigator", "导航栏", "导航", "panel-left", "0", domain.RemoteCmd),
+}
+
+var jetbrainsMatchApps = []string{
+	"com.jetbrains.",
+	"com.google.android.studio",
+	"intellij",
+	"intellij idea",
+	"idea",
+	"idea64",
+	"goland",
+	"goland64",
+	"webstorm",
+	"webstorm64",
+	"pycharm",
+	"pycharm64",
+	"clion",
+	"clion64",
+	"rustrover",
+	"rider",
+	"phpstorm",
+	"android studio",
+}
+
+var jetbrainsIDEItems = []domain.TouchBarItem{
+	keyItem("jetbrains.find_file", "找文件", "文件", "file-search", "o", domain.RemoteCmd, domain.RemoteShift),
+	keyItem("jetbrains.find_action", "搜动作", "动作", "command", "a", domain.RemoteCmd, domain.RemoteShift),
+	keyItem("jetbrains.comment", "注释", "注释", "code", "/", domain.RemoteCmd),
+	keyItem("jetbrains.search_in_files", "全局搜", "全局搜", "search", "f", domain.RemoteCmd, domain.RemoteShift),
+	keyItem("jetbrains.recent_files", "最近文件", "最近", "folder", "e", domain.RemoteCmd),
+}
+
 var builtinCatalog = []domain.TouchBarProfile{
 	{
 		ID:   ProfileBrowser,
@@ -83,9 +138,6 @@ var builtinCatalog = []domain.TouchBarProfile{
 			keyItem("browser.back", "后退", "后退", "arrow-left", "[", domain.RemoteCmd),
 			keyItem("browser.forward", "前进", "前进", "arrow-right", "]", domain.RemoteCmd),
 			keyItem("browser.address_bar", "地址栏", "地址栏", "globe", "l", domain.RemoteCmd),
-			keyItem("browser.new_tab", "新标签", "新标签", "plus", "t", domain.RemoteCmd),
-			keyItem("browser.close_tab", "关标签", "关标签", "x", "w", domain.RemoteCmd),
-			keyItem("browser.reload", "刷新", "刷新", "refresh-cw", "r", domain.RemoteCmd),
 			keyItem("browser.find", "查找", "查找", "search", "f", domain.RemoteCmd),
 			keyItem("browser.reopen_tab", "恢复标签", "恢复", "rotate-ccw", "t", domain.RemoteCmd, domain.RemoteShift),
 		},
@@ -142,10 +194,8 @@ var builtinCatalog = []domain.TouchBarProfile{
 			keyItem("ide.find_file", "找文件", "文件", "file-search", "p", domain.RemoteCmd),
 			keyItem("ide.command_palette", "命令面板", "命令", "command", "p", domain.RemoteCmd, domain.RemoteShift),
 			keyItem("ide.comment", "注释", "注释", "code", "/", domain.RemoteCmd),
-			keyItem("ide.find", "查找", "查找", "search", "f", domain.RemoteCmd),
-			keyItem("ide.save", "保存", "保存", "save", "s", domain.RemoteCmd),
-			keyItem("ide.undo", "撤销", "撤销", "undo", "z", domain.RemoteCmd),
-			keyItem("ide.redo", "重做", "重做", "redo", "z", domain.RemoteCmd, domain.RemoteShift),
+			keyItem("ide.toggle_sidebar", "侧栏", "侧栏", "panel-left", "b", domain.RemoteCmd),
+			keyItem("ide.toggle_terminal", "终端", "终端", "terminal", "`", domain.RemoteCtrl),
 		},
 	},
 	{
@@ -190,10 +240,8 @@ var builtinCatalog = []domain.TouchBarProfile{
 		Items: []domain.TouchBarItem{
 			keyItem("terminal.interrupt", "中断", "⌃C", "square-stop", "c", domain.RemoteCtrl),
 			keyItem("terminal.clear", "清屏", "清屏", "eraser", "l", domain.RemoteCtrl),
-			keyItem("terminal.new_tab", "新标签", "新标签", "plus", "t", domain.RemoteCmd),
-			keyItem("terminal.find", "查找", "查找", "search", "f", domain.RemoteCmd),
-			keyItem("terminal.paste", "粘贴", "粘贴", "clipboard-paste", "v", domain.RemoteCmd),
-			keyItem("terminal.tab", "Tab", "Tab", "arrow-right-to-line", "tab"),
+			keyItem("terminal.history", "搜历史", "历史", "search", "r", domain.RemoteCtrl),
+			keyItem("terminal.split", "分屏", "分屏", "panel-left", "d", domain.RemoteCmd),
 			keyItem("terminal.clear_line", "清行", "⌃U", "delete", "u", domain.RemoteCtrl),
 		},
 	},
@@ -220,7 +268,6 @@ var builtinCatalog = []domain.TouchBarProfile{
 			keyItem("finder.new_folder", "新文件夹", "新建", "folder-plus", "n", domain.RemoteCmd, domain.RemoteShift),
 			keyItem("finder.rename", "重命名", "改名", "pencil", "enter"),
 			keyItem("finder.trash", "废纸篓", "删除", "trash", "backspace", domain.RemoteCmd),
-			keyItem("finder.new_window", "新窗口", "新窗口", "app-window", "n", domain.RemoteCmd),
 		},
 	},
 	{
@@ -268,9 +315,8 @@ var builtinCatalog = []domain.TouchBarProfile{
 		Items: []domain.TouchBarItem{
 			keyItem("chat.search", "搜索", "搜索", "search", "f", domain.RemoteCmd),
 			keyItem("chat.newline", "换行", "换行", "corner-down-left", "enter", domain.RemoteShift),
-			keyItem("chat.send", "发送", "发送", "send", "enter"),
-			keyItem("chat.prev_msg", "上条", "上条", "arrow-up", "up"),
-			keyItem("chat.next_msg", "下条", "下条", "arrow-down", "down"),
+			aiItem("chat.ai_polish", "AI 润色", "润色", "sparkles", domain.TouchBarAIPolishSelection),
+			aiItem("chat.ai_translate", "AI 翻译", "翻译", "languages", domain.TouchBarAITranslateSelection),
 			keyItem("chat.select_all", "全选", "全选", "check-square", "a", domain.RemoteCmd),
 		},
 	},
@@ -308,11 +354,10 @@ var builtinCatalog = []domain.TouchBarProfile{
 			"foobar2000",
 		},
 		Items: []domain.TouchBarItem{
-			mediaItem("media.play_pause", "播放/暂停", "播放", "play-pause", string(domain.RemotePlayPause)),
-			mediaItem("media.mute", "静音", "静音", "volume-x", string(domain.RemoteMute)),
-			mediaItem("media.vol_down", "音量-", "音量-", "volume-1", string(domain.RemoteVolumeDown)),
-			mediaItem("media.vol_up", "音量+", "音量+", "volume-2", string(domain.RemoteVolumeUp)),
-			keyItem("media.fullscreen", "全屏", "全屏", "maximize", "f", domain.RemoteCmd),
+			keyItem("media.fullscreen", "全屏", "全屏", "maximize", "f", domain.RemoteCmd, domain.RemoteCtrl),
+			keyItem("media.seek_back", "快退", "快退", "rewind", "left"),
+			keyItem("media.seek_forward", "快进", "快进", "fast-forward", "right"),
+			keyItem("media.search", "搜索", "搜索", "search", "f", domain.RemoteCmd),
 		},
 	},
 	{
@@ -320,12 +365,10 @@ var builtinCatalog = []domain.TouchBarProfile{
 		Name: "通用",
 		Items: []domain.TouchBarItem{
 			keyItem("general.spotlight", "聚焦", "聚焦", "search", "space", domain.RemoteCmd),
-			keyItem("general.mission_control", "调度中心", "调度", "layout-grid", "up", domain.RemoteCtrl),
-			keyItem("general.copy", "复制", "复制", "copy", "c", domain.RemoteCmd),
-			keyItem("general.paste", "粘贴", "粘贴", "clipboard-paste", "v", domain.RemoteCmd),
-			keyItem("general.undo", "撤销", "撤销", "undo", "z", domain.RemoteCmd),
-			keyItem("general.find", "查找", "查找", "search", "f", domain.RemoteCmd),
-			keyItem("general.select_all", "全选", "全选", "check-square", "a", domain.RemoteCmd),
+			keyItem("general.find", "查找", "查找", "file-search", "f", domain.RemoteCmd),
+			keyItem("general.save", "保存", "保存", "save", "s", domain.RemoteCmd),
+			aiItem("general.ai_polish", "AI 润色", "润色", "sparkles", domain.TouchBarAIPolishSelection),
+			aiItem("general.ai_translate", "AI 翻译", "翻译", "languages", domain.TouchBarAITranslateSelection),
 		},
 	},
 }
@@ -422,6 +465,31 @@ func BuiltinProfiles() []domain.TouchBarProfile {
 		out[i] = cloneProfile(p)
 	}
 	return out
+}
+
+// IDEVariantItems returns defensive copies of specialized IDE shortcut sets
+// (Xcode and JetBrains) that refine the default VS Code-oriented IDE scene.
+func IDEVariantItems() map[string][]domain.TouchBarItem {
+	return map[string][]domain.TouchBarItem{
+		"xcode":     cloneItems(xcodeIDEItems),
+		"jetbrains": cloneItems(jetbrainsIDEItems),
+	}
+}
+
+func specializedIDEProfile(base domain.TouchBarProfile, normBundle, normApp string) domain.TouchBarProfile {
+	if matchesAnyApp(xcodeMatchApps, normBundle, normApp) {
+		out := cloneProfile(base)
+		out.Name = "Xcode"
+		out.Items = cloneItems(xcodeIDEItems)
+		return out
+	}
+	if matchesAnyApp(jetbrainsMatchApps, normBundle, normApp) {
+		out := cloneProfile(base)
+		out.Name = "JetBrains"
+		out.Items = cloneItems(jetbrainsIDEItems)
+		return out
+	}
+	return base
 }
 
 // DefaultMypelessItems returns a defensive copy of the Mypeless AI/remote capability row.

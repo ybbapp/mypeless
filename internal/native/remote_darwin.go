@@ -821,7 +821,29 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	return desk.paste(0)
 }
 
-var mediaCodes = map[domain.RemoteMediaAction]int{"play-pause": 16, "vol-up": 0, "vol-down": 1, "mute": 7}
+// macOS IOKit/hidsystem/ev_keymap.h NX_KEYTYPE_* constants for
+// NSEventTypeSystemDefined (14) subtype NX_SUBTYPE_AUX_CONTROL_BUTTONS (8).
+const (
+	nxKeyTypeSoundUp        = 0
+	nxKeyTypeSoundDown      = 1
+	nxKeyTypeBrightnessUp   = 2
+	nxKeyTypeBrightnessDown = 3
+	nxKeyTypeMute           = 7
+	nxKeyTypePlay           = 16
+	nxKeyTypeNext           = 17
+	nxKeyTypePrevious       = 18
+)
+
+var mediaCodes = map[domain.RemoteMediaAction]int{
+	domain.RemotePlayPause:      nxKeyTypePlay,
+	domain.RemoteVolumeUp:       nxKeyTypeSoundUp,
+	domain.RemoteVolumeDown:     nxKeyTypeSoundDown,
+	domain.RemoteMute:           nxKeyTypeMute,
+	domain.RemoteMediaNext:      nxKeyTypeNext,
+	domain.RemoteMediaPrev:      nxKeyTypePrevious,
+	domain.RemoteBrightnessUp:   nxKeyTypeBrightnessUp,
+	domain.RemoteBrightnessDown: nxKeyTypeBrightnessDown,
+}
 
 func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaAction) error {
 	desk, err := b.remote(ctx)

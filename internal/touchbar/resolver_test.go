@@ -197,11 +197,11 @@ func TestResolveAllSevenScenesAndCrossPlatformMatching(t *testing.T) {
 		})
 	}
 
-	// Verify MacBook-authentic ordering and non-null empty mypelessItems JSON wire format.
+	// Verify curated scene budgets (<=5 items per scene, zero overlap with Control Strip),
+	// non-null empty mypelessItems JSON wire format, and corrected shortcuts.
 	safari := r.Resolve(ctx, "Safari", "com.apple.Safari", 0, domain.TouchBarSettings{})
 	wantBrowserIDs := []string{
-		"browser.back", "browser.forward", "browser.address_bar", "browser.new_tab",
-		"browser.close_tab", "browser.reload", "browser.find", "browser.reopen_tab",
+		"browser.back", "browser.forward", "browser.address_bar", "browser.find", "browser.reopen_tab",
 	}
 	gotBrowserIDs := make([]string, len(safari.AppItems))
 	for i, item := range safari.AppItems {
@@ -220,7 +220,7 @@ func TestResolveAllSevenScenesAndCrossPlatformMatching(t *testing.T) {
 
 	media := r.Resolve(ctx, "Music", "com.apple.Music", 0, domain.TouchBarSettings{})
 	wantMediaIDs := []string{
-		"media.play_pause", "media.mute", "media.vol_down", "media.vol_up", "media.fullscreen",
+		"media.fullscreen", "media.seek_back", "media.seek_forward", "media.search",
 	}
 	gotMediaIDs := make([]string, len(media.AppItems))
 	for i, item := range media.AppItems {
@@ -228,6 +228,94 @@ func TestResolveAllSevenScenesAndCrossPlatformMatching(t *testing.T) {
 	}
 	if !slices.Equal(gotMediaIDs, wantMediaIDs) {
 		t.Fatalf("media AppItems IDs = %v, want %v", gotMediaIDs, wantMediaIDs)
+	}
+	// Verify media fullscreen shortcut is fixed to Ctrl+Cmd+F (not Cmd+F).
+	if media.AppItems[0].Key != "f" || !slices.Equal(media.AppItems[0].Modifiers, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteCtrl}) {
+		t.Fatalf("media.fullscreen = %+v, want key=f mods=[cmd ctrl]", media.AppItems[0])
+	}
+
+	// Verify IDE shortcut specialization: VS Code vs Xcode vs JetBrains.
+	vscode := r.Resolve(ctx, "Code", "com.microsoft.VSCode", 0, domain.TouchBarSettings{})
+	if vscode.AppItems[0].ID != "ide.find_file" || vscode.AppItems[0].Key != "p" || !slices.Equal(vscode.AppItems[0].Modifiers, []domain.RemoteModifier{domain.RemoteCmd}) {
+		t.Fatalf("VS Code find_file = %+v, want Cmd+P", vscode.AppItems[0])
+	}
+	xcode := r.Resolve(ctx, "Xcode", "com.apple.dt.Xcode", 0, domain.TouchBarSettings{})
+	if xcode.ProfileID != ProfileIDE || xcode.ProfileName != "Xcode" || len(xcode.AppItems) != 5 {
+		t.Fatalf("Xcode state = %+v", xcode)
+	}
+	if xcode.AppItems[0].ID != "xcode.open_quickly" || xcode.AppItems[0].Key != "o" || !slices.Equal(xcode.AppItems[0].Modifiers, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteShift}) {
+		t.Fatalf("Xcode open_quickly = %+v, want Cmd+Shift+O", xcode.AppItems[0])
+	}
+	for _, it := range xcode.AppItems {
+		if it.Key == "p" && slices.Equal(it.Modifiers, []domain.RemoteModifier{domain.RemoteCmd}) {
+			t.Fatalf("Xcode must never bind Cmd+P (Print): %+v", it)
+		}
+	}
+	jb := r.Resolve(ctx, "GoLand", "com.jetbrains.goland", 0, domain.TouchBarSettings{})
+	if jb.ProfileID != ProfileIDE || jb.ProfileName != "JetBrains" || len(jb.AppItems) != 5 {
+		t.Fatalf("JetBrains state = %+v", jb)
+	}
+	if jb.AppItems[0].ID != "jetbrains.find_file" || jb.AppItems[0].Key != "o" || !slices.Equal(jb.AppItems[0].Modifiers, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteShift}) {
+		t.Fatalf("JetBrains find_file = %+v, want Cmd+Shift+O", jb.AppItems[0])
+	}
+	if jb.AppItems[1].ID != "jetbrains.find_action" || jb.AppItems[1].Key != "a" || !slices.Equal(jb.AppItems[1].Modifiers, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteShift}) {
+		t.Fatalf("JetBrains find_action = %+v, want Cmd+Shift+A", jb.AppItems[1])
+	}
+}
+
+func TestCuratedSceneBudgetsAndZeroControlStripOverlap(t *testing.T) {
+	// Control Strip owns all media/volume/brightness + Mission Control / Screenshot / Lock Screen actions.
+	controlStripSigs := map[string]bool{
+		"media:play-pause":      true,
+		"media:mute":            true,
+		"media:vol-down":        true,
+		"media:vol-up":          true,
+		"media:prev":            true,
+		"media:next":            true,
+		"media:brightness_down": true,
+		"media:brightness_up":   true,
+		"key:ctrl+up":           true,
+		"key:cmd+shift+4":       true,
+		"key:cmd+ctrl+q":        true,
+	}
+
+	checkItems := func(scene string, items []domain.TouchBarItem) {
+		t.Helper()
+		if len(items) < 4 || len(items) > 5 {
+			t.Fatalf("scene %q has %d items, want 4..5 curated actions", scene, len(items))
+		}
+		for _, item := range items {
+			if strings.TrimSpace(item.Icon) == "" {
+				t.Fatalf("scene %q item %q missing icon", scene, item.ID)
+			}
+			sig := touchBarItemSignature(item)
+			if controlStripSigs[sig] {
+				t.Fatalf("scene %q item %q (%s) duplicates System Control Strip", scene, item.ID, sig)
+			}
+		}
+	}
+
+	for _, p := range BuiltinProfiles() {
+		checkItems(p.ID, p.Items)
+	}
+	for variant, items := range IDEVariantItems() {
+		checkItems("ide-"+variant, items)
+	}
+}
+
+func TestDefaultResolverDisablesAutomaticAXMenuBarProbing(t *testing.T) {
+	r := NewResolver()
+	if r.probeMenuBar != nil {
+		t.Fatal("default NewResolver() must disable automatic AXMenuBar blind probing")
+	}
+	state := r.Resolve(context.Background(), "Safari", "com.apple.Safari", 12345, domain.TouchBarSettings{})
+	if len(state.AppItems) != 5 {
+		t.Fatalf("default Resolve(Safari, pid=12345) returned %d items, want 5 curated items only: %+v", len(state.AppItems), state.AppItems)
+	}
+	for _, item := range state.AppItems {
+		if strings.HasPrefix(item.ID, "menu.") {
+			t.Fatalf("main Touch Bar must not auto-append AXMenuBar item: %+v", item)
+		}
 	}
 }
 
@@ -437,12 +525,12 @@ func TestMenuBarSupplementationAndDedupe(t *testing.T) {
 	if state.ProfileID != ProfileGeneral {
 		t.Fatalf("ProfileID = %q, want %q", state.ProfileID, ProfileGeneral)
 	}
-	// General has 7 items + 2 unique valid probed items = 9.
-	if len(state.AppItems) != 9 {
-		t.Fatalf("len(AppItems) = %d, want 9: %+v", len(state.AppItems), state.AppItems)
+	// General has 5 curated items + 2 unique valid probed items = 7 (when explicitly opted in via WithMenuBarProber).
+	if len(state.AppItems) != 7 {
+		t.Fatalf("len(AppItems) = %d, want 7: %+v", len(state.AppItems), state.AppItems)
 	}
-	if state.AppItems[7].ID != "menu.cmd_b" || state.AppItems[8].ID != "menu.cmd_shift_e" {
-		t.Fatalf("expected appended probed items at tail, got %+v", state.AppItems[7:])
+	if state.AppItems[5].ID != "menu.cmd_b" || state.AppItems[6].ID != "menu.cmd_shift_e" {
+		t.Fatalf("expected appended probed items at tail, got %+v", state.AppItems[5:])
 	}
 }
 

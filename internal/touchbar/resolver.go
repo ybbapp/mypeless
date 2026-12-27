@@ -51,9 +51,10 @@ type Resolver struct {
 	maxAppItems  int
 }
 
-// NewResolver constructs a Resolver initialized with the 7 built-in scene profiles
-// and platform menu bar prober. MypelessItems defaults to an empty non-nil slice
-// so clients render an authentic app-focused MacBook Pro Touch Bar.
+// NewResolver constructs a Resolver initialized with the 7 curated built-in
+// scene profiles. Automatic AXMenuBar probing is disabled by default so the
+// main Touch Bar never fills with low-value File/App menu noise; ProbeMenuBar
+// remains available as an opt-in candidate pool via WithMenuBarProber.
 func NewResolver(opts ...Option) *Resolver {
 	all := BuiltinProfiles()
 	specific := make([]domain.TouchBarProfile, 0, len(all))
@@ -69,7 +70,7 @@ func NewResolver(opts ...Option) *Resolver {
 		builtins:     specific,
 		general:      general,
 		mypeless:     []domain.TouchBarItem{},
-		probeMenuBar: ProbeMenuBar,
+		probeMenuBar: nil,
 		maxAppItems:  defaultMaxAppItems,
 	}
 	for _, opt := range opts {
@@ -178,6 +179,10 @@ func (r *Resolver) selectProfile(appName, bundleID string, custom []domain.Touch
 		if len(cp.MatchApps) == 0 && strings.EqualFold(strings.TrimSpace(cp.ID), matched.ID) {
 			return cp, true
 		}
+	}
+
+	if matched.ID == ProfileIDE {
+		matched = specializedIDEProfile(matched, normBundle, normApp)
 	}
 
 	return matched, false
