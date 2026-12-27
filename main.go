@@ -91,6 +91,7 @@ func run(app *mygo.Application) error {
 	defer cancel()
 
 	var startupErr error
+	app.OnNotificationClick(dispatchPairNotificationClick)
 	app.WhenReady(func() {
 		startupErr = startDesktop(ctx, app)
 		if startupErr != nil {
@@ -471,6 +472,18 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}
 		desktopCLI.Setup = setup.SetupCoordinator
 	}
+	var mainWindowRef atomic.Pointer[mygo.Window]
+	pairNotifier := ui.NewPairNotifier(ui.PairNotifierOptions{
+		PhoneMic:   phoneMic,
+		Translator: tr,
+		Language: func() domain.Language {
+			if lang := ctrl.Snapshot().Settings.Language; lang != "" {
+				return lang
+			}
+			return i18n.DetectUILanguage()
+		},
+		AsyncShow: true,
+	})
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		AgentPresenter:       presenter,
 		Navigator:            navigator,
@@ -514,6 +527,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
+		PairNotifier:       pairNotifier,
+		IsWindowVisible: func() bool {
+			w := mainWindowRef.Load()
+			return w != nil && w.IsVisible() && !w.IsMinimized()
+		},
 		Omni:               &omniServiceAdapter{inst: omniInst, mgr: omniMgr},
 		Profile:            profileSvc,
 		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
@@ -534,6 +552,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	})
 	opts.Hidden = true
 	window := mygo.NewWindow(opts)
+	mainWindowRef.Store(window)
 	window.OnClose(func(event *mygo.CloseEvent) {
 		historyPlayer.Stop()
 		if !quitting {
@@ -550,6 +569,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			window.Show()
 		}
 	}
+	attachPairNotificationTarget(navigator, showMain)
+	pairNotifier.Start(ctx)
 	openPage := func(page ui.Page) func() {
 		return func() {
 			navigator.Navigate(page)
@@ -722,6 +743,40 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		showMain()
 	}
 	return nil
+}
+
+type pairClickTarget struct {
+	nav      *ui.Navigator
+	showMain func()
+}
+
+var (
+	pairNotifTarget  atomic.Pointer[pairClickTarget]
+	pairNotifPending atomic.Pointer[string]
+)
+
+func dispatchPairNotificationClick(id string) {
+	if _, ok := ui.ParsePairNotificationID(id); !ok {
+		return
+	}
+	if target := pairNotifTarget.Load(); target != nil {
+		ui.HandlePairNotificationClick(id, target.nav, target.showMain)
+		return
+	}
+	cp := id
+	pairNotifPending.Store(&cp)
+	if target := pairNotifTarget.Load(); target != nil {
+		if pending := pairNotifPending.Swap(nil); pending != nil {
+			ui.HandlePairNotificationClick(*pending, target.nav, target.showMain)
+		}
+	}
+}
+
+func attachPairNotificationTarget(nav *ui.Navigator, showMain func()) {
+	pairNotifTarget.Store(&pairClickTarget{nav: nav, showMain: showMain})
+	if pending := pairNotifPending.Swap(nil); pending != nil {
+		ui.HandlePairNotificationClick(*pending, nav, showMain)
+	}
 }
 
 func watchManagedOmniIntent(ctx context.Context, snapshots <-chan domain.AppSnapshot, mgr *stt.OmniManager) {

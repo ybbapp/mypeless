@@ -78,18 +78,19 @@ func TestPhoneDeviceActions(t *testing.T) {
 	phone.last = ""
 	phone.mu.Unlock()
 
-	// When the deleted device applies to rejoin, it appears as pending with "批准" and "删除".
+	// When the deleted device applies to rejoin, it appears with the unified pairing card ("允许连接" / "拒绝").
 	_ = phone.update("test-phone", phonemic.Pending, false)
 	phone.setState(func(*domain.PhoneMicState) {})
 	waitFor(t, tester, "rejoin request shown", func() bool {
-		return tester.HasText("test-phone · 申请重新加入 · 批准后请重连") &&
-			tester.HasText("批准") && tester.HasText("删除")
+		return tester.HasText("「test-phone」（st-phone）请求通过局域网连接") &&
+			tester.HasText("申请重新加入 · 批准后请重连") &&
+			tester.HasText("允许连接") && tester.HasText("拒绝")
 	})
-	if err := tester.Click("批准"); err != nil {
+	if err := tester.Click("允许连接"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tester, "approved back to allowed", func() bool {
-		return tester.HasText("test-phone · 允许连接") && tester.HasText("删除") && !tester.HasText("批准")
+		return tester.HasText("test-phone · 允许连接") && tester.HasText("删除") && !tester.HasText("拒绝")
 	})
 	phone.mu.Lock()
 	if phone.last != "test-phone" {

@@ -582,7 +582,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 			}
 
 			if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
-				renderPhoneDevices(s, msg, access)
+				renderPhoneDevices(s, msg, access, pairRequests)
 			}
 			if canRotate {
 				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
@@ -631,14 +631,103 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 	})
 }
 
+func renderPendingPairCard(
+	s *appState,
+	msg func(string, ...any) string,
+	name string,
+	source string,
+	platformLabel string,
+	platformTone badgeTone,
+	hint string,
+	onAllow func(),
+	onDecline func(),
+) {
+	icons := getIcons()
+	mygoui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.SpaceBetween),
+		style.Padding(12, 14),
+		style.Radius(10),
+		style.BorderWidth(1),
+		style.Gap(12),
+		style.Wrap(true),
+		style.Dynamic(func() style.Attr {
+			fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+			return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+		}),
+	).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(10),
+			style.Grow(1),
+			style.Width(0),
+		).Children(func() {
+			mygoui.Box().Style(
+				style.Width(30),
+				style.Height(30),
+				style.Radius(8),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+					return style.Of(style.Background(bg), style.TextColor(fg))
+				}),
+			).Children(func() {
+				mygoui.Icon(icons.phone).Style(style.Width(15), style.Height(15))
+			})
+
+			mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Gap(6),
+					style.Wrap(true),
+				).Children(func() {
+					mygoui.Text(msg("pairRequestTitle", name, source)).Style(
+						style.FontSize(13),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.Palette.Text),
+					)
+					if platformLabel != "" {
+						statusBadge(platformLabel, platformTone)
+					}
+				})
+				mygoui.Text(hint).Style(
+					style.FontSize(11.5),
+					style.TextColor(style.Palette.TextMuted),
+				)
+			})
+		})
+
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(8),
+			style.NoShrink(true),
+		).Children(func() {
+			mygoui.PrimaryButton(msg("pairRequestAllow")).
+				Label(msg("pairRequestAllow")).
+				Style(style.Padding(5, 12)).
+				Disabled(s.phoneBusy.Get).
+				OnClick(onAllow)
+			mygoui.Button(msg("pairRequestDecline")).
+				Label(msg("pairRequestDecline")).
+				Style(style.Padding(5, 10)).
+				Disabled(s.phoneBusy.Get).
+				OnClick(onDecline)
+		})
+	})
+}
+
 func renderPhonePairRequests(
 	s *appState,
 	msg func(string, ...any) string,
 	approver phonePairApprover,
 	pairRequests *mygoui.Signal[[]phonemic.PendingPairRequest],
 ) {
-	icons := getIcons()
-
 	decide := func(req phonemic.PendingPairRequest, approve bool) {
 		if s.phoneBusy.Peek() {
 			return
@@ -664,6 +753,7 @@ func renderPhonePairRequests(
 					s.toastError(msg("pairRequestError"))
 					return
 				}
+				s.markPairResolved(req.DeviceID)
 				if approve {
 					s.toast(msg("pairRequestApproved", name))
 				} else {
@@ -687,82 +777,11 @@ func renderPhonePairRequests(
 				if source == "" {
 					source = platformLabel
 				}
-
-				mygoui.Row().Style(
-					style.Direction(style.Horizontal),
-					style.Align(style.Center),
-					style.Justify(style.SpaceBetween),
-					style.Padding(12, 14),
-					style.Radius(10),
-					style.BorderWidth(1),
-					style.Gap(12),
-					style.Wrap(true),
-					style.Dynamic(func() style.Attr {
-						fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
-						return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
-					}),
-				).Children(func() {
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Gap(10),
-						style.Grow(1),
-						style.Width(0),
-					).Children(func() {
-						mygoui.Box().Style(
-							style.Width(30),
-							style.Height(30),
-							style.Radius(8),
-							style.Align(style.Center),
-							style.Justify(style.Center),
-							style.NoShrink(true),
-							style.Dynamic(func() style.Attr {
-								fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
-								return style.Of(style.Background(bg), style.TextColor(fg))
-							}),
-						).Children(func() {
-							mygoui.Icon(icons.phone).Style(style.Width(15), style.Height(15))
-						})
-
-						mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
-							mygoui.Row().Style(
-								style.Direction(style.Horizontal),
-								style.Align(style.Center),
-								style.Gap(6),
-								style.Wrap(true),
-							).Children(func() {
-								mygoui.Text(msg("pairRequestTitle", name, source)).Style(
-									style.FontSize(13),
-									style.FontWeight(style.Semibold),
-									style.TextColor(style.Palette.Text),
-								)
-								statusBadge(platformLabel, platformTone)
-							})
-							mygoui.Text(msg("pairRequestHint")).Style(
-								style.FontSize(11.5),
-								style.TextColor(style.Palette.TextMuted),
-							)
-						})
-					})
-
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Gap(8),
-						style.NoShrink(true),
-					).Children(func() {
-						mygoui.PrimaryButton(msg("pairRequestAllow")).
-							Label(msg("pairRequestAllow")).
-							Style(style.Padding(5, 12)).
-							Disabled(s.phoneBusy.Get).
-							OnClick(func() { decide(req, true) })
-						mygoui.Button(msg("pairRequestDecline")).
-							Label(msg("pairRequestDecline")).
-							Style(style.Padding(5, 10)).
-							Disabled(s.phoneBusy.Get).
-							OnClick(func() { decide(req, false) })
-					})
-				})
+				renderPendingPairCard(
+					s, msg, name, source, platformLabel, platformTone, msg("pairRequestHint"),
+					func() { decide(req, true) },
+					func() { decide(req, false) },
+				)
 			})
 		})
 	})
@@ -1066,35 +1085,105 @@ func shortPhoneDeviceID(id string, digits int) string {
 	return id[len(id)-digits:]
 }
 
-func renderPhoneDevices(s *appState, msg func(string, ...any) string, access phoneAccess) {
-	visibleDevices := func() []phonemic.Device {
-		var pending, allowed []phonemic.Device
+func renderPhoneDevices(s *appState, msg func(string, ...any) string, access phoneAccess, pairRequests *mygoui.Signal[[]phonemic.PendingPairRequest]) {
+	visiblePending := func() []phonemic.Device {
+		covered := make(map[string]struct{})
+		if pairRequests != nil {
+			for _, req := range pairRequests.Get() {
+				covered[strings.TrimSpace(req.DeviceID)] = struct{}{}
+			}
+		}
+		var pending []phonemic.Device
 		for _, device := range s.phoneDevices.Get() {
-			switch device.Status {
-			case phonemic.Pending:
-				pending = append(pending, device)
-			case phonemic.Approved:
+			if device.Status != phonemic.Pending {
+				continue
+			}
+			if _, dup := covered[strings.TrimSpace(device.DeviceID)]; dup {
+				continue
+			}
+			pending = append(pending, device)
+		}
+		return pending
+	}
+	visibleAllowed := func() []phonemic.Device {
+		var allowed []phonemic.Device
+		for _, device := range s.phoneDevices.Get() {
+			if device.Status == phonemic.Approved {
 				allowed = append(allowed, device)
 			}
 		}
-		return append(pending, allowed...)
+		return allowed
 	}
-	mygoui.Show(func() bool { return len(visibleDevices()) > 0 }, func() {
+	decideDevice := func(device phonemic.Device, approve bool) {
+		if s.phoneBusy.Peek() {
+			return
+		}
+		name := strings.TrimSpace(device.DeviceName)
+		if name == "" {
+			name = device.DeviceID
+		}
+		s.phoneBusy.Set(true)
+		s.runAsync(func() {
+			var err error
+			if approve {
+				err = access.ApproveDevice(device.DeviceID)
+			} else {
+				err = access.RemoveDevice(device.DeviceID)
+			}
+			s.post(func() {
+				s.refreshPhoneState()
+				s.phoneBusy.Set(false)
+				if err != nil {
+					s.toastError(s.TPeek("phoneMic.deviceError"))
+					return
+				}
+				s.markPairResolved(device.DeviceID)
+				if approve {
+					s.toast(msg("pairRequestApproved", name))
+				} else {
+					s.toast(msg("pairRequestRejected", name))
+				}
+			})
+		})
+	}
+	mygoui.Show(func() bool { return len(visiblePending()) > 0 }, func() {
+		mygoui.Column().Style(style.Gap(8)).Children(func() {
+			mygoui.For(visiblePending, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
+				name := strings.TrimSpace(device.DeviceName)
+				if device.DeviceID == phonemic.LegacyID {
+					name = msg("legacy")
+				} else if name == "" {
+					name = device.DeviceID
+				}
+				source := strings.TrimSpace(device.IP)
+				if source == "" {
+					source = shortPhoneDeviceID(device.DeviceID, 8)
+				}
+				renderPendingPairCard(
+					s, msg, name, source, "", toneAccent, msg("pending"),
+					func() { decideDevice(device, true) },
+					func() { decideDevice(device, false) },
+				)
+			})
+		})
+	})
+	mygoui.Show(func() bool { return len(visibleAllowed()) > 0 }, func() {
 		mygoui.Text(msg("devices")).Style(style.FontWeight(style.Semibold))
-		mygoui.For(visibleDevices, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
+		mygoui.For(visibleAllowed, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
 			mygoui.Row().Style(style.Align(style.Center), style.Wrap(true), style.Gap(8)).Children(func() {
 				status := device.Status
 				if device.Connected {
 					status = "connected"
 				}
 				mygoui.Text(formatPhoneDeviceLabel(device, msg)+" · "+msg(status)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-				if device.Status == phonemic.Pending {
-					mygoui.PrimaryButton(msg("approve")).Label(msg("approve")).Disabled(s.phoneBusy.Get).OnClick(func() {
-						s.phoneAction("phoneMic.deviceError", func() error { return access.ApproveDevice(device.DeviceID) })
-					})
-				}
 				mygoui.Button(msg("remove")).Label(msg("remove")).Disabled(s.phoneBusy.Get).OnClick(func() {
-					s.phoneAction("phoneMic.deviceError", func() error { return access.RemoveDevice(device.DeviceID) })
+					s.phoneAction("phoneMic.deviceError", func() error {
+						err := access.RemoveDevice(device.DeviceID)
+						if err == nil {
+							s.markPairResolved(device.DeviceID)
+						}
+						return err
+					})
 				})
 			})
 		})
