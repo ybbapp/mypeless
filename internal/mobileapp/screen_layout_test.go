@@ -50,35 +50,36 @@ func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
 		}
 	})
 
-	t.Run("iPad mini landscape uses spacious 2-col side-rail edge dock and supports mirror hand", func(t *testing.T) {
+	t.Run("iPad mini landscape uses pared-down 2-col side-rail edge dock and supports mirror hand", func(t *testing.T) {
 		normal := resolveFullscreenLayout(fullscreenLayoutInput{
 			ViewportW: 1133, ViewportH: 744, StreamW: 1280, StreamH: 800,
 		})
-		if normal.Mode != fullscreenDockSideRail || normal.WingCols != 2 || normal.RightWingW < 108 || normal.LeftWingW != 0 {
+		if normal.Mode != fullscreenDockSideRail || normal.WingCols != 2 || normal.RightWingW < 100 || normal.LeftWingW != 0 {
 			t.Fatalf("expected 2-col right side-rail on iPad landscape, got %+v", normal)
 		}
 		mirrored := resolveFullscreenLayout(fullscreenLayoutInput{
 			ViewportW: 1133, ViewportH: 744, StreamW: 1280, StreamH: 800, MirrorHand: true,
 		})
-		if mirrored.Mode != fullscreenDockSideRail || mirrored.WingCols != 2 || mirrored.LeftWingW < 108 || mirrored.RightWingW != 0 {
+		if mirrored.Mode != fullscreenDockSideRail || mirrored.WingCols != 2 || mirrored.LeftWingW < 100 || mirrored.RightWingW != 0 {
 			t.Fatalf("expected mirrored 2-col left side-rail on iPad landscape, got %+v", mirrored)
 		}
 	})
 
-	t.Run("iPad portrait and iPhone portrait use top-stage with dedicated trackpad", func(t *testing.T) {
+	t.Run("iPad portrait and iPhone portrait use maximized top-stage without fixed trackpad", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			w, h float32
+			name      string
+			w, h      float32
+			minStageH float32
 		}{
-			{"iPad mini portrait", 744, 1133},
-			{"iPhone 17 portrait", 402, 874},
-			{"iPhone SE portrait", 375, 667},
+			{"iPad mini portrait", 744, 1133, 900},
+			{"iPhone 17 portrait", 402, 874, 650},
+			{"iPhone SE portrait", 375, 667, 450},
 		} {
 			l := resolveFullscreenLayout(fullscreenLayoutInput{
 				ViewportW: tc.w, ViewportH: tc.h, StreamW: 1280, StreamH: 800,
 			})
-			if l.Mode != fullscreenDockTopStage || !l.ShowTrackpad || l.StageHeight < 170 {
-				t.Fatalf("%s: expected top-stage with trackpad, got %+v", tc.name, l)
+			if l.Mode != fullscreenDockTopStage || !l.StageFlexible || l.StageHeight < tc.minStageH {
+				t.Fatalf("%s: expected maximized flexible top-stage (>=%.0f), got %+v", tc.name, tc.minStageH, l)
 			}
 			if l.TopBarHeight+l.StageHeight+l.BottomDeckH > tc.h+1 {
 				t.Fatalf("%s: vertical sum exceeds viewport: %+v", tc.name, l)
@@ -125,23 +126,8 @@ func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
 			ViewportW: 874, ViewportH: 402, StreamW: 1280, StreamH: 800,
 			KeyboardOpen: true, BuiltinKeyboardH: 220,
 		})
-		if l.Mode != fullscreenDockTopStage || l.ShowTrackpad || l.StageHeight < 80 {
-			t.Fatalf("expected keyboard-safe top-stage without trackpad, got %+v", l)
-		}
-	})
-
-	t.Run("Collapsed mode gives pure fullscreen unless keyboard opens", func(t *testing.T) {
-		c := resolveFullscreenLayout(fullscreenLayoutInput{
-			ViewportW: 1133, ViewportH: 744, Collapsed: true,
-		})
-		if c.Mode != fullscreenDockCollapsed {
-			t.Fatalf("expected collapsed mode, got %+v", c)
-		}
-		withKbd := resolveFullscreenLayout(fullscreenLayoutInput{
-			ViewportW: 1133, ViewportH: 744, Collapsed: true, KeyboardOpen: true,
-		})
-		if withKbd.Mode != fullscreenDockTopStage {
-			t.Fatalf("keyboard open should override collapsed mode, got %+v", withKbd)
+		if l.Mode != fullscreenDockTopStage || !l.StageFlexible || l.StageHeight < 80 {
+			t.Fatalf("expected keyboard-safe top-stage, got %+v", l)
 		}
 	})
 }
@@ -149,28 +135,34 @@ func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
 func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 	v := render(t, nil)
 	v.message(availableScreen)
-	v.click("看桌面")
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":24,"tier":2,"codec":"hevc","zoom":2.2,"follow":true}`)
 
-	// 1. Enter fullscreen in portrait (390x844 -> top-stage with non-overlapping top bar, stage, trackpad, bottom deck).
-	v.click("全屏")
+	// 1. Auto-opens directly into pure screen mode in portrait (390x844 -> top-stage with
+	// 4-key top bar, maximized canvas, NO fixed traditional trackpad, single-row OLED bar, remoteActions).
 	topBar := v.bounds("全屏顶栏")
 	stage := v.bounds("桌面画面")
-	pad := v.bounds("触控板")
 	if stage.Y < topBar.Y+topBar.H-1 {
 		t.Fatalf("portrait fullscreen stage overlapped top bar: topBar=%+v stage=%+v", topBar, stage)
 	}
-	if pad.Y < stage.Y+stage.H-1 {
-		t.Fatalf("portrait fullscreen dedicated trackpad overlapped stage: stage=%+v pad=%+v", stage, pad)
+	if _, ok := v.Find("触控板"); ok {
+		t.Fatal("portrait pure screen mode must NOT mount fixed traditional trackpad")
 	}
-	// Zoom button is accessible directly in fullscreen top bar.
+	if stage.H < 450 {
+		t.Fatalf("portrait pure screen mode should reclaim generous canvas height (>=450pt), got %.1f", stage.H)
+	}
+	for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "取消静音"} {
+		if _, ok := v.Find(forbidden); ok {
+			t.Fatalf("portrait top bar must not contain removed button %q", forbidden)
+		}
+	}
+	// Dual zoom buttons remain independent and clickable.
+	v.bounds("缩放")
 	v.click("2.2×")
 	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 3 {
 		t.Fatalf("expected zoom cycle to 3x in fullscreen, got %+v", msg)
 	}
 
-	// 2. Rotate to iPhone 17 / SE landscape (667x375 -> centered stage + left/right wings, zero overlap,
-	// and right wing reaches the full right edge of the usable safe area without shifting off-center).
+	// 2. Rotate to iPhone SE landscape (667x375 -> centered stage + pared-down left/right wings, zero overlap).
 	v.Resize(667, 375)
 	v.Frame()
 	leftWing := v.bounds("左侧控栏")
@@ -180,12 +172,12 @@ func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 		t.Fatalf("dual-wing overlapped center stage: left=%+v stage=%+v right=%+v", leftWing, centerStage, rightWing)
 	}
 	if rightWing.X+rightWing.W < 660 {
-		t.Fatalf("dual-wing right wing stopped short of right edge (negative-margin shrink bug): right=%+v", rightWing)
+		t.Fatalf("dual-wing right wing stopped short of right edge: right=%+v", rightWing)
 	}
-	// Mirror hand swaps utility/primary wings cleanly.
-	v.click("切换左右手")
-	if !v.remote.prefs.FullscreenMirrorHand {
-		t.Fatal("expected FullscreenMirrorHand toggled true")
+	for _, forbidden := range []string{"收起或展开浮控", "画质档位", "切换左右手", "静音", "切桌面"} {
+		if _, ok := v.Find(forbidden); ok {
+			t.Fatalf("dual-wing must not contain removed/demoted button %q", forbidden)
+		}
 	}
 	// Enter key works directly in dual-wing mode.
 	v.click("回车")
@@ -193,65 +185,57 @@ func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 		t.Fatalf("expected enter key from wing, got %+v", msg)
 	}
 
-	// 3. Resize to iPad mini landscape (1133x744 -> edge-docked stage + single vertical side rail).
+	// 3. Resize to iPad mini landscape (1133x744 -> edge-docked stage + pared-down single vertical side rail).
 	v.Resize(1133, 744)
 	v.Frame()
 	rail := v.bounds("侧边控轨")
 	ipadStage := v.bounds("桌面画面")
-	// Currently MirrorHand=true -> rail on left, stage on right.
-	if ipadStage.X < rail.X+rail.W-1 {
-		t.Fatalf("mirrored iPad side-rail overlapped stage: rail=%+v stage=%+v", rail, ipadStage)
-	}
-	v.click("切换左右手")
-	if v.remote.prefs.FullscreenMirrorHand {
-		t.Fatal("expected FullscreenMirrorHand toggled back to false")
-	}
-	rail = v.bounds("侧边控轨")
-	ipadStage = v.bounds("桌面画面")
 	if rail.X < ipadStage.X+ipadStage.W-1 {
 		t.Fatalf("default iPad side-rail should sit right of stage without overlap: stage=%+v rail=%+v", ipadStage, rail)
 	}
+	// Mirror hand preference flips side-rail to left cleanly.
+	v.remote.prefs.FullscreenMirrorHand = true
+	v.remote.refresh()
+	v.Frame()
+	rail = v.bounds("侧边控轨")
+	ipadStage = v.bounds("桌面画面")
+	if ipadStage.X < rail.X+rail.W-1 {
+		t.Fatalf("mirrored iPad side-rail overlapped stage: rail=%+v stage=%+v", rail, ipadStage)
+	}
+	v.remote.prefs.FullscreenMirrorHand = false
+	v.remote.refresh()
+	v.Frame()
 
 	// 4. Resize to iPhone Duo / Fold unfolded landscape (860x780 -> top-stage with crease clearance, NOT dual-wing).
 	v.Resize(860, 780)
 	v.Frame()
 	duoTop := v.bounds("全屏顶栏")
 	duoStage := v.bounds("桌面画面")
-	duoPad := v.bounds("触控板")
 	if duoStage.Y+duoStage.H > 780*0.50+2 {
 		t.Fatalf("Duo unfolded stage straddled fold midpoint: top=%+v stage=%+v", duoTop, duoStage)
 	}
-	if duoPad.Y < duoStage.Y+duoStage.H {
-		t.Fatalf("Duo unfolded bottom trackpad overlapped stage: stage=%+v pad=%+v", duoStage, duoPad)
+	if _, ok := v.Find("触控板"); ok {
+		t.Fatal("Duo unfolded pure screen mode must not mount duplicate fixed trackpad")
 	}
 
-	// 5. Collapse to pure fullscreen and expand back.
-	v.click("收起或展开浮控")
-	v.bounds("全屏悬浮控制")
-	if _, ok := v.Find("全屏顶栏"); ok {
-		t.Fatal("collapsed fullscreen must hide top bar")
-	}
-	v.click("收起或展开浮控")
-	v.bounds("全屏顶栏")
-
-	// 6. Voice dictation stop/cancel and rich shortcuts/quality preset work inside iPad landscape side-rail.
+	// 5. Long-pressing ⌘ in iPad landscape side-rail opens ⌘C/⌘V/⌘Z/⌘W/⌘R shortcut subbar;
+	// voice dictation stop/cancel works cleanly.
 	v.Resize(1133, 744)
 	v.Frame()
-	v.click("画质档位")
-	if v.remote.prefs.ScreenQuality != screenQualityHD || v.last().MaxEdge != 2560 {
-		t.Fatalf("expected quality cycle to hd (2560), got pref=%q cmd=%+v", v.remote.prefs.ScreenQuality, v.last())
+	for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "切桌面", "切换左右手", "⌥", "⌃", "⇧", "↑", "←", "↓", "→"} {
+		if _, ok := v.Find(forbidden); ok {
+			t.Fatalf("simplified iPad side-rail must not show %q when keyboard closed", forbidden)
+		}
 	}
-	v.click("画质档位")
-	if v.remote.prefs.ScreenQuality != screenQualityUltra || v.last().MaxEdge != 3200 {
-		t.Fatalf("expected quality cycle to ultra (3200), got pref=%q cmd=%+v", v.remote.prefs.ScreenQuality, v.last())
-	}
+	cmdPos := v.bounds("⌘").Center()
+	v.FingerDown(cmdPos)
+	v.Advance(toolbarHoldDelay + 30*time.Millisecond)
+	v.FingerUp(cmdPos)
+	v.Frame()
+	v.bounds("全屏命令快捷栏")
 	v.click("⌘C")
 	if msg := v.last(); msg.Type != "key" || msg.Key != "c" || len(msg.Modifiers) != 1 || msg.Modifiers[0] != "cmd" {
-		t.Fatalf("expected ⌘C shortcut from side rail, got %+v", msg)
-	}
-	v.click("↑")
-	if msg := v.last(); msg.Type != "key" || msg.Key != "up" {
-		t.Fatalf("expected up arrow from side rail, got %+v", msg)
+		t.Fatalf("expected ⌘C shortcut from long-press cmd subbar, got %+v", msg)
 	}
 	v.message(`{"type":"caption","phase":"listening","partialText":"实时字幕"}`)
 	v.Advance(100 * time.Millisecond)
@@ -268,11 +252,11 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	v.Resize(1133, 744)
 	v.Frame()
 
-	// Receiving available screen-state on iPad automatically opens fullscreen desktop
+	// Receiving available screen-state on iPad automatically opens pure screen mode
 	// at 1x with Retina 2560px maxEdge.
 	v.message(availableScreen)
-	if !v.remote.desktop.open || !v.remote.desktop.full {
-		t.Fatalf("expected iPad to auto-open fullscreen desktop: open=%v full=%v", v.remote.desktop.open, v.remote.desktop.full)
+	if !v.remote.desktop.open {
+		t.Fatalf("expected iPad to auto-open pure screen mode: open=%v", v.remote.desktop.open)
 	}
 	startMsg := v.last()
 	if startMsg.Action != "start" || startMsg.Zoom != 1 || startMsg.MaxEdge != 2560 {
@@ -306,15 +290,19 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 		t.Fatalf("expected second toggle on to restore remembered 4x, got %v", v.remote.desktop.zoom)
 	}
 
-	// Manually exit fullscreen and close desktop -> subsequent screen-state must NOT force reopen.
+	// Single click on `<` (退出全屏) goes straight to pure trackpad home (NO intermediate preview)!
 	v.click("退出全屏")
-	v.click("关闭桌面")
-	if v.remote.desktop.open {
-		t.Fatal("expected desktop closed")
+	if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
+		t.Fatalf("expected single click exit to close desktop directly: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
 	}
+	if _, ok := v.Find("桌面画面"); ok {
+		t.Fatal("half-screen desktop preview must never appear after exiting pure screen")
+	}
+	v.bounds("触控板")
+	// Subsequent screen-state must NOT pull user back into screen mode.
 	v.message(availableScreen)
 	if v.remote.desktop.open {
-		t.Fatal("manual close must not be overridden by auto-open in same connection")
+		t.Fatal("manual exit to home must not be overridden by auto-open in same connection")
 	}
 
 	// Manually reopening desktop uses the remembered 4x zoom!
@@ -334,26 +322,25 @@ func TestProximitySuppressedWhileDesktopOpenOrLandscape(t *testing.T) {
 		t.Fatal("expected proximity enabled in portrait non-desktop mode")
 	}
 
-	// 1. Opening desktop screen in portrait suppresses proximity blackout.
+	// 1. Receiving available screen auto-opens pure screen mode in portrait and suppresses proximity blackout.
 	v.message(availableScreen)
-	v.click("看桌面")
-	if !v.remote.suppressProximitySensor() {
+	if !v.remote.desktop.open || !v.remote.suppressProximitySensor() {
 		t.Fatal("expected proximity suppressed while desktop screen is open")
 	}
 	if st := <-v.remote.power; st.proximity {
 		t.Fatal("powerState.proximity must be false while desktop screen is open")
 	}
 
-	// 2. Closing desktop restores proximity in portrait.
-	v.click("关闭桌面")
-	if v.remote.suppressProximitySensor() {
-		t.Fatal("expected proximity re-enabled after closing desktop in portrait")
+	// 2. Single-click exit back to pure trackpad home restores proximity in portrait.
+	v.click("退出全屏")
+	if v.remote.desktop.open || v.remote.suppressProximitySensor() {
+		t.Fatal("expected proximity re-enabled after exiting desktop in portrait")
 	}
 	if st := <-v.remote.power; !st.proximity {
-		t.Fatal("powerState.proximity must restore true after closing desktop in portrait")
+		t.Fatal("powerState.proximity must restore true after exiting desktop in portrait")
 	}
 
-	// 3. Rotating to landscape suppresses proximity and auto-opens fullscreen desktop.
+	// 3. Rotating to landscape suppresses proximity and auto-opens pure screen mode.
 	v.Resize(844, 390)
 	v.Frame()
 	if !v.remote.suppressProximitySensor() {
@@ -381,15 +368,14 @@ func TestLandscapeAutoOpensFullscreenDesktop(t *testing.T) {
 	v.bounds("左侧控栏")
 	v.bounds("右侧控栏")
 
-	// Exiting fullscreen and closing desktop while staying in landscape does NOT force reopen.
+	// Single-click exit closes desktop immediately without intermediate half-screen preview.
 	v.click("退出全屏")
-	v.click("关闭桌面")
 	if v.remote.desktop.open {
-		t.Fatal("expected desktop closed")
+		t.Fatal("expected desktop closed in one step")
 	}
 	v.message(availableScreen)
 	if v.remote.desktop.open {
-		t.Fatal("manual close in landscape must not be overridden immediately")
+		t.Fatal("manual exit in landscape must not be overridden immediately")
 	}
 
 	// Rotating back to portrait resets exitLandscape; rotating to landscape again auto-opens!
@@ -474,20 +460,27 @@ func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
 }
 
 func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
-	// 1. Tapping 看桌面 on portrait phone requests landscape orientation, and
-	// closing desktop restores orientation.
+	// 1. Receiving available screen on portrait phone auto-opens pure screen mode with
+	// free auto orientation (portrait or landscape), and clicking `<` locks portrait directly.
 	var orientations []string
 	v := render(t, func(a *app) {
 		a.setOrientationFn = func(mode string) { orientations = append(orientations, mode) }
 	})
 	v.message(availableScreen)
-	v.click("看桌面")
-	if len(orientations) != 1 || orientations[0] != "landscape" {
-		t.Fatalf("expected phone 看桌面 to request landscape orientation, got %v", orientations)
+	if !v.remote.desktop.open {
+		t.Fatal("expected portrait phone to auto-open pure screen mode on connect")
 	}
-	v.click("关闭桌面")
-	if len(orientations) != 2 || orientations[1] != "portrait" {
-		t.Fatalf("expected closing desktop to restore portrait orientation, got %v", orientations)
+	if len(orientations) != 1 || orientations[0] != "auto" {
+		t.Fatalf("expected upright pure screen mode to allow auto orientation, got %v", orientations)
+	}
+	v.click("退出全屏")
+	if v.remote.desktop.open || len(orientations) != 2 || orientations[1] != "portrait" {
+		t.Fatalf("expected single-step exit to close desktop and restore portrait orientation, open=%v orientations=%v", v.remote.desktop.open, orientations)
+	}
+	// Re-opening via 看桌面 allows free orientation again.
+	v.click("看桌面")
+	if !v.remote.desktop.open || orientations[len(orientations)-1] != "auto" {
+		t.Fatalf("expected 看桌面 to open pure screen mode: open=%v orientations=%v", v.remote.desktop.open, orientations)
 	}
 
 	// 2. Multi-display Touch Bar pills appear when >=2 displays are reported
@@ -734,14 +727,6 @@ func TestDynamicIslandLandscapeFullscreenLayout(t *testing.T) {
 		t.Fatalf("symmetric stage should be horizontally centered at 437, got %.1f (%+v)", symStage.X+symStage.W/2, symStage)
 	}
 
-	// Collapsed fullscreen floating capsule obeys Dynamic Island insets too.
-	v.click("收起或展开浮控")
-	capsule := v.bounds("全屏悬浮控制")
-	if capsule.X+capsule.W > 874-59+0.5 {
-		t.Fatalf("collapsed fullscreen capsule collided with right Dynamic Island: %+v", capsule)
-	}
-	v.click("收起或展开浮控")
-
 	// 3. Zero regression on iPhone SE landscape (667x375, all insets 0) and iPad landscape (1133x744, Top=24 Bottom=20).
 	v.Resize(667, 375)
 	v.SetInsets(0, 0, 0, 0)
@@ -798,32 +783,31 @@ func TestPhonePortraitLockAndPhysicalTiltAutoOpen(t *testing.T) {
 		t.Fatalf("settings page must remain portrait, got %v", orientations)
 	}
 
-	// 3. Connected phone on main page: physical landscape tilt auto-opens fullscreen desktop & switches to landscape.
+	// 3. Connected phone on main page: physical landscape tilt auto-opens pure screen mode & switches to landscape.
 	v.remote.settings = false
 	v.remote.handleDeviceOrientation("portrait", false)
 	orientations = nil
 	v.remote.handleDeviceOrientation("landscape", false)
-	if !v.remote.desktop.open || !v.remote.desktop.full {
-		t.Fatalf("expected physical landscape tilt while connected to auto-open fullscreen desktop: open=%v full=%v", v.remote.desktop.open, v.remote.desktop.full)
+	if !v.remote.desktop.open {
+		t.Fatalf("expected physical landscape tilt while connected to auto-open pure screen mode: open=%v", v.remote.desktop.open)
 	}
 	if len(orientations) != 1 || orientations[0] != "landscape" {
 		t.Fatalf("expected landscape orientation request on auto-open, got %v", orientations)
 	}
 
-	// 4. Exiting fullscreen while STILL physically held sideways immediately restores portrait
-	// and blocks bounce-back even after viewport resizes back to portrait or sensor repeats landscape.
+	// 4. Exiting pure screen while STILL physically held sideways closes desktop in ONE step,
+	// immediately restores portrait, and blocks bounce-back even after viewport resizes back to portrait or sensor repeats landscape.
 	v.Resize(874, 402)
 	v.Frame()
 	v.click("退出全屏")
+	if v.remote.desktop.open {
+		t.Fatal("expected 退出全屏 to close desktop immediately in one step")
+	}
 	if len(orientations) != 2 || orientations[1] != "portrait" {
 		t.Fatalf("expected 退出全屏 to immediately lock portrait, got %v", orientations)
 	}
 	if !v.remote.desktop.exitLandscape {
 		t.Fatal("expected anti-bounce exitLandscape armed when closing in physical landscape")
-	}
-	v.click("关闭桌面")
-	if v.remote.desktop.open {
-		t.Fatal("expected desktop closed")
 	}
 	// Simulated OS rotation finishing back to portrait (402x874) must NOT clear anti-bounce while still tilted sideways.
 	v.Resize(402, 874)
@@ -859,15 +843,16 @@ func TestPhonePortraitLockAndPhysicalTiltAutoOpen(t *testing.T) {
 	v.remote.connected = true
 	v.remote.control = event{Type: "control-state", IsController: true}
 	v.message(availableScreen)
+	v.remote.exitScreenToHome(false)
 	orientations = nil
 	v.remote.openScreen()
 	v.Resize(874, 402)
 	v.Frame()
-	v.remote.closeScreen()
+	v.remote.exitScreenToHome(false)
 	v.Resize(402, 874)
 	v.Frame()
-	if len(orientations) != 2 || orientations[0] != "landscape" || orientations[1] != "portrait" {
-		t.Fatalf("expected manual open->close to request [landscape portrait], got %v", orientations)
+	if len(orientations) == 0 || orientations[len(orientations)-1] != "portrait" {
+		t.Fatalf("expected closing desktop to restore portrait, got %v", orientations)
 	}
 	if v.remote.desktop.exitLandscape {
 		t.Fatal("closing desktop while physically upright must not leave exitLandscape stuck true")
@@ -924,14 +909,26 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 		t.Fatalf("dual zoom buttons overlapped or merged: toggle=%+v level=%+v", zoomToggle, zoomLevel)
 	}
 
-	// 2. Single-row 48pt compact control bar sits cleanly above the 196pt keyboard with ZERO clipping,
+	// 2. Single-row 54pt spacious control bar sits cleanly above the 196pt keyboard with ZERO clipping,
+	//    features an enlarged Return key (64x42pt) and enlarged modifier/tool buttons (>=38x40pt),
 	//    and the elastic stage reclaims >= 420pt of height (no 44pt truncation!).
 	bar := v.bounds("iPad紧凑键盘控制条")
 	stage := v.bounds("桌面画面")
 	hideBtn := v.bounds("收起键盘")
 	retBtn := v.bounds("回车")
-	if bar.H < 47 || bar.H > 49 {
-		t.Fatalf("expected 48pt single-row iPad keyboard bar, got H=%.1f (%+v)", bar.H, bar)
+	cmdBtn := v.bounds("⌘")
+	pasteBtn := v.bounds("粘贴")
+	if bar.H < 53 || bar.H > 55 {
+		t.Fatalf("expected 54pt single-row iPad keyboard bar, got H=%.1f (%+v)", bar.H, bar)
+	}
+	if retBtn.W < 60 || retBtn.H < 40 {
+		t.Fatalf("expected enlarged iPad keyboard Return button (>=60x40pt), got %+v", retBtn)
+	}
+	if hideBtn.W < 38 || hideBtn.H < 38 || cmdBtn.W < 38 || cmdBtn.H < 38 || pasteBtn.W < 38 || pasteBtn.H < 38 {
+		t.Fatalf("expected enlarged iPad keyboard bar buttons (>=38pt), got hide=%+v cmd=%+v paste=%+v", hideBtn, cmdBtn, pasteBtn)
+	}
+	if retBtn.X+retBtn.W > bar.X+bar.W+0.5 {
+		t.Fatalf("iPad keyboard Return button overflowed bar: ret=%+v bar=%+v", retBtn, bar)
 	}
 	kbdTopY := float32(820 - 20 - 196)
 	if bar.Y+bar.H > kbdTopY+1 || hideBtn.Y+hideBtn.H > kbdTopY+1 || retBtn.Y+retBtn.H > kbdTopY+1 {
@@ -943,6 +940,17 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 	if stage.Y+stage.H > bar.Y+1 {
 		t.Fatalf("stage overlapped iPad compact keyboard bar: stage=%+v bar=%+v", stage, bar)
 	}
+
+	// Verify 1024pt narrow iPad landscape also fits the entire enlarged keyboard bar without overflow.
+	v.Resize(1024, 768)
+	v.Frame()
+	narrowBar := v.bounds("iPad紧凑键盘控制条")
+	narrowRet := v.bounds("回车")
+	if narrowRet.W < 60 || narrowRet.H < 40 || narrowRet.X+narrowRet.W > narrowBar.X+narrowBar.W+0.5 {
+		t.Fatalf("1024pt iPad landscape keyboard Return overflowed or shrunk: ret=%+v bar=%+v", narrowRet, narrowBar)
+	}
+	v.Resize(1180, 820)
+	v.Frame()
 
 	// 3. Deduplicated i18n secure micro-badge: shows single compact "🔒 密码" (<=96pt),
 	//    NEVER verbose/truncated text or duplicate "Built-in keyboard · secure input".
@@ -959,14 +967,24 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 		t.Fatalf("fullscreen focus overlay must not render while keyboard is open: %v", v.Texts())
 	}
 
-	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail!
+	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail
+	//    with a prominent full-width Return button (>=95x48pt) and spacious core buttons (>=44pt tall).
 	handle := v.bounds("键盘下拉收起条")
 	v.Drag(handle.Center(), ui.Point{X: handle.Center().X, Y: handle.Center().Y + 44})
 	v.Frame()
 	if v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "voice" {
 		t.Fatalf("expected downward swipe >=36pt to dismiss keyboard: open=%v mode=%s", v.remote.keyboardOpen.Peek(), v.remote.composerModeValue())
 	}
-	v.bounds("侧边控轨")
+	rail := v.bounds("侧边控轨")
+	railRet := v.bounds("回车")
+	railKbd := v.bounds("展开键盘")
+	railEsc := v.bounds("Esc")
+	if railRet.W < 95 || railRet.H < 48 {
+		t.Fatalf("expected prominent full-width iPad SideRail Return button (>=95x48pt), got %+v (rail=%+v)", railRet, rail)
+	}
+	if railKbd.H < 44 || railEsc.H < 44 {
+		t.Fatalf("expected enlarged iPad SideRail core buttons (>=44pt tall), got kbd=%+v esc=%+v", railKbd, railEsc)
+	}
 }
 
 func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T) {
@@ -1270,4 +1288,205 @@ func TestNativeGestureAndCompactKeyboardContracts(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPureTwoStateAutoOpenAndManualExitGuards(t *testing.T) {
+	t.Run("settings page is never hijacked by auto-open on connect", func(t *testing.T) {
+		v := render(t, func(a *app) {
+			a.settings = true
+		})
+		v.message(availableScreen)
+		v.Frame()
+		if v.remote.desktop.open || !v.remote.settings {
+			t.Fatalf("settings page must not be hijacked: open=%v settings=%v", v.remote.desktop.open, v.remote.settings)
+		}
+	})
+
+	t.Run("iPhone portrait connects directly into pure screen, single-click back stays on pure trackpad home until explicit reopen or host switch", func(t *testing.T) {
+		var orientations []string
+		v := render(t, func(a *app) {
+			a.setOrientationFn = func(mode string) { orientations = append(orientations, mode) }
+		})
+		v.Resize(402, 874)
+		v.Frame()
+		v.message(availableScreen)
+		v.Frame()
+		if !v.remote.desktop.open {
+			t.Fatal("expected fresh connect on iPhone portrait to auto-open pure screen mode")
+		}
+		v.bounds("全屏顶栏")
+		v.bounds("桌面画面")
+		if _, ok := v.Find("触控板"); ok {
+			t.Fatal("portrait pure screen mode must not show fixed trackpad")
+		}
+
+		// Click `<` -> one-step return to pure trackpad home (no 40%/60% hybrid!).
+		v.click("退出全屏")
+		v.Frame()
+		if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
+			t.Fatalf("expected one-step exit to home: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
+		}
+		if orientations[len(orientations)-1] != "portrait" {
+			t.Fatalf("expected iPhone locked portrait on pure trackpad home, got %v", orientations)
+		}
+		v.bounds("触控板")
+		if _, ok := v.Find("桌面画面"); ok {
+			t.Fatal("pure trackpad home must never render half-screen desktop preview")
+		}
+
+		// Repeated screen-state / control-state / foreground resume MUST NOT pull user back into screen mode.
+		v.message(availableScreen)
+		v.message(`{"type":"control-state","isController":true}`)
+		v.remote.maybeAutoOpenScreen()
+		v.Frame()
+		if v.remote.desktop.open {
+			t.Fatal("userExitedToHome must prevent repeatedly pulling user back to screen mode")
+		}
+
+		// Explicit 看桌面 reopens pure screen mode cleanly.
+		v.click("看桌面")
+		v.Frame()
+		if !v.remote.desktop.open || v.remote.desktop.userExitedToHome {
+			t.Fatalf("expected explicit 看桌面 to reopen pure screen mode: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
+		}
+
+		// Exit again, then host switch (cluster-switch) resets session so next host auto-opens!
+		v.click("退出全屏")
+		v.Frame()
+		if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
+			t.Fatal("expected exited to home before host switch")
+		}
+		v.message(`{"type":"cluster-switch","fromHostId":"a","toHostId":"b"}`)
+		v.message(availableScreen)
+		v.Frame()
+		if !v.remote.desktop.open {
+			t.Fatal("expected host switch to reset userExitedToHome and auto-open new host screen")
+		}
+	})
+
+	t.Run("iPad landscape exits in one step to clean landscape pure trackpad home with natural auto orientation", func(t *testing.T) {
+		var orientations []string
+		v := render(t, func(a *app) {
+			a.desktop.tabletKnown = true
+			a.desktop.tablet = true
+			a.setOrientationFn = func(mode string) { orientations = append(orientations, mode) }
+		})
+		v.Resize(1194, 834)
+		v.Frame()
+		v.message(availableScreen)
+		v.Frame()
+		if !v.remote.desktop.open {
+			t.Fatal("expected iPad auto-open pure screen mode")
+		}
+		v.bounds("侧边控轨")
+
+		// Click `<` -> direct exit to clean pure trackpad home in natural landscape grip (NO half-screen preview, NO forced portrait!).
+		v.click("退出全屏")
+		v.Frame()
+		if v.remote.desktop.open {
+			t.Fatal("expected iPad single-step exit to close desktop stream")
+		}
+		v.bounds("触控板")
+		if _, ok := v.Find("桌面画面"); ok {
+			t.Fatal("iPad pure trackpad home must never show half-screen desktop preview")
+		}
+		for _, mode := range orientations {
+			if mode != "auto" {
+				t.Fatalf("iPad orientation must stay auto, never forced: %v", orientations)
+			}
+		}
+		// Subsequent screen-state must not hijack iPad back into screen mode.
+		v.message(availableScreen)
+		v.Frame()
+		if v.remote.desktop.open {
+			t.Fatal("iPad manual exit must stay on pure trackpad home")
+		}
+	})
+}
+
+func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
+	t.Run("portrait pure screen has 4-key top bar, hides clipboard when keyboard open, and filters TouchBarActionScreen", func(t *testing.T) {
+		v := render(t, nil)
+		v.Resize(402, 874)
+		v.Frame()
+		v.message(availableScreen)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"zoom":2.2,"follow":true}`)
+		// Push Touch Bar state containing a self-referential TouchBarActionScreen item + a normal item.
+		v.remote.receiveTouchBarState(&domain.TouchBarState{
+			Enabled: true,
+			AppItems: []domain.TouchBarItem{
+				{ID: "screen", Label: "切回桌面", Kind: domain.TouchBarKindAction, Action: domain.TouchBarActionScreen},
+				{ID: "find", Label: "查找", Kind: domain.TouchBarKindKey, Key: "f", Modifiers: []domain.RemoteModifier{domain.RemoteCmd}},
+			},
+		})
+		v.Frame()
+
+		// Top bar has exact 4 keys: [<] [缩放] [2.2×] [跨端剪贴板].
+		for _, want := range []string{"退出全屏", "缩放", "2.2×", "跨端剪贴板"} {
+			v.bounds(want)
+		}
+		for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "取消静音", "触控板"} {
+			if _, ok := v.Find(forbidden); ok {
+				t.Fatalf("portrait pure screen must not render %q", forbidden)
+			}
+		}
+		// Self-referential TouchBarActionScreen is filtered in pure screen mode; normal item stays visible.
+		v.bounds("查找")
+		if _, ok := v.Find("切回桌面"); ok {
+			t.Fatal("pure screen Touch Bar must filter out self-referential TouchBarActionScreen")
+		}
+
+		// Opening keyboard hides top-bar clipboard to avoid duplicate clipboard icons, while keeping dual zoom keys!
+		v.click("展开键盘")
+		v.Frame()
+		if _, ok := v.Find("跨端剪贴板"); ok {
+			t.Fatal("top bar clipboard button must hide when keyboard control bar is open")
+		}
+		v.bounds("退出全屏")
+		v.bounds("缩放")
+		v.bounds("2.2×")
+		v.click("收起键盘")
+
+		// Exiting to pure trackpad home restores TouchBarActionScreen in the Touch Bar.
+		v.click("退出全屏")
+		v.Frame()
+		v.bounds("切回桌面")
+	})
+
+	t.Run("Settings hosts video quality and left-handed fullscreen in both Chinese and English", func(t *testing.T) {
+		for _, tc := range []struct {
+			locale       string
+			qualityTitle string
+			qualityNext  string
+			mirrorOff    string
+			mirrorOn     string
+		}{
+			{"zh-Hans", "画面画质 · 自动", "画面画质 · 超清", "全屏左手模式 · 关", "全屏左手模式 · 开"},
+			{"en-US", "Video quality · Auto", "Video quality · HD", "Left-handed fullscreen · Off", "Left-handed fullscreen · On"},
+		} {
+			t.Run(tc.locale, func(t *testing.T) {
+				v := render(t, nil)
+				v.SetLocale(tc.locale)
+				v.Resize(402, 1600)
+				v.Frame()
+				v.click("设置")
+				v.Frame()
+				if !v.HasText(tc.qualityTitle) {
+					t.Fatalf("locale %s missing %q in %v", tc.locale, tc.qualityTitle, v.Texts())
+				}
+				v.click(tc.qualityTitle)
+				v.Frame()
+				if !v.HasText(tc.qualityNext) || v.remote.prefs.ScreenQuality != screenQualityHD {
+					t.Fatalf("locale %s expected %q after cycling quality, got pref=%q texts=%v", tc.locale, tc.qualityNext, v.remote.prefs.ScreenQuality, v.Texts())
+				}
+				v.bounds(tc.mirrorOff)
+				v.click(tc.mirrorOff)
+				v.Frame()
+				if !v.remote.prefs.FullscreenMirrorHand {
+					t.Fatalf("locale %s expected FullscreenMirrorHand=true", tc.locale)
+				}
+				v.bounds(tc.mirrorOn)
+			})
+		}
+	})
 }

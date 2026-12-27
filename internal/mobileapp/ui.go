@@ -95,6 +95,7 @@ func (remote *app) view() {
 				v := &remote.desktop
 				prevEdge := remote.preferredMaxEdge()
 				prevSuppress := remote.suppressProximitySensor()
+				wasLandscape := v.isLandscape()
 				v.viewportW, v.viewportH = sz.Width, sz.Height
 				nowLandscape := v.isLandscape()
 				if !nowLandscape && v.physicalOrientation != "landscape" {
@@ -104,9 +105,12 @@ func (remote *app) view() {
 					remote.syncPower()
 					remote.handset.sync()
 				}
-				// Proactively open desktop whenever the viewport is landscape (including
-				// initial launch directly in landscape without a rotation transition).
-				if nowLandscape && !v.open {
+				// Rotating a phone into landscape triggers pure screen mode unless suppressed by exitLandscape.
+				if !v.isTablet() && !wasLandscape && nowLandscape && !v.open && !v.exitLandscape && remote.canAutoOpenScreen() {
+					remote.autoOpenScreen(true)
+					return
+				}
+				if !v.open {
 					remote.maybeAutoOpenScreen()
 					if v.open {
 						return
@@ -128,12 +132,12 @@ func (remote *app) view() {
 				if bounds.Width <= bounds.Height && v.physicalOrientation != "landscape" {
 					v.exitLandscape = false
 				}
-				return v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
-			}, func(full bool) {
+				return v.open
+			}, func(screenOpen bool) {
 				remote.dismissKeyboard()
-				remote.setFullscreenSystemBars(full)
-				if full {
-					remote.desktopViewport(true, nil)
+				remote.setFullscreenSystemBars(screenOpen)
+				if screenOpen {
+					remote.fullscreenDesktop()
 				} else {
 					remote.content()
 				}
@@ -1255,7 +1259,9 @@ func (remote *app) preferences() {
 		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
 		s.Radius(radiusCard), s.NoShrink(true),
 	).Children(func() {
-		lang := remote.resolveLocale(ui.Current())
+		lang := mobileLocale(ui.Current())
+		preset := remote.screenQualityPreset()
+		qualityTitle := i18n.T(lang, "screen.quality") + " · " + remote.screenQualityLabel(lang)
 		isDirectFast := normalizeScreenTransport(remote.prefs.ScreenTransport) == screenTransportUDPFEC
 		modeKey := "screen.transport.webrtc"
 		if isDirectFast {
@@ -1263,15 +1269,40 @@ func (remote *app) preferences() {
 		}
 		transportTitle := i18n.T(lang, "screen.transport") + " · " + i18n.T(lang, modeKey)
 		row(func() {
-			btn := button(transportTitle, remote.cycleScreenTransport).Label(i18n.T(lang, "screen.transport")).Style(
+			qBtn := button(qualityTitle, remote.cycleScreenQuality).Label(i18n.T(lang, "screen.quality")).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if preset == screenQualityHD || preset == screenQualityUltra {
+				qBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+			tBtn := button(transportTitle, remote.cycleScreenTransport).Label(i18n.T(lang, "screen.transport")).Style(
 				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
 				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
 			)
 			if isDirectFast {
-				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+				tBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
 			}
 		})
 		ui.Text(i18n.T(lang, "screen.transport.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+		row(func() {
+			mirrorStateKey := "screen.toggle.off"
+			if remote.prefs.FullscreenMirrorHand {
+				mirrorStateKey = "screen.toggle.on"
+			}
+			mirrorTitle := i18n.T(lang, "screen.mirrorHand") + " · " + i18n.T(lang, mirrorStateKey)
+			mBtn := button(mirrorTitle, func() {
+				remote.prefs.FullscreenMirrorHand = !remote.prefs.FullscreenMirrorHand
+				remote.savePreferences()
+			}).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if remote.prefs.FullscreenMirrorHand {
+				mBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+		})
+		ui.Text(i18n.T(lang, "screen.mirrorHand.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 	})
 	if buildinfo.IsDebug() {
 		ui.Column().Style(
@@ -1447,22 +1478,14 @@ func (a *app) remoteStage() {
 	}))
 	size := stage.Size()
 	stage.Children(func() {
-		watch(a, func() bool { return a.desktop.open }, func() {
-			if a.desktop.open {
-				a.desktopViewport(false, size)
-			} else {
-				if a.handset != nil {
-					ui.Show(func() bool { return !a.keyboardOpen.Get() || size.Get().Height >= 140 }, func() { a.dynamic(a.handset.banner) })
-				}
-				a.captionSlot(size)
-			}
-			ui.Show(func() bool { return !a.desktop.open || !a.keyboardOpen.Get() || size.Get().Height >= 220 }, func() {
-				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0)).Children(func() {
-					a.trackpad()
-					a.trackpadModifierCapsule()
-					a.voiceGuideOverlay()
-				})
-			})
+		if a.handset != nil {
+			ui.Show(func() bool { return !a.keyboardOpen.Get() || size.Get().Height >= 140 }, func() { a.dynamic(a.handset.banner) })
+		}
+		a.captionSlot(size)
+		ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0)).Children(func() {
+			a.trackpad()
+			a.trackpadModifierCapsule()
+			a.voiceGuideOverlay()
 		})
 	})
 }
@@ -1544,11 +1567,7 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 
 				overlayWrap := ui.Box().PassThrough(true).Style(s.Dynamic(func() s.Attr {
 					if stage == nil {
-						top := float32(10)
-						if remote.desktop.collapsed {
-							top = 54
-						}
-						return s.Of(s.Position(s.Absolute), s.Top(top), s.Left(12), s.Right(12), s.Align(s.Center))
+						return s.Of(s.Position(s.Absolute), s.Top(10), s.Left(12), s.Right(12), s.Align(s.Center))
 					}
 					if remote.desktop.open {
 						return s.Of(s.Position(s.Absolute), s.Bottom(8), s.Left(12), s.Right(12), s.Align(s.Center))
@@ -2278,7 +2297,6 @@ func (remote *app) trackpadModifierCapsule() {
 
 func (remote *app) volumeHUDOverlay() {
 	ctx := ui.Current()
-	size := ctx.Size()
 	safeArea := ctx.SafeArea()
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		changed, more := remote.volumeHUD.step(frame.Now)
@@ -2315,8 +2333,7 @@ func (remote *app) volumeHUDOverlay() {
 			return volumeHUDKey{}
 		}
 		v := &remote.desktop
-		bounds := size.Get()
-		full := v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
+		full := v.open
 		return volumeHUDKey{
 			visible:  true,
 			hasLevel: remote.volumeHUD.hasLevel,
@@ -2822,209 +2839,6 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 	painter.Text(hintLayout, card.X+(card.W-hintLayout.Width)/2, card.Y+card.H-hintLayout.Height-8, hintCol)
 }
 
-func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
-	if full {
-		a.fullscreenDesktop()
-		return
-	}
-	ctx := ui.Current()
-	size := ctx.Size()
-	v := &a.desktop
-	ratio := ui.NewSignal(float32(.4))
-	box := ui.Column().Style(s.Width(s.Fill), s.Background(s.Hex("#070b14")), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center))
-	box.Style(s.Radius(17), s.Dynamic(func() s.Attr {
-		if a.keyboardOpen.Get() {
-			if stage.Get().Height < 220 {
-				return s.Height(s.Fill)
-			}
-			return s.Of(s.Height(145), s.NoShrink(true))
-		}
-		return s.Height(s.Percent(100 * ratio.Get()))
-	}))
-	box.Children(func() {
-		controls := ui.NewSignal(float32(1))
-		var touched time.Time
-		fade := ui.OnFrame(func(frame ui.Frame) bool {
-			alpha := max(0, min(1, float32((2700*time.Millisecond-frame.Now.Sub(touched)).Seconds()*5)))
-			controls.Set(alpha)
-			return alpha > 0
-		})
-		reveal := func() {
-			touched = ctx.Now()
-			controls.Set(1)
-			if !full {
-				fade.Start()
-			}
-		}
-		reveal()
-		var pan, origin, initial point
-		var lastTap time.Time
-		var moved bool
-		localZoom := ui.NewSignal(1.0)
-		zoom := func(z float64) {
-			pan = point{}
-			localZoom.Set(1)
-			a.screenZoom("zoom", z)
-			reveal()
-		}
-		area := ui.Box().KeepFocus().Label("桌面画面").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Bottom(0), s.Right(0))
-		v.surface = &area
-		ui.OnCleanup(func() {
-			if v.surface == &area {
-				v.surface = nil
-				v.touching = false
-			}
-		})
-		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			if v.texture != nil {
-				z := float32(localZoom.Peek()) * v.pinchVisualScale()
-				img := r
-				img.X += float32(pan.x) - img.W*(z-1)/2
-				img.Y += float32(pan.y) - img.H*(z-1)/2
-				img.W *= z
-				img.H *= z
-				p.Image(v.texture, img, ui.Contain)
-				a.drawLocalCursor(p, img)
-			} else if v.bitmap != nil {
-				z := float32(localZoom.Peek()) * v.pinchVisualScale()
-				img := r
-				img.X += float32(pan.x) - img.W*(z-1)/2
-				img.Y += float32(pan.y) - img.H*(z-1)/2
-				img.W *= z
-				img.H *= z
-				p.Image(v.bitmap, img, ui.Contain)
-				a.drawLocalCursor(p, img)
-			}
-			if full {
-				a.drawPadAppSwitcherOverlay(p, ctx, r)
-			}
-		})
-		area.OnPinch(func(p ui.Pinch) {
-			if a.twoFinger.isActive() {
-				return
-			}
-			if full {
-				a.pad.release(ctx.Now(), true)
-			}
-			pan = point{}
-			localZoom.Set(1)
-			a.handlePinchFallback(float64(p.Scale), ctx.Now())
-		})
-		if full {
-			a.fullscreenPad(area)
-		} else {
-			area.OnPointer(func(e ui.PointerEvent) {
-				now := ctx.Now()
-				pos := point{float64(e.X), float64(e.Y)}
-				switch e.Kind {
-				case ui.PointerPress:
-					reveal()
-					v.touching = true
-					origin = pos
-					initial = pan
-					moved = false
-				case ui.PointerMove:
-					delta := pos.sub(origin)
-					if !v.touching || v.notice != "" || delta.length() < 5 {
-						return
-					}
-					moved = true
-					// The host only accepts cursor-follow zoom. Pan a local crop of
-					// the whole desktop until the user restores follow mode.
-					if localZoom.Peek() == 1 && v.zoom > 1 {
-						localZoom.Set(v.zoom)
-						v.cursor.Lens = nil
-						a.screenZoom("zoom", 1)
-					}
-					limit := (localZoom.Peek() - 1) / 2
-					bounds := area.Bounds()
-					x, y := float64(bounds.W)*limit, float64(bounds.H)*limit
-					pan = point{max(-x, min(x, initial.x+delta.x)), max(-y, min(y, initial.y+delta.y))}
-					area.Repaint()
-				case ui.PointerRelease, ui.PointerCancel:
-					v.touching = false
-					v.blockUntil = now.Add(200 * time.Millisecond)
-					if !moved && e.Kind == ui.PointerRelease {
-						if now.Sub(lastTap) < 320*time.Millisecond {
-							zoom(2.2)
-							lastTap = time.Time{}
-						} else {
-							lastTap = now
-						}
-					}
-				}
-			})
-		}
-		a.renderScreenNotice()
-		a.renderScreenToast()
-		a.captionSlot(stage)
-		if full {
-			a.screenCapsule()
-			return
-		}
-		ui.Show(func() bool { return controls.Get() > 0 }, func() {
-			ui.Row().Style(s.Position(s.Absolute), s.Top(6), s.Left(6), s.Right(6), s.Gap(5), s.Dynamic(func() s.Attr { return s.Opacity(controls.Get()) })).Children(func() {
-				watch(a, func() bool { return max(localZoom.Get(), v.zoom) > 1.01 }, func() {
-					active := max(localZoom.Peek(), v.zoom) > 1.01
-					btn := button("缩放", func() {
-						pan = point{}
-						localZoom.Set(1)
-						a.toggleScreenZoom()
-						reveal()
-					}).Style(s.Height(34), s.Basis(54), s.Grow(0))
-					if active {
-						btn.Style(s.Background(accent), s.TextColor(s.Hex("#ffffff")), s.BorderWidth(0))
-					}
-				})
-				watch(a, func() float64 { return max(localZoom.Get(), a.displayZoomLevel()) }, func() {
-					z := max(localZoom.Peek(), a.displayZoomLevel())
-					button(fmt.Sprintf("%.2g×", z), func() {
-						pan = point{}
-						localZoom.Set(1)
-						a.cycleScreenZoomLevel()
-						reveal()
-					}).Style(s.Height(34), s.Basis(54), s.Grow(0))
-				})
-				watch(a, func() string { return a.screenQualityPreset() }, func() {
-					button(a.screenQualityShortName(), func() {
-						a.cycleScreenQuality()
-						reveal()
-					}).Label("画质档位").Style(s.Height(34), s.Basis(54), s.Grow(0))
-				})
-				ui.Box().Style(s.Grow(1))
-				button("全屏", func() {
-					a.dismissKeyboard()
-					v.full = true
-					v.exitLandscape = false
-					if !v.isTablet() {
-						v.forcedLandscape = true
-					}
-					a.syncOrientation()
-					a.refresh()
-				}).Style(s.Height(34), s.Basis(54), s.Grow(0))
-				iconButton("关闭桌面", "close", s.Palette.Text, a.closeScreen).Style(s.Height(34), s.Basis(36), s.Grow(0))
-			})
-		})
-	})
-	if !full {
-		var y, start float32
-		ui.Box().Label("调整画面高度").Style(s.Dynamic(func() s.Attr {
-			if a.keyboardOpen.Get() {
-				return s.Height(0)
-			}
-			return s.Height(12)
-		}), s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center)).OnPointer(func(e ui.PointerEvent) {
-			switch e.Kind {
-			case ui.PointerPress:
-				y = e.Window.Y
-				start = ratio.Peek()
-			case ui.PointerMove:
-				ratio.Set(max(.25, min(.55, start+(e.Window.Y-y)/max(1, size.Get().Height))))
-			}
-		}).Children(func() { ui.Box().Style(s.Width(46), s.Height(4), s.Radius(2), s.Background(s.Palette.TextMuted)) })
-	}
-}
-
 func (a *app) fullscreenPad(area ui.Element) {
 	pad := &a.pad
 	ctx := ui.Current()
@@ -3141,38 +2955,6 @@ func (a *app) fullscreenPad(area ui.Element) {
 		}
 		loop.Start()
 	})
-}
-
-func (a *app) screenCapsule() {
-	size := ui.Current().Size()
-	left, collapsed := ui.NewSignal(false), ui.NewSignal(false)
-	// Retain the draggable handle. Sliding the controls out of view keeps
-	// the same editor mounted while the desktop occupies the whole screen.
-	ui.Row().KeepFocus().Style(s.Position(s.Absolute), s.Top(6), s.Background(s.Hex("#101829").Alpha(.8)), s.Radius(20), s.Dynamic(func() s.Attr {
-		if left.Get() {
-			return s.Left(8)
-		}
-		return s.Right(8)
-	})).Children(func() {
-		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(func() {
-			if !a.keyboardOpen.Peek() {
-				collapsed.Set(!collapsed.Peek())
-			}
-		}).OnPointer(func(e ui.PointerEvent) {
-			if e.Kind == ui.PointerMove {
-				left.Set(e.Window.X < size.Get().Width/2)
-			}
-		}).Style(s.Width(40), s.Height(40), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("●").Style(s.TextColor(s.Hex("#ffffff"))) })
-		iconButton("退出全屏", "back", s.Hex("#ffffff"), func() {
-			a.exitFullscreenDesktop(size.Get().Width > size.Get().Height)
-		}).Style(s.Width(40), s.Basis(40), s.Height(40), s.Grow(0), s.Background(s.Transparent))
-	})
-	ui.Column().Style(s.Position(s.Absolute), s.Left(10), s.Right(10), s.Bottom(6), s.Gap(4), s.Dynamic(func() s.Attr {
-		if collapsed.Get() && !a.keyboardOpen.Get() {
-			return s.Translate(0, size.Get().Height)
-		}
-		return s.Of()
-	})).Children(a.remoteActions)
 }
 
 // voiceVisualMode distinguishes idle, press-charge, hold-to-talk, drag-cancel,

@@ -8,10 +8,9 @@ import "math"
 type fullscreenDockMode string
 
 const (
-	fullscreenDockCollapsed fullscreenDockMode = "collapsed"
-	fullscreenDockDualWing  fullscreenDockMode = "dual-wing"
-	fullscreenDockTopStage  fullscreenDockMode = "top-stage"
-	fullscreenDockSideRail  fullscreenDockMode = "side-rail"
+	fullscreenDockDualWing fullscreenDockMode = "dual-wing"
+	fullscreenDockTopStage fullscreenDockMode = "top-stage"
+	fullscreenDockSideRail fullscreenDockMode = "side-rail"
 )
 
 // fullscreenBottomStripMode selects whether leftover vertical letterbox slack
@@ -36,31 +35,29 @@ type fullscreenLayoutInput struct {
 	StreamH          int
 	KeyboardOpen     bool
 	BuiltinKeyboardH float32
-	Collapsed        bool
 	MirrorHand       bool
 	FoldSplitY       float32 // optional horizontal hinge/crease Y in window dp (0 = auto)
 }
 
 type fullscreenLayout struct {
-	Mode          fullscreenDockMode
-	MirrorHand    bool
-	FoldCrease    bool
-	PadTop        float32 // effective outer top inset (safe area)
-	PadRight      float32 // effective outer right inset (safe area / asymmetric bezel cushion)
-	PadBottom     float32 // effective outer bottom inset (safe area / home indicator)
-	PadLeft       float32 // effective outer left inset (safe area / asymmetric bezel cushion)
-	TopBarHeight  float32
-	StageHeight   float32 // explicit top-stage height (>0 in top-stage mode)
-	LeftWingW     float32 // >0 in dual-wing or mirrored side-rail
-	RightWingW    float32 // >0 in dual-wing or default side-rail
-	WingCols      int     // 1 = compact single column, 2 = spacious two-column control grid
-	BottomStrip   fullscreenBottomStripMode
+	Mode                 fullscreenDockMode
+	MirrorHand           bool
+	FoldCrease           bool
+	PadTop               float32 // effective outer top inset (safe area)
+	PadRight             float32 // effective outer right inset (safe area / asymmetric bezel cushion)
+	PadBottom            float32 // effective outer bottom inset (safe area / home indicator)
+	PadLeft              float32 // effective outer left inset (safe area / asymmetric bezel cushion)
+	TopBarHeight         float32
+	StageHeight          float32 // explicit top-stage height (>0 in top-stage mode)
+	LeftWingW            float32 // >0 in dual-wing or mirrored side-rail
+	RightWingW           float32 // >0 in dual-wing or default side-rail
+	WingCols             int     // 1 = compact single column, 2 = spacious two-column control grid
+	BottomStrip          fullscreenBottomStripMode
 	BottomDeckH          float32 // remaining height under top bar + stage + crease gap
 	CreaseGap            float32 // safe clearance across horizontal fold crease
-	ShowTrackpad         bool    // dedicated bottom trackpad surface in top-stage mode
 	CompactChrome        bool    // compact spacing for short landscape phones (e.g. iPhone SE 375pt)
 	TightWing            bool    // tighter 1-col wing button spacing when usable height < 350pt
-	StageFlexible        bool    // elastic Grow(1)/Basis(0)/MinHeight(120) stage above NoShrink bottom deck
+	StageFlexible        bool    // elastic Grow(1)/Basis(0) stage above NoShrink bottom deck
 	PadLandscapeKeyboard bool    // iPad landscape single-row 48pt unified keyboard bar
 }
 
@@ -68,7 +65,6 @@ const (
 	defaultStreamAspect        float32 = 16.0 / 10.0
 	fullscreenTopBarH          float32 = 40
 	fullscreenCreaseGap        float32 = 12
-	fullscreenMinTrackpadH     float32 = 72
 	fullscreenNonIslandEdgePad float32 = 10
 )
 
@@ -103,17 +99,6 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 	padTop, padRight, padBottom, padLeft := fullscreenOuterInsets(winW, winH, in.SafeTop, in.SafeRight, in.SafeBottom, in.SafeLeft)
 	vw := max(float32(1), winW-padLeft-padRight)
 	vh := max(float32(1), winH-padTop-padBottom)
-
-	if in.Collapsed && !in.KeyboardOpen {
-		return fullscreenLayout{
-			Mode:       fullscreenDockCollapsed,
-			MirrorHand: in.MirrorHand,
-			PadTop:     padTop,
-			PadRight:   padRight,
-			PadBottom:  padBottom,
-			PadLeft:    padLeft,
-		}
-	}
 
 	streamAspect := defaultStreamAspect
 	if in.StreamW > 0 && in.StreamH > 0 {
@@ -154,11 +139,10 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 			padLandscape := shortEdge >= 560 && winW > winH
 			out.PadLandscapeKeyboard = padLandscape
 			out.StageFlexible = true
-			out.ShowTrackpad = false
 
 			deckChrome := float32(182)
 			if padLandscape {
-				deckChrome = 56
+				deckChrome = 62
 			}
 			totalBottom := deckChrome + max(float32(0), in.BuiltinKeyboardH)
 			maxStage := max(min(float32(120), availH*0.36), availH-totalBottom)
@@ -180,13 +164,14 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 			return out
 		}
 
-		// Reserve comfortable space for the bottom action deck (and dedicated
-		// trackpad whenever vertical slack permits).
-		minDeck := float32(196)
+		// Pure screen portrait mode uses the in-canvas virtual trackpad directly,
+		// so no dedicated bottom trackpad is mounted; maximize remote screen height
+		// above the single-row OLED Touch Bar + 5-key row + voice bar (~154pt).
+		minDeck := float32(154)
 		if vh < 560 {
-			minDeck = 148
+			minDeck = 140
 		}
-		maxStage := max(min(float32(180), availH*0.42), availH-minDeck)
+		maxStage := max(min(float32(180), availH*0.50), availH-minDeck)
 
 		if isNearSquareFold {
 			out.CreaseGap = fullscreenCreaseGap
@@ -200,14 +185,15 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 			if creaseMaxStage >= 140 {
 				maxStage = min(maxStage, creaseMaxStage)
 			}
+			minStage := min(float32(170), maxStage)
+			out.StageHeight = float32(math.Round(float64(min(maxStage, max(minStage, idealStageH)))))
+			out.BottomDeckH = max(float32(0), availH-out.StageHeight-out.CreaseGap)
+			return out
 		}
 
-		minStage := min(float32(170), maxStage)
-		out.StageHeight = float32(math.Round(float64(min(maxStage, max(minStage, idealStageH)))))
-		out.BottomDeckH = max(float32(0), availH-out.StageHeight-out.CreaseGap)
-		// Remote actions + spacing take ~128pt; mount dedicated trackpad when
-		// at least fullscreenMinTrackpadH remains cleanly above it.
-		out.ShowTrackpad = out.BottomDeckH >= 128+fullscreenMinTrackpadH
+		out.StageFlexible = true
+		out.StageHeight = float32(math.Round(float64(maxStage)))
+		out.BottomDeckH = max(float32(0), availH-out.StageHeight)
 		return out
 	}
 
@@ -231,10 +217,9 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 	// Distinguish tablets (iPad / Android tablet landscape, shortEdge >= 560dp)
 	// from wide phones (iPhone SE / iPhone 17 / Android phone landscape).
 	if shortEdge >= 560 {
-		// Tablets have generous horizontal canvas; use a spacious 2-column side
-		// rail (~108-128dp) so high-frequency controls, arrows, modifiers,
-		// clipboard, quality, and shortcuts sit directly under the thumb.
-		railW := float32(math.Round(float64(min(float32(128), max(float32(108), vw*0.102)))))
+		// Tablets use an airy, pared-down 2-column side rail (~112-124dp) with
+		// generous thumb targets while keeping wide horizontal Mac canvas.
+		railW := float32(math.Round(float64(min(float32(124), max(float32(112), vw*0.10)))))
 		out := fullscreenLayout{
 			Mode:        fullscreenDockSideRail,
 			MirrorHand:  in.MirrorHand,

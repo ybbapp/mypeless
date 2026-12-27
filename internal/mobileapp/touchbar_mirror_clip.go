@@ -269,10 +269,23 @@ func (a *app) touchBarVisible() bool {
 }
 
 func (a *app) touchBarItemsForDisplay() []domain.TouchBarItem {
+	var items []domain.TouchBarItem
 	if a.touchBar.hasRemote && len(a.touchBar.state.AppItems) > 0 {
-		return a.touchBar.state.AppItems
+		items = a.touchBar.state.AppItems
+	} else {
+		items = defaultTouchBarShortcuts
 	}
-	return defaultTouchBarShortcuts
+	if !a.desktop.open {
+		return items
+	}
+	filtered := make([]domain.TouchBarItem, 0, len(items))
+	for _, item := range items {
+		if item.Kind == domain.TouchBarKindAction && item.Action == domain.TouchBarActionScreen {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
 }
 
 func (a *app) ensureTouchBarPrefsLoaded() {
@@ -2425,15 +2438,13 @@ func (a *app) clipboardBannerOverlay() {
 				a.revision.Get()
 				in := safeArea.Get()
 				sz := size.Get()
-				full := a.desktop.open && (a.desktop.full || (sz.Width > sz.Height && !a.desktop.exitLandscape))
+				full := a.desktop.open
 				topOffset := float32(56)
 				leftInset := max(float32(0), in.Left)
 				rightInset := max(float32(0), in.Right)
 				if full {
 					_, rightInset, _, leftInset = fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
-					if a.desktop.collapsed {
-						topOffset = 54
-					} else if sz.Width > sz.Height {
+					if sz.Width > sz.Height {
 						topOffset = 10
 					} else {
 						topOffset = fullscreenTopBarH + 6

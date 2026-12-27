@@ -34,22 +34,7 @@ func (a *app) fullscreenDesktop() {
 	}
 	exitFullscreen := func() {
 		a.lastActivity = ctx.Now()
-		a.exitFullscreenDesktop(size.Get().Width > size.Get().Height)
-	}
-	toggleCollapse := func() {
-		a.lastActivity = ctx.Now()
-		if a.keyboardOpen.Peek() {
-			return
-		}
-		v.collapsed = !v.collapsed
-		a.refresh()
-	}
-	toggleMirrorHand := func() {
-		a.lastActivity = ctx.Now()
-		a.prefs.FullscreenMirrorHand = !a.prefs.FullscreenMirrorHand
-		a.savePreferences()
-		a.pad.haptic.Selection()
-		a.refresh()
+		a.exitScreenToHome(size.Get().Width > size.Get().Height)
 	}
 
 	computeLayout := func() fullscreenLayout {
@@ -72,7 +57,6 @@ func (a *app) fullscreenDesktop() {
 			StreamH:          v.state.Height,
 			KeyboardOpen:     kbdOpen,
 			BuiltinKeyboardH: kbdH,
-			Collapsed:        v.collapsed,
 			MirrorHand:       a.prefs.FullscreenMirrorHand,
 			FoldSplitY:       v.foldSplitY,
 		})
@@ -115,14 +99,12 @@ func (a *app) fullscreenDesktop() {
 			}
 		}, func(key shellKey) {
 			switch key.mode {
-			case fullscreenDockCollapsed:
-				a.renderFullscreenCollapsed(exitFullscreen, toggleCollapse)
 			case fullscreenDockTopStage:
-				a.renderFullscreenTopStage(computeLayout, key.padLandscapeKbd, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse)
+				a.renderFullscreenTopStage(computeLayout, key.padLandscapeKbd, toggleZoom, cycleZoomLevel, exitFullscreen)
 			case fullscreenDockSideRail:
-				a.renderFullscreenSideRail(computeLayout, key.mirrorHand, key.bottomStrip, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
+				a.renderFullscreenSideRail(computeLayout, key.mirrorHand, key.bottomStrip, toggleZoom, cycleZoomLevel, exitFullscreen)
 			default:
-				a.renderFullscreenDualWing(computeLayout, key.mirrorHand, key.wingCols, key.bottomStrip, key.tightWing, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
+				a.renderFullscreenDualWing(computeLayout, key.mirrorHand, key.wingCols, key.bottomStrip, key.tightWing, toggleZoom, cycleZoomLevel, exitFullscreen)
 			}
 		})
 	})
@@ -186,7 +168,59 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		a.renderScreenNotice()
 		a.renderScreenToast()
 		a.fullscreenFocusBanner()
+		a.renderFullscreenCmdSubbar()
 		a.captionSlot(nil)
+	})
+}
+
+func (a *app) renderFullscreenCmdSubbar() {
+	ctx := ui.Current()
+	type subKey struct {
+		tool      string
+		landscape bool
+		kbdOpen   bool
+	}
+	ui.DynamicOn(func() subKey {
+		tool := ""
+		if a.toolsSig != nil {
+			tool = a.toolsSig.Get()
+		}
+		sz := ctx.Size().Get()
+		kbdOpen := (a.keyboardOpen != nil && a.keyboardOpen.Get()) || a.composerModeValue() == "keyboard"
+		return subKey{
+			tool:      tool,
+			landscape: sz.Width > sz.Height,
+			kbdOpen:   kbdOpen,
+		}
+	}, func(st subKey) {
+		if st.tool != "命令" || !st.landscape || st.kbdOpen {
+			return
+		}
+		sendCmd := func(key string) {
+			a.fullscreenSendKey(key, "cmd")
+			a.setTools("")
+		}
+		ui.Box().PassThrough(true).Style(
+			s.Position(s.Absolute), s.Bottom(10), s.Left(12), s.Right(12),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			ui.Row().KeepFocus().Label("全屏命令快捷栏").Style(
+				s.Height(38), s.Padding(3, 6), s.Gap(5), s.Align(s.Center),
+				s.Radius(radiusPill),
+				s.Background(s.Hex("#0F172A").Alpha(0.94)),
+				s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.36)),
+			).Children(func() {
+				a.fullscreenDarkTextBtn("⌘C", func() { sendCmd("c") }, 44, 30, false)
+				a.fullscreenDarkTextBtn("⌘V", func() { sendCmd("v") }, 44, 30, false)
+				a.fullscreenDarkTextBtn("⌘Z", func() { sendCmd("z") }, 44, 30, false)
+				a.fullscreenDarkTextBtn("⌘W", func() { sendCmd("w") }, 44, 30, false)
+				a.fullscreenDarkTextBtn("⌘R", func() { sendCmd("r") }, 44, 30, false)
+				a.fullscreenDarkIconBtn("关闭命令快捷栏", "close", func() {
+					a.lastActivity = ctx.Now()
+					a.setTools("")
+				}, 30, 30)
+			})
+		})
 	})
 }
 
@@ -241,94 +275,6 @@ func (a *app) renderScreenToast() {
 	})
 }
 
-func (a *app) renderFullscreenCollapsed(exitFullscreen, toggleCollapse func()) {
-	ctx := ui.Current()
-	size := ctx.Size()
-	safeArea := ctx.SafeArea()
-	left := ui.NewSignal(false)
-	a.fullscreenStageBox(false, s.Width(s.Fill), s.Height(s.Fill))
-	ui.Row().KeepFocus().Label("全屏悬浮控制").Style(
-		s.Position(s.Absolute),
-		s.Background(s.Hex("#101829").Alpha(.86)),
-		s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.14)),
-		s.Radius(20),
-		s.Dynamic(func() s.Attr {
-			sz := size.Get()
-			in := safeArea.Get()
-			top, right, _, leftSide := fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
-			if left.Get() {
-				return s.Of(s.Top(top+8), s.Left(leftSide+8))
-			}
-			return s.Of(s.Top(top+8), s.Right(right+8))
-		}),
-	).Children(func() {
-		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(toggleCollapse).OnPointer(func(e ui.PointerEvent) {
-			if e.Kind == ui.PointerMove {
-				left.Set(e.Window.X < size.Get().Width/2)
-			}
-		}).Style(s.Width(40), s.Height(40), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Text("●").Style(s.TextColor(s.Hex("#ffffff")))
-		})
-		iconButton("退出全屏", "back", s.Hex("#ffffff"), exitFullscreen).Style(
-			s.Width(40), s.Basis(40), s.Height(40), s.Grow(0), s.Background(s.Transparent),
-		)
-	})
-}
-
-func (a *app) fullscreenQualityBtn(detailed bool, width, height float32) {
-	ctx := ui.Current()
-	type qKey struct {
-		preset string
-		width  int
-		height int
-		fps    int
-		active bool
-	}
-	watch(a, func() qKey {
-		st := a.desktop.state
-		return qKey{
-			preset: a.screenQualityPreset(),
-			width:  st.Width,
-			height: st.Height,
-			fps:    st.FPS,
-			active: st.Active,
-		}
-	}, func() {
-		preset := a.screenQualityPreset()
-		title := a.screenQualityBadge(detailed)
-		active := preset == screenQualityHD || preset == screenQualityUltra
-		a.fullscreenDarkTextBtn(title, func() {
-			a.lastActivity = ctx.Now()
-			a.cycleScreenQuality()
-		}, width, height, active).Label("画质档位")
-	})
-}
-
-func (a *app) fullscreenMuteBtn(width, height float32) {
-	ctx := ui.Current()
-	watch(a, func() bool { return a.muted }, func() {
-		icon := "mic"
-		label := "静音"
-		if a.muted {
-			icon = "mic-off"
-			label = "取消静音"
-		}
-		btn := a.fullscreenDarkIconBtn(label, icon, func() {
-			a.lastActivity = ctx.Now()
-			a.setMuted(!a.muted)
-			if a.pad.haptic != nil {
-				a.pad.haptic.Selection()
-			}
-		}, width, height)
-		if a.muted {
-			btn.Style(
-				s.Background(s.Hex("#D97706").Alpha(0.24)),
-				s.BorderColor(s.Hex("#FBBF24").Alpha(0.45)),
-			)
-		}
-	})
-}
-
 func (a *app) fullscreenClipboardBtn(width, height float32) {
 	ctx := ui.Current()
 	a.fullscreenDarkIconBtn("跨端剪贴板", "clipboard", func() {
@@ -362,11 +308,12 @@ func (a *app) fullscreenZoomLevelBtn(onClick func(), width, height float32) {
 func (a *app) renderFullscreenTopStage(
 	computeLayout func() fullscreenLayout,
 	padLandscapeKbd bool,
-	toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse func(),
+	toggleZoom, cycleZoomLevel, exitFullscreen func(),
 ) {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#050810"))).Children(func() {
-		// 1. Compact top bar — sits above the Mac screen, zero overlap.
-		// Preserves both the "缩放" toggle and the ratio (e.g. "2.2×") dual buttons.
+		// 1. Ultra-clean 4-key top bar: [<] [缩放] [2.2×] ... [剪贴板]
+		// Preserves both independent "缩放" toggle and ratio ("2.2×") dual buttons.
+		// Hides top-bar clipboard when keyboard bar is open to avoid duplicate clipboard icons.
 		ui.Row().KeepFocus().Label("全屏顶栏").Style(
 			s.Width(s.Fill), s.Height(fullscreenTopBarH), s.NoShrink(true),
 			s.Padding(4, 8), s.Gap(6), s.Align(s.Center),
@@ -376,17 +323,15 @@ func (a *app) renderFullscreenTopStage(
 			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 36, 32)
 			a.fullscreenZoomToggleBtn(toggleZoom, 46, 32)
 			a.fullscreenZoomLevelBtn(cycleZoomLevel, 46, 32)
-			a.fullscreenQualityBtn(false, 52, 32)
 			ui.Box().Style(s.Grow(1))
-			a.fullscreenClipboardBtn(34, 32)
-			a.fullscreenMuteBtn(34, 32)
-			a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 36, 32)
+			ui.Show(func() bool {
+				return !padLandscapeKbd && !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard"
+			}, func() {
+				a.fullscreenClipboardBtn(34, 32)
+			})
 		})
 
-		// 2. Top-docked Mac screen viewport (unobscured).
-		// When the keyboard is open, switch dynamically to an elastic stage
-		// (Grow(1), Basis(0), MinHeight(120)) above a NoShrink(true) bottom deck
-		// without remounting the editor or losing text focus.
+		// 2. Top-docked Mac screen viewport (unobscured, maximized canvas + virtual trackpad).
 		ui.Box().Style(
 			s.Width(s.Fill), s.Padding(4, 6, 0, 6),
 			s.Dynamic(func() s.Attr {
@@ -427,19 +372,16 @@ func (a *app) renderFullscreenTopStage(
 			s.Dynamic(func() s.Attr {
 				l := computeLayout()
 				if l.StageFlexible {
-					return s.Of(s.Grow(0), s.Basis(s.Auto), s.NoShrink(true), s.Padding(6, 10, 6, 10), s.Gap(4), s.Justify(s.End))
+					return s.Of(s.Grow(0), s.Basis(s.Auto), s.NoShrink(true), s.Padding(6, 10, 6, 10), s.Gap(5), s.Justify(s.End))
 				}
 				return s.Of(s.Grow(1), s.Basis(0), s.NoShrink(false), s.Padding(6, 10, 6, 10), s.Gap(6), s.Justify(s.End))
 			}),
 		).Children(func() {
-			ui.Show(func() bool { return computeLayout().ShowTrackpad }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0)).Children(a.trackpad)
-			})
 			ui.Show(func() bool {
-				return !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard" && computeLayout().BottomDeckH >= 204
+				return !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard" && computeLayout().BottomDeckH >= 136
 			}, func() {
 				ui.Box().Label("全屏底栏").Style(s.Width(s.Fill), s.NoShrink(true)).Children(func() {
-					a.renderTouchBarDeck(true)
+					a.fullscreenSingleRowOLEDDeck()
 				})
 			})
 			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(a.remoteActions)
@@ -530,9 +472,9 @@ func (a *app) ipadLandscapeKeyboardBar() {
 	}
 
 	bar := ui.Column().KeepFocus().Label("iPad紧凑键盘控制条").Style(
-		s.Width(s.Fill), s.Height(48), s.NoShrink(true),
-		s.Padding(0, 8, 2, 8),
-		s.Radius(14), s.Background(s.Hex("#111726")),
+		s.Width(s.Fill), s.Height(54), s.NoShrink(true),
+		s.Padding(0, 10, 3, 10),
+		s.Radius(15), s.Background(s.Hex("#111726")),
 		s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.12)),
 	)
 	a.attachSwipeDownDismiss(bar)
@@ -550,8 +492,8 @@ func (a *app) ipadLandscapeKeyboardBar() {
 			)
 		})
 		ui.Row().KeepFocus().Style(
-			s.Width(s.Fill), s.Height(38), s.NoShrink(true),
-			s.Gap(6), s.Align(s.Center),
+			s.Width(s.Fill), s.Height(42), s.NoShrink(true),
+			s.Gap(8), s.Align(s.Center),
 		).Children(func() {
 		// Left: Hide keyboard button + single deduplicated status capsule (or system input).
 		ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("hide")).OnClick(func() {
@@ -561,7 +503,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				a.pad.haptic.Selection()
 			}
 		}).Style(
-			s.Width(36), s.Height(36), s.NoShrink(true), s.Radius(10),
+			s.Width(40), s.Height(40), s.NoShrink(true), s.Radius(11),
 			s.Background(s.Hex("#3B82F6").Alpha(0.18)),
 			s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.35)),
 			s.Align(s.Center), s.Justify(s.Center),
@@ -646,7 +588,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				text = i18n.T(st.lang, "mobile.keyboard.directShort")
 			}
 			ui.Box().KeepFocus().Label("键盘状态胶囊").Style(
-				s.Height(28), s.MaxWidth(maxW), s.Padding(0, padX), s.NoShrink(true),
+				s.Height(32), s.MaxWidth(maxW), s.Padding(0, padX), s.NoShrink(true),
 				s.Radius(radiusPill), s.Background(bg),
 				s.BorderWidth(1), s.BorderColor(border),
 				s.Align(s.Center), s.Justify(s.Center),
@@ -694,39 +636,39 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				a.lastActivity = ctx.Now()
 				send()
 			}).Label(t("field")).FocusBind(focus, true).FocusRing(false).Style(
-				s.Width(170), s.Height(32), s.Padding(4, 8), s.NoShrink(true),
-				s.Radius(8), s.Background(s.Hex("#FFFFFF").Alpha(0.08)),
+				s.Width(170), s.Height(36), s.Padding(5, 8), s.NoShrink(true),
+				s.Radius(9), s.Background(s.Hex("#FFFFFF").Alpha(0.08)),
 				s.FontSize(14), s.TextColor(s.Hex("#F8FAFC")), s.PlaceholderColor(s.Hex("#94A3B8")),
 			)
 		})
 
-		// Center: Modifiers & navigation shortcuts in one scrollable horizontal band.
+		// Center: Modifiers & navigation shortcuts in one spacious scrollable horizontal band.
 		ui.Row().KeepFocus().Style(
-			s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(36),
-			s.Gap(4), s.Align(s.Center), s.Justify(s.Center), s.Overflow(s.ScrollX),
+			s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(42),
+			s.Gap(5), s.Align(s.Center), s.Justify(s.Center), s.Overflow(s.ScrollX),
 		).Children(func() {
 			for i, mod := range modifierOrder {
 				m := mod
 				glyph := modifierGlyphs[i]
-				a.fullscreenModifierPill(m, glyph, 34).Style(s.Width(34), s.Basis(34), s.Grow(0))
+				a.fullscreenModifierPill(m, glyph, 40).Style(s.Width(40), s.Basis(40), s.Grow(0))
 			}
-			ui.Box().Style(s.Width(1), s.NoShrink(true), s.Height(18), s.Background(s.Hex("#FFFFFF").Alpha(0.12)))
-			a.fullscreenDarkTextBtn("Tab", func() { a.fullscreenSendKey("tab") }, 40, 34, false)
-			a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 40, 34, false)
-			a.fullscreenDarkBackspaceBtn(34).Style(s.Width(36), s.Basis(36), s.Grow(0))
-			a.fullscreenDarkTextBtn("←", func() { a.fullscreenSendKey("left") }, 32, 34, false)
-			a.fullscreenDarkTextBtn("↑", func() { a.fullscreenSendKey("up") }, 32, 34, false)
-			a.fullscreenDarkTextBtn("↓", func() { a.fullscreenSendKey("down") }, 32, 34, false)
-			a.fullscreenDarkTextBtn("→", func() { a.fullscreenSendKey("right") }, 32, 34, false)
+			ui.Box().Style(s.Width(1), s.NoShrink(true), s.Height(22), s.Background(s.Hex("#FFFFFF").Alpha(0.12)))
+			a.fullscreenDarkTextBtn("Tab", func() { a.fullscreenSendKey("tab") }, 46, 40, false)
+			a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 46, 40, false)
+			a.fullscreenDarkBackspaceBtn(40).Style(s.Width(44), s.Basis(44), s.Grow(0))
+			a.fullscreenDarkTextBtn("←", func() { a.fullscreenSendKey("left") }, 38, 40, false)
+			a.fullscreenDarkTextBtn("↑", func() { a.fullscreenSendKey("up") }, 38, 40, false)
+			a.fullscreenDarkTextBtn("↓", func() { a.fullscreenSendKey("down") }, 38, 40, false)
+			a.fullscreenDarkTextBtn("→", func() { a.fullscreenSendKey("right") }, 38, 40, false)
 		})
 
-		// Right: Paste / Attach / Switch Keyboard / Voice / Return.
-		ui.Row().KeepFocus().Style(s.NoShrink(true), s.Height(36), s.Gap(4), s.Align(s.Center)).Children(func() {
-			a.fullscreenDarkIconBtn(t("paste"), "clipboard-paste", paste, 34, 34)
+		// Right: Paste / Attach / Switch Keyboard / Voice / Prominent Wide Return.
+		ui.Row().KeepFocus().Style(s.NoShrink(true), s.Height(42), s.Gap(6), s.Align(s.Center)).Children(func() {
+			a.fullscreenDarkIconBtn(t("paste"), "clipboard-paste", paste, 40, 40)
 			a.fullscreenDarkIconBtn(t("attach"), "paperclip", func() {
 				a.lastActivity = ctx.Now()
 				a.transfer(true)
-			}, 34, 34)
+			}, 40, 40)
 			ui.DynamicOn(a.activeKeyboardSource, func(source string) {
 				if !a.builtinKeyboardSupported {
 					return
@@ -734,11 +676,11 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				if source == keyboardSourceBuiltin {
 					a.fullscreenDarkIconBtn(t("switchSystemKeyboard"), "globe", func() {
 						a.switchKeyboardSource(keyboardSourceSystem)
-					}, 34, 34)
+					}, 40, 40)
 				} else {
 					a.fullscreenDarkIconBtn(t("switchBuiltinKeyboard"), "globe", func() {
 						a.switchKeyboardSource(keyboardSourceBuiltin)
-					}, 34, 34)
+					}, 40, 40)
 				}
 			})
 			watch(a, func() voiceView { return a.voiceControls() }, func() {
@@ -771,18 +713,18 @@ func (a *app) ipadLandscapeKeyboardBar() {
 						}
 						a.startVoice()
 					}
-				}, 34, 34)
+				}, 42, 40)
 				if st.recording {
 					btn.Style(s.Background(s.Hex("#0D9488")), s.BorderWidth(0))
 				}
 			})
 			ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnClick(send).Style(
-				s.Width(36), s.Height(36), s.NoShrink(true), s.Radius(18),
+				s.Width(64), s.Height(42), s.NoShrink(true), s.Radius(14),
 				s.Background(s.Hex("#3B82F6")),
 				s.Align(s.Center), s.Justify(s.Center),
-				s.Pressed(s.Scale(.93)),
+				s.Pressed(s.Scale(.94)),
 			).Draw(func(p *ui.Painter, r ui.Rect) {
-				drawIcon(p, r, "enter", s.Hex("#FFFFFF"))
+				drawIcon(p, r, "enter-lg", s.Hex("#FFFFFF"))
 			})
 		})
 		})
@@ -832,7 +774,7 @@ func (a *app) renderFullscreenDualWing(
 	wingCols int,
 	bottomStrip fullscreenBottomStripMode,
 	tightWing bool,
-	cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand func(),
+	toggleZoom, cycleZoomLevel, exitFullscreen func(),
 ) {
 	twoCol := wingCols >= 2
 	ui.Row().Style(
@@ -840,11 +782,11 @@ func (a *app) renderFullscreenDualWing(
 		s.Background(s.Hex("#050810")),
 		s.Align(s.Stretch),
 	).Children(func() {
-		padV, padH, gap := float32(6), float32(5), float32(5)
+		padV, padH, gap := float32(6), float32(5), float32(6)
 		if twoCol {
-			padV, padH, gap = 6, 6, 4
+			padV, padH, gap = 8, 6, 6
 		} else if tightWing {
-			padV, padH, gap = 4, 5, 3
+			padV, padH, gap = 4, 5, 4
 		}
 		leftAttrs := []s.Attr{
 			s.Height(s.Fill), s.NoShrink(true),
@@ -873,9 +815,9 @@ func (a *app) renderFullscreenDualWing(
 				}
 			} else {
 				if twoCol {
-					a.renderFullscreenUtilityWingTwoCol(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen)
 				} else {
-					a.renderFullscreenUtilityWingItems(tightWing, cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingItems(tightWing, toggleZoom, cycleZoomLevel, exitFullscreen)
 				}
 			}
 		})
@@ -887,9 +829,9 @@ func (a *app) renderFullscreenDualWing(
 		ui.Column().KeepFocus().Label("右侧控栏").Style(rightAttrs...).Children(func() {
 			if mirrorHand {
 				if twoCol {
-					a.renderFullscreenUtilityWingTwoCol(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen)
 				} else {
-					a.renderFullscreenUtilityWingItems(tightWing, cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+					a.renderFullscreenUtilityWingItems(tightWing, toggleZoom, cycleZoomLevel, exitFullscreen)
 				}
 			} else {
 				if twoCol {
@@ -906,7 +848,7 @@ func (a *app) renderFullscreenSideRail(
 	computeLayout func() fullscreenLayout,
 	mirrorHand bool,
 	bottomStrip fullscreenBottomStripMode,
-	cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand func(),
+	toggleZoom, cycleZoomLevel, exitFullscreen func(),
 ) {
 	renderRail := func(widthFn func() float32, onLeft bool) {
 		borderW := s.BorderWidth(0, 0, 0, 1)
@@ -917,11 +859,11 @@ func (a *app) renderFullscreenSideRail(
 			s.Height(s.Fill), s.NoShrink(true),
 			s.Background(s.Hex("#080C16")),
 			borderW, s.BorderColor(s.Hex("#F8FAFC").Alpha(0.06)),
-			s.Padding(10, 7), s.Gap(6),
+			s.Padding(12, 7), s.Gap(8),
 			s.Align(s.Stretch), s.Justify(s.SpaceBetween),
 			s.Dynamic(func() s.Attr { return s.Width(widthFn()) }),
 		).Children(func() {
-			a.renderFullscreenSideRailItems(cycleZoom, followZoom, exitFullscreen, toggleCollapse, toggleMirrorHand)
+			a.renderFullscreenSideRailItems(toggleZoom, cycleZoomLevel, exitFullscreen)
 		})
 	}
 
@@ -955,19 +897,16 @@ func (a *app) fullscreenSendKey(name string, fixedMods ...string) {
 	}
 }
 
-func (a *app) renderFullscreenUtilityWingItems(tight bool, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
-	btnH, leadH := float32(36), float32(38)
+func (a *app) renderFullscreenUtilityWingItems(tight bool, toggleZoom, cycleZoomLevel, exitFullscreen func()) {
+	btnH, leadH := float32(38), float32(40)
 	if tight {
-		btnH, leadH = 32, 32
+		btnH, leadH = 34, 36
 	}
 	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, leadH)
 	a.fullscreenZoomToggleBtn(toggleZoom, 0, btnH)
 	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, btnH)
-	a.fullscreenQualityBtn(false, 0, btnH)
-	a.fullscreenModifierPill("cmd", "⌘", btnH)
 	a.fullscreenClipboardBtn(0, btnH)
-	a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, btnH)
-	a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, btnH)
+	a.fullscreenCmdKeyPill(btnH)
 }
 
 func (a *app) renderFullscreenPrimaryWingItems(tallVoice, tight bool) {
@@ -1016,38 +955,26 @@ func (a *app) renderFullscreenPrimaryWingItems(tallVoice, tight bool) {
 	}, 0, btnH)
 }
 
-func (a *app) renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
-	const rowH float32 = 36
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, rowH).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, rowH).Style(s.Grow(1), s.Basis(0))
+func (a *app) renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen func()) {
+	const rowH float32 = 38
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, rowH).Style(s.Grow(1), s.Basis(0))
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, rowH) })
+		})
+		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, rowH) })
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, rowH) })
+		})
 	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, rowH) })
-		ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, rowH) })
-	})
-	a.fullscreenQualityBtn(true, 0, rowH)
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenModifierPill("cmd", "⌘", rowH).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenModifierPill("opt", "⌥", rowH).Style(s.Grow(1), s.Basis(0))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenModifierPill("ctrl", "⌃", rowH).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenModifierPill("shift", "⇧", rowH).Style(s.Grow(1), s.Basis(0))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, rowH) })
-		ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenMuteBtn(0, rowH) })
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkIconBtn("切桌面", "spaces", func() { a.fullscreenSendKey("up", "ctrl") }, 0, rowH).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, rowH).Style(s.Grow(1), s.Basis(0))
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
+		a.fullscreenCmdKeyPill(rowH)
 	})
 }
 
 func (a *app) renderFullscreenPrimaryWingTwoCol() {
 	ctx := ui.Current()
-	const rowH float32 = 34
+	const rowH float32 = 38
 	watch(a, func() bool {
 		st := a.voiceControls()
 		return st.recording || st.starting || st.cancellable
@@ -1064,12 +991,12 @@ func (a *app) renderFullscreenPrimaryWingTwoCol() {
 				a.pad.send(command{Type: "dictation", Action: "cancel"})
 			}
 			a.pad.haptic.Light()
-		}, 32)
+		}, 34)
 	})
 
 	a.fullscreenVerticalVoiceButton(false)
 
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 		a.fullscreenDarkIconBtn("展开键盘", "keyboard", func() {
 			a.lastActivity = ctx.Now()
 			a.pad.haptic.Selection()
@@ -1080,55 +1007,30 @@ func (a *app) renderFullscreenPrimaryWingTwoCol() {
 			a.transfer(true)
 		}, 0, rowH).Style(s.Grow(1), s.Basis(0))
 	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 		a.fullscreenDarkIconBtn("回车", "enter", func() { a.fullscreenSendKey("enter") }, 0, rowH).Style(s.Grow(1), s.Basis(0))
 		a.fullscreenDarkBackspaceBtn(rowH).Style(s.Grow(1), s.Basis(0))
 	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkTextBtn("Tab", func() { a.fullscreenSendKey("tab") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkTextBtn("⌘C", func() { a.fullscreenSendKey("c", "cmd") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkTextBtn("⌘V", func() { a.fullscreenSendKey("v", "cmd") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkTextBtn("⌘Z", func() { a.fullscreenSendKey("z", "cmd") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkTextBtn("↑", func() { a.fullscreenSendKey("up") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		a.fullscreenDarkTextBtn("←", func() { a.fullscreenSendKey("left") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkTextBtn("↓", func() { a.fullscreenSendKey("down") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-		a.fullscreenDarkTextBtn("→", func() { a.fullscreenSendKey("right") }, 0, rowH, false).Style(s.Grow(1), s.Basis(0))
-	})
+	a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, rowH, false)
 }
 
-func (a *app) renderFullscreenSideRailItems(toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand func()) {
+func (a *app) renderFullscreenSideRailItems(toggleZoom, cycleZoomLevel, exitFullscreen func()) {
 	ctx := ui.Current()
 
-	// Top cluster: Exit + Collapse, Zoom toggle + Zoom level, Quality preset + live badge, Clipboard + Mute, Spaces + Mirror.
-	ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.NoShrink(true)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 38).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkIconBtn("收起或展开浮控", "panel-left", toggleCollapse, 0, 38).Style(s.Grow(1), s.Basis(0))
+	// Top cluster (4 keys): Back + Clipboard, independent Zoom toggle + Zoom ratio.
+	ui.Column().Style(s.Width(s.Fill), s.Gap(7), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 44).Style(s.Grow(1), s.Basis(0))
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, 44) })
 		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, 36) })
-			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 36) })
-		})
-		a.fullscreenQualityBtn(true, 0, 36)
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, 36) })
-			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenMuteBtn(0, 36) })
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkIconBtn("切桌面", "spaces", func() { a.fullscreenSendKey("up", "ctrl") }, 0, 36).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkIconBtn("切换左右手", "refresh", toggleMirrorHand, 0, 36).Style(s.Grow(1), s.Basis(0))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, 42) })
+			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 42) })
 		})
 	})
 
-	// Middle focal cluster: Voice CTA + Keyboard/Photo + Enter/Backspace + Esc/Tab + ⌘C/⌘V + D-pad.
-	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0), s.Gap(5), s.Justify(s.Center)).Children(func() {
+	// Middle focal cluster (6 keys): Voice CTA + Keyboard/Photo + full-width prominent Return + Backspace/Esc.
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0), s.Gap(9), s.Justify(s.Center)).Children(func() {
 		watch(a, func() bool {
 			st := a.voiceControls()
 			return st.recording || st.starting || st.cancellable
@@ -1145,54 +1047,157 @@ func (a *app) renderFullscreenSideRailItems(toggleZoom, cycleZoomLevel, exitFull
 					a.pad.send(command{Type: "dictation", Action: "cancel"})
 				}
 				a.pad.haptic.Light()
-			}, 36)
+			}, 40)
 		})
 		a.fullscreenVerticalVoiceButton(true)
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			a.fullscreenDarkIconBtn("展开键盘", "keyboard", func() {
 				a.lastActivity = ctx.Now()
 				a.pad.haptic.Selection()
 				a.setComposerMode("keyboard", true)
-			}, 0, 38).Style(s.Grow(1), s.Basis(0))
+			}, 0, 46).Style(s.Grow(1), s.Basis(0))
 			a.fullscreenDarkIconBtn("传图", "photo", func() {
 				a.lastActivity = ctx.Now()
 				a.transfer(true)
-			}, 0, 38).Style(s.Grow(1), s.Basis(0))
+			}, 0, 46).Style(s.Grow(1), s.Basis(0))
 		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkIconBtn("回车", "enter", func() { a.fullscreenSendKey("enter") }, 0, 38).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkBackspaceBtn(38).Style(s.Grow(1), s.Basis(0))
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label("回车").OnClick(func() {
+			a.fullscreenSendKey("enter")
+		}).Style(
+			s.Width(s.Fill), s.Height(50), s.NoShrink(true),
+			s.Radius(13),
+			s.Background(s.Hex("#3B82F6").Alpha(0.22)),
+			s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.42)),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.95)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawIcon(p, r, "enter-lg", s.Hex("#E0F2FE"))
 		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkTextBtn("Tab", func() { a.fullscreenSendKey("tab") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkTextBtn("⌘C", func() { a.fullscreenSendKey("c", "cmd") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkTextBtn("⌘V", func() { a.fullscreenSendKey("v", "cmd") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkTextBtn("⌘Z", func() { a.fullscreenSendKey("z", "cmd") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkTextBtn("↑", func() { a.fullscreenSendKey("up") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			a.fullscreenDarkTextBtn("←", func() { a.fullscreenSendKey("left") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkTextBtn("↓", func() { a.fullscreenSendKey("down") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenDarkTextBtn("→", func() { a.fullscreenSendKey("right") }, 0, 36, false).Style(s.Grow(1), s.Basis(0))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			a.fullscreenDarkBackspaceBtn(46).Style(s.Grow(1), s.Basis(0))
+			a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 0, 46, false).Style(s.Grow(1), s.Basis(0))
 		})
 	})
 
-	// Bottom utility cluster: Modifiers 2x2.
-	ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.NoShrink(true)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenModifierPill("cmd", "⌘", 36).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenModifierPill("opt", "⌥", 36).Style(s.Grow(1), s.Basis(0))
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenModifierPill("ctrl", "⌃", 36).Style(s.Grow(1), s.Basis(0))
-			a.fullscreenModifierPill("shift", "⇧", 36).Style(s.Grow(1), s.Basis(0))
+	// Bottom utility cluster (1 key): full-width ⌘ (tap = Cmd modifier, long-press = ⌘C/⌘V/⌘Z/⌘W/⌘R).
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
+		a.fullscreenCmdKeyPill(44)
+	})
+}
+
+func (a *app) fullscreenCmdKeyPill(height float32) ui.Element {
+	ctx := ui.Current()
+	var (
+		pressing    bool
+		longPressed bool
+		pointerUsed bool
+		holdCancel  func()
+	)
+	stopHoldTimer := func() {
+		if holdCancel != nil {
+			holdCancel()
+			holdCancel = nil
+		}
+	}
+	ui.OnCleanup(stopHoldTimer)
+	onTap := func() {
+		a.lastActivity = ctx.Now()
+		a.tapModifier("cmd")
+	}
+	btn := ui.Box().KeepFocus().Role(ui.RoleButton).Label("⌘").OnPointer(func(e ui.PointerEvent) {
+		a.lastActivity = ctx.Now()
+		switch e.Kind {
+		case ui.PointerPress:
+			pointerUsed = true
+			stopHoldTimer()
+			pressing = true
+			longPressed = false
+			holdCancel = ctx.After(toolbarHoldDelay, func() {
+				holdCancel = nil
+				if !pressing {
+					return
+				}
+				longPressed = true
+				if a.tools == "命令" {
+					a.setTools("")
+				} else {
+					a.setTools("命令")
+				}
+				if a.pad.haptic != nil {
+					a.pad.haptic.Medium()
+				}
+			})
+		case ui.PointerRelease:
+			stopHoldTimer()
+			if !pressing {
+				return
+			}
+			wasLong := longPressed
+			pressing = false
+			longPressed = false
+			if !wasLong {
+				onTap()
+			}
+		case ui.PointerCancel:
+			stopHoldTimer()
+			pressing = false
+			longPressed = false
+		}
+	}).OnClick(func() {
+		if pointerUsed {
+			pointerUsed = false
+			return
+		}
+		onTap()
+	}).Style(
+		s.Width(s.Fill), s.Height(height), s.NoShrink(true),
+		s.Radius(10), s.BorderWidth(1),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Pressed(s.Scale(.93)),
+		ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		s.Dynamic(func() s.Attr {
+			a.revision.Get()
+			subOpen := a.toolsSig != nil && a.toolsSig.Get() == "命令"
+			switch a.modifierState("cmd") {
+			case "locked":
+				return s.Of(s.Background(s.Hex("#2563EB")), s.BorderColor(s.Hex("#60A5FA")))
+			case "once":
+				return s.Of(s.Background(s.Hex("#3B82F6").Alpha(0.24)), s.BorderColor(s.Hex("#60A5FA").Alpha(0.48)))
+			default:
+				if subOpen {
+					return s.Of(s.Background(s.Hex("#3B82F6").Alpha(0.24)), s.BorderColor(s.Hex("#60A5FA").Alpha(0.48)))
+				}
+				return s.Of(s.Background(s.Hex("#FFFFFF").Alpha(0.06)), s.BorderColor(s.Hex("#FFFFFF").Alpha(0.08)))
+			}
+		}),
+	).Draw(func(p *ui.Painter, r ui.Rect) {
+		if a.tools == "命令" {
+			return
+		}
+		dotColor := s.Hex("#94A3B8").Alpha(0.65)
+		if a.modifierState("cmd") == "locked" {
+			dotColor = s.Hex("#FFFFFF").Alpha(0.65)
+		}
+		p.FillPath(new(ui.Path).Circle(r.X+r.W-holdDotInsetKey, r.Y+r.H-holdDotInsetKey, holdDotRadius), dotColor)
+	}).Children(func() {
+		watch(a, func() string { return a.modifierState("cmd") }, func() {
+			title := "⌘"
+			fg := s.Hex("#CBD5E1")
+			switch a.modifierState("cmd") {
+			case "locked":
+				title = "⌘·"
+				fg = s.Hex("#FFFFFF")
+			case "once":
+				fg = s.Hex("#93C5FD")
+			}
+			ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1), s.TextAlign(s.Center))
 		})
 	})
+	if a.toolsSig != nil {
+		ui.Watch(a.toolsSig.Get, func(_, _ string) { btn.Repaint() })
+	}
+	return btn
 }
 
 func (a *app) fullscreenDarkBackspaceBtn(height float32) ui.Element {

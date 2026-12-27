@@ -27,6 +27,8 @@ const (
 	vpadCursorInsetPt       = 14.0
 	vpadCursorDotRadiusPt   = 2.5
 	vpadCursorHaloRadiusPt  = 5.0
+	vpadIntroMaxMoves       = 2
+	vpadIntroMaxAge         = 10 * time.Second
 )
 
 type virtualTrackpadPhase int
@@ -80,10 +82,60 @@ type virtualTrackpadState struct {
 
 	// Edge-Glide intensities [0, 1] for left(0), right(1), top(2), bottom(3).
 	edgeGlide [4]float32
+
+	// Session intro state: outlines the touch zone briefly on new sessions
+	// (first 2 valid single-finger swipes within 10s, or the 1st swipe before
+	// any completed move), then stays quietly hidden while keeping Edge-Glide active.
+	introMoves     int
+	sessionStartAt time.Time
+	introCompleted bool
+	introCounted   bool
+	showPadChrome  bool
+}
+
+func (v *virtualTrackpadState) beginSession(now time.Time) {
+	*v = virtualTrackpadState{
+		sessionStartAt: now,
+	}
 }
 
 func (v *virtualTrackpadState) reset() {
-	*v = virtualTrackpadState{}
+	introMoves := v.introMoves
+	sessionStartAt := v.sessionStartAt
+	introCompleted := v.introCompleted
+	if introMoves >= vpadIntroMaxMoves {
+		introCompleted = true
+	}
+	*v = virtualTrackpadState{
+		introMoves:     introMoves,
+		sessionStartAt: sessionStartAt,
+		introCompleted: introCompleted,
+	}
+}
+
+func (v *virtualTrackpadState) canShowIntro(now time.Time) bool {
+	if v.introCompleted {
+		return false
+	}
+	if v.sessionStartAt.IsZero() {
+		v.sessionStartAt = now
+	}
+	if v.introMoves == 0 {
+		return true
+	}
+	if v.introMoves < vpadIntroMaxMoves && now.Sub(v.sessionStartAt) <= vpadIntroMaxAge {
+		return true
+	}
+	v.introCompleted = true
+	return false
+}
+
+func (v *virtualTrackpadState) recordIntroMove() {
+	if v.introCounted {
+		return
+	}
+	v.introCounted = true
+	v.introMoves++
 }
 
 func clampFloat32(v, lo, hi float32) float32 {
@@ -252,10 +304,10 @@ func (v *virtualTrackpadState) recordStage(stage ui.Rect, isTablet bool) {
 	v.isTablet = isTablet
 }
 
-func (v *virtualTrackpadState) activateWithAnchor(pos ui.Point, stage ui.Rect, isTablet bool, mode virtualTrackpadMode, now time.Time) {
+func (v *virtualTrackpadState) activateWithAnchor(pos ui.Point, stage ui.Rect, isTablet bool, mode virtualTrackpadMode, showChrome bool, now time.Time) {
 	v.recordStage(stage, isTablet)
 	localStage := ui.Rect{W: v.stageSize.Width, H: v.stageSize.Height}
-	if v.hasAnchor && v.alpha > 0.05 {
+	if showChrome && v.showPadChrome && v.hasAnchor && v.alpha > 0.05 {
 		existing := resolveVirtualTrackpadRect(localStage, v.anchor, isTablet)
 		if existing.W > 0 && pointToRectDistance(pos, existing) <= vpadReanchorDistancePt {
 			// Retain existing pad in place for seamless relay without jump/flicker.
@@ -272,6 +324,7 @@ func (v *virtualTrackpadState) activateWithAnchor(pos ui.Point, stage ui.Rect, i
 		v.hasAnchor = true
 		v.reanchoring = false
 	}
+	v.showPadChrome = showChrome
 	v.mode = mode
 	v.finger = pos
 	v.fingerDown = true
@@ -290,14 +343,37 @@ func (v *virtualTrackpadState) onPointerPress(pos ui.Point, stage ui.Rect, isTab
 	v.armedAt = now
 	v.lastStepAt = now
 	v.edgeGlide = [4]float32{}
+	v.introCounted = false
 
 	mode := vpadModePointer
 	if dragging {
 		mode = vpadModeDrag
 	}
 
-	if v.hasAnchor && v.alpha > 0.05 && (v.phase == vpadLinger || v.phase == vpadFading || v.phase == vpadVisible) {
-		v.activateWithAnchor(pos, stage, isTablet, mode, now)
+	introAllowed := v.canShowIntro(now)
+	if !introAllowed {
+		v.showPadChrome = false
+		v.anchor = pos
+		v.hasAnchor = true
+		v.reanchoring = false
+		v.mode = mode
+		if dragging {
+			v.fadeStartVal = 0
+			v.alpha = 0
+			v.phase = vpadVisible
+			v.phaseAt = now
+		} else {
+			v.alpha = 0
+			v.fadeStartVal = 0
+			v.phase = vpadIdle
+			v.phaseAt = now
+		}
+		return
+	}
+
+	if v.showPadChrome && v.hasAnchor && v.alpha > 0.05 && (v.phase == vpadLinger || v.phase == vpadFading || v.phase == vpadVisible) {
+		v.activateWithAnchor(pos, stage, isTablet, mode, true, now)
+		v.recordIntroMove()
 		return
 	}
 
@@ -305,17 +381,20 @@ func (v *virtualTrackpadState) onPointerPress(pos ui.Point, stage ui.Rect, isTab
 		v.anchor = pos
 		v.hasAnchor = true
 		v.reanchoring = false
+		v.showPadChrome = true
 		v.mode = vpadModeDrag
 		v.fadeStartVal = v.alpha
 		v.phase = vpadVisible
 		v.phaseAt = now
+		v.recordIntroMove()
 		return
 	}
 
-	// Fresh touch from idle: arm without showing to prevent flash on quick taps.
+	// Fresh touch from idle during intro: arm without showing to prevent flash on quick taps.
 	v.anchor = pos
 	v.hasAnchor = true
 	v.reanchoring = false
+	v.showPadChrome = true
 	v.mode = vpadModePointer
 	v.alpha = 0
 	v.fadeStartVal = 0
@@ -342,18 +421,37 @@ func (v *virtualTrackpadState) onPointerMove(pos ui.Point, stage ui.Rect, isTabl
 	case vpadArmed:
 		dist := math.Hypot(float64(pos.X-v.pressPos.X), float64(pos.Y-v.pressPos.Y))
 		if dist >= vpadMoveThresholdPt || dragging || now.Sub(v.armedAt) >= vpadHoldThreshold {
-			v.fadeStartVal = v.alpha
-			v.phase = vpadVisible
-			v.phaseAt = now
-			v.lastStepAt = now
+			v.showPadChrome = v.canShowIntro(now)
+			if v.showPadChrome {
+				v.recordIntroMove()
+				v.fadeStartVal = v.alpha
+				v.phase = vpadVisible
+				v.phaseAt = now
+				v.lastStepAt = now
+			} else if dragging {
+				v.mode = vpadModeDrag
+				v.fadeStartVal = 0
+				v.phase = vpadVisible
+				v.phaseAt = now
+				v.lastStepAt = now
+			} else {
+				v.phase = vpadIdle
+				v.alpha = 0
+			}
 		}
 	case vpadIdle:
 		if dragging {
-			v.anchor = pos
-			v.hasAnchor = true
+			if !v.hasAnchor {
+				v.anchor = pos
+				v.hasAnchor = true
+			}
 			v.reanchoring = false
 			v.fingerDown = true
 			v.mode = vpadModeDrag
+			v.showPadChrome = v.canShowIntro(now)
+			if v.showPadChrome {
+				v.recordIntroMove()
+			}
 			v.fadeStartVal = 0
 			v.phase = vpadVisible
 			v.phaseAt = now
@@ -365,6 +463,10 @@ func (v *virtualTrackpadState) onPointerMove(pos ui.Point, stage ui.Rect, isTabl
 func (v *virtualTrackpadState) onPointerRelease(cancel bool, now time.Time) {
 	v.fingerDown = false
 	v.edgeGlide = [4]float32{}
+	if !v.showPadChrome {
+		v.reset()
+		return
+	}
 	switch v.phase {
 	case vpadArmed:
 		// Quick tap (<90ms & <5pt): return silently to idle with zero flash.
@@ -382,8 +484,11 @@ func (v *virtualTrackpadState) onPointerRelease(cancel bool, now time.Time) {
 }
 
 func (v *virtualTrackpadState) onTwoFingerScroll(localCenter ui.Point, _, dy float64, stage ui.Rect, isTablet bool, now time.Time) {
-	if v.phase != vpadVisible || v.mode != vpadModeScroll || !v.hasAnchor {
-		v.activateWithAnchor(localCenter, stage, isTablet, vpadModeScroll, now)
+	if !v.canShowIntro(now) {
+		return
+	}
+	if v.phase != vpadVisible || v.mode != vpadModeScroll || !v.hasAnchor || !v.showPadChrome {
+		v.activateWithAnchor(localCenter, stage, isTablet, vpadModeScroll, true, now)
 	} else {
 		v.recordStage(stage, isTablet)
 		v.finger = localCenter
@@ -394,8 +499,11 @@ func (v *virtualTrackpadState) onTwoFingerScroll(localCenter ui.Point, _, dy flo
 }
 
 func (v *virtualTrackpadState) onTwoFingerPinch(localCenter ui.Point, baseZoom, previewZoom float64, stage ui.Rect, isTablet bool, now time.Time) {
-	if v.phase != vpadVisible || v.mode != vpadModePinch || !v.hasAnchor {
-		v.activateWithAnchor(localCenter, stage, isTablet, vpadModePinch, now)
+	if !v.canShowIntro(now) {
+		return
+	}
+	if v.phase != vpadVisible || v.mode != vpadModePinch || !v.hasAnchor || !v.showPadChrome {
+		v.activateWithAnchor(localCenter, stage, isTablet, vpadModePinch, true, now)
 	} else {
 		v.recordStage(stage, isTablet)
 		v.finger = localCenter
@@ -418,6 +526,10 @@ func (v *virtualTrackpadState) onTwoFingerEnd(cancel bool, now time.Time) {
 	}
 	v.fingerDown = false
 	v.edgeGlide = [4]float32{}
+	if !v.showPadChrome {
+		v.reset()
+		return
+	}
 	if v.phase == vpadVisible {
 		if cancel && v.alpha < 0.05 {
 			v.reset()
@@ -433,7 +545,8 @@ func (v *virtualTrackpadState) onTwoFingerEnd(cancel bool, now time.Time) {
 func (v *virtualTrackpadState) onThreeFingerBegin(stage ui.Rect, isTablet bool, now time.Time) {
 	v.recordStage(stage, isTablet)
 	localStage := ui.Rect{W: v.stageSize.Width, H: v.stageSize.Height}
-	if !v.hasAnchor || v.phase == vpadIdle {
+	showChrome := v.canShowIntro(now)
+	if !v.hasAnchor || v.phase == vpadIdle || !showChrome {
 		v.anchor = ui.Point{X: localStage.W / 2, Y: localStage.H / 2}
 		v.hasAnchor = true
 		v.reanchoring = false
@@ -447,6 +560,7 @@ func (v *virtualTrackpadState) onThreeFingerBegin(stage ui.Rect, isTablet bool, 
 	} else {
 		v.finger = v.anchor
 	}
+	v.showPadChrome = showChrome
 	v.mode = vpadModeDrag
 	v.fingerDown = true
 	v.fadeStartVal = v.alpha
@@ -479,6 +593,10 @@ func (v *virtualTrackpadState) onThreeFingerMove(delta point, stage ui.Rect, isT
 func (v *virtualTrackpadState) onThreeFingerEnd(now time.Time) {
 	v.fingerDown = false
 	v.edgeGlide = [4]float32{}
+	if !v.showPadChrome {
+		v.reset()
+		return
+	}
 	if v.phase == vpadVisible {
 		v.phase = vpadLinger
 		v.phaseAt = now
@@ -499,20 +617,52 @@ func (v *virtualTrackpadState) step(
 
 	switch v.phase {
 	case vpadIdle:
-		v.alpha = 0
-		v.edgeGlide = [4]float32{}
-		return false, false
-
-	case vpadArmed:
-		if dragging || now.Sub(v.armedAt) >= vpadHoldThreshold {
-			if dragging {
-				v.mode = vpadModeDrag
+		if dragging && v.fingerDown {
+			// Double-tap-and-hold just entered drag mode after intro finished:
+			// activate quiet Edge-Glide tracking without flashing the full pad box.
+			if !v.hasAnchor {
+				v.anchor = v.finger
+				v.hasAnchor = true
 			}
-			v.fadeStartVal = v.alpha
+			v.reanchoring = false
+			v.showPadChrome = v.canShowIntro(now)
+			if v.showPadChrome {
+				v.recordIntroMove()
+			}
+			v.mode = vpadModeDrag
+			v.fadeStartVal = 0
 			v.phase = vpadVisible
 			v.phaseAt = now
 			v.lastStepAt = now
-			repaint = true
+		} else {
+			v.alpha = 0
+			v.edgeGlide = [4]float32{}
+			return false, false
+		}
+
+	case vpadArmed:
+		if dragging || now.Sub(v.armedAt) >= vpadHoldThreshold {
+			v.showPadChrome = v.canShowIntro(now)
+			if dragging {
+				v.mode = vpadModeDrag
+			}
+			if v.showPadChrome {
+				v.recordIntroMove()
+				v.fadeStartVal = v.alpha
+				v.phase = vpadVisible
+				v.phaseAt = now
+				v.lastStepAt = now
+				repaint = true
+			} else if dragging {
+				v.fadeStartVal = 0
+				v.phase = vpadVisible
+				v.phaseAt = now
+				v.lastStepAt = now
+			} else {
+				v.phase = vpadIdle
+				v.alpha = 0
+				return false, false
+			}
 		} else {
 			return false, true
 		}
@@ -523,10 +673,18 @@ func (v *virtualTrackpadState) step(
 		if dragging {
 			v.mode = vpadModeDrag
 		} else if v.mode == vpadModeDrag {
+			if !v.showPadChrome {
+				hadGlow := v.edgeGlide != [4]float32{}
+				v.reset()
+				return hadGlow, false
+			}
 			v.mode = vpadModePointer
+		} else if !v.showPadChrome {
+			v.reset()
+			return false, false
 		}
 
-		if v.reanchoring {
+		if v.showPadChrome && v.reanchoring {
 			t := clamp01Float32(float32(now.Sub(v.reanchorAt).Seconds() / vpadFadeInDuration.Seconds()))
 			eased := easeOutCubic(t)
 			v.anchor.X = v.anchorStart.X + (v.targetAnchor.X-v.anchorStart.X)*eased
@@ -544,7 +702,7 @@ func (v *virtualTrackpadState) step(
 		if t >= 1 {
 			v.alpha = 1
 		}
-		if math.Abs(float64(v.alpha-prevAlpha)) > 1e-4 {
+		if v.showPadChrome && math.Abs(float64(v.alpha-prevAlpha)) > 1e-4 {
 			repaint = true
 		}
 
@@ -576,7 +734,7 @@ func (v *virtualTrackpadState) step(
 			repaint = true
 		}
 		v.lastStepAt = now
-		more = v.alpha < 1 || v.reanchoring || gliding
+		more = v.alpha < 1 || (v.showPadChrome && v.reanchoring) || gliding
 		return repaint, more
 
 	case vpadLinger:
@@ -718,6 +876,42 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 		radius = 14
 	}
 
+	drawEdgeGlows := func() bool {
+		barSpanV := max(float32(8), padRect.H-2*radius)
+		barSpanH := max(float32(8), padRect.W-2*radius)
+		drawn := false
+		if intensity := v.edgeGlide[0]; intensity > 0.01 {
+			p.Fill(ui.Rect{X: padRect.X + 1, Y: padRect.Y + radius, W: 6, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
+			p.Fill(ui.Rect{X: padRect.X + 2, Y: padRect.Y + radius, W: 3, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
+			drawn = true
+		}
+		if intensity := v.edgeGlide[1]; intensity > 0.01 {
+			p.Fill(ui.Rect{X: padRect.X + padRect.W - 7, Y: padRect.Y + radius, W: 6, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
+			p.Fill(ui.Rect{X: padRect.X + padRect.W - 5, Y: padRect.Y + radius, W: 3, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
+			drawn = true
+		}
+		if intensity := v.edgeGlide[2]; intensity > 0.01 {
+			p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + 1, W: barSpanH, H: 6}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
+			p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + 2, W: barSpanH, H: 3}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
+			drawn = true
+		}
+		if intensity := v.edgeGlide[3]; intensity > 0.01 {
+			p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + padRect.H - 7, W: barSpanH, H: 6}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
+			p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + padRect.H - 5, W: barSpanH, H: 3}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
+			drawn = true
+		}
+		return drawn
+	}
+
+	// Quiet post-intro mode: hide the translucent trackpad rectangle completely
+	// and render ONLY a restrained soft blue edge glow when Edge-Glide engages.
+	if !v.showPadChrome {
+		if v.mode != vpadModeDrag {
+			return false
+		}
+		return drawEdgeGlows()
+	}
+
 	// 1. Subtle translucent film + hairline border (readable on both light & dark desktops).
 	p.Fill(padRect, s.Hex("#080E1A").Alpha(0.10*alpha), radius)
 	p.Fill(padRect, s.Hex("#F8FAFC").Alpha(0.03*alpha), radius)
@@ -846,24 +1040,7 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 	}
 
 	// 5. Edge-Glide soft blue glow bars along active drag borders.
-	barSpanV := max(float32(8), padRect.H-2*radius)
-	barSpanH := max(float32(8), padRect.W-2*radius)
-	if intensity := v.edgeGlide[0]; intensity > 0.01 {
-		p.Fill(ui.Rect{X: padRect.X + 1, Y: padRect.Y + radius, W: 6, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
-		p.Fill(ui.Rect{X: padRect.X + 2, Y: padRect.Y + radius, W: 3, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
-	}
-	if intensity := v.edgeGlide[1]; intensity > 0.01 {
-		p.Fill(ui.Rect{X: padRect.X + padRect.W - 7, Y: padRect.Y + radius, W: 6, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
-		p.Fill(ui.Rect{X: padRect.X + padRect.W - 5, Y: padRect.Y + radius, W: 3, H: barSpanV}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
-	}
-	if intensity := v.edgeGlide[2]; intensity > 0.01 {
-		p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + 1, W: barSpanH, H: 6}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
-		p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + 2, W: barSpanH, H: 3}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
-	}
-	if intensity := v.edgeGlide[3]; intensity > 0.01 {
-		p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + padRect.H - 7, W: barSpanH, H: 6}, s.Hex("#60A5FA").Alpha(0.18*intensity*alpha), 3)
-		p.Fill(ui.Rect{X: padRect.X + radius, Y: padRect.Y + padRect.H - 5, W: barSpanH, H: 3}, s.Hex("#60A5FA").Alpha(0.55*intensity*alpha), 1.5)
-	}
+	drawEdgeGlows()
 
 	return true
 }

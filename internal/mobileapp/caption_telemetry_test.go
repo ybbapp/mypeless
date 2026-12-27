@@ -204,6 +204,7 @@ func TestMobileDebugReleaseMode(t *testing.T) {
 	if _, found := rel.Find("字幕性能指标"); found {
 		t.Fatal("release overlay card must not render 字幕性能指标")
 	}
+	rel.click("退出全屏")
 	rel.click("设置")
 	if rel.HasText("字幕性能观测") {
 		t.Fatalf("release settings must hide 字幕性能观测 toggle: %v", rel.Texts())
