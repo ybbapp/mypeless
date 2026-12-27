@@ -131,10 +131,10 @@ func TestScreenErrorRetry(t *testing.T) {
 		t.Fatal(v.last())
 	}
 
-	// 2. General unavailable error uses unified "桌面画面" terminology (no "桌面直播").
+	// 2. General unavailable error uses unified "桌面画面" terminology and does not blame lock screen.
 	v.message(`{"type":"remote-error","code":"screen_unavailable"}`)
-	if !strings.Contains(v.remote.desktop.notice, "桌面画面") || strings.Contains(v.remote.desktop.notice, "桌面直播") {
-		t.Fatalf("expected unified 桌面画面 copy, got %q", v.remote.desktop.notice)
+	if !strings.Contains(v.remote.desktop.notice, "桌面画面") || strings.Contains(v.remote.desktop.notice, "桌面直播") || strings.Contains(v.remote.desktop.notice, "未锁屏") {
+		t.Fatalf("expected unified 桌面画面 copy without blaming lock screen, got %q", v.remote.desktop.notice)
 	}
 	v.click("重试")
 	if v.last().Action != "start" || v.remote.desktop.notice != "" {
@@ -658,4 +658,123 @@ func TestTwoFingerPinchPreviewThrottlesAndPersistsOnceOnEnd(t *testing.T) {
 	if v.remote.desktop.zoom != 1.0 || v.remote.prefs.ScreenZoom != 1.0 || v.remote.prefs.ScreenZoomLevel != 2.2 {
 		t.Fatalf("expected <=1.12x pinch to reset to 1.0x while keeping remembered 2.2x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
 	}
+}
+
+type stallingDecoder struct {
+	closed     chan struct{}
+	firstFrame atomic.Bool
+	emitNil    atomic.Bool
+}
+
+func (d *stallingDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
+	if d.emitNil.Load() {
+		return nil, nil
+	}
+	d.firstFrame.Store(true)
+	return &ui.YUVImage{Format: ui.NV12, Width: 2, Height: 2}, nil
+}
+
+func (d *stallingDecoder) close() { close(d.closed) }
+
+func TestScreenWatchdogStaticVsRealStalls(t *testing.T) {
+	t.Run("first frame never arrives fails after 6 ticks", func(t *testing.T) {
+		f := newScreenFeed()
+		f.tickInterval = 12 * time.Millisecond
+		dec := &stallingDecoder{closed: make(chan struct{})}
+		failed := make(chan struct{}, 1)
+		go f.run(dec, func(command) bool { return true }, func() int { return 5 }, func() {}, func() {
+			close(failed)
+		})
+		defer func() { close(f.done); <-dec.closed }()
+		select {
+		case <-failed:
+		case <-time.After(time.Second):
+			t.Fatal("expected failure when first frame never arrives")
+		}
+	})
+
+	t.Run("static screen after first frame does not fail", func(t *testing.T) {
+		f := newScreenFeed()
+		f.tickInterval = 12 * time.Millisecond
+		dec := &stallingDecoder{closed: make(chan struct{})}
+		woke := make(chan struct{}, 1)
+		failed := make(chan struct{}, 1)
+		go f.run(dec, func(command) bool { return true }, func() int { return 5 }, func() {
+			select {
+			case woke <- struct{}{}:
+			default:
+			}
+		}, func() {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		})
+		defer func() { close(f.done); <-dec.closed }()
+
+		f.frames <- accessUnit{data: []byte{0, 0, 0, 1, 0x65, 1}, hevc: false, width: 2, height: 2}
+		select {
+		case <-woke:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial frame")
+		}
+		// Wait >10 ticks with 0 new packets (simulating a static lock screen >6s).
+		select {
+		case <-failed:
+			t.Fatal("static screen after first frame must not trigger decoder failure")
+		case <-time.After(140 * time.Millisecond):
+		}
+	})
+
+	t.Run("incoming packets with zero decoder output fails after 6 ticks", func(t *testing.T) {
+		f := newScreenFeed()
+		f.tickInterval = 12 * time.Millisecond
+		dec := &stallingDecoder{closed: make(chan struct{})}
+		woke := make(chan struct{}, 1)
+		failed := make(chan struct{}, 1)
+		go f.run(dec, func(command) bool { return true }, func() int { return 5 }, func() {
+			select {
+			case woke <- struct{}{}:
+			default:
+			}
+		}, func() {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		})
+		defer func() { close(f.done); <-dec.closed }()
+
+		// Deliver valid first frame.
+		f.frames <- accessUnit{data: []byte{0, 0, 0, 1, 0x65, 1}, hevc: false, width: 2, height: 2}
+		select {
+		case <-woke:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial frame")
+		}
+		// Now keep sending packets every tick while decoder returns (nil, nil).
+		dec.emitNil.Store(true)
+		stopFeed := make(chan struct{})
+		defer close(stopFeed)
+		go func() {
+			tk := time.NewTicker(6 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopFeed:
+					return
+				case <-tk.C:
+					select {
+					case f.frames <- accessUnit{data: []byte{0, 0, 0, 1, 0x41, 2}, hevc: false, width: 2, height: 2}:
+					default:
+					}
+				}
+			}
+		}()
+		select {
+		case <-failed:
+		case <-time.After(time.Second):
+			t.Fatal("expected failure when packets arrive with zero decoder output")
+		}
+	})
 }

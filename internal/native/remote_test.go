@@ -689,6 +689,7 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 	nextRef := uintptr(200)
 	live := map[uintptr]*keyEv{}
 	var posted []keyEv
+	var pressKeyTaps []uint32
 	locked := false
 	secureInput := false
 	failCreateKey := false
@@ -727,11 +728,13 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 					cp := *e
 					cp.tap = tap
 					posted = append(posted, cp)
+					pressKeyTaps = append(pressKeyTaps, tap)
 				}
 			},
 		},
 		screenLockedFn: func() bool { return locked },
 	}
+	_ = pressKeyTaps
 	desk.mouse.heldMods = held
 	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
 
@@ -779,22 +782,62 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 		t.Fatalf("dictation InjectText on secure field = %v, want ErrSecureField", err)
 	}
 
-	// 3. Locked screen returns ErrScreenLocked + ErrSecureInput and posts nothing.
+	// 3. Locked screen does NOT short-circuit TypeRemoteText or PressKey;
+	// both attempt delivery via kCGHIDEventTap (0) with virtual keyCodes.
 	posted = nil
+	pressKeyTaps = nil
 	locked = true
-	if err := b.TypeRemoteText(ctx, "pass"); !errors.Is(err, domain.ErrScreenLocked) || !errors.Is(err, domain.ErrSecureInput) {
-		t.Fatalf("locked TypeRemoteText err = %v, want ErrScreenLocked + ErrSecureInput", err)
+	if err := b.TypeRemoteText(ctx, "Pa1!"); err != nil {
+		t.Fatalf("locked TypeRemoteText err = %v, want nil (attempt via HID tap)", err)
 	}
-	if len(posted) != 0 {
-		t.Fatalf("locked TypeRemoteText posted %d events, want 0", len(posted))
+	if len(posted) != 8 {
+		t.Fatalf("locked TypeRemoteText posted %d events, want 8: %+v", len(posted), posted)
+	}
+	for i, e := range posted {
+		if e.tap != cgEventTapHID {
+			t.Fatalf("locked TypeRemoteText event[%d] tap=%d, want kCGHIDEventTap (%d)", i, e.tap, cgEventTapHID)
+		}
+	}
+	if posted[0].code != 35 || posted[0].flags != (held|cgFlagMaskShift) ||
+		posted[2].code != 0 || posted[2].flags != held ||
+		posted[4].code != 18 || posted[4].flags != held ||
+		posted[6].code != 18 || posted[6].flags != (held|cgFlagMaskShift) {
+		t.Fatalf("unexpected locked TypeRemoteText virtual keyCodes: %+v", posted)
 	}
 
-	// 4. Event creation failure while IsSecureEventInputEnabled wraps ErrSecureInput.
-	locked = false
+	posted = nil
+	pressKeyTaps = nil
+	for _, k := range []string{"backspace", "enter", "left"} {
+		if err := b.PressKey(ctx, k, nil); err != nil {
+			t.Fatalf("locked PressKey(%q) err = %v, want nil", k, err)
+		}
+	}
+	if len(posted) != 6 || len(pressKeyTaps) != 6 {
+		t.Fatalf("locked PressKey posted %d events, want 6: %+v", len(posted), posted)
+	}
+	for i, tap := range pressKeyTaps {
+		if tap != cgEventTapHID {
+			t.Fatalf("locked PressKey event[%d] tap=%d, want kCGHIDEventTap (%d)", i, tap, cgEventTapHID)
+		}
+	}
+	if posted[0].code != 51 || posted[2].code != 36 || posted[4].code != 123 {
+		t.Fatalf("unexpected locked PressKey codes: %+v", posted)
+	}
+
+	// 4. Event creation failure while IsSecureEventInputEnabled wraps ErrSecureInput ONLY (not ErrScreenLocked).
+	locked = true
 	secureInput = true
 	failCreateKey = true
-	if err := b.TypeRemoteText(ctx, "a"); !errors.Is(err, domain.ErrSecureInput) {
-		t.Fatalf("secure input failure err = %v, want ErrSecureInput", err)
+	if err := b.TypeRemoteText(ctx, "a"); !errors.Is(err, domain.ErrSecureInput) || errors.Is(err, domain.ErrScreenLocked) {
+		t.Fatalf("secure input failure (locked) err = %v, want ErrSecureInput only", err)
+	}
+	if err := b.PressKey(ctx, "enter", nil); !errors.Is(err, domain.ErrSecureInput) || errors.Is(err, domain.ErrScreenLocked) {
+		t.Fatalf("PressKey secure input failure (locked) err = %v, want ErrSecureInput only", err)
+	}
+	// Also verify unlocked + secureInput failure.
+	locked = false
+	if err := b.TypeRemoteText(ctx, "a"); !errors.Is(err, domain.ErrSecureInput) || errors.Is(err, domain.ErrScreenLocked) {
+		t.Fatalf("secure input failure (unlocked) err = %v, want ErrSecureInput only", err)
 	}
 }
 

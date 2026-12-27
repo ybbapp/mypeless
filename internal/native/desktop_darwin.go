@@ -495,8 +495,7 @@ func (d *macDesktop) paste(pid int) error {
 }
 
 func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) error {
-	const sessionEventTap = 1
-	return d.postKeyWithTap(sessionEventTap, pid, key, flags, units)
+	return d.postKeyWithTap(cgEventTapHID, pid, key, flags, units)
 }
 
 func (d *macDesktop) postKeyWithTap(tap uint32, pid int, key uint16, flags uint64, units []uint16) error {

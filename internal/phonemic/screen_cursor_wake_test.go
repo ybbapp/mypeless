@@ -257,3 +257,64 @@ func TestScreenCursorParseValidation(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+type orderedWakeScreen struct {
+	*fakeScreen
+	mu     sync.Mutex
+	events []string
+}
+
+func (f *orderedWakeScreen) WakeDisplay() error {
+	time.Sleep(15 * time.Millisecond)
+	f.mu.Lock()
+	f.events = append(f.events, "wake")
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *orderedWakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
+	f.mu.Lock()
+	f.events = append(f.events, "start")
+	f.mu.Unlock()
+	return f.fakeScreen.Start(ctx, codec, sample, notify)
+}
+
+func TestScreenStartWakesSynchronouslyBeforeStart(t *testing.T) {
+	loop := newLoopback(t)
+	base := &fakeScreen{keys: make(chan bool, 4)}
+	base.permission.Store(true)
+	fake := &orderedWakeScreen{fakeScreen: base}
+	loop.svc.SetScreenStreamer(fake)
+	loop.svc.SetRemoteState(true, true)
+
+	phone := newSender(t)
+	if _, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 1)
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var msg struct {
+			Type   string `json:"type"`
+			Active bool   `json:"active"`
+		}
+		if json.Unmarshal(data.Data, &msg) == nil && msg.Type == "screen-state" && msg.Active {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, loop.svc, func(st domain.PhoneMicState) bool { return st.Control })
+	if err := phone.control.SendText(`{"type":"screen","action":"start"}`); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, loop.ctx, started)
+	fake.mu.Lock()
+	got := append([]string(nil), fake.events...)
+	fake.mu.Unlock()
+	if len(got) < 2 || got[0] != "wake" || got[1] != "start" {
+		t.Fatalf("expected WakeDisplay synchronously before Start, got order %v", got)
+	}
+}

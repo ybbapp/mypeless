@@ -651,7 +651,13 @@ func (b *bridge) PressKey(ctx context.Context, key string, mods []domain.RemoteM
 		flags |= mask
 	}
 	flags |= desk.heldModifiersMask()
-	return desk.postKey(0, code, flags, nil)
+	if err := desk.postKeyWithTap(cgEventTapHID, 0, code, flags, nil); err != nil {
+		if desk.secureInputEnabled() && isSecureInputDiagnosticErr(err) {
+			return errors.Join(domain.ErrSecureInput, err)
+		}
+		return err
+	}
+	return nil
 }
 
 var shiftedASCIIKeys = map[rune]string{
@@ -692,9 +698,6 @@ func asciiKeySpec(r rune) (code uint16, shift bool, ok bool) {
 }
 
 func (desk *macDesktop) typeRemoteText(ctx context.Context, text string) error {
-	if desk.isScreenLocked() {
-		return errors.Join(domain.ErrScreenLocked, domain.ErrSecureInput)
-	}
 	const maxUnicodeUnits = 20
 	held := desk.heldModifiersMask()
 	var unicodeBuf []rune
@@ -866,7 +869,7 @@ func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaActi
 		if desk.api.setInt != nil {
 			desk.api.setInt(cg, cgEventSourceUserData, domain.InjectedEventMarker)
 		}
-		desk.api.postEvent(0, cg)
+		desk.api.postEvent(cgEventTapHID, cg)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package screen
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -113,8 +114,18 @@ var loadCapture = sync.OnceValue(func() error {
 	delegate, err := objc.RegisterClass("MypelessScreenOutput", objc.GetClass("NSObject"), []*objc.Protocol{objc.GetProtocol("SCStreamOutput"), objc.GetProtocol("SCStreamDelegate")}, nil, []objc.MethodDef{
 		{Cmd: objc.RegisterName("stream:didOutputSampleBuffer:ofType:"), Fn: screenFrame},
 		{Cmd: objc.RegisterName("stream:didStopWithError:"), Fn: func(self objc.ID, _ objc.SEL, stream, failure objc.ID) {
+			detail := nsErrorDetail(failure)
+			if detail != "" {
+				log.Printf("screen: stream didStopWithError: %s", detail)
+			} else {
+				log.Printf("screen: stream didStopWithError: (nil NSError)")
+			}
 			if value, ok := outputs.Load(self); ok {
-				value.(*capture).fail(errCapture)
+				err := errCapture
+				if detail != "" {
+					err = fmt.Errorf("%w: %s", errCapture, detail)
+				}
+				value.(*capture).fail(err)
 			}
 		}},
 	})
@@ -124,6 +135,16 @@ var loadCapture = sync.OnceValue(func() error {
 
 var errCapture = errors.New("screen: capture unavailable")
 
+func nsErrorDetail(failure objc.ID) string {
+	if failure == 0 {
+		return ""
+	}
+	domain := goString(send[objc.ID](failure, "domain"))
+	code := send[int](failure, "code")
+	desc := goString(send[objc.ID](failure, "localizedDescription"))
+	return fmt.Sprintf("domain=%q code=%d desc=%q", domain, code, desc)
+}
+
 type streamer struct {
 	mu               sync.Mutex
 	current          *capture
@@ -131,6 +152,9 @@ type streamer struct {
 	initialMaxEdge   int
 	disabledDisplays map[uint32]domain.ScreenDisplay
 	wakeLimiter      wakeRateLimiter
+	activityMu       sync.Mutex
+	activityID       uint32
+	sleepAssertion   displaySleepAssertion
 	stopWake         func()
 	cursorSep        atomic.Bool
 	onCursor         atomic.Pointer[func(domain.ScreenCursorState)]
@@ -156,6 +180,7 @@ type capture struct {
 	lastLens         *domain.ScreenCursorLens // lens coordinates of the last rendered video frame
 	lastFrame        time.Time
 	lastContentAt    time.Time
+	lastEncodedAt    time.Time
 	settleStep       int
 	pending          atomic.Bool
 	onSample         func(domain.ScreenSample)
@@ -207,29 +232,48 @@ func globalCursorPosition() (cgPoint, bool) {
 }
 
 func shareableDisplay(ctx context.Context, targetID uint32) (objc.ID, error) {
-	result := make(chan objc.ID)
+	type shareableResult struct {
+		display objc.ID
+		err     error
+	}
+	result := make(chan shareableResult, 1)
 	done := make(chan struct{})
 	defer close(done)
 	main := graphics.main()
 	block := objc.NewBlock(func(_ objc.Block, content, failure objc.ID) {
-		var display, fallback objc.ID
-		displays := send[objc.ID](content, "displays")
-		for index := range send[int](displays, "count") {
-			item := send[objc.ID](displays, "objectAtIndex:", index)
-			id := send[uint32](item, "displayID")
-			if targetID != 0 && id == targetID {
-				display = send[objc.ID](item, "retain")
-				break
+		if failure != 0 {
+			detail := nsErrorDetail(failure)
+			log.Printf("screen: SCShareableContent error (target=%d main=%d): %s", targetID, main, detail)
+			select {
+			case result <- shareableResult{err: fmt.Errorf("%w: %s", errCapture, detail)}:
+			case <-done:
 			}
-			if id == main && fallback == 0 {
-				fallback = item
+			return
+		}
+		var display, fallback objc.ID
+		if content != 0 {
+			displays := send[objc.ID](content, "displays")
+			for index := range send[int](displays, "count") {
+				item := send[objc.ID](displays, "objectAtIndex:", index)
+				id := send[uint32](item, "displayID")
+				if targetID != 0 && id == targetID {
+					display = send[objc.ID](item, "retain")
+					break
+				}
+				if id == main && fallback == 0 {
+					fallback = item
+				}
+			}
+			if display == 0 && fallback != 0 {
+				display = send[objc.ID](fallback, "retain")
 			}
 		}
-		if display == 0 && fallback != 0 {
-			display = send[objc.ID](fallback, "retain")
+		var err error
+		if display == 0 {
+			err = fmt.Errorf("%w: no shareable display found (target=%d main=%d)", errCapture, targetID, main)
 		}
 		select {
-		case result <- display:
+		case result <- shareableResult{display: display, err: err}:
 		case <-done:
 			if display != 0 {
 				release(display)
@@ -239,11 +283,14 @@ func shareableDisplay(ctx context.Context, targetID uint32) (objc.ID, error) {
 	defer block.Release()
 	send[objc.ID](class("SCShareableContent"), "getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:", false, true, block)
 	select {
-	case display := <-result:
-		if display == 0 {
+	case res := <-result:
+		if res.err != nil {
+			return 0, res.err
+		}
+		if res.display == 0 {
 			return 0, errCapture
 		}
-		return display, nil
+		return res.display, nil
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
@@ -265,7 +312,9 @@ func (run *capture) command(ctx context.Context, selector string, args ...any) e
 	result := make(chan error, 1)
 	block := objc.NewBlock(func(_ objc.Block, failure objc.ID) {
 		if failure != 0 {
-			result <- errCapture
+			detail := nsErrorDetail(failure)
+			log.Printf("screen: %s error: %s", selector, detail)
+			result <- fmt.Errorf("%w: %s", errCapture, detail)
 		} else {
 			result <- nil
 		}
@@ -307,15 +356,30 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	defer autoreleasePool()()
-	timeout, cancel := context.WithTimeout(ctx, 4*time.Second)
+	timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	initialDisplayID := graphics.main()
-	if pos, ok := globalCursorPosition(); ok {
-		if active, found := displayForCursor(activeDisplays(), pos.X, pos.Y, initialDisplayID); found {
-			initialDisplayID = active.ID
+	resolveTargetDisplay := func() uint32 {
+		id := graphics.main()
+		if pos, ok := globalCursorPosition(); ok {
+			if active, found := displayForCursor(activeDisplays(), pos.X, pos.Y, id); found {
+				id = active.ID
+			}
 		}
+		return id
 	}
-	display, err := shareableDisplay(timeout, initialDisplayID)
+	initialDisplayID := resolveTargetDisplay()
+	display, err := waitForDisplay(
+		timeout,
+		defaultDisplayWakeWaitBudget,
+		defaultDisplayWakePoll,
+		isAnyDisplayAsleep,
+		service.wakeDisplayForce,
+		func(fetchCtx context.Context) (objc.ID, error) {
+			initialDisplayID = resolveTargetDisplay()
+			return shareableDisplay(fetchCtx, initialDisplayID)
+		},
+		func(id objc.ID) bool { return id == 0 },
+	)
 	if err != nil {
 		log.Printf("screen: shareableDisplay(id=%d) failed: %v", initialDisplayID, err)
 		return err
@@ -379,6 +443,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	service.current = run
+	service.acquireSleepAssertionLocked()
 	service.ensureWakeObserverLocked()
 	run.done = make(chan struct{})
 	go run.watchDisplay()
@@ -436,6 +501,19 @@ func (run *capture) settleZoom() {
 				func() {
 					defer autoreleasePool()()
 					run.processFrameLocked(run.rawPixel, now)
+				}()
+				run.frames.Unlock()
+				continue
+			}
+			// 3. Static lock-screen keepalive: ScreenCaptureKit emits only
+			// SCFrameStatusIdle when nothing changes. Re-submit the cached
+			// pixel buffer every ~2s (tiny P-frame, negligible CPU/bandwidth)
+			// so idle lock-screen views never appear stalled or drop.
+			if run.pixel != 0 && run.encoder != nil && !run.encoder.saturated() &&
+				shouldSendStaticKeepalive(run.lastEncodedAt, now, defaultStaticKeepaliveInterval) {
+				func() {
+					defer autoreleasePool()()
+					run.submit()
 				}()
 			}
 			run.frames.Unlock()
@@ -860,7 +938,9 @@ func (run *capture) submit() {
 	if run.pending.Swap(false) {
 		run.encoder.force.Store(true)
 	}
-	run.encoder.submit(run.pixel, time.Now(), run.status.FPS)
+	now := time.Now()
+	run.lastEncodedAt = now
+	run.encoder.submit(run.pixel, now, run.status.FPS)
 }
 
 func (run *capture) encoderIdle() {
@@ -926,6 +1006,7 @@ func (service *streamer) stop(expected *capture) error {
 		return nil
 	}
 	service.current = nil
+	service.releaseSleepAssertionLocked()
 	hasDisabled := len(service.disabledDisplays) > 0
 	service.mu.Unlock()
 	if run.done != nil {
