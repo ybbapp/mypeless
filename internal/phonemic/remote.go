@@ -1218,10 +1218,17 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	if remote.control != control || !remote.enabled || sender.ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, domain.ErrPermissionRequired) {
+	switch {
+	case errors.Is(err, domain.ErrPermissionRequired):
 		remote.releaseModifiersLocked(false, true)
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
-	} else if err == nil && msg.Type == "activate-app" {
+	case errors.Is(err, domain.ErrScreenLocked):
+		remote.send(map[string]string{"type": "remote-error", "code": "screen_locked"})
+	case errors.Is(err, domain.ErrSecureInput):
+		remote.send(map[string]string{"type": "remote-error", "code": "secure_input"})
+	case errors.Is(err, domain.ErrSecureField):
+		remote.send(map[string]string{"type": "remote-error", "code": "secure_field"})
+	case err == nil && msg.Type == "activate-app":
 		pid := msg.PID
 		go func() {
 			if sender.ctx.Err() != nil {
@@ -1243,7 +1250,7 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 			})
 		}
 		s.refreshAppsLocked(sender.ctx)
-	} else if err == nil && msg.Type == "media" && isVolumeMediaAction(domain.RemoteMediaAction(msg.Action)) {
+	case err == nil && msg.Type == "media" && isVolumeMediaAction(domain.RemoteMediaAction(msg.Action)):
 		remote.scheduleVolumeStateLocked(sender.ctx, control)
 	}
 }

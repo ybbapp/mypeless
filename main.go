@@ -345,6 +345,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
 			return
 		}
+		data, w, h, err := screen.CaptureAroundCursor(screen.Rect{Width: 800, Height: 500})
+		if err != nil {
+			log.Printf("shake visual capture failed: %v", err)
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.captureFailed"})
+			return
+		}
+		if !ctrl.AddVisualCapture(data, "image/jpeg", w, h) {
+			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+			return
+		}
 		visualSelect.Show()
 	})
 	hotkey.SetQuickCaptureHandler(func() {

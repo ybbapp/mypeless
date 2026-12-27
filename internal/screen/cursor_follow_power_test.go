@@ -200,12 +200,23 @@ func TestCursorNormalizationAndEmitter(t *testing.T) {
 	if emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: true, Shape: domain.ScreenCursorArrow}, t0.Add(2*time.Millisecond)) {
 		t.Fatal("pure motion inside interval should be throttled")
 	}
-	// Shape change flushes immediately even inside minInterval.
-	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: true, Shape: domain.ScreenCursorIBeam}, t0.Add(2*time.Millisecond)) {
-		t.Fatal("shape change should flush immediately")
+	// Single transient shape change is debounced inside 25ms.
+	if emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: true, Shape: domain.ScreenCursorIBeam}, t0.Add(2*time.Millisecond)) {
+		t.Fatal("single transient shape change should be debounced")
 	}
-	// Motion after minInterval emits.
-	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.7, Y: 0.5, Visible: true, Shape: domain.ScreenCursorIBeam}, t0.Add(15*time.Millisecond)) {
+	// Visibility change flushes immediately even inside minInterval.
+	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: false, Shape: domain.ScreenCursorArrow}, t0.Add(4*time.Millisecond)) {
+		t.Fatal("visibility change should flush immediately")
+	}
+	// Stable shape change across >=2 samples and >=25ms commits and flushes immediately.
+	if emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: false, Shape: domain.ScreenCursorIBeam}, t0.Add(10*time.Millisecond)) {
+		t.Fatal("first ibeam sample should wait for debounce")
+	}
+	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.6, Y: 0.5, Visible: false, Shape: domain.ScreenCursorIBeam}, t0.Add(36*time.Millisecond)) {
+		t.Fatal("stable shape change after debounce should flush immediately")
+	}
+	// Motion after minInterval emits with committed shape.
+	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.7, Y: 0.5, Visible: false, Shape: domain.ScreenCursorIBeam}, t0.Add(50*time.Millisecond)) {
 		t.Fatal("motion after interval should emit")
 	}
 }

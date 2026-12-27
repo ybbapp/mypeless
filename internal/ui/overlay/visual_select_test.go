@@ -2,6 +2,7 @@ package overlay
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -9,75 +10,54 @@ import (
 	"github.com/ybbapp/mypeless/internal/screen"
 )
 
-func TestVisualSelectOverlayDragAndCancel(t *testing.T) {
-	var selected screen.Rect
-	var cancelled bool
-	state := NewVisualSelectState(VisualSelectOptions{
-		Bounds:     screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
-		Cursor:     screen.Point{X: 400, Y: 300},
-		Translator: &i18n.Translator{},
-		OnSelect:   func(r screen.Rect) { selected = r },
-		OnCancel:   func() { cancelled = true },
-	})
+func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	state := NewVisualPulseState(t0, visualPulseDuration)
+	opts := VisualPulseWindowOptions(screen.Point{X: 600, Y: 400}, state)
 
-	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 800, 600)
-	if !tester.HasText("Drag to capture for AI · Esc or right-click to cancel") {
-		t.Fatalf("expected updated selection hint text, got %v", tester.Texts())
+	if opts.Width != visualPulseWindowSize || opts.Height != visualPulseWindowSize {
+		t.Fatalf("expected compact %dx%d pulse window, got %dx%d",
+			visualPulseWindowSize, visualPulseWindowSize, opts.Width, opts.Height)
 	}
-
-	// Accidental tap / drag smaller than 12px must NOT cancel or exit the overlay.
-	state.PointerDown(120, 120)
-	if _, ok := state.PointerUp(124, 123); ok {
-		t.Fatal("expected tiny drag not to complete selection")
+	if opts.X != 600-visualPulseWindowSize/2 || opts.Y != 400-visualPulseWindowSize/2 {
+		t.Fatalf("expected pulse centered at cursor (600,400), got (%d,%d)", opts.X, opts.Y)
 	}
-	if cancelled {
-		t.Fatal("tiny accidental drag must not cancel overlay")
+	if !opts.IgnoreMouseEvents {
+		t.Fatal("pulse window must set IgnoreMouseEvents=true for click-through")
 	}
-	if !state.TooSmall() {
-		t.Fatal("expected TooSmall hint state after tiny drag")
+	if !opts.DisableFocus || !opts.Panel {
+		t.Fatalf("pulse window must be non-activating panel (DisableFocus=%v Panel=%v)", opts.DisableFocus, opts.Panel)
 	}
-	tester.Frame()
-	if !tester.HasText("Drag a larger area · Esc or right-click to cancel") {
-		t.Fatalf("expected too-small guidance text, got %v", tester.Texts())
+	if !opts.Frameless || !opts.Transparent || !opts.DisableShadow || !opts.AlwaysOnTop || !opts.SkipTaskbar {
+		t.Fatalf("unexpected pulse window chrome flags: %+v", opts)
+	}
+	if !opts.Hidden {
+		t.Fatal("pulse window should start hidden so ShowInactive never steals focus")
 	}
 
-	// User can immediately drag a valid rectangle from (100,100) to (260,220) without re-shaking.
-	state.PointerDown(100, 100)
-	if state.TooSmall() {
-		t.Fatal("new pointer down should clear TooSmall hint")
+	if got := state.Progress(t0); got != 0 {
+		t.Fatalf("progress at t0 = %v, want 0", got)
 	}
-	state.PointerMove(260, 100)
-	state.PointerMove(260, 220)
-	state.PointerMove(100, 220)
-	rect, ok := state.PointerUp(100, 100)
-	if !ok {
-		t.Fatal("expected selection to complete on pointer up")
+	if mid := state.Progress(t0.Add(visualPulseDuration / 2)); mid <= 0.49 || mid >= 0.51 {
+		t.Fatalf("progress at midpoint = %v, want ~0.5", mid)
 	}
-	if rect.Width <= 160 || rect.Height <= 120 || selected != rect {
-		t.Fatalf("unexpected selected rect: %+v (callback %+v)", rect, selected)
+	if state.Done(t0.Add(visualPulseDuration - time.Millisecond)) {
+		t.Fatal("pulse must not report Done before duration elapses")
 	}
-	if cancelled {
-		t.Fatal("did not expect cancel on valid drag")
+	if !state.Done(t0.Add(visualPulseDuration)) {
+		t.Fatal("pulse must report Done at duration")
 	}
 
-	// Cursor explicitly at (0, 0) must keep hasCursor=true (not jump to screen center).
-	topLeft := NewVisualSelectState(VisualSelectOptions{
-		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
-		Cursor:    screen.Point{X: 0, Y: 0},
-		HasCursor: true,
-	})
-	_, cur, hasCur, _, _, _, _ := topLeft.renderSnapshot()
-	if !hasCur || cur.X != 0 || cur.Y != 0 {
-		t.Fatalf("expected explicit (0,0) cursor preserved, got hasCur=%v cur=%+v", hasCur, cur)
+	// View renders cleanly with no blocking hint/overlay text (only the accessible element label).
+	tester := ui.NewTester(NewVisualPulseView(state), visualPulseWindowSize, visualPulseWindowSize)
+	if texts := tester.Texts(); len(texts) != 1 || texts[0] != "visual-capture-pulse" {
+		t.Fatalf("expected no hint/overlay text on pulse view, got %v", texts)
 	}
-
-	// Esc cancels a fresh selection.
-	state.Reset(screen.Rect{X: 0, Y: 0, Width: 800, Height: 600}, screen.Point{X: 200, Y: 200})
-	cancelled = false
-	state.Cancel()
-	if !cancelled {
-		t.Fatal("expected cancel callback")
+	if _, ok := tester.Find("visual-capture-pulse"); !ok {
+		t.Fatal("expected accessible visual-capture-pulse element")
 	}
+	tester.Advance(visualPulseDuration / 2)
+	tester.Advance(visualPulseDuration)
 }
 
 func TestCapsuleShowsVisualCountBadge(t *testing.T) {

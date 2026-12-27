@@ -433,6 +433,9 @@ func (c *inputMirrorCoordinator) ApplyEdit(ctx context.Context, edit domain.Inpu
 }
 
 func inputMirrorSnapshotEqual(a, b domain.InputMirrorSnapshot) bool {
+	if a.ScreenLocked != b.ScreenLocked {
+		return false
+	}
 	if !a.Active && !b.Active {
 		return true
 	}

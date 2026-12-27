@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -60,10 +62,35 @@ var loadMouse = sync.OnceValues(func() (*mouseAPI, error) {
 type mouseState struct {
 	mu                  sync.Mutex
 	api                 *mouseAPI
+	source              uintptr
+	fracX, fracY        float64
+	needsCursorWake     atomic.Bool
 	leftDown, rightDown bool
 	modMu               sync.Mutex
 	heldMods            uint64
 	heldModList         []domain.RemoteModifier
+}
+
+func (desk *macDesktop) ensureMouseSourceLocked() uintptr {
+	if desk.mouse.source != 0 {
+		return desk.mouse.source
+	}
+	if desk.api == nil || desk.api.createSource == nil {
+		return 0
+	}
+	source := desk.api.createSource(cgEventSourceStateHIDSystem)
+	if source == 0 {
+		source = desk.api.createSource(cgEventSourceStateCombinedSession)
+	}
+	desk.mouse.source = source
+	return source
+}
+
+func (desk *macDesktop) isScreenLocked() bool {
+	if desk.screenLockedFn != nil {
+		return desk.screenLockedFn()
+	}
+	return isSessionScreenLocked(desk.api)
 }
 
 func (b *bridge) remote(ctx context.Context) (*macDesktop, error) {
@@ -139,21 +166,56 @@ func (desk *macDesktop) postMouse(api *mouseAPI, kind, button uint32, click int6
 	}
 	pos := api.location(current)
 	desk.api.release(current)
+	var intDX, intDY int64
 	if kind >= 5 {
+		totalX := desk.mouse.fracX + delta.X
+		totalY := desk.mouse.fracY + delta.Y
+		intDX = int64(math.Round(totalX))
+		intDY = int64(math.Round(totalY))
+		desk.mouse.fracX = totalX - float64(intDX)
+		desk.mouse.fracY = totalY - float64(intDY)
+		if intDX == 0 && intDY == 0 {
+			if !desk.mouse.needsCursorWake.Swap(false) {
+				return nil
+			}
+			// First mouse move after keyboard injection must carry a non-zero
+			// delta so WindowServer unhides the cursor cleanly, matching the
+			// direction of the user's incoming nudge rather than stale residue.
+			dirX, dirY := delta.X, delta.Y
+			if dirX == 0 && dirY == 0 {
+				dirX, dirY = totalX, totalY
+			}
+			if dirY != 0 && dirX == 0 {
+				if dirY < 0 {
+					intDY = -1
+				} else {
+					intDY = 1
+				}
+			} else if dirX < 0 {
+				intDX = -1
+			} else {
+				intDX = 1
+			}
+			desk.mouse.fracX = 0
+			desk.mouse.fracY = 0
+		} else {
+			desk.mouse.needsCursorWake.Store(false)
+		}
 		var err error
-		pos, err = api.constrain(point{pos.X + delta.X, pos.Y + delta.Y})
+		pos, err = api.constrain(point{pos.X + float64(intDX), pos.Y + float64(intDY)})
 		if err != nil {
 			return err
 		}
 	}
-	event := api.mouse(0, kind, pos, button)
+	source := desk.ensureMouseSourceLocked()
+	event := api.mouse(source, kind, pos, button)
 	if event == 0 {
 		return errEvent
 	}
 	defer desk.api.release(event)
 	if kind >= 5 {
-		api.setInt(event, 4, int64(math.Round(delta.X)))
-		api.setInt(event, 5, int64(math.Round(delta.Y)))
+		api.setInt(event, 4, intDX)
+		api.setInt(event, 5, intDY)
 	} else {
 		api.setInt(event, 1, click)
 	}
@@ -161,7 +223,22 @@ func (desk *macDesktop) postMouse(api *mouseAPI, kind, button uint32, click int6
 	if held := desk.heldModifiersMask(); held != 0 && desk.api.setFlags != nil {
 		desk.api.setFlags(event, desk.physicalFlags()|held)
 	}
-	desk.api.postEvent(0, event)
+	desk.api.postEvent(cgEventTapHID, event)
+	return nil
+}
+
+func (desk *macDesktop) postWarpWake(api *mouseAPI, pos point) error {
+	source := desk.ensureMouseSourceLocked()
+	event := api.mouse(source, 5, pos, 0)
+	if event == 0 {
+		return errEvent
+	}
+	defer desk.api.release(event)
+	api.setInt(event, cgEventSourceUserData, domain.InjectedEventMarker)
+	if held := desk.heldModifiersMask(); held != 0 && desk.api.setFlags != nil {
+		desk.api.setFlags(event, desk.physicalFlags()|held)
+	}
+	desk.api.postEvent(cgEventTapHID, event)
 	return nil
 }
 
@@ -224,7 +301,7 @@ func (b *bridge) WarpCursor(ctx context.Context, x, y float64) error {
 	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
 		return errRemote
 	}
-	return b.withMouse(ctx, func(_ *macDesktop, api *mouseAPI) error {
+	return b.withMouse(ctx, func(desk *macDesktop, api *mouseAPI) error {
 		pos, err := api.constrain(point{X: x, Y: y})
 		if err != nil {
 			return err
@@ -232,7 +309,10 @@ func (b *bridge) WarpCursor(ctx context.Context, x, y float64) error {
 		if api.warp(pos) != 0 {
 			return errEvent
 		}
-		return nil
+		desk.mouse.fracX = 0
+		desk.mouse.fracY = 0
+		desk.mouse.needsCursorWake.Store(false)
+		return desk.postWarpWake(api, pos)
 	})
 }
 
@@ -242,7 +322,8 @@ func (b *bridge) ScrollWheel(ctx context.Context, dx, dy float64) error {
 		if err != nil {
 			return err
 		}
-		event := api.scroll(0, 0, 2, int32(math.Round(delta.Y)), int32(math.Round(delta.X)), 0)
+		source := desk.ensureMouseSourceLocked()
+		event := api.scroll(source, 0, 2, int32(math.Round(delta.Y)), int32(math.Round(delta.X)), 0)
 		if event == 0 {
 			return errEvent
 		}
@@ -251,7 +332,7 @@ func (b *bridge) ScrollWheel(ctx context.Context, dx, dy float64) error {
 		if held := desk.heldModifiersMask(); held != 0 && desk.api.setFlags != nil {
 			desk.api.setFlags(event, desk.physicalFlags()|held)
 		}
-		desk.api.postEvent(0, event)
+		desk.api.postEvent(cgEventTapHID, event)
 		return nil
 	})
 }
@@ -409,6 +490,7 @@ func (desk *macDesktop) postFlagsChanged(source uintptr, keyCode uint16, down bo
 		desk.api.setInt(ev, cgEventSourceUserData, domain.InjectedEventMarker)
 	}
 	desk.api.postEvent(cgEventTapHID, ev)
+	desk.mouse.needsCursorWake.Store(true)
 	return nil
 }
 
@@ -572,15 +654,117 @@ func (b *bridge) PressKey(ctx context.Context, key string, mods []domain.RemoteM
 	return desk.postKey(0, code, flags, nil)
 }
 
-func (b *bridge) TypeRemoteText(ctx context.Context, text string) error {
-	if _, err := b.remote(ctx); err != nil {
-		return err
+var shiftedASCIIKeys = map[rune]string{
+	'!': "1", '@': "2", '#': "3", '$': "4", '%': "5",
+	'^': "6", '&': "7", '*': "8", '(': "9", ')': "0",
+	'_': "-", '+': "=", '{': "[", '}': "]", '|': "\\",
+	':': ";", '"': "'", '<': ",", '>': ".", '?': "/",
+	'~': "`",
+}
+
+func asciiKeySpec(r rune) (code uint16, shift bool, ok bool) {
+	switch {
+	case r == ' ':
+		code, ok = keyCodes["space"]
+		return code, false, ok
+	case r == '\n' || r == '\r':
+		code, ok = keyCodes["enter"]
+		return code, false, ok
+	case r == '\t':
+		code, ok = keyCodes["tab"]
+		return code, false, ok
+	case r >= 'A' && r <= 'Z':
+		code, ok = keyCodes[string(r-'A'+'a')]
+		return code, true, ok
+	case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		code, ok = keyCodes[string(r)]
+		return code, false, ok
+	case r >= 0x21 && r <= 0x7e:
+		if base, shifted := shiftedASCIIKeys[r]; shifted {
+			code, ok = keyCodes[base]
+			return code, true, ok
+		}
+		code, ok = keyCodes[string(r)]
+		return code, false, ok
+	default:
+		return 0, false, false
 	}
+}
+
+func (desk *macDesktop) typeRemoteText(ctx context.Context, text string) error {
+	if desk.isScreenLocked() {
+		return errors.Join(domain.ErrScreenLocked, domain.ErrSecureInput)
+	}
+	const maxUnicodeUnits = 20
+	held := desk.heldModifiersMask()
+	var unicodeBuf []rune
+	flushUnicode := func() error {
+		if len(unicodeBuf) == 0 {
+			return nil
+		}
+		units := utf16.Encode(unicodeBuf)
+		unicodeBuf = unicodeBuf[:0]
+		for len(units) != 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(maxUnicodeUnits, len(units))
+			if units[n-1] >= 0xd800 && units[n-1] <= 0xdbff {
+				n--
+			}
+			if err := desk.postKeyWithTap(cgEventTapHID, 0, 0, held, units[:n]); err != nil {
+				if desk.secureInputEnabled() && isSecureInputDiagnosticErr(err) {
+					return errors.Join(domain.ErrSecureInput, err)
+				}
+				return err
+			}
+			units = units[n:]
+		}
+		return nil
+	}
+
+	runes := []rune(text)
+	for i := 0; i < len(runes); i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r := runes[i]
+		if r == '\r' && i+1 < len(runes) && runes[i+1] == '\n' {
+			continue
+		}
+		if code, shift, ok := asciiKeySpec(r); ok {
+			if err := flushUnicode(); err != nil {
+				return err
+			}
+			flags := held
+			if shift {
+				flags |= cgFlagMaskShift
+			}
+			if err := desk.postKeyWithTap(cgEventTapHID, 0, code, flags, nil); err != nil {
+				if desk.secureInputEnabled() && isSecureInputDiagnosticErr(err) {
+					return errors.Join(domain.ErrSecureInput, err)
+				}
+				return err
+			}
+			continue
+		}
+		unicodeBuf = append(unicodeBuf, r)
+	}
+	return flushUnicode()
+}
+
+func (b *bridge) TypeRemoteText(ctx context.Context, text string) error {
 	if !domain.ValidRemoteText(text) {
 		return errRemote
 	}
-	_, err := b.InjectText(ctx, domain.InjectionRequest{Text: text, Mode: domain.InjectAtCursor, Method: domain.OutputAuto, ProtectClipboard: true})
-	return err
+	b.inject.Lock()
+	defer b.inject.Unlock()
+
+	desk, err := b.remote(ctx)
+	if err != nil {
+		return err
+	}
+	return desk.typeRemoteText(ctx, text)
 }
 
 func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {

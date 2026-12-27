@@ -151,11 +151,12 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 })
 
 type macDesktop struct {
-	mouse     mouseState
-	api       *macAPI
-	focus     *focusState
-	appSwitch *appSwitcher
-	board     sync.Mutex
+	mouse          mouseState
+	api            *macAPI
+	focus          *focusState
+	appSwitch      *appSwitcher
+	board          sync.Mutex
+	screenLockedFn func() bool
 }
 
 func newDesktop() (desktop, error) {
@@ -167,15 +168,24 @@ func newDesktop() (desktop, error) {
 	type desktopCleanup struct {
 		focus     *focusState
 		appSwitch *appSwitcher
+		mouse     *mouseState
 	}
 	runtime.AddCleanup(d, func(c desktopCleanup) {
 		if c.appSwitch != nil {
 			_ = c.appSwitch.Cancel()
 		}
+		if c.mouse != nil {
+			c.mouse.mu.Lock()
+			if c.mouse.source != 0 && a.release != nil {
+				a.release(c.mouse.source)
+				c.mouse.source = 0
+			}
+			c.mouse.mu.Unlock()
+		}
 		c.focus.mu.Lock()
 		defer c.focus.mu.Unlock()
 		a.releaseFocus(c.focus.saved)
-	}, desktopCleanup{focus: d.focus, appSwitch: d.appSwitch})
+	}, desktopCleanup{focus: d.focus, appSwitch: d.appSwitch, mouse: &d.mouse})
 	return d, nil
 }
 
@@ -485,6 +495,11 @@ func (d *macDesktop) paste(pid int) error {
 }
 
 func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) error {
+	const sessionEventTap = 1
+	return d.postKeyWithTap(sessionEventTap, pid, key, flags, units)
+}
+
+func (d *macDesktop) postKeyWithTap(tap uint32, pid int, key uint16, flags uint64, units []uint16) error {
 	if d.appSwitch != nil && d.appSwitch.Active() {
 		return domain.ErrBusy
 	}
@@ -517,10 +532,10 @@ func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) 
 		a.postToPID(int32(pid), down)
 		a.postToPID(int32(pid), up)
 	} else {
-		const sessionEventTap = 1
-		a.postEvent(sessionEventTap, down)
-		a.postEvent(sessionEventTap, up)
+		a.postEvent(tap, down)
+		a.postEvent(tap, up)
 	}
+	d.mouse.needsCursorWake.Store(true)
 	return nil
 }
 

@@ -144,9 +144,7 @@ func (service *streamer) FocusAppDisplay(pid int) (bool, uint32, error) {
 		return false, currentID, nil
 	}
 
-	if loadDisplayCtrl() == nil && displayCtrl.warpCursor != nil {
-		_ = displayCtrl.warpCursor(cgPoint{X: cx, Y: cy})
-	}
+	warpAndWakeCursor(cx, cy)
 	run.tracker.Reset(targetID)
 	run.switchDisplay(targetID)
 	return true, targetID, nil
