@@ -1191,10 +1191,12 @@ func (remote *app) preferences() {
 			toggleBtn("贴耳息屏收音", &remote.prefs.ProximityAudio)
 			toggleBtn("屏幕常亮", &remote.prefs.KeepScreenOn)
 		})
+		vpadLang := mobileLocale(context)
 		row(func() {
 			toggleBtn("触控板边缘方向键", &remote.prefs.EdgeArrowsEnabled)
+			toggleBtn(i18n.T(vpadLang, "mobile.vtrackpad.toggle"), &remote.prefs.FullscreenVirtualTrackpad)
 		})
-		ui.Text("开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+		ui.Text("边缘方向键：静置轻点四边发方向键；"+i18n.T(vpadLang, "mobile.vtrackpad.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 		row(func() {
 			toggleBtn("默认使用系统键盘", &remote.prefs.PreferSystemKeyboard)
 		})
@@ -3036,18 +3038,20 @@ func (a *app) fullscreenPad(area ui.Element) {
 	var pressAccepted bool
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		more := pad.frame(frame.Now)
+		vpadRepaint, vpadMore := a.stepVirtualTrackpad(frame.Now)
 		nowVisible := pad.switching || pad.SwitchCancelActive
-		if nowVisible || hudVisible {
+		if nowVisible || hudVisible || vpadRepaint {
 			hudVisible = nowVisible
 			area.Repaint()
 		}
-		return more
+		return more || vpadMore
 	})
 	a.padLoop = loop
 	ui.OnCleanup(func() {
 		if a.padLoop == loop {
 			a.padLoop = nil
 		}
+		a.desktop.vpad.reset()
 		pad.release(ctx.Now(), true)
 		pad.fullscreenCanvas = false
 		pad.disallowHoldSwitcher = false
@@ -3062,6 +3066,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 			if e.Kind == ui.PointerRelease || e.Kind == ui.PointerCancel {
 				pressAccepted = false
 				pad.release(now, true)
+				a.desktop.vpad.reset()
 				if hudVisible {
 					hudVisible = false
 					area.Repaint()
@@ -3075,6 +3080,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 		// gesture is actively down or if this press was superseded by one.
 		multiActive := a.twoFinger.isActive() || pad.threeFingerDragging
 		pos := point{float64(e.X), float64(e.Y)}
+		localPt := ui.Point{X: e.X, Y: e.Y}
 		switch e.Kind {
 		case ui.PointerPress:
 			if multiActive {
@@ -3092,23 +3098,46 @@ func (a *app) fullscreenPad(area ui.Element) {
 			pad.press(pos, now)
 			pad.activeDir = ""
 			pad.edge = false
+			if !a.shouldHideVirtualTrackpad() {
+				a.desktop.vpad.onPointerPress(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
+				if a.desktop.vpad.alpha > 0 {
+					area.Repaint()
+				}
+			}
 		case ui.PointerMove:
 			if !pressAccepted || multiActive || pressGestureGen != a.gestureGen {
 				if pad.down {
 					pad.release(now, true)
 				}
+				if !multiActive && a.desktop.vpad.fingerDown {
+					a.desktop.vpad.onPointerRelease(true, now)
+					area.Repaint()
+				}
 				pressAccepted = false
 				return
 			}
 			if pad.down {
+				bounds := area.Bounds()
 				pad.zoomScale = max(1, a.desktop.zoom)
 				pad.move(pos, now)
+				if !a.shouldHideVirtualTrackpad() {
+					a.desktop.vpad.onPointerMove(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
+					if a.desktop.vpad.phase == vpadVisible || a.desktop.vpad.alpha > 0 {
+						area.Repaint()
+					}
+				}
 			}
 		case ui.PointerRelease, ui.PointerCancel:
 			canceled := e.Kind == ui.PointerCancel || !pressAccepted || multiActive || pressGestureGen != a.gestureGen
 			pressAccepted = false
 			if pad.down || canceled {
 				pad.release(now, canceled)
+			}
+			if !multiActive || a.desktop.vpad.phase == vpadArmed {
+				a.desktop.vpad.onPointerRelease(canceled, now)
+				if a.desktop.vpad.alpha > 0 || a.desktop.vpad.phase == vpadLinger {
+					area.Repaint()
+				}
 			}
 		}
 		if pad.switching || pad.SwitchCancelActive || hudVisible {

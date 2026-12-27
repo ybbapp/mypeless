@@ -432,6 +432,7 @@ type desktopView struct {
 	texture                   *native.Texture
 	surface                   *ui.Element
 	cursor                    remoteCursorState
+	vpad                      virtualTrackpadState
 	blockUntil                time.Time
 	touching                  bool
 }
@@ -537,6 +538,7 @@ func (a *app) shouldKeepExitLandscape(viewportLandscape bool) bool {
 
 func (a *app) exitFullscreenDesktop(viewportLandscape bool) {
 	a.dismissKeyboard()
+	a.desktop.vpad.reset()
 	a.desktop.full = false
 	a.desktop.collapsed = false
 	a.desktop.exitLandscape = a.shouldKeepExitLandscape(viewportLandscape)
@@ -974,6 +976,7 @@ func (a *app) retryScreenSmooth() {
 
 func (a *app) screenFailure(code string) {
 	log.Printf("mobileapp: screen failure code=%s", code)
+	a.desktop.vpad.reset()
 	a.stopFeed()
 	if a.desktop.surface != nil {
 		a.desktop.surface.Repaint()

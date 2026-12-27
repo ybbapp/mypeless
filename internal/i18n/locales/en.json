@@ -2056,5 +2056,10 @@
   "touchbar.volumeMute": "Mute System",
   "touchbar.missionControl": "Spaces",
   "touchbar.screenshot": "Capture",
-  "touchbar.lockScreen": "Lock"
+  "touchbar.lockScreen": "Lock",
+  "mobile.vtrackpad.toggle": "Fullscreen virtual trackpad",
+  "mobile.vtrackpad.hint": "Shows a subtle trackpad under your finger in fullscreen, with cursor position dot and edge-glide dragging.",
+  "mobile.vtrackpad.dragging": "Dragging",
+  "mobile.vtrackpad.scrolling": "Two-finger scroll",
+  "mobile.vtrackpad.zoom": "Zoom %[1]v×"
 }

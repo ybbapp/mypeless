@@ -171,6 +171,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 				p.Image(v.bitmap, img, ui.Contain)
 				a.drawLocalCursor(p, img)
 			}
+			a.drawVirtualTrackpadOverlay(p, ctx, r)
 			a.drawPadAppSwitcherOverlay(p, ctx, r)
 		})
 		area.OnPinch(func(p ui.Pinch) {

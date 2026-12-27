@@ -70,26 +70,27 @@ func normalizeScreenTransport(raw string) string {
 }
 
 type preferences struct {
-	EdgeArrowsEnabled    bool    `json:"edgeArrowsEnabled"`
-	Theme                string  `json:"theme"`
-	KeyboardHeight       string  `json:"keyboardHeight,omitempty"`
-	PreferSystemKeyboard bool    `json:"preferSystemKeyboard,omitempty"`
-	FullscreenMirrorHand bool    `json:"fullscreenMirrorHand,omitempty"`
-	ScreenZoom           float64 `json:"screenZoom,omitempty"`
-	ScreenZoomLevel      float64 `json:"screenZoomLevel,omitempty"`
-	ScreenQuality        string  `json:"screenQuality,omitempty"`
-	ScreenTransport      string  `json:"screenTransport,omitempty"`
-	KeepAlive            bool    `json:"keepAlive"`
-	CallKitKeepAlive     bool    `json:"callKitKeepAlive"`
-	ProximityAudio       bool    `json:"proximityAudio"`
-	KeepScreenOn         bool    `json:"keepScreenOn"`
-	HapticsEnabled       bool    `json:"hapticsEnabled"`
-	OLEDAutoBlackout     bool    `json:"oledAutoBlackout"`
-	NaturalScroll        bool    `json:"naturalScroll"`
+	EdgeArrowsEnabled         bool    `json:"edgeArrowsEnabled"`
+	FullscreenVirtualTrackpad bool    `json:"fullscreenVirtualTrackpad"`
+	Theme                     string  `json:"theme"`
+	KeyboardHeight            string  `json:"keyboardHeight,omitempty"`
+	PreferSystemKeyboard      bool    `json:"preferSystemKeyboard,omitempty"`
+	FullscreenMirrorHand      bool    `json:"fullscreenMirrorHand,omitempty"`
+	ScreenZoom                float64 `json:"screenZoom,omitempty"`
+	ScreenZoomLevel           float64 `json:"screenZoomLevel,omitempty"`
+	ScreenQuality             string  `json:"screenQuality,omitempty"`
+	ScreenTransport           string  `json:"screenTransport,omitempty"`
+	KeepAlive                 bool    `json:"keepAlive"`
+	CallKitKeepAlive          bool    `json:"callKitKeepAlive"`
+	ProximityAudio            bool    `json:"proximityAudio"`
+	KeepScreenOn              bool    `json:"keepScreenOn"`
+	HapticsEnabled            bool    `json:"hapticsEnabled"`
+	OLEDAutoBlackout          bool    `json:"oledAutoBlackout"`
+	NaturalScroll             bool    `json:"naturalScroll"`
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{FullscreenVirtualTrackpad: true, Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -122,6 +123,12 @@ func (remote *app) loadPreferences(data []byte) {
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
+	if !remote.prefs.FullscreenVirtualTrackpad {
+		remote.desktop.vpad.reset()
+		if remote.desktop.surface != nil {
+			remote.desktop.surface.Repaint()
+		}
+	}
 	remote.syncIMEPrefs()
 }
 
@@ -131,6 +138,12 @@ func (remote *app) savePreferences() {
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
+	if !remote.prefs.FullscreenVirtualTrackpad {
+		remote.desktop.vpad.reset()
+		if remote.desktop.surface != nil {
+			remote.desktop.surface.Repaint()
+		}
+	}
 	if remote.window != nil {
 		data, _ := json.Marshal(remote.prefs)
 		if mygo.Secrets.Set("mobile-prefs", data) != nil {
@@ -219,6 +232,7 @@ func (remote *app) hide() {
 		now = remote.now()
 	}
 	remote.pad.release(now, true)
+	remote.desktop.vpad.reset()
 	remote.pad.velocity = point{}
 	remote.pad.smoothVel = point{}
 	remote.pad.travelDist = 0
@@ -327,6 +341,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.resetVolumeHUD()
 		remote.resetTouchBarAndMirror()
 		remote.pad.release(now, true)
+		remote.desktop.vpad.reset()
 		remote.pad.released = time.Time{}
 		remote.pad.velocity = point{}
 		remote.pad.scrollVelocity = point{}
@@ -406,12 +421,20 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 	if phase == "cancel" {
 		remote.twoFinger.end(now, true)
 		remote.cancelPinchPreview()
+		remote.desktop.vpad.onTwoFingerEnd(true, now)
+		if remote.desktop.surface != nil {
+			remote.desktop.surface.Repaint()
+		}
+		if remote.padLoop != nil {
+			remote.padLoop.Start()
+		}
 		return
 	}
 	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() {
 		if phase == "end" {
 			remote.twoFinger.end(now, true)
 			remote.cancelPinchPreview()
+			remote.desktop.vpad.onTwoFingerEnd(true, now)
 		}
 		return
 	}
@@ -438,6 +461,12 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 			v := &remote.desktop
 			v.pinchPreviewActive = true
 			v.pinchPreviewZoom = action.previewZoom
+			if !remote.shouldHideVirtualTrackpad() {
+				v.vpad.onTwoFingerPinch(remote.vpadLocalFromWindow(cx, cy), remote.twoFinger.baseZoom, action.previewZoom, remote.vpadStageRect(), v.isTablet(), now)
+				if remote.padLoop != nil {
+					remote.padLoop.Start()
+				}
+			}
 			if v.surface != nil {
 				v.surface.Repaint()
 			}
@@ -448,12 +477,27 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 			remote.pad.twoFingers(point{action.dx, action.dy}, false)
 			remote.pad.coolArrows(now, scrollCooldown)
 			remote.pad.twoFingerScrollUntil = now.Add(360 * time.Millisecond)
+			if !remote.shouldHideVirtualTrackpad() {
+				remote.desktop.vpad.onTwoFingerScroll(remote.vpadLocalFromWindow(cx, cy), action.dx, action.dy, remote.vpadStageRect(), remote.desktop.isTablet(), now)
+				if remote.desktop.surface != nil {
+					remote.desktop.surface.Repaint()
+				}
+			}
 			if remote.padLoop != nil {
 				remote.padLoop.Start()
 			}
 		}
 	case "end":
 		action := remote.twoFinger.end(now, false)
+		remote.desktop.vpad.onTwoFingerEnd(false, now)
+		if remote.desktop.vpad.phase == vpadLinger {
+			if remote.desktop.surface != nil {
+				remote.desktop.surface.Repaint()
+			}
+			if remote.padLoop != nil {
+				remote.padLoop.Start()
+			}
+		}
 		switch action.kind {
 		case twoFingerActionTap:
 			remote.pad.twoFingers(point{}, true)
@@ -483,6 +527,10 @@ func (remote *app) threeFingers(now time.Time, phase string, delta point) {
 				remote.suppressUntil = suppress
 			}
 			remote.pad.threeFingerDrag("end", point{}, now)
+			remote.desktop.vpad.onThreeFingerEnd(now)
+			if remote.desktop.surface != nil {
+				remote.desktop.surface.Repaint()
+			}
 			if remote.padLoop != nil {
 				remote.padLoop.Start()
 			}
@@ -499,6 +547,18 @@ func (remote *app) threeFingers(now time.Time, phase string, delta point) {
 	remote.gestureGen++
 	remote.suppressUntil = now.Add(180 * time.Millisecond)
 	remote.pad.threeFingerDrag(phase, delta, now)
+	if remote.pad.threeFingerDragging && !remote.shouldHideVirtualTrackpad() {
+		stage := remote.vpadStageRect()
+		switch phase {
+		case "begin":
+			remote.desktop.vpad.onThreeFingerBegin(stage, remote.desktop.isTablet(), now)
+		case "move":
+			remote.desktop.vpad.onThreeFingerMove(delta, stage, remote.desktop.isTablet(), now)
+		}
+		if remote.desktop.surface != nil {
+			remote.desktop.surface.Repaint()
+		}
+	}
 	if remote.padLoop != nil {
 		remote.padLoop.Start()
 	}

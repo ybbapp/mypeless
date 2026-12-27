@@ -2056,5 +2056,10 @@
   "touchbar.volumeMute": "系统静音",
   "touchbar.missionControl": "调度",
   "touchbar.screenshot": "截屏",
-  "touchbar.lockScreen": "锁屏"
+  "touchbar.lockScreen": "锁屏",
+  "mobile.vtrackpad.toggle": "全屏虚拟触控板",
+  "mobile.vtrackpad.hint": "全屏滑动时在落点动态浮现浅层触控板，支持板内光标定位与拖拽边缘续滑。",
+  "mobile.vtrackpad.dragging": "拖拽中",
+  "mobile.vtrackpad.scrolling": "双指滚动",
+  "mobile.vtrackpad.zoom": "缩放 %[1]v×"
 }
