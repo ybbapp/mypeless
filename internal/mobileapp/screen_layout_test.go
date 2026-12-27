@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
@@ -943,12 +944,19 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 		t.Fatalf("stage overlapped iPad compact keyboard bar: stage=%+v bar=%+v", stage, bar)
 	}
 
-	// 3. Deduplicated i18n secure capsule: shows single "🔒 安全输入", NEVER duplicate "Built-in keyboard · secure input".
-	if !v.HasText("🔒 安全输入") {
-		t.Fatalf("expected single deduplicated secure badge 🔒 安全输入, got %v", v.Texts())
+	// 3. Deduplicated i18n secure micro-badge: shows single compact "🔒 密码" (<=96pt),
+	//    NEVER verbose/truncated text or duplicate "Built-in keyboard · secure input".
+	if !v.HasText("🔒 密码") {
+		t.Fatalf("expected single deduplicated secure micro-badge 🔒 密码, got %v", v.Texts())
 	}
-	if v.HasText("Built-in keyboard · secure input") || v.HasText("内置键盘 · 安全直发") {
-		t.Fatalf("duplicate secure input text must not appear alongside secure capsule: %v", v.Texts())
+	if badge := v.bounds("键盘状态胶囊"); badge.W > 96 {
+		t.Fatalf("expected compact secure micro-badge width <=96pt, got %.1f (%+v)", badge.W, badge)
+	}
+	if v.HasText("Built-in keyboard · secure input") || v.HasText("内置键盘 · 安全直发") || v.HasText("🔒 电脑密码框 · 安全输入") {
+		t.Fatalf("duplicate or verbose secure input text must not appear alongside secure micro-badge: %v", v.Texts())
+	}
+	if _, found := v.Find("全屏焦点浮条"); found {
+		t.Fatalf("fullscreen focus overlay must not render while keyboard is open: %v", v.Texts())
 	}
 
 	// 4. Swipe down >= 36pt from the top edge of the keyboard bar dismisses keyboard and restores SideRail!
@@ -991,15 +999,66 @@ func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T)
 	}
 	v.bounds("侧边控轨")
 
-	// Mac lock-screen state (screenLocked=true) displays an accurate non-blocking unlock hint.
+	// Mac lock-screen state (screenLocked=true) with keyboard CLOSED displays a
+	// compact clickable top-right pill that NEVER covers the bottom-center Mac password field.
 	if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":3}`)); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	v.bounds("锁屏提示")
-	if !v.HasText("🔒 电脑处于锁屏界面 · 可直接输入密码尝试解锁") {
-		t.Fatalf("expected non-blocking lock-screen hint banner, got %v", v.Texts())
+	stageClosed := v.bounds("桌面画面")
+	lockPill := v.bounds("🔒 锁屏 · 输密码")
+	if lockPill.H < 27 || lockPill.H > 29 {
+		t.Fatalf("expected compact 28pt lock pill, got H=%.1f (%+v)", lockPill.H, lockPill)
 	}
+	if lockPill.W > 150 {
+		t.Fatalf("lock pill must stay compact (<=150pt, not half-screen), got W=%.1f (%+v)", lockPill.W, lockPill)
+	}
+	if lockPill.Y+lockPill.H > stageClosed.Y+stageClosed.H*0.25 {
+		t.Fatalf("lock pill must stay in upper top area, never covering bottom-center Mac password field: pill=%+v stage=%+v", lockPill, stageClosed)
+	}
+
+	// Clicking the compact lock pill opens the keyboard:
+	// 1) Fullscreen lock overlay MUST completely disappear (zero obstruction on Mac desktop).
+	// 2) iPad 48pt bar shows ONLY the ultra-compact "🔒 锁屏" micro-badge (no verbose/duplicate text).
+	v.click("🔒 锁屏 · 输密码")
+	v.remote.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":196}`))
+	v.Frame()
+	if !v.remote.isBuiltinKeyboardActive() {
+		t.Fatal("expected tapping compact lock pill to open built-in keyboard")
+	}
+	if _, found := v.Find("全屏锁屏浮标"); found {
+		t.Fatalf("fullscreen lock overlay must NOT render while keyboard is open: texts=%v", v.Texts())
+	}
+	if v.HasText("🔒 锁屏 · 输密码") {
+		t.Fatalf("lock stage pill text must not remain while keyboard is open: texts=%v", v.Texts())
+	}
+	if !v.HasText("🔒 锁屏") {
+		t.Fatalf("expected compact lock micro-badge 🔒 锁屏 in iPad keyboard bar, got %v", v.Texts())
+	}
+	if badge := v.bounds("键盘状态胶囊"); badge.W > 96 {
+		t.Fatalf("expected compact lock micro-badge width <=96pt, got %.1f (%+v)", badge.W, badge)
+	}
+	for _, forbidden := range []string{"Mac is locked", "Mac locked", "Try typing", "电脑处于锁屏界面"} {
+		for _, txt := range v.Texts() {
+			if strings.Contains(txt, forbidden) {
+				t.Fatalf("unexpected verbose/English lock text %q in texts=%v", txt, v.Texts())
+			}
+		}
+	}
+
+	// Dismiss keyboard and verify builtinKeyboardVisible=true alone ALSO suppresses the stage overlay.
+	v.remote.dismissKeyboard()
+	v.Frame()
+	v.bounds("🔒 锁屏 · 输密码")
+	v.remote.builtinKeyboardVisible = true
+	v.remote.refresh()
+	v.Frame()
+	if _, found := v.Find("全屏锁屏浮标"); found {
+		t.Fatalf("fullscreen lock overlay must NOT render when builtinKeyboardVisible=true: texts=%v", v.Texts())
+	}
+	v.remote.builtinKeyboardVisible = false
+	v.remote.refresh()
+	v.Frame()
 
 	// Mac remote-error codes for screen_locked / secure_input / secure_field surface clear non-technical toasts.
 	for _, tc := range []struct {
@@ -1021,6 +1080,134 @@ func TestSecureSubmitAutoDismissesBuiltinKeyboardAndLockScreenHint(t *testing.T)
 			t.Fatalf("remote-error %q toast not rendered visibly: toast=%q texts=%v", tc.code, v.remote.desktop.toast, v.Texts())
 		}
 	}
+}
+
+func TestLockScreenBadgeLocaleAndPortraitCompactBehavior(t *testing.T) {
+	// 1. SupportedLanguages declares Simplified/Traditional Chinese and English so
+	//    mygo.App.Locale() follows the device language instead of defaulting to ["en"].
+	langs := SupportedLanguages()
+	if len(langs) < 2 || langs[0] != "zh-Hans" {
+		t.Fatalf("expected SupportedLanguages to start with zh-Hans and include en, got %v", langs)
+	}
+	hasEn := false
+	for _, l := range langs {
+		if l == "en" {
+			hasEn = true
+		}
+	}
+	if !hasEn {
+		t.Fatalf("SupportedLanguages missing en: %v", langs)
+	}
+
+	// 2. Chinese locales (zh-Hans, zh-CN, zh, default empty) NEVER emit English lock text.
+	for _, tag := range []string{"", "zh", "zh-Hans", "zh-Hans-CN", "zh-Hant-TW", "zh_CN"} {
+		t.Run("zh_locale_"+tag, func(t *testing.T) {
+			v, _ := renderWithBuiltinKeyboard(t, nil)
+			if tag != "" {
+				v.SetLocale(tag)
+			}
+			v.Resize(1180, 820)
+			v.Frame()
+			v.message(availableScreen)
+			v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+			if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":1}`)); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if !v.HasText("🔒 锁屏 · 输密码") {
+				t.Fatalf("locale %q expected Chinese lock pill 🔒 锁屏 · 输密码, got %v", tag, v.Texts())
+			}
+			for _, txt := range v.Texts() {
+				if strings.Contains(txt, "Locked") || strings.Contains(txt, "locked") {
+					t.Fatalf("locale %q leaked English lock copy %q in %v", tag, txt, v.Texts())
+				}
+			}
+
+			// Open keyboard -> stage pill disappears, bar shows compact Chinese "🔒 锁屏".
+			v.click("🔒 锁屏 · 输密码")
+			v.Frame()
+			if v.HasText("🔒 锁屏 · 输密码") {
+				t.Fatalf("locale %q stage lock pill still rendered while keyboard open: %v", tag, v.Texts())
+			}
+			if !v.HasText("🔒 锁屏") {
+				t.Fatalf("locale %q expected compact Chinese badge 🔒 锁屏, got %v", tag, v.Texts())
+			}
+			for _, txt := range v.Texts() {
+				if strings.Contains(txt, "Locked") || strings.Contains(txt, "locked") {
+					t.Fatalf("locale %q leaked English lock copy %q when keyboard open: %v", tag, txt, v.Texts())
+				}
+			}
+			if got := v.remote.currentLang(); got != domain.LanguageChinese {
+				t.Fatalf("locale %q resolved currentLang=%q, want zh", tag, got)
+			}
+		})
+	}
+
+	// 3. English locales (en, en-US) render concise English badges & English remote-error toast.
+	for _, tag := range []string{"en", "en-US"} {
+		t.Run("en_locale_"+tag, func(t *testing.T) {
+			v, _ := renderWithBuiltinKeyboard(t, nil)
+			v.SetLocale(tag)
+			v.Resize(1180, 820)
+			v.Frame()
+			v.message(availableScreen)
+			v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+			if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":1}`)); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			stage := v.bounds("桌面画面")
+			pill := v.bounds("🔒 Locked · Type")
+			if pill.W > 150 || pill.H < 27 || pill.H > 29 {
+				t.Fatalf("locale %q expected compact English lock pill <=150x28pt, got %+v", tag, pill)
+			}
+			if pill.Y+pill.H > stage.Y+stage.H*0.25 {
+				t.Fatalf("locale %q English lock pill must stay in top area: pill=%+v stage=%+v", tag, pill, stage)
+			}
+
+			v.click("🔒 Locked · Type")
+			v.Frame()
+			if _, found := v.Find("全屏锁屏浮标"); found {
+				t.Fatalf("locale %q stage lock overlay must not render while keyboard open: %v", tag, v.Texts())
+			}
+			if !v.HasText("🔒 Locked") {
+				t.Fatalf("locale %q expected compact English micro-badge 🔒 Locked, got %v", tag, v.Texts())
+			}
+			if badge := v.bounds("键盘状态胶囊"); badge.W > 96 {
+				t.Fatalf("locale %q English lock micro-badge too wide: %.1f (%+v)", tag, badge.W, badge)
+			}
+			if got := v.remote.currentLang(); got != domain.LanguageEnglish {
+				t.Fatalf("locale %q resolved currentLang=%q, want en", tag, got)
+			}
+			v.message(`{"type":"remote-error","code":"screen_locked"}`)
+			v.Frame()
+			if !strings.Contains(v.remote.desktop.toast, "locked") {
+				t.Fatalf("locale %q expected English screen_locked toast, got %q", tag, v.remote.desktop.toast)
+			}
+		})
+	}
+
+	// 4. Portrait keyboard input deck renders a single compact micro-badge (no full-width verbose banner).
+	t.Run("portrait_keyboard_compact_lock_badge", func(t *testing.T) {
+		v, _ := renderWithBuiltinKeyboard(t, nil)
+		v.Resize(390, 844)
+		v.Frame()
+		v.message(availableScreen)
+		v.remote.setComposerMode("keyboard", true)
+		if err := v.remote.receiveInputMirrorJSON([]byte(`{"type":"input-mirror-state","active":false,"editable":false,"screenLocked":true,"revision":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !v.HasText("🔒 锁屏") {
+			t.Fatalf("expected compact portrait lock micro-badge 🔒 锁屏, got %v", v.Texts())
+		}
+		if badge := v.bounds("键盘状态徽章"); badge.W > 96 {
+			t.Fatalf("portrait lock micro-badge must stay compact (<=96pt), got W=%.1f (%+v)", badge.W, badge)
+		}
+		if v.HasText("内置键盘 · 按键直发电脑") || v.HasText("🔒 锁屏 · 输密码") {
+			t.Fatalf("portrait lock keyboard deck must not duplicate hints: %v", v.Texts())
+		}
+	})
 }
 
 func TestIPadFloatingOrHardwareKeyboardNotDismissedBySafeAreaGuard(t *testing.T) {

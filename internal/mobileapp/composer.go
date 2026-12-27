@@ -8,7 +8,6 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
@@ -97,10 +96,7 @@ func composerMetrics(sz ui.Size) composerLayout {
 }
 
 func composerStrings(ctx *ui.Context) func(string, ...any) string {
-	lang := domain.Language(ctx.Locale())
-	if lang == "" {
-		lang = domain.LanguageChinese
-	}
+	lang := mobileLocale(ctx)
 	return func(key string, args ...any) string { return i18n.T(lang, "mobile.composer."+key, args...) }
 }
 

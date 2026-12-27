@@ -491,8 +491,11 @@ func TestInputMirrorSyncDebounceEchoGuardSecureAndFallback(t *testing.T) {
 	if a.text.Peek() != "" || a.mirror.state.Text != "" {
 		t.Fatalf("secure field leaked plaintext: text=%q state=%+v", a.text.Peek(), a.mirror.state)
 	}
-	if !v.HasText("🔒 电脑密码框 · 安全输入") {
-		t.Fatalf("expected secure banner, got texts=%v", v.Texts())
+	if !v.HasText("🔒 密码") {
+		t.Fatalf("expected compact secure micro-badge 🔒 密码, got texts=%v", v.Texts())
+	}
+	if badge := v.bounds("键盘状态徽章"); badge.W > 96 {
+		t.Fatalf("expected compact portrait secure micro-badge width <=96pt, got %.1f (%+v)", badge.W, badge)
 	}
 	// Typing into secure field does NOT emit input-mirror-edit.
 	v.messages = nil

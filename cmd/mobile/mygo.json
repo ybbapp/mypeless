@@ -12,6 +12,7 @@
     "backgroundModes": ["audio", "voip"],
     "orientations": ["portrait", "landscape"],
     "infoPlist": {
+      "CFBundleLocalizations": ["zh-Hans", "zh-Hant", "en"],
       "NSAppTransportSecurity": {"NSAllowsLocalNetworking": true},
       "NSBonjourServices": ["_mypeless._tcp"],
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",

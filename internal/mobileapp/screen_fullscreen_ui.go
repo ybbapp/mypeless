@@ -8,6 +8,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
@@ -569,8 +570,16 @@ func (a *app) ipadLandscapeKeyboardBar() {
 			drawIcon(p, r, "keyboard-down", s.Hex("#93C5FD"))
 		})
 
-		// Deduplicated i18n status capsule (never duplicates secure text).
-		ui.DynamicOn(func() [5]string {
+		// Deduplicated i18n status micro-badge / capsule (never duplicates secure or lock text).
+		type capsuleKey struct {
+			locked   bool
+			active   string
+			preedit  string
+			lastSent string
+			mods     string
+			lang     domain.Language
+		}
+		ui.DynamicOn(func() capsuleKey {
 			a.revision.Get()
 			if a.mirrorTick != nil {
 				a.mirrorTick.Get()
@@ -583,11 +592,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 			if a.builtinLastSent != nil {
 				lastSent = a.builtinLastSent.Get()
 			}
-			locked := "0"
-			if a.mirror.screenLocked {
-				locked = "1"
-			}
-			active := "0"
+			active := ""
 			if a.isMirrorActive() {
 				if a.mirror.state.Secure {
 					active = "secure"
@@ -595,16 +600,25 @@ func (a *app) ipadLandscapeKeyboardBar() {
 					active = "mirror:" + a.mirror.state.AppName
 				}
 			}
-			return [5]string{locked, active, preedit, lastSent, a.modifierHint()}
-		}, func(st [5]string) {
-			preedit, lastSent, mods := st[2], st[3], st[4]
+			return capsuleKey{
+				locked:   a.mirror.screenLocked,
+				active:   active,
+				preedit:  preedit,
+				lastSent: lastSent,
+				mods:     a.modifierHint(),
+				lang:     a.resolveLocale(ctx),
+			}
+		}, func(st capsuleKey) {
 			text, isWarning, hasBanner := a.inputMirrorBannerInfo(ctx, true)
 			bg := s.Hex("#FFFFFF").Alpha(0.06)
 			border := s.Hex("#FFFFFF").Alpha(0.10)
 			fg := s.Hex("#CBD5E1")
+			padX := float32(10)
+			maxW := float32(180)
+			fontSize := float32(12)
 			switch {
-			case mods != "":
-				text = t("armed", mods)
+			case st.mods != "":
+				text = t("armed", st.mods)
 				bg = s.Hex("#3B82F6").Alpha(0.20)
 				border = s.Hex("#60A5FA").Alpha(0.42)
 				fg = s.Hex("#93C5FD")
@@ -613,29 +627,32 @@ func (a *app) ipadLandscapeKeyboardBar() {
 					bg = s.Hex("#D97706").Alpha(0.20)
 					border = s.Hex("#FBBF24").Alpha(0.42)
 					fg = s.Hex("#FDE68A")
+					padX = 8
+					maxW = 96
+					fontSize = 11.5
 				} else {
 					bg = s.Hex("#3B82F6").Alpha(0.18)
 					border = s.Hex("#60A5FA").Alpha(0.36)
 					fg = s.Hex("#BFDBFE")
 				}
-			case preedit != "":
-				text = preedit
+			case st.preedit != "":
+				text = st.preedit
 				bg = s.Hex("#3B82F6").Alpha(0.18)
 				border = s.Hex("#60A5FA").Alpha(0.36)
 				fg = s.Hex("#93C5FD")
-			case lastSent != "":
-				text = t("directSent", lastSent)
+			case st.lastSent != "":
+				text = t("directSent", st.lastSent)
 			default:
-				text = i18n.T(mobileLocale(ctx), "mobile.keyboard.directShort")
+				text = i18n.T(st.lang, "mobile.keyboard.directShort")
 			}
 			ui.Box().KeepFocus().Label("键盘状态胶囊").Style(
-				s.Height(30), s.MaxWidth(240), s.Padding(0, 10), s.NoShrink(true),
+				s.Height(28), s.MaxWidth(maxW), s.Padding(0, padX), s.NoShrink(true),
 				s.Radius(radiusPill), s.Background(bg),
 				s.BorderWidth(1), s.BorderColor(border),
 				s.Align(s.Center), s.Justify(s.Center),
 			).Children(func() {
 				ui.Text(text).Style(
-					s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(fg),
+					s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg),
 					s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
 				)
 			})

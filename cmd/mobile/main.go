@@ -8,6 +8,7 @@ import (
 )
 
 func main() {
+	mygo.App.SetLanguages(mobileapp.SupportedLanguages()...)
 	mygo.App.WhenReady(mobileapp.Open)
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

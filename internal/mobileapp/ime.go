@@ -21,7 +21,6 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
@@ -709,10 +708,7 @@ func (remote *app) imeSettings() {
 
 	// Card 3: 输入法算力主机
 	settingsCard(th, func() {
-		lang := domain.Language(ui.Current().Locale())
-		if lang == "" {
-			lang = domain.LanguageChinese
-		}
+		lang := mobileLocale(ui.Current())
 		imeMode := remote.imeSelectionMode()
 		modeText := i18n.T(lang, "mobile.ime.mode.followHost")
 		if imeMode == imeSelectionPinned {

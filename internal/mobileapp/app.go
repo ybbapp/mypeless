@@ -14,11 +14,23 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/locales/zh-Hans"
+	_ "github.com/egoist/mygo/locales/zh-Hant"
 	"github.com/egoist/mygo/plugins/camera"
 	"github.com/egoist/mygo/plugins/permissionflow"
 	"github.com/egoist/mygo/plugins/sensors"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
+
+var mobileSupportedLanguages = []string{"zh-Hans", "zh-Hant", "en"}
+
+// SupportedLanguages returns the BCP 47 language tags declared to MyGo so
+// App.Locale() / ctx.Locale() follow the user's system language (Chinese or
+// English) instead of collapsing to MyGo's default ["en"].
+func SupportedLanguages() []string {
+	return slices.Clone(mobileSupportedLanguages)
+}
 
 type app struct {
 	packJobs                               chan packJob
@@ -56,6 +68,7 @@ type app struct {
 	edge                                   string
 	status, tools                          string
 	dark, settings                         bool
+	uiLang                                 domain.Language
 	systemBarSynced, systemBarDark         bool
 	manualPair, hostMenuOpen               bool
 	lan                                    lanDiscoveryState
@@ -254,6 +267,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 }
 
 func Open() {
+	mygo.App.SetLanguages(mobileSupportedLanguages...)
 	remote := newApp(mygo.Haptics, nil)
 	remote.pad.send = func(message command) bool {
 		if remote.peer != nil && (remote.hasControl() || message.Type == "request-control" || message.Type == "cancel-control-request") {

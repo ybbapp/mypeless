@@ -56,6 +56,10 @@ func (remote *app) view() {
 	context := ui.Current()
 	remote.now = context.Now
 	remote.after = context.After
+	remote.uiLang = remote.resolveLocale(context)
+	ui.Watch(func() domain.Language { return remote.resolveLocale(context) }, func(lang, _ domain.Language) {
+		remote.uiLang = lang
+	})
 	remote.applyTheme(context)
 	ui.Watch(func() bool { return context.Theme().Dark }, func(dark, _ bool) {
 		remote.dark = dark
@@ -1251,10 +1255,7 @@ func (remote *app) preferences() {
 		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
 		s.Radius(radiusCard), s.NoShrink(true),
 	).Children(func() {
-		lang := domain.Language(ui.Current().Locale())
-		if lang == "" {
-			lang = domain.LanguageChinese
-		}
+		lang := remote.resolveLocale(ui.Current())
 		isDirectFast := normalizeScreenTransport(remote.prefs.ScreenTransport) == screenTransportUDPFEC
 		modeKey := "screen.transport.webrtc"
 		if isDirectFast {
@@ -2004,10 +2005,7 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 											drawIcon(p, r, "check", th.AccentText)
 										})
 									} else if remote.isManualHost(targetLink) {
-										lang := domain.Language(ctx.Locale())
-										if lang == "" {
-											lang = domain.LanguageChinese
-										}
+										lang := remote.resolveLocale(ctx)
 										ui.Box().Style(s.Padding(2, 6), s.Radius(radiusPill), s.Background(th.AccentSoft), s.NoShrink(true)).Children(func() {
 											ui.Text(i18n.T(lang, "mobile.host.mode.manualShort")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
 										})
@@ -2017,10 +2015,7 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 						})
 					}
 					if len(remote.recent) > 0 {
-						lang := domain.Language(ctx.Locale())
-						if lang == "" {
-							lang = domain.LanguageChinese
-						}
+						lang := remote.resolveLocale(ctx)
 						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 6), s.Background(dividerColor))
 						isAuto := remote.hostSelectionMode() == hostSelectModeAuto
 						autoBg := s.Transparent

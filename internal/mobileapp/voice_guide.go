@@ -143,10 +143,7 @@ func (g *voiceGuideState) mastered() bool {
 }
 
 func voiceGuideLocale(ctx *ui.Context) domain.Language {
-	if ctx != nil && domain.Language(ctx.Locale()) == domain.LanguageEnglish {
-		return domain.LanguageEnglish
-	}
-	return domain.LanguageChinese
+	return mobileLocale(ctx)
 }
 
 func voiceGuideCopy(ctx *ui.Context, key string) string {

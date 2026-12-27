@@ -11,11 +11,7 @@ import (
 )
 
 func mobileLang() domain.Language {
-	lang := domain.Language(ui.Current().Locale())
-	if lang == "" {
-		return domain.LanguageChinese
-	}
-	return lang
+	return mobileLocale(ui.Current())
 }
 
 func formatUpdateVersion(v string) string {
