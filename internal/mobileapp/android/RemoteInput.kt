@@ -966,6 +966,9 @@ class RemoteInput : MyGoPlugin {
             }
 
             if (activeCount >= 3 && event.pointerCount >= 3) {
+                if (tracking) {
+                    PluginHost.emit("remoteinput", "two", JSONObject().put("phase", "cancel"))
+                }
                 tracking = false
                 scrolling = false
                 twoCooldown = false
@@ -1025,10 +1028,13 @@ class RemoteInput : MyGoPlugin {
             }
 
             if (event.pointerCount == 2) {
-                val centerX = (event.getX(0) + event.getX(1)) / (2.0 * density)
-                val centerY = (event.getY(0) + event.getY(1)) / (2.0 * density)
-                val dx = centerX - lastX
-                val dy = centerY - lastY
+                val x0 = event.getX(0).toDouble() / density
+                val y0 = event.getY(0).toDouble() / density
+                val x1 = event.getX(1).toDouble() / density
+                val y1 = event.getY(1).toDouble() / density
+                val centerX = (x0 + x1) * 0.5
+                val centerY = (y0 + y1) * 0.5
+                val spread = hypot(x1 - x0, y1 - y0)
                 when (action) {
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         cancelUnderlying(event)
@@ -1036,20 +1042,36 @@ class RemoteInput : MyGoPlugin {
                         scrolling = false
                         lastX = centerX
                         lastY = centerY
+                        PluginHost.emit(
+                            "remoteinput",
+                            "two",
+                            JSONObject()
+                                .put("phase", "begin")
+                                .put("cx", centerX)
+                                .put("cy", centerY)
+                                .put("spread", spread)
+                        )
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (tracking && (scrolling || hypot(dx, dy) > 4.0)) {
-                            scrolling = true
+                        if (tracking) {
                             lastX = centerX
                             lastY = centerY
-                            PluginHost.emit("remoteinput", "two", JSONObject().put("dx", dx).put("dy", dy))
+                            PluginHost.emit(
+                                "remoteinput",
+                                "two",
+                                JSONObject()
+                                    .put("phase", "move")
+                                    .put("cx", centerX)
+                                    .put("cy", centerY)
+                                    .put("spread", spread)
+                            )
                         }
                         return true
                     }
                     MotionEvent.ACTION_POINTER_UP -> {
-                        if (tracking && !scrolling && event.eventTime - event.downTime < 320) {
-                            PluginHost.emit("remoteinput", "two", JSONObject().put("tap", true))
+                        if (tracking) {
+                            PluginHost.emit("remoteinput", "two", JSONObject().put("phase", "end"))
                         }
                         tracking = false
                         scrolling = false
@@ -1058,6 +1080,9 @@ class RemoteInput : MyGoPlugin {
                         return true
                     }
                     MotionEvent.ACTION_CANCEL -> {
+                        if (tracking) {
+                            PluginHost.emit("remoteinput", "two", JSONObject().put("phase", "cancel"))
+                        }
                         tracking = false
                         scrolling = false
                         underlyingCanceled = false
@@ -1065,6 +1090,9 @@ class RemoteInput : MyGoPlugin {
                     }
                 }
             } else {
+                if (tracking) {
+                    PluginHost.emit("remoteinput", "two", JSONObject().put("phase", "end"))
+                }
                 tracking = false
                 scrolling = false
             }

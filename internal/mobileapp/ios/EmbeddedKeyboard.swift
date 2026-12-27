@@ -3,8 +3,10 @@ import UIKit
 // Hosts the native Mypeless keyboard (CandidateBar + EnglishSuggestions + CandidateGridPanel +
 // KeyboardGrid + OneHandedRail + KeyPopupView) docked flush to the bottom of the host UIWindow,
 // reusing the exact shared PinyinWorker, ExternalPackLoader, UserLexiconStore, and KeyboardLayoutSpec.
-final class EmbeddedKeyboardHostView: UIView {
+final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
+    private let topEdgeSwipeZoneHeight: CGFloat = 28
+    private let swipeDismissMinDistance: CGFloat = 36
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let topHairline = UIView()
     private let contentStack = UIView()
@@ -140,6 +142,12 @@ final class EmbeddedKeyboardHostView: UIView {
 
         popupOverlay.isUserInteractionEnabled = false
         addSubview(popupOverlay)
+
+        let dismissSwipe = UIPanGestureRecognizer(target: self, action: #selector(handleTopEdgeDismissPan(_:)))
+        dismissSwipe.maximumNumberOfTouches = 1
+        dismissSwipe.cancelsTouchesInView = false
+        dismissSwipe.delegate = self
+        addGestureRecognizer(dismissSwipe)
 
         lexiconQueue.async { [weak self] in
             let store = UserLexiconStore()
@@ -319,16 +327,47 @@ final class EmbeddedKeyboardHostView: UIView {
         lastReportedHeight = -1
     }
 
+    private func isPadLandscapeContainer(_ size: CGSize) -> Bool {
+        size.width > size.height && min(size.width, size.height) >= 560 && size.width >= 900
+    }
+
     func preferredContentHeight(in containerSize: CGSize) -> CGFloat {
-        let isCompact = containerSize.width > containerSize.height && containerSize.height < 500
-        return heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField).totalHeight
+        let isPadLandscape = isPadLandscapeContainer(containerSize)
+        let isCompact = !isPadLandscape && containerSize.width > containerSize.height && containerSize.height < 500
+        return heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField, isPadLandscape: isPadLandscape).totalHeight
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        let loc = pan.location(in: self)
+        guard loc.y <= topEdgeSwipeZoneHeight else { return false }
+        let vel = pan.velocity(in: self)
+        return vel.y > 0 && abs(vel.y) > abs(vel.x) * 1.2
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func handleTopEdgeDismissPan(_ pan: UIPanGestureRecognizer) {
+        guard pan.state == .changed || pan.state == .ended else { return }
+        let t = pan.translation(in: self)
+        if t.y >= swipeDismissMinDistance && t.y > abs(t.x) * 1.3 {
+            pan.isEnabled = false
+            pan.isEnabled = true
+            emitEvent(["action": "hide"])
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let safeBottom = safeAreaInsets.bottom
-        let isCompact = bounds.width > bounds.height && (window?.bounds.height ?? bounds.height) < 500
-        let metrics = heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField)
+        let containerSize = window?.bounds.size ?? bounds.size
+        let isPadLandscape = isPadLandscapeContainer(containerSize)
+        let isCompact = !isPadLandscape && bounds.width > bounds.height && containerSize.height < 500
+        let metrics = heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField, isPadLandscape: isPadLandscape)
 
         blurView.frame = bounds
         topHairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 1.0 / UIScreen.main.scale)
@@ -348,7 +387,7 @@ final class EmbeddedKeyboardHostView: UIView {
         bodyContainer.frame = CGRect(x: 0, y: bodyY, width: bounds.width, height: bodyH)
         candidateGrid.frame = bodyContainer.bounds
 
-        let effectiveOneHanded: OneHandedMode = (isCompact || expandedCandidates) ? .off : oneHandedMode
+        let effectiveOneHanded: OneHandedMode = (isCompact || isPadLandscape || expandedCandidates) ? .off : oneHandedMode
         if effectiveOneHanded == .off {
             oneHandedRail.isHidden = true
             keyboardGrid.frame = bodyContainer.bounds

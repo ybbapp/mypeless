@@ -11,9 +11,16 @@ import (
 
 const (
 	// cursorBlendGain pulls the predicted local cursor smoothly toward the
-	// authoritative Mac coordinate while eliminating rubber-banding on tiny RTTs.
-	cursorBlendGain         = 0.35
+	// authoritative Mac coordinate once pointer motion settles.
+	cursorBlendGain = 0.35
+	// cursorBackwardBlendGain uses ultra-low correction weight when RTT-delayed
+	// remote coordinates pull opposite to active local finger motion.
+	cursorBackwardBlendGain = 0.04
+	cursorForwardBlendGain  = 0.16
+	cursorSettleBlendGain   = 0.22
 	cursorSnapDist          = 0.08
+	cursorActiveSnapDist    = 0.24
+	cursorPredSettleTime    = 45 * time.Millisecond
 	cursorPredActiveTime    = 180 * time.Millisecond
 	cursorClickHaloDuration = 160 * time.Millisecond
 )
@@ -30,6 +37,8 @@ type remoteCursorState struct {
 	Lens        *domain.ScreenCursorLens
 	PredX       float64
 	PredY       float64
+	LastPredDX  float64
+	LastPredDY  float64
 	LastPredAt  time.Time
 	ClickAt     time.Time
 	ClickButton string
@@ -59,17 +68,48 @@ func (c *remoteCursorState) applyRemote(msg domain.ScreenCursorState, now time.T
 		c.Lens = nil
 	}
 
-	if displayChanged || c.LastPredAt.IsZero() || now.Sub(c.LastPredAt) > cursorPredActiveTime {
+	if displayChanged || c.LastPredAt.IsZero() {
+		c.PredX, c.PredY = c.RemoteX, c.RemoteY
+		c.LastPredDX, c.LastPredDY = 0, 0
+		return
+	}
+	age := now.Sub(c.LastPredAt)
+	if age > cursorPredActiveTime {
+		c.PredX, c.PredY = c.RemoteX, c.RemoteY
+		c.LastPredDX, c.LastPredDY = 0, 0
+		return
+	}
+	errX := c.RemoteX - c.PredX
+	errY := c.RemoteY - c.PredY
+	dist := math.Hypot(errX, errY)
+
+	// While actively predicting, keep a larger snap threshold so normal fast
+	// drags over Wi-Fi RTT never hard-snap backwards to a stale echo.
+	snapDist := cursorSnapDist
+	if age <= cursorPredSettleTime {
+		snapDist = cursorActiveSnapDist
+	}
+	if dist >= snapDist {
 		c.PredX, c.PredY = c.RemoteX, c.RemoteY
 		return
 	}
-	dist := math.Hypot(c.RemoteX-c.PredX, c.RemoteY-c.PredY)
-	if dist >= cursorSnapDist {
-		c.PredX, c.PredY = c.RemoteX, c.RemoteY
-		return
+
+	// Suppress backward RTT pull-back while local motion is active, then
+	// smoothly converge toward the authoritative coordinate after stopping.
+	gain := cursorBlendGain
+	if age <= cursorPredSettleTime {
+		if errX*c.LastPredDX+errY*c.LastPredDY < 0 {
+			gain = cursorBackwardBlendGain
+		} else {
+			gain = cursorForwardBlendGain
+		}
+	} else {
+		progress := float64(age-cursorPredSettleTime) / float64(cursorPredActiveTime-cursorPredSettleTime)
+		progress = min(1, max(0, progress))
+		gain = cursorSettleBlendGain + (cursorBlendGain-cursorSettleBlendGain)*progress
 	}
-	c.PredX += (c.RemoteX - c.PredX) * cursorBlendGain
-	c.PredY += (c.RemoteY - c.PredY) * cursorBlendGain
+	c.PredX += errX * gain
+	c.PredY += errY * gain
 }
 
 // applyLocalDelta immediately advances the predicted normalized cursor position
@@ -78,8 +118,19 @@ func (c *remoteCursorState) applyLocalDelta(dx, dy, dispW, dispH float64, now ti
 	if !c.HasRemote || dispW <= 0 || dispH <= 0 {
 		return
 	}
-	c.PredX = min(1, max(0, c.PredX+dx/dispW))
-	c.PredY = min(1, max(0, c.PredY+dy/dispH))
+	ndx := dx / dispW
+	ndy := dy / dispH
+	c.PredX = min(1, max(0, c.PredX+ndx))
+	c.PredY = min(1, max(0, c.PredY+ndy))
+	if ndx != 0 || ndy != 0 {
+		if !c.LastPredAt.IsZero() && now.Sub(c.LastPredAt) <= cursorPredSettleTime {
+			c.LastPredDX = c.LastPredDX*0.5 + ndx*0.5
+			c.LastPredDY = c.LastPredDY*0.5 + ndy*0.5
+		} else {
+			c.LastPredDX = ndx
+			c.LastPredDY = ndy
+		}
+	}
 	c.LastPredAt = now
 }
 
@@ -135,11 +186,28 @@ func cursorScreenPoint(container ui.Rect, imgW, imgH int, nx, ny float64, lens *
 }
 
 func (a *app) activeDisplayLogicalSize() (float64, float64) {
+	// Prefer the active display's logical point dimensions when available so
+	// Retina 2x encoded pixel sizes never skew cursor prediction step lengths.
+	for _, d := range a.desktop.state.Displays {
+		if d.Active && d.Width > 0 && d.Height > 0 {
+			w, h := float64(d.Width), float64(d.Height)
+			if max(w, h) > 2200 {
+				w /= 2
+				h /= 2
+			}
+			return w, h
+		}
+	}
 	if a.pad.screen.x > 0 && a.pad.screen.y > 0 {
 		return a.pad.screen.x, a.pad.screen.y
 	}
 	if a.desktop.state.Width > 0 && a.desktop.state.Height > 0 {
-		return float64(a.desktop.state.Width), float64(a.desktop.state.Height)
+		w, h := float64(a.desktop.state.Width), float64(a.desktop.state.Height)
+		if max(w, h) > 2200 {
+			w /= 2
+			h /= 2
+		}
+		return w, h
 	}
 	return 1920, 1080
 }

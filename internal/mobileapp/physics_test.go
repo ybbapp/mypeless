@@ -58,6 +58,193 @@ func setupPad() (*pad, *recorder) {
 	return &pad{size: point{400, 500}, screen: point{2000, 1200}, send: record.send, haptic: record}, record
 }
 
+func TestTwoFingerArbiterIntentLockingAndHysteresis(t *testing.T) {
+	t0 := time.Unix(7000, 0)
+
+	t.Run("two-finger scroll locks and never mis-triggers pinch even when spread changes later", func(t *testing.T) {
+		var arb twoFingerArbiter
+		arb.begin(300, 300, 100, t0, true, 1.0)
+		// Sub-threshold jitter inside deadzone emits nothing.
+		if act := arb.move(304, 304, 105, t0.Add(16*time.Millisecond)); act.kind != twoFingerActionNone {
+			t.Fatalf("expected deadzone suppression, got %+v", act)
+		}
+		// Move center 14pt vertically with small spread change (3pt < 12pt, ratio 14/4=3.5 >= 1.4) -> locks scroll.
+		act := arb.move(301, 314, 103, t0.Add(32*time.Millisecond))
+		if arb.state != twoFingerScrollLocked || act.kind != twoFingerActionScroll {
+			t.Fatalf("expected TwoFingerScrollLocked, got state=%v act=%+v", arb.state, act)
+		}
+		// Subsequent large finger spread (+40pt) during the same gesture MUST stay scroll-locked and never pinch!
+		act2 := arb.move(301, 340, 143, t0.Add(48*time.Millisecond))
+		if arb.state != twoFingerScrollLocked || act2.kind != twoFingerActionScroll {
+			t.Fatalf("scroll lock must never switch to pinch mid-gesture, got state=%v act=%+v", arb.state, act2)
+		}
+		if endAct := arb.end(t0.Add(64*time.Millisecond), false); endAct.kind == twoFingerActionPinchEnd {
+			t.Fatalf("scroll gesture must never emit PinchEnd, got %+v", endAct)
+		}
+	})
+
+	t.Run("two-finger pinch locks and never emits scroll even when center drifts later", func(t *testing.T) {
+		var arb twoFingerArbiter
+		arb.begin(300, 300, 100, t0, true, 1.0)
+		// Spread changes by +22pt (>=14pt, +22% >= 8%, ratio 22/(2+1)=7.3 >= 0.85) -> locks pinch.
+		act := arb.move(302, 300, 122, t0.Add(16*time.Millisecond))
+		if arb.state != twoFingerPinchLocked || act.kind != twoFingerActionPinchPreview {
+			t.Fatalf("expected PinchZoomLocked, got state=%v act=%+v", arb.state, act)
+		}
+		// Large center drift (+45pt) mid-pinch MUST stay pinch-locked and never emit scroll!
+		act2 := arb.move(347, 320, 162, t0.Add(32*time.Millisecond))
+		if arb.state != twoFingerPinchLocked || act2.kind != twoFingerActionPinchPreview {
+			t.Fatalf("pinch lock must never switch to scroll mid-gesture, got state=%v act=%+v", arb.state, act2)
+		}
+		endAct := arb.end(t0.Add(48*time.Millisecond), false)
+		if endAct.kind != twoFingerActionPinchEnd || endAct.finalZoom != 1.6 {
+			t.Fatalf("expected PinchEnd snapped to 1.6x, got %+v", endAct)
+		}
+	})
+
+	t.Run("quick two-finger tap emits right-click", func(t *testing.T) {
+		var arb twoFingerArbiter
+		arb.begin(300, 300, 90, t0, true, 1.0)
+		arb.move(302, 301, 92, t0.Add(40*time.Millisecond))
+		endAct := arb.end(t0.Add(90*time.Millisecond), false)
+		if endAct.kind != twoFingerActionTap {
+			t.Fatalf("expected two-finger tap, got %+v", endAct)
+		}
+	})
+}
+
+func TestIPadFullscreenCanvasGainInstantTapNoLongPressSwitcherAndTouchGen(t *testing.T) {
+	now := time.Unix(8000, 0)
+	pad, record := setupPad()
+	pad.size = point{1060, 760}
+	pad.screen = point{1920, 1080}
+	pad.fullscreenCanvas = true
+	pad.disallowHoldSwitcher = true
+	pad.SystemSwitcherSupported = true
+	pad.zoomScale = 1.0
+
+	// 1. Slow drag (50pt over 800ms -> ~62.5 pt/s) on iPad 1060x760 canvas:
+	//    Old collapsed gain produced < 6px; recalibrated ergonomic gain moves smoothly >= 30px!
+	pad.press(point{200, 200}, now)
+	for i := 1; i <= 10; i++ {
+		now = now.Add(80 * time.Millisecond)
+		pad.move(point{200 + float64(i)*5, 200}, now)
+	}
+	pad.release(now, false)
+	var totalDX1x float64
+	for _, m := range record.snapshot() {
+		if m.Type == "m" {
+			totalDX1x += m.DX
+		}
+	}
+	if totalDX1x < 30 {
+		t.Fatalf("expected responsive iPad slow-drag travel (>=30px), got %.1fpx", totalDX1x)
+	}
+
+	// 2. Zoomed 2.2x applies gentle inverse scaling (1/pow(2.2, 0.35) ≈ 0.76) for finer aiming.
+	record.messages = nil
+	pad.zoomScale = 2.2
+	now = now.Add(200 * time.Millisecond)
+	pad.press(point{200, 200}, now)
+	for i := 1; i <= 10; i++ {
+		now = now.Add(80 * time.Millisecond)
+		pad.move(point{200 + float64(i)*5, 200}, now)
+	}
+	pad.release(now, false)
+	var totalDX22x float64
+	for _, m := range record.snapshot() {
+		if m.Type == "m" {
+			totalDX22x += m.DX
+		}
+	}
+	if !(totalDX22x > totalDX1x*0.65 && totalDX22x < totalDX1x*0.88) {
+		t.Fatalf("expected gentle inverse zoom scaling at 2.2x: 1x=%.1f 2.2x=%.1f", totalDX1x, totalDX22x)
+	}
+
+	// 3. First frame crossing 2.5pt deadzone subtracts deadzone excess (no jump spike).
+	record.messages = nil
+	pad.zoomScale = 1.0
+	now = now.Add(200 * time.Millisecond)
+	pad.press(point{400, 400}, now)
+	pad.move(point{402.0, 400}, now.Add(16*time.Millisecond)) // inside 2.5pt deadzone
+	if len(record.snapshot()) != 0 {
+		t.Fatalf("movement inside 2.5pt deadzone should not emit pointer delta: %+v", record.snapshot())
+	}
+	pad.move(point{403.0, 400}, now.Add(32*time.Millisecond)) // excess = 0.5pt -> tiny smooth step
+	pad.release(now.Add(48*time.Millisecond), false)
+	for _, m := range record.snapshot() {
+		if m.Type == "m" && math.Abs(m.DX) > 6 {
+			t.Fatalf("crossing 2.5pt deadzone caused first-frame spike: %+v", m)
+		}
+	}
+
+	// 4. Instant single tap sends mouse-click(left, 1) IMMEDIATELY (no 350ms wait!),
+	//    and in-place 2nd tap within 260ms sends mouse-click(left, 2).
+	record.messages = nil
+	now = now.Add(300 * time.Millisecond)
+	pad.press(point{500, 300}, now)
+	pad.release(now.Add(40*time.Millisecond), false)
+	msgs := record.snapshot()
+	if len(msgs) != 1 || msgs[0].Type != "mouse-click" || msgs[0].Button != "left" || msgs[0].Count != 1 {
+		t.Fatalf("expected immediate left click on fullscreen tap release (0ms delay), got %+v", msgs)
+	}
+	pad.press(point{505, 302}, now.Add(120*time.Millisecond))
+	pad.release(now.Add(160*time.Millisecond), false)
+	msgs = record.snapshot()
+	if len(msgs) != 2 || msgs[1].Type != "mouse-click" || msgs[1].Button != "left" || msgs[1].Count != 2 {
+		t.Fatalf("expected in-place double click within 260ms, got %+v", msgs)
+	}
+
+	// 5. Fullscreen canvas disables 360ms long-press Cmd+Tab switcher.
+	record.messages = nil
+	now = now.Add(400 * time.Millisecond)
+	pad.press(point{500, 300}, now)
+	pad.hold(now.Add(500 * time.Millisecond))
+	if pad.SystemSwitcherActive || pad.switching {
+		t.Fatal("fullscreen canvas must disable 360ms long-press Cmd+Tab switcher")
+	}
+	pad.release(now.Add(520*time.Millisecond), false)
+	for _, m := range record.snapshot() {
+		if m.Type == "app-switch" {
+			t.Fatalf("fullscreen canvas must never emit app-switch on long press: %+v", m)
+		}
+	}
+}
+
+func TestFullscreenTouchGenerationAcceptsImmediatePressAfterTwoFingerEnd(t *testing.T) {
+	now := time.Unix(9000, 0)
+	v := render(t, func(a *app) {
+		a.now = func() time.Time { return now }
+	})
+	v.Resize(1180, 820)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	// Complete a two-finger scroll gesture.
+	v.remote.handleTwoFingerGesture(now, "begin", 400, 400, 90, 0, 0, false)
+	now = now.Add(16 * time.Millisecond)
+	v.remote.handleTwoFingerGesture(now, "move", 400, 420, 91, 0, 0, false)
+	now = now.Add(16 * time.Millisecond)
+	v.remote.handleTwoFingerGesture(now, "end", 400, 420, 91, 0, 0, false)
+
+	// Immediately (only 16ms later, well inside old 180-300ms suppressUntil/blockUntil)
+	// tap the fullscreen stage -> MUST register an immediate left click (NOT swallowed!).
+	v.messages = nil
+	stage := v.bounds("桌面画面")
+	v.tap(stage.Center())
+	gotClick := false
+	for _, m := range v.messages {
+		if m.Type == "mouse-click" && m.Button == "left" && m.Count == 1 {
+			gotClick = true
+		}
+	}
+	if !gotClick {
+		t.Fatalf("expected immediate single-finger tap right after two-finger gesture to succeed without 180-300ms swallow, got %+v", v.messages)
+	}
+}
+
 func TestAdaptiveGain(t *testing.T) {
 	for speed := 1.; speed <= 1500; speed++ {
 		if gain(speed) < gain(speed-1) || gain(speed)-gain(speed-1) > .003 {

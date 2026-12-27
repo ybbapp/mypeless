@@ -388,6 +388,7 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 		}
 		return
 	case "commit":
+		a.clearSecureFieldSubmit()
 		if a.builtinPreedit != nil && a.builtinPreedit.Peek() != "" {
 			a.builtinPreedit.Set("")
 		}
@@ -419,6 +420,7 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 		}
 		return
 	case "delete":
+		a.clearSecureFieldSubmit()
 		mods := a.activeModifiers()
 		if len(mods) > 0 {
 			if a.pad.send(command{Type: "key", Key: "backspace", Modifiers: mods}) {
@@ -433,6 +435,7 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 		a.pad.send(command{Type: "key", Key: "backspace"})
 		return
 	case "space":
+		a.clearSecureFieldSubmit()
 		mods := a.activeModifiers()
 		if len(mods) > 0 {
 			if a.pad.send(command{Type: "key", Key: "space", Modifiers: mods}) {
@@ -451,6 +454,7 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 			a.flushInputMirrorEdit()
 		}
 		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+			a.noteSecureFieldSubmit()
 			a.consumeOnceModifiers()
 			if a.pad.haptic != nil {
 				a.pad.haptic.Success()

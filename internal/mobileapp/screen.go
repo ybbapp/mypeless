@@ -320,7 +320,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				keyframesReceived++
 			}
 			lastUnitW, lastUnitH, lastUnitLen, lastUnitHEVC = unit.width, unit.height, len(unit.data), unit.hevc
-			if !f.textureDisabled {
+			if !f.textureDisabled && f.textureDecoder != nil {
 				w, h, ok, hardErr := f.pushTexture(unit)
 				if ok {
 					failures = 0
@@ -332,26 +332,33 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 					stats.FPS++
 					continue
 				}
-				if hardErr {
-					f.textureFailures++
-					log.Printf("screen: zero-copy texture decode failed (hevc=%v len=%d key=%v count=%d main10=%v)", unit.hevc, len(unit.data), isKeyframeAccessUnit(unit.data, unit.hevc), f.textureFailures, f.caps.HEVCMain10)
-					if unit.hevc && f.caps.HEVCMain10 && !f.hevcMain10Disabled {
-						f.caps.HEVCMain10 = false
-						f.hevcMain10Disabled = true
-						log.Printf("screen: downgrading HEVC Main10 -> Main8 after texture decode failure")
-						sendCaps()
-						requestKey()
+				if !hardErr {
+					// Zero-copy decoder returned 0 (parameter set / buffering frame).
+					// Never fall through to CPU NV12 while zero-copy is active, or
+					// v.texture will oscillate between nil and non-nil and flicker.
+					continue
+				}
+				f.textureFailures++
+				log.Printf("screen: zero-copy texture decode failed (hevc=%v len=%d key=%v count=%d main10=%v)", unit.hevc, len(unit.data), isKeyframeAccessUnit(unit.data, unit.hevc), f.textureFailures, f.caps.HEVCMain10)
+				if unit.hevc && f.caps.HEVCMain10 && !f.hevcMain10Disabled {
+					f.caps.HEVCMain10 = false
+					f.hevcMain10Disabled = true
+					log.Printf("screen: downgrading HEVC Main10 -> Main8 after texture decode failure")
+					sendCaps()
+					requestKey()
+				}
+				if f.textureFailures >= 3 {
+					f.textureDisabled = true
+					f.caps.ZeroCopy = false
+					if f.setTextureVisible != nil {
+						f.setTextureVisible(false)
 					}
-					if f.textureFailures >= 3 {
-						f.textureDisabled = true
-						f.caps.ZeroCopy = false
-						if f.setTextureVisible != nil {
-							f.setTextureVisible(false)
-						}
-						log.Printf("screen: disabling zero-copy texture, falling back to NV12 decoder")
-						sendCaps()
-						requestKey()
-					}
+					log.Printf("screen: disabling zero-copy texture, falling back to NV12 decoder")
+					sendCaps()
+					requestKey()
+				} else {
+					requestKey()
+					continue
 				}
 			}
 			frame, err := decoder.decode(unit)
@@ -380,7 +387,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			if frame == nil {
 				continue
 			}
-			if f.setTextureVisible != nil {
+			if f.textureDisabled && f.setTextureVisible != nil {
 				f.setTextureVisible(false)
 			}
 			failures = 0
@@ -414,6 +421,11 @@ type desktopView struct {
 	soloConfirmArmed          bool
 	soloConfirmCancel         func()
 	zoom                      float64
+	pinchPreviewActive        bool
+	pinchPreviewZoom          float64
+	pinchBaseZoom             float64
+	pinchLastSyncAt           time.Time
+	pinchIdleCancel           func()
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
 	texture                   *native.Texture
@@ -421,6 +433,18 @@ type desktopView struct {
 	cursor                    remoteCursorState
 	blockUntil                time.Time
 	touching                  bool
+}
+
+func (v *desktopView) pinchVisualScale() float32 {
+	if !v.pinchPreviewActive || v.pinchPreviewZoom <= 0 {
+		return 1
+	}
+	streamZoom := v.state.Zoom
+	if streamZoom < 1 {
+		streamZoom = max(1, v.zoom)
+	}
+	scale := v.pinchPreviewZoom / streamZoom
+	return float32(min(4.0, max(0.35, scale)))
 }
 
 func (v *desktopView) isLargeScreen() bool {
@@ -710,6 +734,9 @@ func (v *desktopView) resetSession() {
 	if v.soloConfirmCancel != nil {
 		v.soloConfirmCancel()
 	}
+	if v.pinchIdleCancel != nil {
+		v.pinchIdleCancel()
+	}
 	*v = desktopView{
 		tabletKnown:         v.tabletKnown,
 		tablet:              v.tablet,
@@ -911,6 +938,10 @@ func (a *app) closeScreen() {
 	a.stopFeed()
 	a.clearScreenToast()
 	a.cancelSoloDisplayConfirm()
+	if a.desktop.pinchIdleCancel != nil {
+		a.desktop.pinchIdleCancel()
+		a.desktop.pinchIdleCancel = nil
+	}
 	keepExitLandscape := a.shouldKeepExitLandscape(a.desktop.isLandscape())
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
@@ -1047,8 +1078,98 @@ func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
 	}()
 }
 
+func (a *app) screenZoomPreview(zoom float64) {
+	v := &a.desktop
+	z := min(4.0, max(1.0, zoom))
+	v.pinchPreviewActive = true
+	v.pinchPreviewZoom = z
+	if v.surface != nil {
+		v.surface.Repaint()
+	}
+	if v.notice != "" {
+		return
+	}
+	follow := z > 1.01
+	a.pad.send(command{Type: "screen", Action: "zoom", Zoom: z, Follow: &follow})
+}
+
+func (a *app) cancelPinchPreview() {
+	v := &a.desktop
+	if v.pinchIdleCancel != nil {
+		v.pinchIdleCancel()
+		v.pinchIdleCancel = nil
+	}
+	if v.pinchPreviewActive {
+		v.pinchPreviewActive = false
+		v.pinchPreviewZoom = 0
+		if v.surface != nil {
+			v.surface.Repaint()
+		}
+	}
+}
+
+func (a *app) commitPinchZoom(finalZoom float64) {
+	v := &a.desktop
+	if v.pinchIdleCancel != nil {
+		v.pinchIdleCancel()
+		v.pinchIdleCancel = nil
+	}
+	v.pinchPreviewActive = false
+	v.pinchPreviewZoom = 0
+	snapped := snapPinchZoom(finalZoom)
+	if snapped <= 1.01 && v.zoom > 1.01 && a.prefs.ScreenZoomLevel < 1.2 {
+		a.prefs.ScreenZoomLevel = v.zoom
+	}
+	a.screenZoom("zoom", snapped)
+}
+
+func (a *app) handlePinchFallback(scale float64, now time.Time) {
+	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return
+	}
+	// If the native single-arbiter two-finger stream is actively driving this
+	// gesture, ignore competing raw mygo PointerZoom callbacks.
+	if a.twoFinger.isActive() {
+		return
+	}
+	v := &a.desktop
+	if !v.pinchPreviewActive {
+		base := v.zoom
+		if base < 1 {
+			base = 1
+		}
+		v.pinchBaseZoom = base
+		v.pinchPreviewZoom = base
+		v.pinchPreviewActive = true
+		v.pinchLastSyncAt = time.Time{}
+	}
+	next := min(4.0, max(1.0, v.pinchPreviewZoom*scale))
+	v.pinchPreviewZoom = next
+	if v.surface != nil {
+		v.surface.Repaint()
+	}
+	if v.pinchLastSyncAt.IsZero() || now.Sub(v.pinchLastSyncAt) >= pinchSyncThrottleInterval {
+		v.pinchLastSyncAt = now
+		a.screenZoomPreview(next)
+	}
+	if v.pinchIdleCancel != nil {
+		v.pinchIdleCancel()
+		v.pinchIdleCancel = nil
+	}
+	if schedule := a.blurAfterFn(nil); schedule != nil {
+		v.pinchIdleCancel = schedule(160*time.Millisecond, func() {
+			v.pinchIdleCancel = nil
+			if v.pinchPreviewActive {
+				a.commitPinchZoom(v.pinchPreviewZoom)
+			}
+		})
+	}
+}
+
 func (a *app) screenZoom(action string, zoom float64) {
 	v := &a.desktop
+	v.pinchPreviewActive = false
+	v.pinchPreviewZoom = 0
 	v.zoom = min(4, max(1, zoom))
 	if v.zoom <= 1.01 {
 		v.cursor.Lens = nil

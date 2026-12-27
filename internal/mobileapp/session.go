@@ -383,6 +383,7 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 		return
 	}
 	remote.lastActivity = now
+	remote.gestureGen++
 	remote.suppressUntil = now.Add(180 * time.Millisecond)
 	remote.pad.release(now, true)
 	remote.pad.twoFingers(delta, tap)
@@ -395,10 +396,89 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	}
 }
 
+func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, spread, dx, dy float64, tap bool) {
+	if phase == "" {
+		if !remote.desktop.blockScroll(now) {
+			remote.twoFingers(now, point{dx, dy}, tap)
+		}
+		return
+	}
+	if phase == "cancel" {
+		remote.twoFinger.end(now, true)
+		remote.cancelPinchPreview()
+		return
+	}
+	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() {
+		if phase == "end" {
+			remote.twoFinger.end(now, true)
+			remote.cancelPinchPreview()
+		}
+		return
+	}
+	if remote.pad.threeFingerDragging || now.Before(remote.pad.threeFingerCoolUntil) {
+		remote.twoFinger.end(now, true)
+		remote.cancelPinchPreview()
+		return
+	}
+	remote.lastActivity = now
+	switch phase {
+	case "begin":
+		remote.gestureGen++
+		remote.pad.release(now, true)
+		allowPinch := remote.desktop.open && remote.desktop.notice == ""
+		baseZoom := remote.desktop.zoom
+		if baseZoom < 1 {
+			baseZoom = 1
+		}
+		remote.twoFinger.begin(cx, cy, spread, now, allowPinch, baseZoom)
+	case "move":
+		action := remote.twoFinger.move(cx, cy, spread, now)
+		switch action.kind {
+		case twoFingerActionPinchPreview:
+			v := &remote.desktop
+			v.pinchPreviewActive = true
+			v.pinchPreviewZoom = action.previewZoom
+			if v.surface != nil {
+				v.surface.Repaint()
+			}
+			if action.syncRemote {
+				remote.screenZoomPreview(action.previewZoom)
+			}
+		case twoFingerActionScroll:
+			remote.pad.twoFingers(point{action.dx, action.dy}, false)
+			remote.pad.coolArrows(now, scrollCooldown)
+			remote.pad.twoFingerScrollUntil = now.Add(360 * time.Millisecond)
+			if remote.padLoop != nil {
+				remote.padLoop.Start()
+			}
+		}
+	case "end":
+		action := remote.twoFinger.end(now, false)
+		switch action.kind {
+		case twoFingerActionTap:
+			remote.pad.twoFingers(point{}, true)
+		case twoFingerActionPinchEnd:
+			remote.commitPinchZoom(action.finalZoom)
+		case twoFingerActionScrollEnd:
+			sign := remote.pad.scrollSign()
+			remote.pad.scrollVelocity = point{action.scrollVel.x * sign, action.scrollVel.y * sign}
+			remote.pad.ticked = now
+			if remote.padLoop != nil {
+				remote.padLoop.Start()
+			}
+		}
+	}
+}
+
 func (remote *app) threeFingers(now time.Time, phase string, delta point) {
+	if phase == "begin" && remote.twoFinger.isActive() {
+		remote.twoFinger.end(now, true)
+		remote.cancelPinchPreview()
+	}
 	if phase == "end" {
 		if remote.pad.threeFingerDragging {
 			remote.lastActivity = now
+			remote.gestureGen++
 			if suppress := now.Add(180 * time.Millisecond); suppress.After(remote.suppressUntil) {
 				remote.suppressUntil = suppress
 			}
@@ -416,6 +496,7 @@ func (remote *app) threeFingers(now time.Time, phase string, delta point) {
 		return
 	}
 	remote.lastActivity = now
+	remote.gestureGen++
 	remote.suppressUntil = now.Add(180 * time.Millisecond)
 	remote.pad.threeFingerDrag(phase, delta, now)
 	if remote.padLoop != nil {

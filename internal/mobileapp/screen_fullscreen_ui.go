@@ -2,10 +2,13 @@ package mobileapp
 
 import (
 	"fmt"
+	"math"
 	"time"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 func (a *app) fullscreenDesktop() {
@@ -52,7 +55,7 @@ func (a *app) fullscreenDesktop() {
 		a.revision.Get()
 		sz := size.Get()
 		in := safeArea.Get()
-		kbdOpen := a.keyboardOpen.Get()
+		kbdOpen := a.keyboardOpen.Get() || a.composerModeValue() == "keyboard"
 		kbdH := float32(0)
 		if a.builtinKbdHeight != nil && a.isBuiltinKeyboardActive() {
 			kbdH = a.builtinKbdHeight.Get()
@@ -75,11 +78,12 @@ func (a *app) fullscreenDesktop() {
 	}
 
 	type shellKey struct {
-		mode        fullscreenDockMode
-		mirrorHand  bool
-		wingCols    int
-		bottomStrip fullscreenBottomStripMode
-		tightWing   bool
+		mode            fullscreenDockMode
+		mirrorHand      bool
+		wingCols        int
+		bottomStrip     fullscreenBottomStripMode
+		tightWing       bool
+		padLandscapeKbd bool
 	}
 
 	ui.OnCleanup(func() {
@@ -101,18 +105,19 @@ func (a *app) fullscreenDesktop() {
 		ui.DynamicOn(func() shellKey {
 			l := computeLayout()
 			return shellKey{
-				mode:        l.Mode,
-				mirrorHand:  l.MirrorHand,
-				wingCols:    l.WingCols,
-				bottomStrip: l.BottomStrip,
-				tightWing:   l.TightWing,
+				mode:            l.Mode,
+				mirrorHand:      l.MirrorHand,
+				wingCols:        l.WingCols,
+				bottomStrip:     l.BottomStrip,
+				tightWing:       l.TightWing,
+				padLandscapeKbd: l.PadLandscapeKeyboard,
 			}
 		}, func(key shellKey) {
 			switch key.mode {
 			case fullscreenDockCollapsed:
 				a.renderFullscreenCollapsed(exitFullscreen, toggleCollapse)
 			case fullscreenDockTopStage:
-				a.renderFullscreenTopStage(computeLayout, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse)
+				a.renderFullscreenTopStage(computeLayout, key.padLandscapeKbd, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse)
 			case fullscreenDockSideRail:
 				a.renderFullscreenSideRail(computeLayout, key.mirrorHand, key.bottomStrip, toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse, toggleMirrorHand)
 			default:
@@ -151,27 +156,34 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
+			z := v.pinchVisualScale()
+			img := r
+			if z != 1 {
+				img.X -= img.W * (z - 1) / 2
+				img.Y -= img.H * (z - 1) / 2
+				img.W *= z
+				img.H *= z
+			}
 			if v.texture != nil {
-				p.Image(v.texture, r, ui.Contain)
-				a.drawLocalCursor(p, r)
+				p.Image(v.texture, img, ui.Contain)
+				a.drawLocalCursor(p, img)
 			} else if v.bitmap != nil {
-				p.Image(v.bitmap, r, ui.Contain)
-				a.drawLocalCursor(p, r)
+				p.Image(v.bitmap, img, ui.Contain)
+				a.drawLocalCursor(p, img)
 			}
 			a.drawPadAppSwitcherOverlay(p, ctx, r)
 		})
 		area.OnPinch(func(p ui.Pinch) {
-			v.blockUntil = ctx.Now().Add(300 * time.Millisecond)
-			a.pad.release(ctx.Now(), true)
-			base := v.zoom
-			if base <= 0 {
-				base = 1
+			if a.twoFinger.isActive() {
+				return
 			}
-			a.screenZoom("zoom", base*float64(p.Scale))
+			a.pad.release(ctx.Now(), true)
+			a.handlePinchFallback(float64(p.Scale), ctx.Now())
 		})
 		a.fullscreenPad(area)
 		a.renderScreenNotice()
 		a.renderScreenToast()
+		a.fullscreenFocusBanner()
 		a.captionSlot(nil)
 	})
 }
@@ -347,10 +359,12 @@ func (a *app) fullscreenZoomLevelBtn(onClick func(), width, height float32) {
 
 func (a *app) renderFullscreenTopStage(
 	computeLayout func() fullscreenLayout,
+	padLandscapeKbd bool,
 	toggleZoom, cycleZoomLevel, exitFullscreen, toggleCollapse func(),
 ) {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#050810"))).Children(func() {
 		// 1. Compact top bar — sits above the Mac screen, zero overlap.
+		// Preserves both the "缩放" toggle and the ratio (e.g. "2.2×") dual buttons.
 		ui.Row().KeepFocus().Label("全屏顶栏").Style(
 			s.Width(s.Fill), s.Height(fullscreenTopBarH), s.NoShrink(true),
 			s.Padding(4, 8), s.Gap(6), s.Align(s.Center),
@@ -368,11 +382,21 @@ func (a *app) renderFullscreenTopStage(
 		})
 
 		// 2. Top-docked Mac screen viewport (unobscured).
+		// When the keyboard is open, switch dynamically to an elastic stage
+		// (Grow(1), Basis(0), MinHeight(120)) above a NoShrink(true) bottom deck
+		// without remounting the editor or losing text focus.
 		ui.Box().Style(
-			s.Width(s.Fill), s.NoShrink(true), s.Padding(4, 6, 0, 6),
+			s.Width(s.Fill), s.Padding(4, 6, 0, 6),
 			s.Dynamic(func() s.Attr {
 				l := computeLayout()
-				return s.Height(l.StageHeight)
+				if l.StageFlexible {
+					maxH := s.MaxHeight(s.Auto)
+					if l.FoldCrease && l.StageHeight >= 120 {
+						maxH = s.MaxHeight(l.StageHeight)
+					}
+					return s.Of(s.Grow(1), s.Basis(0), s.Height(s.Auto), s.MinHeight(120), s.NoShrink(false), maxH)
+				}
+				return s.Of(s.Grow(0), s.Basis(s.Auto), s.NoShrink(true), s.Height(l.StageHeight), s.MinHeight(0), s.MaxHeight(s.Auto))
 			}),
 		).Children(func() {
 			a.fullscreenStageBox(true, s.Width(s.Fill), s.Height(s.Fill))
@@ -384,22 +408,373 @@ func (a *app) renderFullscreenTopStage(
 			return s.Height(l.CreaseGap)
 		}))
 
-		// 4. Bottom interactive deck: dedicated trackpad + OLED App Switcher/Touch Bar + full remoteActions.
+		// 4. Bottom interactive deck.
+		if padLandscapeKbd {
+			ui.Column().Label("全屏下控区").Style(
+				s.Width(s.Fill), s.NoShrink(true),
+				s.Padding(4, 10, 4, 10), s.Gap(4),
+			).Children(func() {
+				a.ipadLandscapeKeyboardBar()
+				a.builtinKeyboardSpacer()
+			})
+			return
+		}
+
 		ui.Column().Label("全屏下控区").Style(
-			s.Width(s.Fill), s.Grow(1), s.Basis(0),
-			s.Padding(6, 10, 6, 10), s.Gap(6),
-			s.Justify(s.End),
+			s.Width(s.Fill),
+			s.Dynamic(func() s.Attr {
+				l := computeLayout()
+				if l.StageFlexible {
+					return s.Of(s.Grow(0), s.Basis(s.Auto), s.NoShrink(true), s.Padding(6, 10, 6, 10), s.Gap(4), s.Justify(s.End))
+				}
+				return s.Of(s.Grow(1), s.Basis(0), s.NoShrink(false), s.Padding(6, 10, 6, 10), s.Gap(6), s.Justify(s.End))
+			}),
 		).Children(func() {
 			ui.Show(func() bool { return computeLayout().ShowTrackpad }, func() {
 				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0)).Children(a.trackpad)
 			})
 			ui.Show(func() bool {
-				return !a.keyboardOpen.Get() && computeLayout().BottomDeckH >= 204
+				return !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard" && computeLayout().BottomDeckH >= 204
 			}, func() {
 				ui.Box().Label("全屏底栏").Style(s.Width(s.Fill), s.NoShrink(true)).Children(a.unifiedTouchBarDeck)
 			})
 			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(a.remoteActions)
 		})
+	})
+}
+
+func (a *app) attachSwipeDownDismiss(el ui.Element) {
+	var tracking bool
+	var startX, startY float32
+	el.OnPointer(func(e ui.PointerEvent) {
+		switch e.Kind {
+		case ui.PointerPress:
+			tracking = true
+			startX, startY = e.Window.X, e.Window.Y
+		case ui.PointerMove:
+			if !tracking {
+				return
+			}
+			dy := e.Window.Y - startY
+			dx := float32(math.Abs(float64(e.Window.X - startX)))
+			if dy >= keyboardSwipeDismissMinPt && dy > dx*1.3 {
+				tracking = false
+				a.dismissKeyboard()
+				if a.pad.haptic != nil {
+					a.pad.haptic.Selection()
+				}
+			}
+		case ui.PointerRelease, ui.PointerCancel:
+			tracking = false
+		}
+	})
+}
+
+// ipadLandscapeKeyboardBar renders the single-row 48pt unified keyboard control
+// bar for iPad landscape mode: left hide button + deduplicated i18n status
+// capsule (or inline system TextArea), center modifiers & nav shortcuts, and
+// right clipboard / attach / keyboard switch / voice / return controls.
+func (a *app) ipadLandscapeKeyboardBar() {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	send := func() { a.sendKeyboard(t("lost")) }
+
+	notice := ui.NewSignal("")
+	var cancelNotice func()
+	ui.OnCleanup(func() {
+		if cancelNotice != nil {
+			cancelNotice()
+		}
+	})
+
+	paste := func() {
+		a.lastActivity = ctx.Now()
+		if a.isComposingInput() {
+			return
+		}
+		if a.pad.haptic != nil {
+			a.pad.haptic.Selection()
+		}
+		value := ctx.Clipboard().Text()
+		if value == "" {
+			notice.Set(t("empty"))
+			if cancelNotice != nil {
+				cancelNotice()
+			}
+			cancelNotice = ctx.After(1600*time.Millisecond, func() { notice.Set("") })
+			return
+		}
+		if a.activeKeyboardSourcePeek() == keyboardSourceSystem && a.editor != nil {
+			start, end := a.editor.TextSelection()
+			if !a.editor.Focused() {
+				start = utf8.RuneCountInString(a.text.Peek())
+				end = start
+			}
+			a.editor.ReplaceText(start, end, value)
+			return
+		}
+		if a.isMirrorEditing() {
+			a.builtinMirrorInsert(value)
+			return
+		}
+		if a.sendDirectTextChunks(value) {
+			a.setBuiltinLastSent(value)
+			if a.pad.haptic != nil {
+				a.pad.haptic.Success()
+			}
+		}
+	}
+
+	bar := ui.Column().KeepFocus().Label("iPad紧凑键盘控制条").Style(
+		s.Width(s.Fill), s.Height(48), s.NoShrink(true),
+		s.Padding(0, 8, 2, 8),
+		s.Radius(14), s.Background(s.Hex("#111726")),
+		s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.12)),
+	)
+	a.attachSwipeDownDismiss(bar)
+	bar.Children(func() {
+		// Top-edge swipe-down grab strip (>=36pt downward drag dismisses keyboard).
+		handle := ui.Box().KeepFocus().Label("键盘下拉收起条").Style(
+			s.Width(s.Fill), s.Height(8), s.NoShrink(true),
+			s.Align(s.Center), s.Justify(s.Center),
+		)
+		a.attachSwipeDownDismiss(handle)
+		handle.Children(func() {
+			ui.Box().PassThrough(true).Style(
+				s.Width(36), s.Height(3), s.Radius(1.5),
+				s.Background(s.Hex("#F8FAFC").Alpha(0.18)),
+			)
+		})
+		ui.Row().KeepFocus().Style(
+			s.Width(s.Fill), s.Height(38), s.NoShrink(true),
+			s.Gap(6), s.Align(s.Center),
+		).Children(func() {
+		// Left: Hide keyboard button + single deduplicated status capsule (or system input).
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("hide")).OnClick(func() {
+			a.lastActivity = ctx.Now()
+			a.dismissKeyboard()
+			if a.pad.haptic != nil {
+				a.pad.haptic.Selection()
+			}
+		}).Style(
+			s.Width(36), s.Height(36), s.NoShrink(true), s.Radius(10),
+			s.Background(s.Hex("#3B82F6").Alpha(0.18)),
+			s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.35)),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Pressed(s.Scale(.93)),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawIcon(p, r, "keyboard-down", s.Hex("#93C5FD"))
+		})
+
+		// Deduplicated i18n status capsule (never duplicates secure text).
+		ui.DynamicOn(func() [5]string {
+			a.revision.Get()
+			if a.mirrorTick != nil {
+				a.mirrorTick.Get()
+			}
+			preedit := ""
+			if a.builtinPreedit != nil {
+				preedit = a.builtinPreedit.Get()
+			}
+			lastSent := ""
+			if a.builtinLastSent != nil {
+				lastSent = a.builtinLastSent.Get()
+			}
+			locked := "0"
+			if a.mirror.screenLocked {
+				locked = "1"
+			}
+			active := "0"
+			if a.isMirrorActive() {
+				if a.mirror.state.Secure {
+					active = "secure"
+				} else {
+					active = "mirror:" + a.mirror.state.AppName
+				}
+			}
+			return [5]string{locked, active, preedit, lastSent, a.modifierHint()}
+		}, func(st [5]string) {
+			preedit, lastSent, mods := st[2], st[3], st[4]
+			text, isWarning, hasBanner := a.inputMirrorBannerInfo(ctx, true)
+			bg := s.Hex("#FFFFFF").Alpha(0.06)
+			border := s.Hex("#FFFFFF").Alpha(0.10)
+			fg := s.Hex("#CBD5E1")
+			switch {
+			case mods != "":
+				text = t("armed", mods)
+				bg = s.Hex("#3B82F6").Alpha(0.20)
+				border = s.Hex("#60A5FA").Alpha(0.42)
+				fg = s.Hex("#93C5FD")
+			case hasBanner:
+				if isWarning {
+					bg = s.Hex("#D97706").Alpha(0.20)
+					border = s.Hex("#FBBF24").Alpha(0.42)
+					fg = s.Hex("#FDE68A")
+				} else {
+					bg = s.Hex("#3B82F6").Alpha(0.18)
+					border = s.Hex("#60A5FA").Alpha(0.36)
+					fg = s.Hex("#BFDBFE")
+				}
+			case preedit != "":
+				text = preedit
+				bg = s.Hex("#3B82F6").Alpha(0.18)
+				border = s.Hex("#60A5FA").Alpha(0.36)
+				fg = s.Hex("#93C5FD")
+			case lastSent != "":
+				text = t("directSent", lastSent)
+			default:
+				text = i18n.T(mobileLocale(ctx), "mobile.keyboard.directShort")
+			}
+			ui.Box().KeepFocus().Label("键盘状态胶囊").Style(
+				s.Height(30), s.MaxWidth(240), s.Padding(0, 10), s.NoShrink(true),
+				s.Radius(radiusPill), s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(border),
+				s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
+				ui.Text(text).Style(
+					s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(fg),
+					s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			})
+		})
+
+		// If OS system keyboard is active on iPad landscape, mount a compact inline TextArea.
+		ui.DynamicOn(a.activeKeyboardSource, func(source string) {
+			if source != keyboardSourceSystem {
+				return
+			}
+			editor := ui.TextAreaBase(a.text).Lines(1, 1).Placeholder(func() string {
+				if mods := a.modifierHint(); mods != "" {
+					return t("armed", mods)
+				}
+				return t("hint")
+			})
+			a.editor = editor
+			wantFocus := a.pendingKeyboardFocus
+			a.pendingKeyboardFocus = false
+			focus := ui.NewSignal(wantFocus)
+			if a.isMirrorEditing() && a.mirror.hasSelection {
+				start, end := clampRuneSelection(a.text.Peek(), a.mirror.state.SelStart, a.mirror.state.SelEnd)
+				editor.SetTextSelection(start, end)
+			} else if wantFocus {
+				end := utf8.RuneCountInString(a.text.Peek())
+				editor.SetTextSelection(end, end)
+			}
+			a.bindKeyboardFocus(ctx, editor, focus)
+			previous := a.text.Peek()
+			ui.Watch(a.text.Get, func(text, _ string) {
+				previous = text
+				a.lastActivity = ctx.Now()
+			})
+			editor.OnChange(func() {
+				a.lastActivity = ctx.Now()
+				a.shortcut(previous)
+				a.onMirrorEditorChange(editor)
+			}).OnSubmit(func() {
+				a.lastActivity = ctx.Now()
+				send()
+			}).Label(t("field")).FocusBind(focus, true).FocusRing(false).Style(
+				s.Width(170), s.Height(32), s.Padding(4, 8), s.NoShrink(true),
+				s.Radius(8), s.Background(s.Hex("#FFFFFF").Alpha(0.08)),
+				s.FontSize(14), s.TextColor(s.Hex("#F8FAFC")), s.PlaceholderColor(s.Hex("#94A3B8")),
+			)
+		})
+
+		// Center: Modifiers & navigation shortcuts in one scrollable horizontal band.
+		ui.Row().KeepFocus().Style(
+			s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(36),
+			s.Gap(4), s.Align(s.Center), s.Justify(s.Center), s.Overflow(s.ScrollX),
+		).Children(func() {
+			for i, mod := range modifierOrder {
+				m := mod
+				glyph := modifierGlyphs[i]
+				a.fullscreenModifierPill(m, glyph, 34).Style(s.Width(34), s.Basis(34), s.Grow(0))
+			}
+			ui.Box().Style(s.Width(1), s.NoShrink(true), s.Height(18), s.Background(s.Hex("#FFFFFF").Alpha(0.12)))
+			a.fullscreenDarkTextBtn("Tab", func() { a.fullscreenSendKey("tab") }, 40, 34, false)
+			a.fullscreenDarkTextBtn("Esc", func() { a.fullscreenSendKey("escape") }, 40, 34, false)
+			a.fullscreenDarkBackspaceBtn(34).Style(s.Width(36), s.Basis(36), s.Grow(0))
+			a.fullscreenDarkTextBtn("←", func() { a.fullscreenSendKey("left") }, 32, 34, false)
+			a.fullscreenDarkTextBtn("↑", func() { a.fullscreenSendKey("up") }, 32, 34, false)
+			a.fullscreenDarkTextBtn("↓", func() { a.fullscreenSendKey("down") }, 32, 34, false)
+			a.fullscreenDarkTextBtn("→", func() { a.fullscreenSendKey("right") }, 32, 34, false)
+		})
+
+		// Right: Paste / Attach / Switch Keyboard / Voice / Return.
+		ui.Row().KeepFocus().Style(s.NoShrink(true), s.Height(36), s.Gap(4), s.Align(s.Center)).Children(func() {
+			a.fullscreenDarkIconBtn(t("paste"), "clipboard-paste", paste, 34, 34)
+			a.fullscreenDarkIconBtn(t("attach"), "paperclip", func() {
+				a.lastActivity = ctx.Now()
+				a.transfer(true)
+			}, 34, 34)
+			ui.DynamicOn(a.activeKeyboardSource, func(source string) {
+				if !a.builtinKeyboardSupported {
+					return
+				}
+				if source == keyboardSourceBuiltin {
+					a.fullscreenDarkIconBtn(t("switchSystemKeyboard"), "globe", func() {
+						a.switchKeyboardSource(keyboardSourceSystem)
+					}, 34, 34)
+				} else {
+					a.fullscreenDarkIconBtn(t("switchBuiltinKeyboard"), "globe", func() {
+						a.switchKeyboardSource(keyboardSourceBuiltin)
+					}, 34, 34)
+				}
+			})
+			watch(a, func() voiceView { return a.voiceControls() }, func() {
+				st := a.voiceControls()
+				icon := "mic"
+				label := t("voice")
+				if st.recording || st.starting {
+					icon = "stop"
+					label = t("stop")
+				} else if st.skip {
+					icon = "skip"
+					label = t("skip")
+				}
+				btn := a.fullscreenDarkIconBtn(label, icon, func() {
+					a.lastActivity = ctx.Now()
+					switch {
+					case st.recording || st.starting:
+						a.stopVoice("stop")
+						if a.pad.haptic != nil {
+							a.pad.haptic.Light()
+						}
+					case st.skip:
+						a.pad.send(command{Type: "dictation", Action: "skip"})
+						if a.pad.haptic != nil {
+							a.pad.haptic.Light()
+						}
+					case !st.busy:
+						if a.muted {
+							a.setMuted(false)
+						}
+						a.startVoice()
+					}
+				}, 34, 34)
+				if st.recording {
+					btn.Style(s.Background(s.Hex("#0D9488")), s.BorderWidth(0))
+				}
+			})
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnClick(send).Style(
+				s.Width(36), s.Height(36), s.NoShrink(true), s.Radius(18),
+				s.Background(s.Hex("#3B82F6")),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.93)),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawIcon(p, r, "enter", s.Hex("#FFFFFF"))
+			})
+		})
+		})
+	})
+
+	ui.Show(func() bool { return notice.Get() != "" }, func() {
+		ui.Text(notice.Get).KeepFocus().Style(
+			s.Position(s.Absolute), s.Bottom(s.Percent(100)), s.Translate(0, -8), s.Right(12),
+			s.FontSize(12.5), s.Padding(5, 10),
+			s.Background(s.Hex("#1E293B")), s.TextColor(s.Hex("#F8FAFC")),
+			s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.16)), s.Radius(radiusControl),
+		)
 	})
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
@@ -14,11 +16,15 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 const (
-	inputMirrorDebounce  = 90 * time.Millisecond
-	inputMirrorEchoGuard = 250 * time.Millisecond
+	inputMirrorDebounce         = 90 * time.Millisecond
+	inputMirrorEchoGuard        = 250 * time.Millisecond
+	secureAutoDismissWindow     = 1500 * time.Millisecond
+	focusBannerIdleDimDelay     = 3 * time.Second
+	keyboardSwipeDismissMinPt   = float32(36)
 
 	clipboardHistoryLimit   = 10
 	clipboardBannerDuration = 8 * time.Second
@@ -34,6 +40,8 @@ type touchBarState struct {
 type inputMirrorState struct {
 	seen              bool
 	state             domain.InputMirrorSnapshot
+	screenLocked      bool
+	secureSubmitAt    time.Time
 	hasSelection      bool
 	applyingRemote    bool
 	hasSavedDraft     bool
@@ -1167,12 +1175,121 @@ func (a *app) resetInputMirrorState() {
 	a.bumpMirror()
 }
 
+func mobileLocale(ctx *ui.Context) domain.Language {
+	if ctx != nil {
+		if lang := domain.Language(ctx.Locale()); lang != "" {
+			return lang
+		}
+	}
+	return domain.LanguageChinese
+}
+
+func snapshotScreenLocked(snap *domain.InputMirrorSnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	v := reflect.ValueOf(snap).Elem()
+	if f := v.FieldByName("ScreenLocked"); f.IsValid() && f.Kind() == reflect.Bool && f.Bool() {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(snap.Role), "screen_locked") ||
+		strings.EqualFold(strings.TrimSpace(snap.BundleID), "com.apple.loginwindow") {
+		return true
+	}
+	return false
+}
+
+func decodeInputMirrorPayload(raw []byte) (*domain.InputMirrorSnapshot, bool, error) {
+	var snap domain.InputMirrorSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, false, err
+	}
+	var extra struct {
+		ScreenLocked bool `json:"screenLocked"`
+	}
+	_ = json.Unmarshal(raw, &extra)
+	return &snap, extra.ScreenLocked || snapshotScreenLocked(&snap), nil
+}
+
+func (a *app) receiveInputMirrorJSON(raw []byte) error {
+	snap, locked, err := decodeInputMirrorPayload(raw)
+	if err != nil {
+		return err
+	}
+	a.applyInputMirrorState(snap, locked)
+	return nil
+}
+
+func (a *app) setMirrorScreenLocked(locked bool) {
+	if a.mirror.screenLocked == locked {
+		return
+	}
+	a.mirror.screenLocked = locked
+	a.bumpMirror()
+}
+
+// handleRemoteInputSecurityError handles Mac remote-error codes emitted when
+// macOS blocks remote typing on the lock screen or during secure input.
+func (a *app) handleRemoteInputSecurityError(code string) bool {
+	var key string
+	switch code {
+	case "screen_locked":
+		key = "mobile.remote.errorScreenLocked"
+		a.setMirrorScreenLocked(true)
+	case "secure_input":
+		key = "mobile.remote.errorSecureInput"
+	case "secure_field":
+		key = "mobile.remote.errorSecureField"
+	default:
+		return false
+	}
+	msg := i18n.T(domain.LanguageChinese, key)
+	a.status = msg
+	if a.desktop.open {
+		a.showScreenToast(msg)
+	}
+	return true
+}
+
+func (a *app) noteSecureFieldSubmit() {
+	if a.isMirrorActive() && a.mirror.state.Secure && a.isBuiltinKeyboardActive() {
+		a.mirror.secureSubmitAt = a.currentTime()
+	}
+}
+
+func (a *app) clearSecureFieldSubmit() {
+	a.mirror.secureSubmitAt = time.Time{}
+}
+
+func (a *app) maybeAutoDismissAfterSecureExit(now time.Time, wasSecure bool, next domain.InputMirrorSnapshot) {
+	if !wasSecure || (next.Active && next.Editable && next.Secure) {
+		return
+	}
+	if a.mirror.secureSubmitAt.IsZero() {
+		return
+	}
+	elapsed := now.Sub(a.mirror.secureSubmitAt)
+	a.mirror.secureSubmitAt = time.Time{}
+	if elapsed >= 0 && elapsed <= secureAutoDismissWindow && a.isBuiltinKeyboardActive() {
+		a.dismissKeyboard()
+	}
+}
+
 func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
+	if incoming == nil {
+		return
+	}
+	a.applyInputMirrorState(incoming, snapshotScreenLocked(incoming))
+}
+
+func (a *app) applyInputMirrorState(incoming *domain.InputMirrorSnapshot, screenLocked bool) {
 	if incoming == nil {
 		return
 	}
 	a.mirror.seen = true
 	now := a.currentTime()
+	wasSecure := a.mirror.state.Active && a.mirror.state.Editable && a.mirror.state.Secure
+	a.mirror.screenLocked = screenLocked
 
 	snap := *incoming
 	snap.AppName = strings.TrimSpace(snap.AppName)
@@ -1199,6 +1316,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 		if wasMirror {
 			a.restoreSavedDraftIfNeeded()
 		}
+		a.maybeAutoDismissAfterSecureExit(now, wasSecure, snap)
 		a.bumpMirror()
 		a.syncBuiltinKeyboardState()
 		return
@@ -1222,6 +1340,7 @@ func (a *app) receiveInputMirrorState(incoming *domain.InputMirrorSnapshot) {
 	}
 
 	// Editable non-secure input field.
+	a.maybeAutoDismissAfterSecureExit(now, wasSecure, snap)
 	wasMirrorEditing := a.isMirrorEditing()
 	appSwitched := wasMirrorEditing && a.mirror.state.BundleID != "" && snap.BundleID != "" && a.mirror.state.BundleID != snap.BundleID
 
@@ -1386,10 +1505,26 @@ func (a *app) inputMirrorVoiceCapsule() {
 		}
 		return 0
 	}, func(int) {
-		if !a.isMirrorActive() || a.composerModeValue() == "keyboard" {
+		if a.composerModeValue() == "keyboard" {
 			return
 		}
+		lang := mobileLocale(ctx)
 		th := remotePalette(ctx.Theme().Dark)
+		if a.mirror.screenLocked {
+			label := i18n.T(lang, "mobile.remote.screenLockedBanner")
+			ui.Box().KeepFocus().Label(label).Style(
+				s.Width(s.Fill), s.MinHeight(30), s.Padding(5, 12),
+				s.Radius(radiusPill), s.Background(th.WarningSoft),
+				s.BorderWidth(1), s.BorderColor(th.Warning.Alpha(0.35)),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(th.WarningText), s.MaxLines(2), s.TextAlign(s.Center))
+			})
+			return
+		}
+		if !a.isMirrorActive() {
+			return
+		}
 		appName := a.mirror.state.AppName
 		if appName == "" {
 			appName = "电脑"
@@ -1420,6 +1555,35 @@ func (a *app) inputMirrorVoiceCapsule() {
 	})
 }
 
+func (a *app) inputMirrorBannerInfo(ctx *ui.Context, compact bool) (text string, isWarning, visible bool) {
+	lang := mobileLocale(ctx)
+	if a.mirror.screenLocked {
+		if compact {
+			return i18n.T(lang, "mobile.remote.screenLockedCompact"), true, true
+		}
+		return i18n.T(lang, "mobile.remote.screenLockedBanner"), true, true
+	}
+	if !a.isMirrorActive() {
+		return "", false, false
+	}
+	if a.mirror.state.Secure {
+		if compact {
+			return i18n.T(lang, "mobile.secure.compactBadge"), true, true
+		}
+		return i18n.T(lang, "mobile.secure.banner"), true, true
+	}
+	appName := a.mirror.state.AppName
+	if appName != "" {
+		text = i18n.T(lang, "mobile.remote.mirrorSyncedApp", appName)
+	} else {
+		text = i18n.T(lang, "mobile.remote.mirrorSynced")
+	}
+	if !compact && a.mirror.state.Truncated {
+		text += " · " + i18n.T(lang, "mobile.remote.mirrorPartial")
+	}
+	return text, false, true
+}
+
 func (a *app) inputMirrorKeyboardBar() {
 	ctx := ui.Current()
 	ui.DynamicOn(func() int {
@@ -1429,34 +1593,119 @@ func (a *app) inputMirrorKeyboardBar() {
 		}
 		return 0
 	}, func(int) {
-		if !a.isMirrorActive() {
+		text, isWarning, visible := a.inputMirrorBannerInfo(ctx, false)
+		if !visible {
 			return
 		}
 		th := remotePalette(ctx.Theme().Dark)
-		appName := a.mirror.state.AppName
-		text := "🔗 已同步"
-		if appName != "" {
-			text = "🔗 已同步 · " + appName
-		}
-		if a.mirror.state.Truncated {
-			text += " · 部分内容"
-		}
 		bg := th.AccentSoft
 		border := th.Accent.Alpha(0.28)
 		fg := th.AccentText
-		if a.mirror.state.Secure {
-			text = "🔒 电脑密码框 · 安全输入"
+		if isWarning {
 			bg = th.WarningSoft
 			border = th.Warning.Alpha(0.32)
 			fg = th.WarningText
 		}
 		ui.Row().KeepFocus().Style(
-			s.Width(s.Fill), s.Height(24), s.Padding(0, 10), s.Margin(0, 0, 6, 0),
+			s.Width(s.Fill), s.MinHeight(24), s.Padding(3, 10), s.Margin(0, 0, 6, 0),
 			s.Radius(radiusPill), s.Background(bg),
 			s.BorderWidth(1), s.BorderColor(border),
 			s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
 		).Children(func() {
-			ui.Text(text).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+			ui.Text(text).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(2), s.Ellipsis("…"))
+		})
+	})
+}
+
+func (a *app) fullscreenFocusBanner() {
+	ctx := ui.Current()
+	type focusKey struct {
+		locked   bool
+		active   bool
+		secure   bool
+		kbdOpen  bool
+		appName  string
+		revision uint64
+	}
+	ui.DynamicOn(func() focusKey {
+		a.revision.Get()
+		if a.mirrorTick != nil {
+			a.mirrorTick.Get()
+		}
+		kbdOpen := a.keyboardOpen != nil && a.keyboardOpen.Get()
+		return focusKey{
+			locked:   a.mirror.screenLocked,
+			active:   a.isMirrorActive(),
+			secure:   a.mirror.state.Secure,
+			kbdOpen:  kbdOpen,
+			appName:  a.mirror.state.AppName,
+			revision: a.mirror.state.Revision,
+		}
+	}, func(k focusKey) {
+		if !k.locked && (!k.active || k.kbdOpen) {
+			return
+		}
+		lang := mobileLocale(ctx)
+		dimmed := ui.NewSignal(false)
+		var dimCancel func()
+		if !k.locked {
+			dimCancel = ctx.After(focusBannerIdleDimDelay, func() {
+				dimmed.Set(true)
+			})
+		}
+		ui.OnCleanup(func() {
+			if dimCancel != nil {
+				dimCancel()
+			}
+		})
+
+		ui.Box().PassThrough(true).Label("全屏焦点浮条").Style(
+			s.Position(s.Absolute), s.Bottom(10), s.Left(12), s.Right(12),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			if k.locked {
+				msg := i18n.T(lang, "mobile.remote.screenLockedBanner")
+				ui.Box().PassThrough(true).Label("锁屏提示").Style(
+					s.Padding(6, 14), s.Radius(radiusPill),
+					s.Background(s.Hex("#1E1B10").Alpha(0.92)),
+					s.BorderWidth(1), s.BorderColor(s.Hex("#FBBF24").Alpha(0.42)),
+				).Children(func() {
+					ui.Text(msg).PassThrough(true).Style(
+						s.FontSize(12), s.FontWeight(s.Semibold),
+						s.TextColor(s.Hex("#FDE68A")), s.MaxLines(2), s.TextAlign(s.Center),
+					)
+				})
+				return
+			}
+
+			label := i18n.T(lang, "mobile.remote.focusInputPrompt")
+			bg := s.Hex("#0F172A").Alpha(0.90)
+			border := s.Hex("#60A5FA").Alpha(0.42)
+			fg := s.Hex("#BFDBFE")
+			if k.secure {
+				label = i18n.T(lang, "mobile.remote.focusPasswordPrompt")
+				bg = s.Hex("#1E1B10").Alpha(0.92)
+				border = s.Hex("#FBBF24").Alpha(0.45)
+				fg = s.Hex("#FDE68A")
+			}
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				a.openKeyboardFromMirror()
+			}).Style(
+				s.Height(32), s.Padding(0, 14), s.Radius(radiusPill),
+				s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.96)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				s.Dynamic(func() s.Attr {
+					if dimmed.Get() {
+						return s.Opacity(0.58)
+					}
+					return s.Opacity(1)
+				}),
+			).Children(func() {
+				ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+			})
 		})
 	})
 }

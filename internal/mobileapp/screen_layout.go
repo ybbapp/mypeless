@@ -55,11 +55,13 @@ type fullscreenLayout struct {
 	RightWingW    float32 // >0 in dual-wing or default side-rail
 	WingCols      int     // 1 = compact single column, 2 = spacious two-column control grid
 	BottomStrip   fullscreenBottomStripMode
-	BottomDeckH   float32 // remaining height under top bar + stage + crease gap
-	CreaseGap     float32 // safe clearance across horizontal fold crease
-	ShowTrackpad  bool    // dedicated bottom trackpad surface in top-stage mode
-	CompactChrome bool    // compact spacing for short landscape phones (e.g. iPhone SE 375pt)
-	TightWing     bool    // tighter 1-col wing button spacing when usable height < 350pt
+	BottomDeckH          float32 // remaining height under top bar + stage + crease gap
+	CreaseGap            float32 // safe clearance across horizontal fold crease
+	ShowTrackpad         bool    // dedicated bottom trackpad surface in top-stage mode
+	CompactChrome        bool    // compact spacing for short landscape phones (e.g. iPhone SE 375pt)
+	TightWing            bool    // tighter 1-col wing button spacing when usable height < 350pt
+	StageFlexible        bool    // elastic Grow(1)/Basis(0)/MinHeight(120) stage above NoShrink bottom deck
+	PadLandscapeKeyboard bool    // iPad landscape single-row 48pt unified keyboard bar
 }
 
 const (
@@ -146,14 +148,35 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 		idealStageH := vw / streamAspect
 
 		if in.KeyboardOpen {
-			// Reserve room for keyboard composer + embedded keyboard height so the
-			// top Mac stage stays visible above the keyboard without clipping.
-			kbdReserve := float32(138) + max(float32(0), in.BuiltinKeyboardH)
-			maxStage := max(min(float32(120), availH*0.36), availH-kbdReserve)
+			// Use an elastic stage (Grow(1), Basis(0), MinHeight(120)) above a
+			// NoShrink(true) bottom deck so controls are never clipped regardless
+			// of secure banners, multiline input, or built-in keyboard height.
+			padLandscape := shortEdge >= 560 && winW > winH
+			out.PadLandscapeKeyboard = padLandscape
+			out.StageFlexible = true
+			out.ShowTrackpad = false
+
+			deckChrome := float32(182)
+			if padLandscape {
+				deckChrome = 56
+			}
+			totalBottom := deckChrome + max(float32(0), in.BuiltinKeyboardH)
+			maxStage := max(min(float32(120), availH*0.36), availH-totalBottom)
+			if isNearSquareFold {
+				out.CreaseGap = fullscreenCreaseGap
+				splitWindowY := winH * 0.50
+				if hasExplicitFold {
+					splitWindowY = in.FoldSplitY
+				}
+				splitContentY := splitWindowY - max(float32(0), in.SafeTop)
+				creaseMaxStage := splitContentY - out.TopBarHeight - out.CreaseGap/2 - 4
+				if creaseMaxStage >= 120 {
+					maxStage = min(maxStage, creaseMaxStage)
+				}
+			}
 			minStage := min(float32(120), maxStage)
 			out.StageHeight = float32(math.Round(float64(min(maxStage, max(minStage, idealStageH)))))
-			out.BottomDeckH = max(float32(0), availH-out.StageHeight)
-			out.ShowTrackpad = false
+			out.BottomDeckH = max(float32(0), availH-out.StageHeight-out.CreaseGap)
 			return out
 		}
 

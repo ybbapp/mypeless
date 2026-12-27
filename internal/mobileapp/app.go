@@ -81,6 +81,9 @@ type app struct {
 	backgrounded                           bool
 	micCancel                              context.CancelFunc
 	padLoop                                *ui.FrameLoop
+	twoFinger                              twoFingerArbiter
+	gestureGen                             uint64
+	blackoutWakeUntil                      time.Time
 	suppressUntil, deadline, lastActivity  time.Time
 	control                                event
 	caption                                event
@@ -412,11 +415,16 @@ func Open() {
 	})
 	offTwo := plugin.On("two", func(raw []byte) {
 		var gesture struct {
-			DX, DY float64
-			Tap    bool
+			Phase  string  `json:"phase"`
+			CX     float64 `json:"cx"`
+			CY     float64 `json:"cy"`
+			Spread float64 `json:"spread"`
+			DX     float64 `json:"dx"`
+			DY     float64 `json:"dy"`
+			Tap    bool    `json:"tap"`
 		}
-		if json.Unmarshal(raw, &gesture) == nil && !remote.desktop.blockScroll(remote.now()) {
-			remote.twoFingers(remote.now(), point{gesture.DX, gesture.DY}, gesture.Tap)
+		if json.Unmarshal(raw, &gesture) == nil {
+			remote.handleTwoFingerGesture(remote.now(), gesture.Phase, gesture.CX, gesture.CY, gesture.Spread, gesture.DX, gesture.DY, gesture.Tap)
 		}
 	})
 	offThree := plugin.On("three", func(raw []byte) {
@@ -1397,6 +1405,9 @@ func (remote *app) receive(message event) {
 			if remote.desktop.open {
 				remote.screenFailure(message.Code)
 			}
+			return
+		}
+		if remote.handleRemoteInputSecurityError(message.Code) {
 			return
 		}
 		remote.status = "电脑端未执行，请检查远控权限"
