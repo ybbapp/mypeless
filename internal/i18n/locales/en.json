@@ -2003,5 +2003,9 @@
   "screen.select.tooSmall": "Drag a larger area · Esc or right-click to cancel",
   "screen.select.limitReached": "Up to 3 captures per dictation",
   "screen.select.captureFailed": "Couldn't capture screen — check Screen Recording permission",
-  "screen.select.visualCount": "%[1]v captured"
+  "screen.select.visualCount": "%[1]v captured",
+  "caption.telemetry.toggle": "Caption telemetry",
+  "caption.telemetry.toggleDetails": "Toggle caption telemetry details",
+  "caption.telemetry.details": "Caption telemetry details",
+  "caption.telemetry.hint": "Show subtle engine, latency, and memory metrics along the caption edge. Tap to expand details."
 }

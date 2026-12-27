@@ -247,6 +247,7 @@ type event struct {
 	RejectedAction                                                  string
 	Phase, Mode, PartialText, PolishedText                          string
 	AIModel, AIProvider, STTModel                                   string
+	Telemetry                                                       *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 	Type, HostName, HostOS, ConnectedIP                             string
 	ComputePort                                                     int `json:"computePort,omitempty"`
 	LocalIPs                                                        []string

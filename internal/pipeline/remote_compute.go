@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -586,13 +587,25 @@ func (c *Controller) runRemoteCompute(
 		} else if c.deps.Vocabulary != nil {
 			opts.ContextualStrings = c.deps.Vocabulary.Hints(target)
 		}
+		var sawRemoteMetric atomic.Bool
 		if !streamed {
 			if ctx.Err() != nil {
 				return result, outcome, ctx.Err()
 			}
 			speechCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
+			speechCtx = c.withSTTMetricsObserver(speechCtx, settings.STT, sttEngine, nil, func() {
+				sawRemoteMetric.Store(true)
+			})
+			sttStarted := c.now()
 			trans, err = sttEngine.Transcribe(speechCtx, *req.Audio, opts)
+			sttElapsed := c.now().Sub(sttStarted)
 			cancel()
+			if err == nil && !sawRemoteMetric.Load() {
+				c.mu.Lock()
+				c.applySTTDurationFallbackLocked(settings.STT, sttEngine, sttElapsed, req.Audio.Duration)
+				c.publishLocked()
+				c.mu.Unlock()
+			}
 		}
 		if err != nil {
 			failRemoteCapsule(mapSTTErrorKey(err))

@@ -1067,6 +1067,7 @@ func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic
 			AutoPolish:    snapshot.Settings.AutoPolish,
 			CanSkipPolish: state.CanSkipPolish,
 			Canvas:        state.Canvas,
+			Telemetry:     state.Telemetry,
 		}
 		trials.capsule(update)
 	}

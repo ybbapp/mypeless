@@ -38,6 +38,7 @@ func (c *Controller) remoteCapsuleMetadata(settings domain.Settings, audioSource
 		STTModel:    sttModelName(settings.STT),
 		AIModel:     effectiveLLMModel(settings.LLM),
 		AIProvider:  strings.TrimSpace(settings.LLM.Provider),
+		Telemetry:   baseCaptionTelemetry(settings.STT, nil),
 	}
 	if !c.llmConfigured(settings.LLM) {
 		state.AIModel, state.AIProvider = "", ""

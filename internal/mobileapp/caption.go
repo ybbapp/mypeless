@@ -13,12 +13,12 @@ const (
 	captionErrorHold        = 2800 * time.Millisecond
 	captionCursorBlink      = 520 * time.Millisecond
 	captionMaxLines          = 3
-	captionMaxCols           = 42
+	captionMaxCols           = 96
 	captionDefaultMobileCols = 36
 	captionMinCols           = 18
 	captionModelMaxCols      = 24
 	captionModelSkipMaxCols  = 16
-	captionLineH             = float32(22)
+	captionLineH             = float32(23)
 	captionLineGap           = float32(3)
 	captionViewportH         = float32(captionMaxLines)*captionLineH + float32(captionMaxLines-1)*captionLineGap
 )
@@ -33,6 +33,7 @@ type captionState struct {
 	autoPolish    bool
 	canSkipPolish bool
 	hasPolished   bool
+	telemetry     *domain.CaptionTelemetry
 	target        []rune
 	displayed     []rune
 	nextStepAt    time.Time
@@ -123,6 +124,10 @@ func (c *captionState) receive(msg event, now time.Time) {
 	}
 	c.autoPolish = msg.AutoPolish
 	c.canSkipPolish = msg.CanSkipPolish
+	if msg.Telemetry != nil && !msg.Telemetry.IsEmpty() {
+		tel := *msg.Telemetry
+		c.telemetry = &tel
+	}
 
 	rawText := ""
 	switch phase {
@@ -268,8 +273,9 @@ func captionColsForWidth(widthPt float32) int {
 		return captionDefaultMobileCols
 	}
 	// Reserve 16pt for the inline cursor bar + right breathing margin, and budget
-	// a conservative 8.5pt per visual column (17pt per CJK char at 15pt font) so
-	// wrapped lines never trigger secondary soft-wrapping or ellipsis clipping.
+	// a conservative 8.5pt per visual column so wrapped lines never trigger
+	// secondary soft-wrapping or ellipsis clipping. Wide iPad viewports scale up
+	// to captionMaxCols (96) instead of capping at 42.
 	cols := int((widthPt - 16) / 8.5)
 	if cols < captionMinCols {
 		return captionMinCols

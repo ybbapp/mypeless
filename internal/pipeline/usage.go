@@ -80,10 +80,14 @@ func (c *Controller) observeUsage(ctx context.Context, rec *recordingSession, fe
 			}
 		})
 	}
-	if c.deps.Usage == nil {
-		return ctx
-	}
 	return domain.WithLLMUsageObserver(ctx, func(call domain.LLMCallUsage) {
+		c.mu.Lock()
+		c.applyLLMUsageTelemetryLocked(call)
+		c.publishLocked()
+		c.mu.Unlock()
+		if c.deps.Usage == nil {
+			return
+		}
 		config := rec.settings.LLM
 		if call.Provider == "" {
 			call.Provider = config.Provider

@@ -1213,6 +1213,29 @@ func (remote *app) preferences() {
 		})
 		ui.Text(i18n.T(lang, "screen.transport.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 	})
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(func() {
+		telemetryOn := remote.captionTelemetryEnabled()
+		state := "关"
+		if telemetryOn {
+			state = "开"
+		}
+		row(func() {
+			btn := button("字幕性能观测 · "+state, func() {
+				remote.setCaptionTelemetryEnabled(!remote.captionTelemetryEnabled())
+			}).Label("字幕性能观测").Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if telemetryOn {
+				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+		})
+		ui.Text("字幕底缘显示轻量引擎、延迟与内存微指标，轻点可展开详情。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+	})
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 
 	if len(remote.control.Devices) > 0 {
@@ -1403,46 +1426,190 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 		ui.DynamicOn(remote.keyboardOpen.Get, func(open bool) {
 			if remote.desktop.open || open {
 				ctx := ui.Current()
-				compactCols := ui.NewMemoFunc(func() int {
-					var w float32
+				stageSizeMemo := ui.NewMemoFunc(func() ui.Size {
+					var sz ui.Size
 					if stage != nil {
-						w = stage.Get().Width
+						sz = stage.Get()
 					}
-					if w <= 0 {
-						w = ctx.Size().Get().Width - 24
+					if sz.Width <= 0 || sz.Height <= 0 {
+						ws := ctx.Size().Get()
+						if sz.Width <= 0 {
+							sz.Width = ws.Width
+						}
+						if sz.Height <= 0 {
+							sz.Height = ws.Height
+						}
 					}
-					return captionColsForWidth(w - 24)
+					return sz
+				}, func(a, b ui.Size) bool { return a == b })
+
+				cardMaxW := ui.NewMemoFunc(func() float32 {
+					return captionCardMaxWidth(stageSizeMemo.Get().Width)
+				}, func(a, b float32) bool { return a == b })
+
+				compactMaxLines := ui.NewMemoFunc(func() int {
+					sz := stageSizeMemo.Get()
+					return captionOverlayMaxLines(isCaptionTabletViewport(sz.Width, sz.Height), sz.Height)
 				}, func(a, b int) bool { return a == b })
+
+				compactCols := ui.NewMemoFunc(func() int {
+					// Subtract horizontal card padding (14*2).
+					return captionColsForWidth(cardMaxW.Get() - 28)
+				}, func(a, b int) bool { return a == b })
+
 				compactLines := ui.NewMemoFunc(func() []string {
 					remote.captionTick.Get()
 					lines := remote.captionAnim.baseLinesForCols(compactCols.Get())
-					if len(lines) > 2 {
-						lines = lines[len(lines)-2:]
+					maxL := compactMaxLines.Get()
+					if len(lines) > maxL {
+						lines = lines[len(lines)-maxL:]
 					}
 					if len(lines) == 0 {
 						lines = []string{remote.captionAnim.badgeLabel()}
 					}
 					return lines
 				}, slices.Equal[[]string])
-				label := ui.Text(func() string {
-					return strings.Join(compactLines.Get(), "\n")
-				}).KeepFocus().Style(s.MaxLines(2), s.FontSize(14), s.LineHeight(1.3), s.Padding(7, 10), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
-				label.Style(s.Dynamic(func() s.Attr {
+
+				showOverlayTel := func() bool {
+					remote.captionTick.Get()
+					return remote.captionTelemetryEnabled() && remote.captionAnim.telemetry != nil && !remote.captionAnim.telemetry.IsEmpty()
+				}
+
+				overlayWrap := ui.Box().PassThrough(true).Style(s.Dynamic(func() s.Attr {
 					if stage == nil {
 						top := float32(10)
 						if remote.desktop.collapsed {
 							top = 54
 						}
-						return s.Of(s.Position(s.Absolute), s.Top(top), s.Left(12), s.Right(12))
+						return s.Of(s.Position(s.Absolute), s.Top(top), s.Left(12), s.Right(12), s.Align(s.Center))
 					}
 					if remote.desktop.open {
-						return s.Of(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12))
+						return s.Of(s.Position(s.Absolute), s.Bottom(8), s.Left(12), s.Right(12), s.Align(s.Center))
 					}
 					if stage.Get().Height < 150 {
-						return s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(1))
+						return s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(1), s.Align(s.Center))
 					}
-					return s.Of(s.Width(s.Fill), s.Height(68), s.NoShrink(true))
+					return s.Of(s.Width(s.Fill), s.Align(s.Center), s.NoShrink(true))
 				}))
+
+				overlayWrap.Children(func() {
+					ui.Column().PassThrough(true).Label("悬浮字幕卡片").Style(
+						s.Padding(8, 14),
+						s.Radius(14),
+						s.Gap(4),
+						s.Background(s.Hex("#081020").Alpha(.78)),
+						s.BorderWidth(1),
+						s.BorderColor(s.RGBA(255, 255, 255, 0.12)),
+						s.Dynamic(func() s.Attr {
+							return s.Of(s.MaxWidth(cardMaxW.Get()), s.Width(cardMaxW.Get()))
+						}),
+					).Children(func() {
+						// Compact top row: status badge + clickable micro-metrics + optional skip button.
+						ui.Row().PassThrough(true).Style(
+							s.Width(s.Fill), s.Height(18), s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
+						).Children(func() {
+							ui.Row().PassThrough(true).Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+								ui.Box().PassThrough(true).Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Dynamic(func() s.Attr {
+									remote.captionTick.Get()
+									col := s.Hex("#60A5FA")
+									switch remote.captionAnim.phase {
+									case "listening", "injecting", "success":
+										col = s.Hex("#4ADE80")
+									case "polishing":
+										col = s.Hex("#FBBF24")
+									case "error":
+										col = s.Hex("#F87171")
+									case "cancelled":
+										col = s.RGBA(255, 255, 255, 0.45)
+									}
+									return s.Background(col)
+								}))
+								ui.Text(func() string {
+									remote.captionTick.Get()
+									return remote.captionAnim.badgeLabel()
+								}).PassThrough(true).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.85)), s.MaxLines(1), s.NoWrap(true))
+							})
+
+							ui.Row().PassThrough(true).Style(s.Gap(6), s.Align(s.Center), s.Shrink(1)).Children(func() {
+								ui.Show(showOverlayTel, func() {
+									ui.ButtonBase().Label("字幕性能指标").OnClick(func() {
+										remote.captionTelemetryExpanded = !remote.captionTelemetryExpanded
+										remote.bumpCaption()
+									}).Style(
+										s.Height(18), s.Padding(0, 2), s.Align(s.Center), s.Shrink(1),
+									).Children(func() {
+										ui.Text(func() string {
+											remote.captionTick.Get()
+											return formatMobileTelemetryCompact(remote.captionAnim.phase, remote.captionAnim.telemetry)
+										}).Style(
+											s.FontSize(10.5),
+											s.FontFeatures("tnum"),
+											s.SingleLine(true),
+											s.MaxLines(1),
+											s.Ellipsis("…"),
+											s.Dynamic(func() s.Attr {
+												remote.captionTick.Get()
+												segs := formatMobileTelemetrySegments(remote.captionAnim.phase, remote.captionAnim.telemetry)
+												for _, seg := range segs {
+													if seg.warn {
+														return s.TextColor(s.RGBA(251, 191, 36, 0.82))
+													}
+												}
+												return s.TextColor(s.RGBA(255, 255, 255, 0.56))
+											}),
+										)
+									})
+								})
+								ui.Show(func() bool {
+									remote.captionTick.Get()
+									return remote.captionAnim.canSkipPolish && remote.captionAnim.phase == "polishing"
+								}, func() {
+									ui.ButtonBase().Label("跳过润色").OnClick(func() {
+										remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
+										remote.pad.haptic.Success()
+									}).Style(
+										s.Height(18), s.Padding(0, 7), s.Radius(9),
+										s.Background(s.RGBA(255, 255, 255, 0.18)),
+										s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+									).Children(func() {
+										ui.Text("跳过").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")), s.MaxLines(1))
+									})
+								})
+							})
+						})
+
+						// Subtitle body keeps PassThrough(true) so remote desktop touches never stall.
+						ui.Text(func() string {
+							return strings.Join(compactLines.Get(), "\n")
+						}).PassThrough(true).KeepFocus().Style(
+							s.FontSize(15),
+							s.LineHeight(1.35),
+							s.TextColor(s.Hex("#ffffff")),
+							s.TextAlign(s.Center),
+							s.Dynamic(func() s.Attr {
+								return s.MaxLines(compactMaxLines.Get())
+							}),
+						)
+
+						// Expanded diagnostics line when the user taps the micro-metrics strip.
+						ui.Show(func() bool {
+							return showOverlayTel() && remote.captionTelemetryExpanded
+						}, func() {
+							ui.Text(func() string {
+								remote.captionTick.Get()
+								return formatMobileTelemetryDetail(remote.captionAnim.telemetry)
+							}).PassThrough(true).Style(
+								s.FontSize(10),
+								s.FontFeatures("tnum"),
+								s.TextColor(s.RGBA(255, 255, 255, 0.56)),
+								s.TextAlign(s.Center),
+								s.SingleLine(true),
+								s.MaxLines(1),
+								s.Ellipsis("…"),
+							)
+						})
+					})
+				})
 			} else {
 				remote.captionBar(stage)
 			}
@@ -1452,6 +1619,11 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 
 func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 	ctx := ui.Current()
+	isTabletMemo := ui.NewMemoFunc(func() bool {
+		ws := ctx.Size().Get()
+		return isCaptionTabletViewport(ws.Width, ws.Height)
+	}, func(a, b bool) bool { return a == b })
+
 	colsMemo := ui.NewMemoFunc(func() int {
 		var w float32
 		if stage != nil {
@@ -1478,13 +1650,35 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 		return out
 	}, slices.Equal[[]int])
 
+	visibleLinesMemo := ui.NewMemoFunc(func() int {
+		remote.captionTick.Get()
+		vis, _ := captionLineBudget(isTabletMemo.Get(), remote.captionExpanded, len(linesMemo.Get()))
+		return vis
+	}, func(a, b int) bool { return a == b })
+
+	viewportHeightMemo := ui.NewMemoFunc(func() float32 {
+		lh := captionLineHeightFor(isTabletMemo.Get())
+		vis := visibleLinesMemo.Get()
+		return float32(vis)*lh + float32(max(0, vis-1))*captionLineGap
+	}, func(a, b float32) bool { return a == b })
+
 	scrollY := ui.AnimateTo(func() float32 {
-		n := len(linesMemo.Get())
-		if n <= captionMaxLines {
+		remote.captionTick.Get()
+		if remote.captionExpanded {
 			return 0
 		}
-		return float32(n-captionMaxLines) * (captionLineH + captionLineGap)
+		n := len(linesMemo.Get())
+		vis := visibleLinesMemo.Get()
+		if n <= vis {
+			return 0
+		}
+		return float32(n-vis) * (captionLineHeightFor(isTabletMemo.Get()) + captionLineGap)
 	}, ui.Smooth)
+
+	showTelemetry := func() bool {
+		remote.captionTick.Get()
+		return remote.captionTelemetryEnabled() && remote.captionAnim.telemetry != nil && !remote.captionAnim.telemetry.IsEmpty()
+	}
 
 	ui.Column().Label("实时字幕栏").Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(slateControlBg), s.BorderWidth(1), s.BorderColor(slateBorderSubtle), s.Radius(radiusSubrow), s.Gap(6), s.NoShrink(true)).Children(func() {
 
@@ -1510,6 +1704,38 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 				ui.Text(func() string { remote.captionTick.Get(); return cap.badgeLabel() }).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 			})
 			ui.Text(func() string { remote.captionTick.Get(); return cap.modelLabel() }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true), s.MaxLines(1), s.Ellipsis("…"))
+			ui.Show(func() bool {
+				remote.captionTick.Get()
+				n := len(linesMemo.Get())
+				_, maxCollapsed := 0, 5
+				if isTabletMemo.Get() {
+					maxCollapsed = 6
+				}
+				return remote.captionExpanded || n > maxCollapsed
+			}, func() {
+				ui.ButtonBase().Label(func() string {
+					remote.captionTick.Get()
+					if remote.captionExpanded {
+						return "收起字幕"
+					}
+					return "展开字幕"
+				}).OnClick(func() {
+					remote.captionExpanded = !remote.captionExpanded
+					remote.bumpCaption()
+				}).Style(
+					s.Height(24), s.Padding(0, 8), s.Radius(8),
+					s.Background(s.Palette.TextMuted.Alpha(0.12)),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					ui.Text(func() string {
+						remote.captionTick.Get()
+						if remote.captionExpanded {
+							return "收起"
+						}
+						return "展开"
+					}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+				})
+			})
 			ui.Show(func() bool { remote.captionTick.Get(); return cap.canSkipPolish && cap.phase == "polishing" }, func() {
 				button("跳过润色", func() {
 					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
@@ -1517,69 +1743,164 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
 			})
 		})
-		// Smoothly scrolling 3-line subtitle viewport matching macOS capsule:
-		// fixed viewport height eliminates vertical container jumping during streaming,
-		// ASR revisions, and phase transitions; lines glide upward via TranslateY.
-		ui.Box().Label("实时字幕区域").Style(
-			s.Width(s.Fill),
-			s.Height(captionViewportH),
-			s.Overflow(s.Clip),
-			s.Align(s.Stretch),
-			s.NoShrink(true),
-		).Children(func() {
-			ui.Column().Style(
+
+		renderLines := func() {
+			ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						return s.Height(captionLineHeightFor(isTabletMemo.Get()))
+					}),
+				).Children(func() {
+					ui.Text(func() string {
+						lines := linesMemo.Get()
+						if idx < len(lines) {
+							return lines[idx]
+						}
+						return ""
+					}).Style(
+						s.LineHeight(1.38),
+						s.SingleLine(true),
+						s.MaxLines(1),
+						s.Ellipsis("…"),
+						s.Shrink(1),
+						s.Dynamic(func() s.Attr {
+							lines := linesMemo.Get()
+							vis := visibleLinesMemo.Get()
+							col := s.Palette.Text
+							if len(lines) > vis && idx <= len(lines)-vis {
+								col = s.Palette.TextMuted
+							}
+							return s.Of(s.FontSize(captionFontSizeFor(isTabletMemo.Get())), s.TextColor(col))
+						}),
+					)
+					ui.Box().Style(
+						s.Width(2.5),
+						s.Height(15),
+						s.Margin(0, 0, 0, 4),
+						s.Radius(1.25),
+						s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							remote.captionTick.Get()
+							lines := linesMemo.Get()
+							if idx == len(lines)-1 && remote.captionAnim.isCursorVisible() {
+								return s.Of(s.Background(s.Palette.Accent), s.Opacity(1))
+							}
+							return s.Of(s.Background(s.Palette.Accent), s.Opacity(0))
+						}),
+					)
+				})
+			})
+		}
+
+		// Adaptive subtitle viewport:
+		//   Phone portrait: 3..5 lines (expandable to 8 lines scrollable)
+		//   iPad:           4..6 lines (expandable to 10 lines scrollable)
+		ui.DynamicOn(func() bool {
+			remote.captionTick.Get()
+			return remote.captionExpanded
+		}, func(expanded bool) {
+			if expanded {
+				ui.ScrollView().Label("实时字幕区域").Style(
+					s.Width(s.Fill),
+					s.Align(s.Stretch),
+					s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						return s.Height(viewportHeightMemo.Get())
+					}),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Align(s.Stretch), s.Gap(captionLineGap)).Children(renderLines)
+				})
+				return
+			}
+			ui.Box().Label("实时字幕区域").Style(
 				s.Width(s.Fill),
+				s.Overflow(s.Clip),
 				s.Align(s.Stretch),
-				s.Gap(captionLineGap),
+				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
-					return s.Translate(0, -scrollY.Get())
+					return s.Height(viewportHeightMemo.Get())
 				}),
 			).Children(func() {
-				ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Height(captionLineH),
-						s.NoShrink(true),
-					).Children(func() {
-						ui.Text(func() string {
-							lines := linesMemo.Get()
-							if idx < len(lines) {
-								return lines[idx]
-							}
-							return ""
-						}).Style(
-							s.FontSize(15),
-							s.LineHeight(1.35),
-							s.SingleLine(true),
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Align(s.Stretch),
+					s.Gap(captionLineGap),
+					s.Dynamic(func() s.Attr {
+						return s.Translate(0, -scrollY.Get())
+					}),
+				).Children(renderLines)
+			})
+		})
+
+		// Quiet single-line micro-metrics footer (~55% muted ink, 10.5pt tabular nums).
+		ui.Show(showTelemetry, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(slateBorderSubtle), s.NoShrink(true))
+			ui.ButtonBase().Label("字幕性能指标").OnClick(func() {
+				remote.captionTelemetryExpanded = !remote.captionTelemetryExpanded
+				remote.bumpCaption()
+			}).Style(
+				s.Width(s.Fill),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Justify(s.Start),
+				s.Height(18),
+				s.Gap(4),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.DynamicOn(func() string {
+					remote.captionTick.Get()
+					segs := formatMobileTelemetrySegments(cap.phase, cap.telemetry)
+					var b strings.Builder
+					for i, seg := range segs {
+						if i > 0 {
+							b.WriteByte('|')
+						}
+						if seg.warn {
+							b.WriteByte('!')
+						}
+						b.WriteString(seg.text)
+					}
+					return b.String()
+				}, func(_ string) {
+					segs := formatMobileTelemetrySegments(cap.phase, cap.telemetry)
+					for i, seg := range segs {
+						if i > 0 {
+							ui.Text("·").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted.Alpha(0.4)), s.NoWrap(true), s.MaxLines(1), s.NoShrink(true))
+						}
+						col := s.Palette.TextMuted.Alpha(0.75)
+						if seg.warn {
+							col = s.Hex("#D97706").Alpha(0.88)
+						}
+						ui.Text(seg.text).Style(
+							s.FontSize(10.5),
+							s.FontFeatures("tnum"),
+							s.TextColor(col),
+							s.NoWrap(true),
 							s.MaxLines(1),
-							s.Ellipsis("…"),
-							s.Shrink(1),
-							s.Dynamic(func() s.Attr {
-								lines := linesMemo.Get()
-								if len(lines) > captionMaxLines && idx <= len(lines)-captionMaxLines {
-									return s.TextColor(s.Palette.TextMuted)
-								}
-								return s.TextColor(s.Palette.Text)
-							}),
-						)
-						ui.Box().Style(
-							s.Width(2.5),
-							s.Height(15),
-							s.Margin(0, 0, 0, 4),
-							s.Radius(1.25),
 							s.NoShrink(true),
-							s.Dynamic(func() s.Attr {
-								remote.captionTick.Get()
-								lines := linesMemo.Get()
-								if idx == len(lines)-1 && remote.captionAnim.isCursorVisible() {
-									return s.Of(s.Background(s.Palette.Accent), s.Opacity(1))
-								}
-								return s.Of(s.Background(s.Palette.Accent), s.Opacity(0))
-							}),
 						)
-					})
+					}
 				})
+			})
+			ui.Show(func() bool {
+				remote.captionTick.Get()
+				return remote.captionTelemetryExpanded
+			}, func() {
+				ui.Text(func() string {
+					remote.captionTick.Get()
+					return formatMobileTelemetryDetail(cap.telemetry)
+				}).Label("字幕性能详情").Style(
+					s.Width(s.Fill),
+					s.FontSize(10),
+					s.FontFeatures("tnum"),
+					s.TextColor(s.Palette.TextMuted.Alpha(0.72)),
+					s.SingleLine(true),
+					s.MaxLines(1),
+					s.Ellipsis("…"),
+				)
 			})
 		})
 	})

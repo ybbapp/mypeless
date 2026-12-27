@@ -333,15 +333,29 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 	audioSec := omniPCMDuration(r.pcm).Seconds()
 
 	logFinal := func(status int, res omniFinalResult, err error) {
+		took := time.Since(started)
 		if err != nil {
 			log.Printf("sglang-omni final failed: model=%s audio_sec=%.2f lang=%q bias_terms=%d session_reuse=%v piece_end=%d guess_auto_lang=%v has_guessed_text=%v status=%d took=%s err=%v",
-				modelName, audioSec, r.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", status, time.Since(started).Round(time.Millisecond), err)
+				modelName, audioSec, r.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", status, took.Round(time.Millisecond), err)
 			return
 		}
 		if r.known.session != "" || r.pieceEnd > 0 {
 			log.Printf("sglang-omni final ok: model=%s audio_sec=%.2f lang=%q detected=%q bias_terms=%d session_reuse=%v piece_end=%d guess_auto_lang=%v has_guessed_text=%v tokens=%d cutoff=%v took=%s",
-				modelName, audioSec, r.language, res.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", res.tokens, res.length, time.Since(started).Round(time.Millisecond))
+				modelName, audioSec, r.language, res.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", res.tokens, res.length, took.Round(time.Millisecond))
 		}
+		audioDur := omniPCMDuration(r.pcm)
+		memMB, memPeakMB := SampleProcessMemoryMB(ep.PID)
+		domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+			Engine:          "sglang-omni",
+			Backend:         "MLX",
+			Model:           modelName,
+			ComputeHost:     "local",
+			AudioDurationMS: audioDur.Milliseconds(),
+			LatencyMS:       took.Milliseconds(),
+			RTF:             computeRTF(took, audioDur),
+			MemMB:           memMB,
+			MemPeakMB:       memPeakMB,
+		})
 	}
 
 	stall := e.stallTimeout()
@@ -437,6 +451,9 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 }
 
 func (e *Omni) killStalled(pid int, reason string) {
+	if pid > 0 {
+		defaultProcMemSampler.Reset(pid)
+	}
 	if e.manager != nil && pid > 0 {
 		go func() { _ = e.manager.KillAndReset(pid, reason) }()
 	}
