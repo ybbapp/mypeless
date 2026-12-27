@@ -166,6 +166,9 @@ class MypelessIME : InputMethodService() {
     private var choice = ""
     private var activeHostID = ""
     private var hostSelectionMode = "followHost"
+    private var lastDiscoveredConfigRevision = -1
+    private var hasSyncedConfigOnce = false
+    private var lastProxyReady = false
     private var routes = listOf<ComputeRoute>()
     private var online = listOf<ComputeRoute>()
     private var pending = 0
@@ -174,8 +177,16 @@ class MypelessIME : InputMethodService() {
     private val configPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "config" || key == "keyboardChoice") {
             main.post {
+                val prevChoice = choice
                 choice = prefs.getString("keyboardChoice", "").orEmpty()
-                discover()
+                if (key == "keyboardChoice" || prevChoice != choice) {
+                    discover()
+                } else {
+                    val rev = effectiveConfigRevision(readIMEConfigSnapshot(this@MypelessIME))
+                    if (!hasSyncedConfigOnce || rev != lastDiscoveredConfigRevision || !HostComputeBridge.isProxyReady()) {
+                        discover()
+                    }
+                }
             }
         }
     }
@@ -183,18 +194,41 @@ class MypelessIME : InputMethodService() {
     private val hostBridgeListener = object : HostComputeBridge.Listener {
         override fun onConfigUpdated(config: JSONObject) {
             main.post {
-                activeHostID = config.optString("activeHostID").lowercase()
+                val isEmptyConfig = config.optString("ip").isEmpty() && (config.optJSONArray("hosts")?.length() ?: 0) == 0
+                val nextActiveID = config.optString("activeHostID").lowercase()
+                val rawRev = config.optInt("revision", -1)
+                val nextRev = if (rawRev >= 0) rawRev else HostComputeBridge.configRevision
+                val revChanged = isEmptyConfig ||
+                    !hasSyncedConfigOnce ||
+                    nextRev != lastDiscoveredConfigRevision ||
+                    (nextActiveID.isNotEmpty() && nextActiveID != activeHostID)
+                if (nextActiveID.isNotEmpty()) {
+                    activeHostID = nextActiveID
+                } else if (isEmptyConfig) {
+                    activeHostID = ""
+                }
                 hostSelectionMode = config.optString("selectionMode").ifBlank { "followHost" }
-                discover()
+                if (revChanged || !HostComputeBridge.isProxyReady()) {
+                    discover()
+                } else if (::keyboard.isInitialized) {
+                    online = rankComputeRoutes(online, choice, activeHostID)
+                    if (drawerVisible) renderDrawer()
+                    refreshTopStrip()
+                }
             }
         }
 
         override fun onHostStateUpdated(connected: Boolean, canProxy: Boolean, activeHostID: String) {
             main.post {
+                val nextProxyReady = connected && canProxy
+                val dropped = lastProxyReady && !nextProxyReady
+                lastProxyReady = nextProxyReady
                 if (activeHostID.isNotEmpty()) {
                     this@MypelessIME.activeHostID = activeHostID.lowercase()
                 }
-                if (::keyboard.isInitialized) {
+                if (dropped) {
+                    discover()
+                } else if (::keyboard.isInitialized) {
                     if (drawerVisible) renderDrawer()
                     refreshTopStrip()
                 }
@@ -341,6 +375,7 @@ class MypelessIME : InputMethodService() {
         runCatching { prefs.registerOnSharedPreferenceChangeListener(configPrefListener) }
         HostComputeBridge.addListener(hostBridgeListener)
         activeHostID = HostComputeBridge.activeHostID
+        lastProxyReady = HostComputeBridge.isProxyReady()
         lexiconWorker.execute { ensureUserLexiconOnBackground() }
         // Wire lexicon boosting & associations strictly onto PinyinInput's worker thread so
         // the IME main thread never blocks on UserLexiconStore's FileChannel.lock()/fd.sync().
@@ -687,6 +722,7 @@ class MypelessIME : InputMethodService() {
         keyboard.setSecureCollapsed(
             IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
         )
+        val prevChoice = choice
         choice = prefs.getString("keyboardChoice", "").orEmpty()
         if (input.session.secure) {
             clearSensitiveClipCache()
@@ -695,7 +731,11 @@ class MypelessIME : InputMethodService() {
             inspectClipboardForPrompt()
             refreshSyncedClipboardOffer()
         }
-        discover()
+        val proxyReady = HostComputeBridge.isProxyReady()
+        lastProxyReady = proxyReady
+        if (prevChoice != choice || !shouldSkipDiscoverOnStart()) {
+            discover()
+        }
         if (hasActiveVoiceFlow && !currentProfile.secure) {
             voiceVisible = true
             keyboard.setBodyMode(BodyMode.VOICE)
@@ -810,10 +850,25 @@ class MypelessIME : InputMethodService() {
         selected = false
     }
 
+    private fun effectiveConfigRevision(snap: IMEConfigSnapshot?): Int {
+        val snapRev = snap?.revision ?: -1
+        return if (snapRev >= 0) snapRev else HostComputeBridge.configRevision
+    }
+
+    private fun shouldSkipDiscoverOnStart(): Boolean {
+        if (!HostComputeBridge.isProxyReady()) return false
+        if (!hasSyncedConfigOnce) return false
+        val currentRev = effectiveConfigRevision(readIMEConfigSnapshot(this))
+        if (currentRev != lastDiscoveredConfigRevision) return false
+        return online.isNotEmpty() || HostComputeBridge.connectedIP.isNotEmpty()
+    }
+
     private fun discover() {
         val ticket = ++scan
         val snap = readIMEConfigSnapshot(this)
         routes = snap?.routes.orEmpty()
+        lastDiscoveredConfigRevision = effectiveConfigRevision(snap)
+        hasSyncedConfigOnce = true
         if (snap != null) {
             if (snap.activeHostID.isNotEmpty()) activeHostID = snap.activeHostID
             hostSelectionMode = snap.selectionMode
@@ -1398,6 +1453,9 @@ class MypelessIME : InputMethodService() {
             return
         }
         drawerSubPage = if (drawerSubPage == DrawerSubPage.HOSTS) DrawerSubPage.GRID else DrawerSubPage.HOSTS
+        if (drawerSubPage == DrawerSubPage.HOSTS) {
+            discover()
+        }
         renderDrawer()
         refreshTopStrip()
     }
@@ -1408,6 +1466,9 @@ class MypelessIME : InputMethodService() {
         voiceVisible = false
         drawerVisible = true
         drawerSubPage = subPage
+        if (subPage == DrawerSubPage.HOSTS) {
+            discover()
+        }
         keyboard.setBodyMode(BodyMode.DRAWER)
         renderDrawer()
         refreshTopStrip()

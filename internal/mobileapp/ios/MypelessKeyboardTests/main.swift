@@ -3065,3 +3065,65 @@ do {
     check(embeddedKt.contains("acceptPrepared"))
 }
 print("Rapid-tap feel regression checks (iOS + Android) passed")
+
+// MARK: - 27. IME Persistent Connection & Keep-Alive Regression Checks (iOS + Android)
+
+do {
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let mobileRoot = iosRoot.deletingLastPathComponent()
+    let androidRoot = mobileRoot.appendingPathComponent("android")
+
+    // iOS IMECompute: single shared URLSession with Keep-Alive, zero per-request session creation/invalidation
+    let computeSrc = try String(contentsOf: iosRoot.appendingPathComponent("IMECompute.swift"), encoding: .utf8)
+    check(computeSrc.contains("private static let sharedSession: URLSession"))
+    check(computeSrc.contains("private static let sessionDelegate = IMESharedSessionDelegate()"))
+    check(!computeSrc.contains("finishTasksAndInvalidate()"))
+    check(computeSrc.contains("config.urlCache = nil"))
+    check(computeSrc.contains("config.httpCookieStorage = nil"))
+    check(computeSrc.contains("config.urlCredentialStorage = nil"))
+    check(computeSrc.contains("config.httpMaximumConnectionsPerHost = 6"))
+    check(computeSrc.contains("streams.removeValue(forKey: taskIdentifier)"))
+    check(computeSrc.contains("registerStream(receiver, for: task.taskIdentifier)"))
+    // Count URLSession(configuration: occurrences — must be exactly 1 (the shared singleton)
+    let sessionCtorCount = computeSrc.components(separatedBy: "URLSession(configuration:").count - 1
+    check(sessionCtorCount == 1)
+    check(computeSrc.contains("buffer.removeAll(keepingCapacity: false)"))
+
+    // iOS KeyboardViewController: preserve processing on disappear (privacy stop for listening/opening) + zero-reprobe
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    check(kvcSrc.contains("let preserveProcessing = phase == .processing && hasFullAccess && !secure"))
+    check(kvcSrc.contains("closeCapture(cancelHostSession: false)"))
+    check(kvcSrc.contains("closeCapture(cancelHostSession: true)"))
+    check(kvcSrc.contains("persistActiveProcessingTaskIfNeeded()"))
+    check(kvcSrc.contains("resumePreservedProcessingIfNeeded()"))
+    check(kvcSrc.contains("restorePersistedProcessingTaskIfNeeded()"))
+    check(kvcSrc.contains("clearMarkedTextBeforeDisappear()"))
+    check(kvcSrc.contains("private static let routeFreshnessWindowSeconds: TimeInterval = 30.0"))
+    check(kvcSrc.contains("func isRouteCacheFresh(revision: Int) -> Bool"))
+    check(kvcSrc.contains("private static var warmRouteCache: WarmRouteCache?"))
+    check(kvcSrc.contains("loadedRevision != self.lastVerifiedConfigRevision"))
+    check(kvcSrc.contains("try? IMEStore.save(nil, account: HostVoiceBridgeSpec.proxyStateAccount)"))
+    check(kvcSrc.contains("if initialPage == .hosts {"))
+    check(kvcSrc.contains("if next == .hosts {"))
+
+    // Android IMECompute: HTTP Keep-Alive (skip disconnect on normal completion, still disconnect on error/cancel)
+    let imeComputeKt = try String(contentsOf: androidRoot.appendingPathComponent("IMECompute.kt"), encoding: .utf8)
+    let keepAliveFlags = imeComputeKt.components(separatedBy: "var keepAlive = false").count - 1
+    check(keepAliveFlags == 3)
+    check(imeComputeKt.contains("if (!keepAlive) {"))
+    check(imeComputeKt.contains("if (!keepAlive || cancelHandle?.cancelled == true) {"))
+    check(imeComputeKt.contains("probe.inputStream?.close()"))
+
+    // Android MypelessIME: skip redundant LAN discover() when HostComputeBridge.isProxyReady() and revision unchanged
+    let imeKt = try String(contentsOf: androidRoot.appendingPathComponent("MypelessIME.kt"), encoding: .utf8)
+    check(imeKt.contains("private fun shouldSkipDiscoverOnStart(): Boolean"))
+    check(imeKt.contains("private fun effectiveConfigRevision(snap: IMEConfigSnapshot?): Int"))
+    check(imeKt.contains("if (prevChoice != choice || !shouldSkipDiscoverOnStart()) {"))
+    check(imeKt.contains("val dropped = lastProxyReady && !nextProxyReady"))
+    check(imeKt.contains("if (dropped) {"))
+    check(imeKt.contains("if (subPage == DrawerSubPage.HOSTS) {"))
+    check(imeKt.contains("if (drawerSubPage == DrawerSubPage.HOSTS) {"))
+}
+print("IME persistent connection & Keep-Alive regression checks (iOS + Android) passed")

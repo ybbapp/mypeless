@@ -188,11 +188,19 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
         mac.init(SecretKeySpec(token.toByteArray(), mac.algorithm))
         val expected = Base64.getEncoder().encodeToString(mac.doFinal("mypeless-route:$nonce".toByteArray()))
         val probe = open("route", 1500)
+        var keepAlive = false
         try {
             probe.setRequestProperty("X-Mypeless-Nonce", nonce)
-            check(probe.responseCode == 204 && probe.getHeaderField("X-Mypeless-Proof") == expected)
+            val code = probe.responseCode
+            val proof = probe.getHeaderField("X-Mypeless-Proof")
+            check(code == 204 && proof == expected)
+            runCatching { probe.inputStream?.close() }
+            keepAlive = true
         } finally {
-            probe.disconnect()
+            if (!keepAlive) {
+                runCatching { probe.errorStream?.close() }
+                probe.disconnect()
+            }
         }
     }
 
@@ -254,6 +262,7 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
     private fun requestJson(path: String, body: ByteArray? = null, timeout: Int): JSONObject {
         verify()
         val http = open(path, timeout)
+        var keepAlive = false
         try {
             http.setRequestProperty("Authorization", "Bearer $token")
             http.setRequestProperty("X-Mypeless-Device-ID", device)
@@ -273,11 +282,16 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
                     val event = JSONObject(line)
                     if (event.has("delta") || event.has("phase")) continue
                     check(event.getBoolean("ok"))
+                    // Close inputStream normally without disconnect() so JVM/OkHttp reuses Keep-Alive socket.
+                    keepAlive = true
                     return event
                 }
             }
         } finally {
-            http.disconnect()
+            if (!keepAlive) {
+                runCatching { http.errorStream?.close() }
+                http.disconnect()
+            }
         }
     }
 
@@ -293,6 +307,7 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
         check(cancelHandle?.cancelled != true) { "Cancelled" }
         val http = open(path, timeout)
         cancelHandle?.attach(http)
+        var keepAlive = false
         try {
             http.setRequestProperty("Authorization", "Bearer $token")
             http.setRequestProperty("X-Mypeless-Device-ID", device)
@@ -333,6 +348,10 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
                             val finalText = event.text.ifBlank { partial.toString() }
                             val finalRaw = event.rawText.ifBlank { lastRawText }
                             val finalModel = event.aiModel.ifBlank { lastAiModel }
+                            if (cancelHandle?.cancelled != true) {
+                                // Normal terminal response: close stream cleanly to keep socket in HTTP Keep-Alive pool.
+                                keepAlive = true
+                            }
                             return VoiceFinalResult(
                                 text = finalText,
                                 rawText = finalRaw,
@@ -346,7 +365,10 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
             }
         } finally {
             cancelHandle?.detach(http)
-            http.disconnect()
+            if (!keepAlive || cancelHandle?.cancelled == true) {
+                runCatching { http.errorStream?.close() }
+                http.disconnect()
+            }
         }
     }
 }
