@@ -64,7 +64,28 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var pinnedChoiceID: String?
     private var activeHostID: String?
     private var hostSelectionMode = "followHost"
+    private struct WarmRouteCache {
+        var host: [String: Any]?
+        var hosts: [[String: Any]]
+        var routes: [IMEEndpoint]
+        var choice: Int?
+        var pinnedChoiceID: String?
+        var activeHostID: String?
+        var hostSelectionMode: String
+        var configRevision: Int
+        var verifiedAt: TimeInterval
+    }
+    private static let routeFreshnessWindowSeconds: TimeInterval = 30.0
+    private static let persistedProcessingMaxAgeSeconds: TimeInterval = 90.0
+    private static var warmRouteCache: WarmRouteCache?
+    private let persistedProcessingTaskKey = "mypeless.ime.activeProcessingTask"
+
     private var lastConfigRevision = -1
+    private var lastVerifiedRoutesAt: TimeInterval = 0
+    private var lastVerifiedConfigRevision = -1
+    private var forceNextRouteRefresh = false
+    private var pendingTextPolishSource: String?
+    private var processingStartedAt: TimeInterval = 0
     private var proxyRequestID: String?
     private var proxyAudioPath: String?
     private var proxyPingTimer: Timer?
@@ -421,7 +442,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         visible = true
         fallback = false
         needsVoiceArm = false
-        showingVoice = false
+        let hasLiveProcessing = phase == .processing && hasFullAccess && !secure &&
+            (proxyRequestID != nil || hostBridgeSessionID != nil || submission != nil)
+        showingVoice = hasLiveProcessing
         drawerOpen = false
         candidateExpanded = false
         expandedFetched = false
@@ -442,13 +465,37 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         syncContextAssociation(allowDuringSelfEdit: true)
         // Preserve in-process warm route cache across keyboard dismiss/reappear to avoid amnesia re-probes.
         if !hasFullAccess {
+            Self.warmRouteCache = nil
             host = nil
             routes = []
             hosts = []
             choice = nil
             pinnedChoiceID = nil
-        } else if host == nil, let cached = route?.config {
-            host = cached
+            lastVerifiedRoutesAt = 0
+            lastVerifiedConfigRevision = -1
+            forceNextRouteRefresh = false
+            clearPersistedProcessingTask()
+        } else {
+            if hosts.isEmpty, let cache = Self.warmRouteCache {
+                hosts = cache.hosts
+                routes = cache.routes
+                choice = cache.choice
+                pinnedChoiceID = cache.pinnedChoiceID
+                activeHostID = cache.activeHostID
+                hostSelectionMode = cache.hostSelectionMode
+                lastConfigRevision = cache.configRevision
+                lastVerifiedRoutesAt = cache.verifiedAt
+                lastVerifiedConfigRevision = cache.configRevision
+                host = cache.host ?? route?.config
+            } else if host == nil, let cached = route?.config {
+                host = cached
+            }
+        }
+
+        if hasLiveProcessing {
+            resumePreservedProcessingIfNeeded()
+        } else if phase == .idle {
+            restorePersistedProcessingTaskIfNeeded()
         }
 
         updateHeights()
@@ -488,7 +535,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.suspend()
         candidateGrid.stopDeleting()
         popupOverlay.dismissAll()
-        generation += 1
         discovery?.cancel(); discovery = nil
         packRefreshTask?.cancel(); packRefreshTask = nil
         domainSyncTask?.cancel(); domainSyncTask = nil
@@ -507,24 +553,41 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         triedLocalCaptureInAttempt = false
         fetchingHostVoiceState = false
         hostVoiceStateQueued = false
-        submission?.cancel(); submission = nil
+        proxyPingTimer?.invalidate(); proxyPingTimer = nil
         invalidateVoiceTimers()
-        voicePopQueue.reset()
-        inlineTracker.reset()
-        dismissRevertToRaw(syncStrip: false)
-        buffered = nil
-        pending = nil
-        pendingMeta = nil
-        textPolishActive = false
-        textPolishPreview = ""
-        liveTelemetryPatch = IMEStreamTelemetry()
         drawerOpen = false
         candidateExpanded = false
-        closeCapture()
-        cancelActiveProxyRequest()
-        phase = .idle
-        needsVoiceArm = false
-        liveText = ""
+
+        // Keep in-flight processing tasks (especially HostVoiceBridge / WebRTC compute proxy)
+        // alive across keyboard dismissals so results are never dropped. Recording/opening is
+        // still cancelled strictly for microphone privacy.
+        let preserveProcessing = phase == .processing && hasFullAccess && !secure &&
+            (proxyRequestID != nil || hostBridgeSessionID != nil || submission != nil)
+        if preserveProcessing {
+            clearMarkedTextBeforeDisappear()
+            persistActiveProcessingTaskIfNeeded()
+            closeCapture(cancelHostSession: false)
+        } else {
+            generation += 1
+            submission?.cancel(); submission = nil
+            voicePopQueue.reset()
+            inlineTracker.reset()
+            dismissRevertToRaw(syncStrip: false)
+            buffered = nil
+            pending = nil
+            pendingMeta = nil
+            textPolishActive = false
+            textPolishPreview = ""
+            pendingTextPolishSource = nil
+            processingStartedAt = 0
+            liveTelemetryPatch = IMEStreamTelemetry()
+            closeCapture(cancelHostSession: true)
+            cancelActiveProxyRequest()
+            clearPersistedProcessingTask()
+            phase = .idle
+            needsVoiceArm = false
+            liveText = ""
+        }
         // Keep cached host/routes/hosts/choice warm across dismissals; only cancel in-flight probes above.
         lastProbedClipCount = nil
         autofillDismissedInDocument = false
@@ -641,7 +704,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     } else if self.host == nil || prevHostsCount == 0 {
                         self.host = self.route?.config
                     }
-                    self.refreshRoutes()
+                    let configChanged = prevActive != loadedActiveID ||
+                        prevHostsCount != loadedHosts.count ||
+                        loadedRevision != self.lastVerifiedConfigRevision
+                    if configChanged || !self.isRouteCacheFresh(revision: loadedRevision) {
+                        self.refreshRoutes()
+                    }
                     self.triggerDomainSync(hostConfig: self.host)
                     if self.phase == .idle && !self.showingVoice {
                         self.updateStatusDot()
@@ -2067,7 +2135,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func toggleDrawerHostsPage() {
         guard drawerOpen else { return }
-        drawerPanel.showPage(drawerPanel.page == .hosts ? .grid : .hosts)
+        let next: DrawerPanelView.Page = drawerPanel.page == .hosts ? .grid : .hosts
+        drawerPanel.showPage(next)
+        if next == .hosts {
+            forceNextRouteRefresh = true
+            refreshRoutes()
+        }
         refreshDrawerTopStrip()
     }
 
@@ -2086,6 +2159,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             drawerPanel.showPage(initialPage, notify: false)
             drawerPanel.updatePhrases(lexiconStore.commonPhrases(secure: secure))
             refreshDrawerCardState()
+            if initialPage == .hosts {
+                forceNextRouteRefresh = true
+                refreshRoutes()
+            }
             refreshDrawerHosts()
             refreshDrawerTopStrip()
             drawerPanel.isHidden = false
@@ -2266,6 +2343,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     self.host = self.route?.config
                 }
                 if revChanged {
+                    self.forceNextRouteRefresh = true
                     self.discovery?.cancel()
                     self.discovery = nil
                     self.refreshRoutes()
@@ -2361,7 +2439,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     self.proxyOnEvent = nil
                     self.proxyOnDone = nil
                     self.proxyAcked = false
-                    self.storeQueue.async { IMEStore.removeTempProxyAudio(oldPath) }
+                    self.clearPersistedProcessingTask()
+                    self.storeQueue.async {
+                        IMEStore.removeTempProxyAudio(oldPath)
+                        try? IMEStore.save(nil, account: HostVoiceBridgeSpec.proxyStateAccount)
+                    }
                     if state["ok"] as? Bool == true {
                         let text = state["text"] as? String ?? ""
                         let raw = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -2428,6 +2510,228 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // MARK: - Routes & Dynamic Domain Sync
 
+    private func isRouteCacheFresh(revision: Int) -> Bool {
+        guard !forceNextRouteRefresh, host != nil, !routes.isEmpty else { return false }
+        guard revision == lastVerifiedConfigRevision else { return false }
+        if hostVoiceArmed { return true }
+        guard lastVerifiedRoutesAt > 0 else { return false }
+        return (ProcessInfo.processInfo.systemUptime - lastVerifiedRoutesAt) < Self.routeFreshnessWindowSeconds
+    }
+
+    private func saveWarmRouteCache() {
+        guard hasFullAccess, !routes.isEmpty else { return }
+        Self.warmRouteCache = WarmRouteCache(
+            host: host,
+            hosts: hosts,
+            routes: routes,
+            choice: choice,
+            pinnedChoiceID: pinnedChoiceID,
+            activeHostID: activeHostID,
+            hostSelectionMode: hostSelectionMode,
+            configRevision: lastVerifiedConfigRevision,
+            verifiedAt: lastVerifiedRoutesAt
+        )
+    }
+
+    private func clearMarkedTextBeforeDisappear() {
+        guard inlineTracker.markedActive else { return }
+        executeProxyActions([.clearMarkedText])
+        inlineTracker.reset()
+    }
+
+    private func persistActiveProcessingTaskIfNeeded() {
+        let started = processingStartedAt > 0 ? processingStartedAt : Date().timeIntervalSince1970
+        if let pid = proxyRequestID {
+            var payload: [String: Any] = [
+                "kind": "proxy",
+                "id": pid,
+                "isTextPolish": textPolishActive,
+                "startedAt": started,
+                "time": Date().timeIntervalSince1970
+            ]
+            if let origin { payload["origin"] = origin }
+            if let src = pendingTextPolishSource { payload["sourceText"] = src }
+            sharedDefaults.set(payload, forKey: persistedProcessingTaskKey)
+        } else if let sid = hostBridgeSessionID {
+            var payload: [String: Any] = [
+                "kind": "hostVoice",
+                "id": sid,
+                "isTextPolish": false,
+                "startedAt": started,
+                "time": Date().timeIntervalSince1970
+            ]
+            if let origin { payload["origin"] = origin }
+            sharedDefaults.set(payload, forKey: persistedProcessingTaskKey)
+        }
+    }
+
+    private func clearPersistedProcessingTask() {
+        sharedDefaults.removeObject(forKey: persistedProcessingTaskKey)
+    }
+
+    private func scheduleProxyWaitTimeout(id: String, expectedGeneration: Int) {
+        proxyPingTimer?.invalidate()
+        let elapsed = processingStartedAt > 0 ? max(0, Date().timeIntervalSince1970 - processingStartedAt) : 0
+        let remaining = max(5.0, 45.0 - elapsed)
+        proxyPingTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+            guard let self, self.generation == expectedGeneration, self.proxyRequestID == id, self.phase == .processing else { return }
+            self.cancelActiveProxyRequest()
+            self.clearPersistedProcessingTask()
+            self.fail("转写超时，请检查电脑连接")
+        }
+    }
+
+    private func resumePreservedProcessingIfNeeded() {
+        showingVoice = true
+        let now = Date().timeIntervalSince1970
+        let elapsed = processingStartedAt > 0 ? max(0, now - processingStartedAt) : 0
+        let remaining = max(5.0, 45.0 - elapsed)
+        if let pid = proxyRequestID {
+            if proxyAcked {
+                scheduleProxyWaitTimeout(id: pid, expectedGeneration: generation)
+            }
+            handleProxyResponseNotification()
+        } else if let sid = hostBridgeSessionID {
+            let current = generation
+            hostProcessingTimeout?.invalidate()
+            hostProcessingTimeout = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+                guard let self, self.generation == current, self.hostBridgeSessionID == sid, self.phase == .processing else { return }
+                self.hostBridgeSessionID = nil
+                self.clearPersistedProcessingTask()
+                self.fail("转写超时，请检查电脑连接")
+            }
+            handleHostVoiceStateNotification()
+        }
+    }
+
+    private func restorePersistedProcessingTaskIfNeeded() {
+        guard hasFullAccess, !secure, phase == .idle, pending == nil else { return }
+        guard let saved = sharedDefaults.object(forKey: persistedProcessingTaskKey) as? [String: Any],
+              let kind = saved["kind"] as? String,
+              let id = saved["id"] as? String, !id.isEmpty,
+              let stamp = saved["time"] as? Double else {
+            return
+        }
+        let age = Date().timeIntervalSince1970 - stamp
+        guard age >= 0 && age <= Self.persistedProcessingMaxAgeSeconds else {
+            clearPersistedProcessingTask()
+            return
+        }
+        let isTextPolish = saved["isTextPolish"] as? Bool ?? false
+        let savedOrigin = saved["origin"] as? String
+        let savedSourceText = saved["sourceText"] as? String
+        let startedAt = saved["startedAt"] as? Double ?? stamp
+        generation += 1
+        let current = generation
+        origin = savedOrigin
+        textPolishActive = isTextPolish
+        pendingTextPolishSource = savedSourceText
+        processingStartedAt = startedAt
+        phase = .processing
+        showingVoice = true
+        inlineTracker.reset()
+        voicePopQueue.reset()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if isTextPolish {
+            voicePopQueue.enterPolishing(aiModel: nil, now: nowUptime)
+        } else {
+            voicePopQueue.enterTranscribing(rawText: nil, now: nowUptime)
+        }
+        if kind == "proxy" {
+            proxyRequestID = id
+            proxyAudioPath = nil
+            proxyAcked = true
+            lastProxySeq = -1
+            proxyLastDraft = ""
+            proxyFallback = nil
+            proxyOnEvent = { [weak self] event in
+                guard let self, self.generation == current, self.phase == .processing else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                switch event {
+                case .phase(let name, let rawText, let aiModel):
+                    if isTextPolish {
+                        if name == "polishing" {
+                            self.voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
+                            self.render()
+                        }
+                        return
+                    }
+                    if name == "transcribing" {
+                        self.voicePopQueue.enterTranscribing(rawText: rawText, now: now)
+                        self.driveVoicePopStep(forceInlineSync: true)
+                        self.render()
+                    } else if name == "polishing" {
+                        self.voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
+                        self.driveVoicePopStep(forceInlineSync: true)
+                        self.render()
+                    }
+                case .delta(let chunk):
+                    if isTextPolish {
+                        self.textPolishPreview += chunk
+                        self.render()
+                    } else {
+                        self.voicePopQueue.appendPolishDelta(chunk, now: now)
+                        self.driveVoicePopStep()
+                        self.render()
+                    }
+                }
+            }
+            proxyOnDone = { [weak self] result in
+                guard let self, self.generation == current else { return }
+                self.invalidateVoiceTimers()
+                self.clearPersistedProcessingTask()
+                self.phase = .idle
+                guard self.hasFullAccess, !self.secure else { self.reject(); return }
+                guard let result, !result.text.isEmpty else {
+                    self.fail("请检查电脑连接")
+                    return
+                }
+                if isTextPolish {
+                    let src = savedSourceText
+                    if let ctx = savedOrigin, ctx == self.fingerprint, let src, src == self.polishSource {
+                        let proxy = self.textDocumentProxy
+                        self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                        if proxy.selectedText?.isEmpty != false {
+                            for _ in src { proxy.deleteBackward() }
+                        }
+                        proxy.insertText(result.text)
+                        self.armRevertToRaw(finalText: result.text, rawText: src, aiModel: result.aiModel, polished: result.text != src)
+                        self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
+                    } else {
+                        // Show completed polish result in recovery bar so it is never lost across dismissals.
+                        self.pending = result.text
+                        self.pendingMeta = (src, result.aiModel, src != nil && result.text != src)
+                        self.showingVoice = true
+                        self.phase = .idle
+                        self.render()
+                    }
+                } else {
+                    let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)
+                    let model = result.aiModel ?? (self.voicePopQueue.aiModel.isEmpty ? nil : self.voicePopQueue.aiModel)
+                    self.deliver(result.text, context: savedOrigin, rawText: raw, aiModel: model, polished: result.polished)
+                }
+            }
+            scheduleProxyWaitTimeout(id: id, expectedGeneration: current)
+            handleProxyResponseNotification()
+        } else if kind == "hostVoice" {
+            hostBridgeSessionID = id
+            lastHostBridgeSeq = -1
+            let remaining = max(5.0, 45.0 - max(0, Date().timeIntervalSince1970 - startedAt))
+            hostProcessingTimeout?.invalidate()
+            hostProcessingTimeout = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+                guard let self, self.generation == current, self.hostBridgeSessionID == id, self.phase == .processing else { return }
+                self.hostBridgeSessionID = nil
+                self.clearPersistedProcessingTask()
+                self.fail("转写超时，请检查电脑连接")
+            }
+            handleHostVoiceStateNotification()
+        } else {
+            clearPersistedProcessingTask()
+            phase = .idle
+            showingVoice = false
+        }
+    }
+
     private func refreshRoutes() {
         guard visible, hasFullAccess, !hosts.isEmpty, discovery == nil else { return }
         updateStatusDot()
@@ -2438,6 +2742,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if self.host == nil || self.phase == .idle {
                 self.routes = endpoints
                 self.host = self.route?.config
+                if !endpoints.isEmpty {
+                    self.lastVerifiedRoutesAt = ProcessInfo.processInfo.systemUptime
+                    self.lastVerifiedConfigRevision = self.lastConfigRevision
+                    self.forceNextRouteRefresh = false
+                    self.saveWarmRouteCache()
+                }
                 if self.phase == .idle {
                     self.liveTelemetryPatch = IMEStreamTelemetry()
                 }
@@ -2476,8 +2786,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
             }
             self.retry?.invalidate()
-            self.retry = Timer.scheduledTimer(withTimeInterval: self.host == nil ? 1 : 10, repeats: false) { [weak self] _ in
-                guard let self else { return }
+            let interval = self.host == nil ? 1.0 : Self.routeFreshnessWindowSeconds
+            self.retry = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+                guard let self, self.visible else { return }
                 if self.phase == .idle || self.host == nil { self.refreshRoutes() }
             }
         }
@@ -3236,6 +3547,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         generation += 1
         invalidateVoiceTimers()
         cancelActiveProxyRequest()
+        clearPersistedProcessingTask()
         submission?.cancel(); submission = nil
         hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
         if let sid = hostBridgeSessionID {
@@ -3265,6 +3577,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expiry?.invalidate()
         invalidateVoiceTimers()
         cancelActiveProxyRequest()
+        clearPersistedProcessingTask()
         submission?.cancel(); submission = nil
         buffered = nil
         if phase != .idle { closeCapture() }
@@ -3272,6 +3585,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         liveText = ""
         textPolishActive = false
         textPolishPreview = ""
+        pendingTextPolishSource = nil
+        processingStartedAt = 0
         voicePopQueue.reset()
         inlineTracker.reset()
         setDrawerOpen(false)
@@ -3363,6 +3678,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expiry?.invalidate()
         invalidateVoiceTimers()
         cancelActiveProxyRequest()
+        clearPersistedProcessingTask()
         submission?.cancel(); submission = nil
         buffered = nil
         let clearActions = inlineTracker.cancel(
@@ -3377,6 +3693,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         liveText = ""
         textPolishActive = false
         textPolishPreview = ""
+        pendingTextPolishSource = nil
+        processingStartedAt = 0
         setDrawerOpen(false)
         showingVoice = false
         feedbackMessage = nil
@@ -3460,6 +3778,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let isTextPolish = text != nil
         textPolishActive = isTextPolish
         textPolishPreview = ""
+        pendingTextPolishSource = text
+        processingStartedAt = Date().timeIntervalSince1970
+        clearPersistedProcessingTask()
         phase = .processing
         if isTextPolish {
             voicePopQueue.enterPolishing(aiModel: nil, now: ProcessInfo.processInfo.systemUptime)
@@ -3511,13 +3832,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let complete: (IMEStreamResult?) -> Void = { [weak self] result in
             guard let self, self.generation == current else { return }
             self.submission = nil
+            self.clearPersistedProcessingTask()
             self.invalidateVoiceTimers()
             self.phase = .idle
             self.retry?.invalidate()
             if let result, !result.telemetry.isEmpty {
                 self.liveTelemetryPatch.merge(result.telemetry)
             }
-            self.refreshRoutes()
+            if result == nil || result?.text.isEmpty == true {
+                self.forceNextRouteRefresh = true
+                self.refreshRoutes()
+            } else if !self.isRouteCacheFresh(revision: self.lastConfigRevision) {
+                self.refreshRoutes()
+            }
             guard self.hasFullAccess, !self.secure else { self.reject(); return }
             guard let result, !result.text.isEmpty else { self.fail("请检查电脑连接"); return }
             if let text {
@@ -3615,6 +3942,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         UINotificationFeedbackGenerator().notificationOccurred(.error)
         invalidateVoiceTimers()
+        clearPersistedProcessingTask()
+        if reason.contains("连接") || reason.contains("离线") || reason.contains("超时") {
+            forceNextRouteRefresh = true
+        }
         let clearActions = inlineTracker.cancel(
             currentDocumentID: textDocumentProxy.documentIdentifier,
             matchesOrigin: matchesVoiceOrigin(),
@@ -4018,6 +4349,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func stopHostVoiceRecording(sessionID: String) {
         clock?.invalidate(); clock = nil
         hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+        processingStartedAt = Date().timeIntervalSince1970
         phase = .processing
         voicePopQueue.enterTranscribing(rawText: nil, now: ProcessInfo.processInfo.systemUptime)
         driveVoicePopStep(forceInlineSync: true)
@@ -4193,6 +4525,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
             clock?.invalidate(); clock = nil
             hostBridgeSessionID = nil
+            clearPersistedProcessingTask()
             phase = .idle
             guard hostBridgeDeliveredSessionID != sid else { return }
             hostBridgeDeliveredSessionID = sid
@@ -4208,6 +4541,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
             clock?.invalidate(); clock = nil
             hostBridgeSessionID = nil
+            clearPersistedProcessingTask()
             if err == "not_armed" || err == "disarmed" {
                 hostVoiceArmed = false
                 topStrip.setVoiceArmed(false)
@@ -4224,6 +4558,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
             clock?.invalidate(); clock = nil
             hostBridgeSessionID = nil
+            clearPersistedProcessingTask()
             if phase != .idle {
                 phase = .idle
                 render()
@@ -4278,30 +4613,32 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func closeCapture() {
+    private func closeCapture(cancelHostSession: Bool = true) {
         clock?.invalidate(); clock = nil
         hostPingTimer?.invalidate(); hostPingTimer = nil
         awaitingHostPing = false
         localCaptureWatchdog?.invalidate(); localCaptureWatchdog = nil
         hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
         hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
-        if let sharedID, let host { IMECompute().shared(host, "cancel", id: sharedID) }
-        sharedID = nil
-        if let sid = hostBridgeSessionID {
-            hostBridgeSessionID = nil
-            let cmd: [String: Any] = [
-                "action": "cancel",
-                "sessionId": sid,
-                "time": Date().timeIntervalSince1970
-            ]
-            let cancelNotif = HostVoiceBridgeSpec.cancelNotification(isBeta: Self.isBetaChannel) as CFString
-            storeQueue.async {
-                try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
-                CFNotificationCenterPostNotification(
-                    CFNotificationCenterGetDarwinNotifyCenter(),
-                    CFNotificationName(cancelNotif),
-                    nil, nil, true
-                )
+        if cancelHostSession {
+            if let sharedID, let host { IMECompute().shared(host, "cancel", id: sharedID) }
+            sharedID = nil
+            if let sid = hostBridgeSessionID {
+                hostBridgeSessionID = nil
+                let cmd: [String: Any] = [
+                    "action": "cancel",
+                    "sessionId": sid,
+                    "time": Date().timeIntervalSince1970
+                ]
+                let cancelNotif = HostVoiceBridgeSpec.cancelNotification(isBeta: Self.isBetaChannel) as CFString
+                storeQueue.async {
+                    try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
+                    CFNotificationCenterPostNotification(
+                        CFNotificationCenterGetDarwinNotifyCenter(),
+                        CFNotificationName(cancelNotif),
+                        nil, nil, true
+                    )
+                }
             }
         }
         previewTask?.cancel(); previewTask = nil

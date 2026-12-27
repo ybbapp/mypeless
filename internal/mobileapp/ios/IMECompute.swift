@@ -308,6 +308,34 @@ struct IMEStreamResult {
 
 final class IMECompute: NSObject, URLSessionTaskDelegate {
     typealias Route = IMEEndpoint
+
+    private static let sessionQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "mypeless.ime.session"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+
+    private static let discoverQueue = DispatchQueue(label: "mypeless.ime.discover", qos: .utility)
+
+    private static let sessionDelegate = IMESharedSessionDelegate()
+
+    // Process-wide shared ephemeral URLSession: keeps HTTP/1.1 Keep-Alive sockets warm
+    // across requests and keyboard dismiss/reappear without disk cache, cookies, or
+    // credential storage (stays well inside the iOS keyboard 50-70MB Jetsam budget).
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.httpMaximumConnectionsPerHost = 6
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: sessionQueue)
+    }()
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -407,7 +435,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             submit(primary)
             return route
         }
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let session = Self.sharedSession
         let nonce = UUID().uuidString
         let key = SymmetricKey(data: Data(token.utf8))
         let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(("mypeless-route:" + nonce).utf8), using: key)).base64EncodedString()
@@ -423,22 +451,26 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             var probe = URLRequest(url: endpoint, timeoutInterval: 1.5)
             probe.setValue(nonce, forHTTPHeaderField: "X-Mypeless-Nonce")
             let task = session.dataTask(with: probe) { _, response, _ in
-                guard !route.finished else { return }
                 let http = response as? HTTPURLResponse
-                if http?.statusCode == 204, http?.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof {
-                    submit(ip)
-                    return
-                }
-                if !strict && ip == primary && http?.statusCode == 401 { legacy = true }
-                remaining -= 1
-                if remaining == 0 {
-                    if legacy { submit(primary) } else { done(nil) }
+                let status = http?.statusCode
+                let validProof = status == 204 && http?.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof
+                DispatchQueue.main.async {
+                    guard !route.finished else { return }
+                    if validProof {
+                        submit(ip)
+                        return
+                    }
+                    if !strict && ip == primary && status == 401 { legacy = true }
+                    remaining -= 1
+                    if remaining == 0 {
+                        if legacy { submit(primary) } else { done(nil) }
+                    }
                 }
             }
-            route.probes.append(task)
-            task.resume()
+            if route.addProbe(task) {
+                task.resume()
+            }
         }
-        session.finishTasksAndInvalidate()
         if remaining == 0 { done(nil) }
         return route
     }
@@ -482,29 +514,76 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
         if delta != nil || onEvent != nil || onTelemetry != nil {
             request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
             let receiver = IMEStream(delta: delta, onEvent: onEvent, onTelemetry: onTelemetry, done: done)
-            let session = URLSession(configuration: .ephemeral, delegate: receiver, delegateQueue: .main)
-            let task = session.dataTask(with: request)
+            let task = Self.sharedSession.dataTask(with: request)
+            Self.sessionDelegate.registerStream(receiver, for: task.taskIdentifier)
             task.resume()
-            session.finishTasksAndInvalidate()
             return task
         }
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
-        let task = session.dataTask(with: request) { data, response, _ in
-            guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  json["ok"] as? Bool == true else { done(nil); return }
-            done(json)
+        let task = Self.sharedSession.dataTask(with: request) { data, response, _ in
+            let parsed: [String: Any]?
+            if (response as? HTTPURLResponse)?.statusCode == 200, let data,
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               json["ok"] as? Bool == true {
+                parsed = json
+            } else {
+                parsed = nil
+            }
+            DispatchQueue.main.async { done(parsed) }
         }
         task.resume()
-        session.finishTasksAndInvalidate()
         return task
+    }
+}
+
+// Shared URLSession delegate routing streaming NDJSON callbacks per taskIdentifier.
+// Entries are atomically removed on completion/error/cancellation to avoid leaks.
+private final class IMESharedSessionDelegate: NSObject, URLSessionDataDelegate {
+    private let lock = NSLock()
+    private var streams = [Int: IMEStream]()
+
+    var activeStreamCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return streams.count
+    }
+
+    func registerStream(_ stream: IMEStream, for taskIdentifier: Int) {
+        lock.lock()
+        streams[taskIdentifier] = stream
+        lock.unlock()
+    }
+
+    private func stream(for taskIdentifier: Int) -> IMEStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return streams[taskIdentifier]
+    }
+
+    private func takeStream(for taskIdentifier: Int) -> IMEStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return streams.removeValue(forKey: taskIdentifier)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stream(for: dataTask.taskIdentifier)?.receiveData(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        takeStream(for: task.taskIdentifier)?.complete(response: task.response, error: error)
     }
 }
 
 // Keep UTF-8 bytes until a complete JSON line arrives. Supports NDJSON phase
 // events (transcribing / polishing), delta chunks, and terminal ok payloads.
 // Older Macs return delta + ok or a single JSON object without trailing newline.
-private final class IMEStream: NSObject, URLSessionDataDelegate {
+// Runs serially on IMECompute.sessionQueue and dispatches caller callbacks on main.
+private final class IMEStream {
     private var buffer = Data()
     private var result: [String: Any]?
     private var invalid = false
@@ -521,12 +600,7 @@ private final class IMEStream: NSObject, URLSessionDataDelegate {
         self.done = done
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    func receiveData(_ data: Data) {
         buffer.append(data)
         while let end = buffer.firstIndex(of: 10) {
             consume(buffer[..<end])
@@ -548,28 +622,46 @@ private final class IMEStream: NSObject, URLSessionDataDelegate {
         if let ok = json["ok"] as? Bool {
             if ok {
                 let patch = IMEStreamTelemetry.parse(from: json)
-                if !patch.isEmpty { onTelemetry?(patch) }
+                if !patch.isEmpty, let onTelemetry {
+                    DispatchQueue.main.async { onTelemetry(patch) }
+                }
                 result = json
             } else {
                 invalid = true
             }
         } else if let chunk = json["delta"] as? String {
-            delta?(chunk)
-            onEvent?(.delta(chunk))
+            let deltaCB = delta
+            let eventCB = onEvent
+            if deltaCB != nil || eventCB != nil {
+                DispatchQueue.main.async {
+                    deltaCB?(chunk)
+                    eventCB?(.delta(chunk))
+                }
+            }
         } else if let phase = json["phase"] as? String, !phase.isEmpty {
             let patch = IMEStreamTelemetry.parse(from: json)
-            if !patch.isEmpty { onTelemetry?(patch) }
             let rawText = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let aiModel = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            onEvent?(.phase(name: phase, rawText: rawText, aiModel: aiModel))
+            let telemetryCB = onTelemetry
+            let eventCB = onEvent
+            if (!patch.isEmpty && telemetryCB != nil) || eventCB != nil {
+                DispatchQueue.main.async {
+                    if !patch.isEmpty { telemetryCB?(patch) }
+                    eventCB?(.phase(name: phase, rawText: rawText, aiModel: aiModel))
+                }
+            }
         } else {
             invalid = true
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func complete(response: URLResponse?, error: Error?) {
         consume(buffer)
-        done(error == nil && !invalid && (task.response as? HTTPURLResponse)?.statusCode == 200 ? result : nil)
+        buffer.removeAll(keepingCapacity: false)
+        let payload = error == nil && !invalid && (response as? HTTPURLResponse)?.statusCode == 200 ? result : nil
+        result = nil
+        let doneCB = done
+        DispatchQueue.main.async { doneCB(payload) }
     }
 }
 
@@ -782,16 +874,12 @@ extension IMECompute {
     // dispatches back to DispatchQueue.main.
     func discover(_ hosts: [[String: Any]], done: @escaping ([IMEEndpoint]) -> Void) -> IMERouteTask {
         let batch = IMERouteTask()
-        let queue = OperationQueue()
-        queue.name = "mypeless.ime.discover"
-        queue.qualityOfService = .utility
-        queue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: queue)
+        let session = Self.sharedSession
         let group = DispatchGroup()
         let resultsLock = NSLock()
         var results = [IMEEndpoint]()
         group.enter()
-        queue.addOperation {
+        Self.discoverQueue.async {
             defer { group.leave() }
             guard !batch.finished else { return }
             for (index, config) in hosts.enumerated() {
@@ -858,7 +946,6 @@ extension IMECompute {
             }
         }
         group.notify(queue: .main) {
-            session.finishTasksAndInvalidate()
             guard !batch.finished else { return }
             resultsLock.lock()
             let sorted = results.sorted { $0.precedes($1) }
