@@ -208,10 +208,7 @@ extension UIScrollView {
 final class CandidateBar: UIView {
     var send: ((PinyinSession.Event) -> Void)?
     var onToggleExpand: (() -> Void)?
-    var onBackToToolbar: (() -> Void)?
 
-    private let backButton = UIButton(type: .system)
-    private let backDivider = UIView()
     private let composition = UILabel()
     private let scrollClipView = UIView()
     let scrollView = CandidateScrollView()
@@ -259,16 +256,6 @@ final class CandidateBar: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-
-        backButton.accessibilityLabel = "返回工具栏"
-        backButton.isHidden = true
-        backButton.addAction(UIAction { [weak self] _ in self?.onBackToToolbar?() }, for: .touchUpInside)
-        addSubview(backButton)
-
-        backDivider.isUserInteractionEnabled = false
-        backDivider.backgroundColor = Palette.divider
-        backDivider.isHidden = true
-        addSubview(backDivider)
 
         composition.isHidden = true
         addSubview(composition)
@@ -319,11 +306,45 @@ final class CandidateBar: UIView {
         }, for: .touchUpInside)
         addSubview(expandButton)
         bringSubviewToFront(expandButton)
-
-        updateBackIcon()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func setExpandButtonMorphProgress(visible: Bool, animated: Bool) {
+        if !visible {
+            expandButton.isUserInteractionEnabled = false
+        }
+        let targetScale: CGFloat = visible ? 1.0 : 0.78
+        let targetAlpha: CGFloat = visible ? 1.0 : 0.0
+        let apply = {
+            self.expandButton.transform = CGAffineTransform(scaleX: targetScale, y: targetScale)
+            self.expandButton.alpha = targetAlpha
+            self.expandDivider.alpha = targetAlpha
+        }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            if visible && showExpandButton {
+                expandButton.isHidden = false
+                expandDivider.isHidden = false
+            }
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction],
+                animations: apply
+            ) { _ in
+                if visible && self.showExpandButton {
+                    self.expandButton.isUserInteractionEnabled = true
+                }
+            }
+        } else {
+            expandButton.layer.removeAllAnimations()
+            expandDivider.layer.removeAllAnimations()
+            apply()
+            expandButton.isUserInteractionEnabled = visible && showExpandButton
+        }
+    }
 
     func hitTestExpandButton(at point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
@@ -345,23 +366,10 @@ final class CandidateBar: UIView {
         return super.hitTest(point, with: event)
     }
 
-    private func updateBackIcon() {
-        let dark = traitCollection.userInterfaceStyle == .dark
-        backButton.setImage(MypelessGlyphs.brandMark(size: isCompactLayout ? 16 : 18, dark: dark), for: .normal)
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            updateBackIcon()
             expandImpact.prepare()
-        }
-    }
-
-    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
-        super.traitCollectionDidChange(previous)
-        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
-            updateBackIcon()
         }
     }
 
@@ -415,9 +423,6 @@ final class CandidateBar: UIView {
             setExpanded(expanded, animated: true)
         }
 
-        let showBack = !isComposing && !isExpanded
-        if backButton.isHidden != !showBack { backButton.isHidden = !showBack }
-        if backDivider.isHidden != !showBack { backDivider.isHidden = !showBack }
         if composition.isHidden != !showsCompositionLabel { composition.isHidden = !showsCompositionLabel }
         if scrollClipView.isHidden != isExpanded { scrollClipView.isHidden = isExpanded }
         // Keep full opacity during async decode — never strobe alpha on every keystroke.
@@ -524,7 +529,6 @@ final class CandidateBar: UIView {
         if compact != isCompactLayout {
             isCompactLayout = compact
             widthCache.removeAll(keepingCapacity: true)
-            updateBackIcon()
             refreshPreedit()
             rebuildChips()
         }
@@ -534,13 +538,8 @@ final class CandidateBar: UIView {
         defer { CATransaction.commit() }
 
         let hairline = 1 / max(traitCollection.displayScale, 2)
-        let leftBackW: CGFloat = (!isComposing && !isExpanded) ? 36 : 0
-
-        if leftBackW > 0 {
-            backButton.frame = CGRect(x: 4, y: 0, width: leftBackW, height: height)
-            let divH: CGFloat = compact ? 15 : 18
-            backDivider.frame = CGRect(x: leftBackW + 4, y: (height - divH) / 2, width: hairline, height: divH)
-        }
+        // Left persistent anchor is owned by TopStripView (zero jump across modes).
+        let leftBackW: CGFloat = 0
 
         // Measure total chip widths to determine overflow & expand button visibility
         let size: CGFloat = compact ? 15.5 : 17

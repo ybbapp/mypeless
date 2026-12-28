@@ -270,6 +270,25 @@ struct IMEStreamTelemetry: Equatable {
         if let v = other.capsuleStageDetail { capsuleStageDetail = v }
         if let v = other.sharedMicActive { sharedMicActive = v }
     }
+
+    func toDictionary() -> [String: Any] {
+        var out = [String: Any]()
+        if let v = stt { out["stt"] = v }
+        if let v = sttModel { out["sttModel"] = v }
+        if let v = sttLabel { out["sttLabel"] = v }
+        if let v = aiConfigured { out["aiConfigured"] = v }
+        if let v = aiProvider { out["aiProvider"] = v }
+        if let v = aiModel { out["aiModel"] = v }
+        if let v = aiModelFull { out["aiModelFull"] = v }
+        if let v = aiSessionTurns { out["aiSessionTurns"] = v }
+        if let v = aiSessionInputTokens { out["aiSessionInputTokens"] = v }
+        if let v = aiSessionCachePct { out["aiSessionCachePct"] = v }
+        if let v = capsulePhase { out["capsulePhase"] = v }
+        if let v = capsuleStage { out["capsuleStage"] = v }
+        if let v = capsuleStageDetail { out["capsuleStageDetail"] = v }
+        if let v = sharedMicActive { out["sharedMicActive"] = v }
+        return out
+    }
 }
 
 enum IMEStreamEvent {
@@ -820,6 +839,66 @@ struct IMEEndpoint {
     var tokenID: String {
         guard let token = config["computeToken"] as? String else { return "" }
         return IMEStore.tokenID(token)
+    }
+
+    // Strictly non-sensitive route metadata snapshot suitable for App Group UserDefaults.
+    func snapshotDictionary() -> [String: Any] {
+        var out: [String: Any] = [
+            "tokenID": tokenID,
+            "ip": (config["ip"] as? String) ?? "",
+            "local": local,
+            "milliseconds": milliseconds,
+            "stt": stt,
+            "sttModel": sttModel,
+            "sttLabel": sttLabel,
+            "aiProvider": aiProvider,
+            "aiModel": aiModel,
+            "aiModelFull": aiModelFull,
+            "aiSessionTurns": aiSessionTurns,
+            "aiSessionInputTokens": aiSessionInputTokens,
+            "aiSessionCachePct": aiSessionCachePct,
+            "capsulePhase": capsulePhase,
+            "capsuleStage": capsuleStage,
+            "capsuleStageDetail": capsuleStageDetail,
+            "sharedMicActive": sharedMicActive
+        ]
+        if let ai { out["ai"] = ai }
+        return out
+    }
+
+    static func fromSnapshot(_ dict: [String: Any], hosts: [[String: Any]]) -> IMEEndpoint? {
+        guard let tid = dict["tokenID"] as? String, !tid.isEmpty,
+              let ip = dict["ip"] as? String, !ip.isEmpty,
+              let idx = hosts.firstIndex(where: {
+                  guard let token = $0["computeToken"] as? String else { return false }
+                  return IMEStore.matchesHostID(token, id: tid)
+              }) else {
+            return nil
+        }
+        var target = hosts[idx]
+        target["ip"] = ip
+        target["ips"] = [ip]
+        target["verifyRoute"] = true
+        return IMEEndpoint(
+            index: idx,
+            config: target,
+            local: dict["local"] as? Bool ?? false,
+            milliseconds: dict["milliseconds"] as? Int ?? 0,
+            ai: dict["ai"] as? Bool,
+            stt: dict["stt"] as? String ?? "",
+            sttModel: dict["sttModel"] as? String ?? "",
+            sttLabel: dict["sttLabel"] as? String ?? "",
+            aiProvider: dict["aiProvider"] as? String ?? "",
+            aiModel: dict["aiModel"] as? String ?? "",
+            aiModelFull: dict["aiModelFull"] as? String ?? "",
+            aiSessionTurns: max(0, dict["aiSessionTurns"] as? Int ?? 0),
+            aiSessionInputTokens: max(0, dict["aiSessionInputTokens"] as? Int ?? 0),
+            aiSessionCachePct: dict["aiSessionCachePct"] as? Int ?? -1,
+            capsulePhase: dict["capsulePhase"] as? String ?? "",
+            capsuleStage: dict["capsuleStage"] as? String ?? "",
+            capsuleStageDetail: dict["capsuleStageDetail"] as? String ?? "",
+            sharedMicActive: dict["sharedMicActive"] as? Bool ?? false
+        )
     }
 
     static func rankEndpoints(
