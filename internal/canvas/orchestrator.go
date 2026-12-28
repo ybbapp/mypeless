@@ -27,6 +27,8 @@ type DeltaTurn struct {
 	SceneID            string
 	outputText         func() string
 	Context            string
+	ScreenContext      string
+	Images             []domain.ImageAttachment
 	RecentSegments     []domain.SubtitleSegment
 	Epoch              uint64
 	DocVersion         uint64
@@ -155,6 +157,8 @@ type Orchestrator struct {
 	finalApplied          bool
 	allowFullASRReplay    bool
 	requestFullASR        bool
+	finalImages           []domain.ImageAttachment
+	finalScreenContext    string
 	finalMode             bool
 	collectingFinal       bool
 	turnsRun              int
@@ -225,6 +229,24 @@ func (o *Orchestrator) Enqueue(segID string) {
 	}
 	o.mu.Unlock()
 	o.signal()
+}
+
+// SetFinalVisualContext registers screenshots and optional OCR/screen context
+// attached to the upcoming Final turn only (live turns omit images to save tokens).
+func (o *Orchestrator) SetFinalVisualContext(images []domain.ImageAttachment, screenCtx string) {
+	o.mu.Lock()
+	if len(images) > 0 {
+		cp := make([]domain.ImageAttachment, len(images))
+		for i, img := range images {
+			cp[i] = img
+			cp[i].Data = append([]byte(nil), img.Data...)
+		}
+		o.finalImages = cp
+	} else {
+		o.finalImages = nil
+	}
+	o.finalScreenContext = screenCtx
+	o.mu.Unlock()
 }
 
 // BeginFinal holds dispatch while the feed seals the last words. Flush then
@@ -726,6 +748,12 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	o.lastTurnAt = o.now()
 	prompt := o.promptInput
 	allowReplay := isFinal && o.allowFullASRReplay
+	var turnImages []domain.ImageAttachment
+	turnScreenCtx := ""
+	if isFinal {
+		turnImages = o.finalImages
+		turnScreenCtx = o.finalScreenContext
+	}
 	o.mu.Unlock()
 
 	if rotate && sess != nil {
@@ -846,10 +874,12 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		return text.String()
 	}
 	turn := DeltaTurn{
-		Context:        turnContext(prompt),
-		SceneID:        prompt.SceneID,
-		outputText:     outputText,
-		RecentSegments: seed,
+		Context:            turnContext(prompt),
+		ScreenContext:      turnScreenCtx,
+		Images:             turnImages,
+		SceneID:            prompt.SceneID,
+		outputText:         outputText,
+		RecentSegments:     seed,
 		Epoch:              epoch,
 		DocVersion:         docVer,
 		Final:              isFinal,

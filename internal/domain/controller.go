@@ -89,6 +89,22 @@ func (t CaptionTelemetry) IsEmpty() bool {
 		t.LLMTTFTMS <= 0 && t.LLMLatencyMS <= 0 && t.STTMemMB <= 0
 }
 
+type VisualThumb struct {
+	Seq       int    `json:"seq"`
+	Marker    string `json:"marker"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	ThumbJPEG []byte `json:"-"`
+}
+
+// VisualAnchor captures the speech position locked when a visual capture begins
+// (typically at mouse-down during box selection, or trigger time for quick capture).
+type VisualAnchor struct {
+	AnchorAtMS int64
+	RawFull    string
+	Captured   bool
+}
+
 type CapsuleState struct {
 	LiveRevision      *LiveRevision     `json:"liveRevision,omitempty"`
 	Canvas            *SubtitleCanvas   `json:"canvas,omitempty"`
@@ -115,9 +131,10 @@ type CapsuleState struct {
 	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
 	AudioSource       string // "local" or "lan"
 	STTRoute          string // "local" or "cloud"
-	VisualCount       int     `json:"visualCount,omitempty"`
-	VisualNotice      Message `json:"visualNotice,omitempty"`
-	OCRContextReady   bool    `json:"ocrContextReady,omitempty"`
+	VisualCount       int           `json:"visualCount,omitempty"`
+	VisualThumbs      []VisualThumb `json:"visualThumbs,omitempty"`
+	VisualNotice      Message       `json:"visualNotice,omitempty"`
+	OCRContextReady   bool          `json:"ocrContextReady,omitempty"`
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
@@ -144,6 +161,16 @@ func (s AppSnapshot) Clone() AppSnapshot {
 	}
 	if s.Capsule.VisualNotice.Args != nil {
 		s.Capsule.VisualNotice.Args = slices.Clone(s.Capsule.VisualNotice.Args)
+	}
+	if s.Capsule.VisualThumbs != nil {
+		thumbs := make([]VisualThumb, len(s.Capsule.VisualThumbs))
+		for i, th := range s.Capsule.VisualThumbs {
+			thumbs[i] = th
+			if th.ThumbJPEG != nil {
+				thumbs[i].ThumbJPEG = slices.Clone(th.ThumbJPEG)
+			}
+		}
+		s.Capsule.VisualThumbs = thumbs
 	}
 	if s.Capsule.LiveRevision != nil {
 		rev := *s.Capsule.LiveRevision
@@ -209,4 +236,12 @@ type Controller interface {
 type FocusReturnController interface {
 	ReturnToTargetApp(ctx context.Context) error
 	InsertCapsuleResultIntoOriginal(ctx context.Context) error
+}
+
+// VisualCaptureController defines optional commands for anchored screenshot
+// insertion and per-attachment removal during an active recording session.
+type VisualCaptureController interface {
+	SnapshotVisualAnchor() VisualAnchor
+	AddVisualCaptureWithAnchor(data []byte, mime string, width, height int, anchor VisualAnchor) bool
+	RemoveVisualCapture(seq int) bool
 }

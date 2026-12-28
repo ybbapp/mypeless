@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -27,6 +28,9 @@ func TestVisualCaptureCollectorAndMarkers(t *testing.T) {
 		t.Fatal("expected fourth image to be rejected by cap")
 	}
 	imgs := c.Images()
+	if imgs[0].Marker != "[img_1]" || imgs[1].Marker != "[img_2]" || imgs[2].Marker != "[img_3]" {
+		t.Fatalf("unexpected image markers: %+v", imgs)
+	}
 	markers := VisualMarkers(imgs)
 	if !strings.Contains(markers, "[image-1 at 8.2s]") {
 		t.Fatalf("unexpected markers: %q", markers)
@@ -34,6 +38,129 @@ func TestVisualCaptureCollectorAndMarkers(t *testing.T) {
 	combined := CombineScreenContext(markers, "Error: nil pointer")
 	if !strings.Contains(combined, "[image-1 at 8.2s]") || !strings.Contains(combined, "Error: nil pointer") {
 		t.Fatalf("unexpected combined context: %q", combined)
+	}
+}
+
+func TestProjectMarkersIntoTranscriptThreeLayers(t *testing.T) {
+	t.Run("level 1 exact prefix", func(t *testing.T) {
+		anchors := []visualAnchorState{
+			{seq: 1, marker: "[img_1]", anchorRawFull: "帮我看看这里"},
+			{seq: 2, marker: "[img_2]", anchorRawFull: "帮我看看这里和那里"},
+		}
+		got := ProjectMarkersIntoTranscript("帮我看看这里和那里的区别", 5000, anchors)
+		want := "帮我看看这里 [img_1] 和那里 [img_2] 的区别"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("level 2 normalized sliding window after punctuation and homophone edit", func(t *testing.T) {
+		anchors := []visualAnchorState{
+			{seq: 1, marker: "[img_1]", anchorRawFull: "帮我看看左边这个按钮"},
+		}
+		// STT added a comma and fixed a character earlier in the prefix.
+		got := ProjectMarkersIntoTranscript("帮我，看一看左边这个按钮的颜色", 4000, anchors)
+		if !strings.Contains(got, "左边这个按钮 [img_1] 的颜色") {
+			t.Fatalf("unexpected level 2 projection: %q", got)
+		}
+	})
+
+	t.Run("level 3 audio time ratio never splits english word", func(t *testing.T) {
+		anchors := []visualAnchorState{
+			{seq: 1, marker: "[img_1]", anchorAtMS: 2100},
+		}
+		raw := "Please check authentication configuration carefully"
+		got := ProjectMarkersIntoTranscript(raw, 5000, anchors)
+		if !strings.Contains(got, "[img_1]") {
+			t.Fatalf("missing marker in %q", got)
+		}
+		// Ensure marker is surrounded by spaces (never embedded inside an English word).
+		idx := strings.Index(got, "[img_1]")
+		if idx > 0 && got[idx-1] != ' ' {
+			t.Fatalf("marker split preceding word in %q", got)
+		}
+		if end := idx + len("[img_1]"); end < len(got) && got[end] != ' ' {
+			t.Fatalf("marker split following word in %q", got)
+		}
+	})
+}
+
+func TestLiveCanvasVisualMarkerImmuneToSTTOverwriteAndRemovable(t *testing.T) {
+	doc := canvas.NewSubtitleDocument("test-vis", nil)
+	feed := canvas.NewFeedPolicy(doc, canvas.FeedConfig{}, nil)
+	now := time.Now()
+
+	// Partial arrives, user presses MouseDown at "帮我看看这里".
+	feed.OnPartial("帮我看看这里", now)
+	anchor := "帮我看看这里"
+	// While dragging, STT emits more words.
+	feed.OnPartial("帮我看看这里和那", now.Add(300*time.Millisecond))
+
+	segID := feed.InsertVisualMarker(1, "[img_1]", anchor, now.Add(400*time.Millisecond))
+	if segID == "" {
+		t.Fatal("expected non-empty visual marker segment ID")
+	}
+
+	// Subsequent cumulative STT partial overwrites full sentence.
+	feed.OnPartial("帮我看看这里和那里的区别", now.Add(700*time.Millisecond))
+	snap := doc.Snapshot()
+	var buf strings.Builder
+	for _, seg := range snap.Segments {
+		if seg.State != domain.SegmentDeleted {
+			buf.WriteString(seg.DisplayText)
+		}
+	}
+	got := buf.String()
+	want := "帮我看看这里[img_1]和那里的区别"
+	if got != want {
+		t.Fatalf("expected locked marker untouched by STT partial:\n got: %q\nwant: %q", got, want)
+	}
+
+	// Agent cannot delete a committed visual_marker segment.
+	patchResp := doc.ApplyPatch(canvas.PatchRequest{
+		Epoch: doc.Epoch(),
+		Ops:   []canvas.PatchOp{{SegID: segID, Op: "delete"}},
+	})
+	if patchResp.OK {
+		t.Fatal("agent must not be allowed to delete committed visual_marker segment")
+	}
+
+	// User removal deletes the marker cleanly.
+	if !doc.RemoveVisualMarker(segID, "[img_1]") {
+		t.Fatal("expected RemoveVisualMarker to succeed")
+	}
+	if strings.Contains(doc.CommitText(), "[img_1]") {
+		t.Fatalf("expected marker removed after RemoveVisualMarker, got %q", doc.CommitText())
+	}
+}
+
+func TestEnsureVisualMarkersPreserved(t *testing.T) {
+	imgs := []domain.ImageAttachment{
+		{Seq: 1, Marker: "[img_1]"},
+		{Seq: 2, Marker: "[img_2]"},
+	}
+	src := "帮我看看 [img_1] 和 [img_2] 的区别"
+	// Simulate LLM dropping [img_2].
+	got := EnsureVisualMarkersPreserved(src, "帮我对比 [img_1] 和另一张图的差异。", imgs)
+	if !strings.Contains(got, "[img_1]") || !strings.Contains(got, "[img_2]") {
+		t.Fatalf("expected both markers preserved, got %q", got)
+	}
+}
+
+func TestTryZeroLatencyCommitBlockedWithVisualCaptures(t *testing.T) {
+	doc := canvas.NewSubtitleDocument("z", nil)
+	seg := doc.AppendListening("fix this error")
+	_, _ = doc.SealDraft(seg.ID, false)
+	text := "Fix this error."
+	_ = doc.ApplyPatch(canvas.PatchRequest{
+		Epoch: doc.Epoch(),
+		Ops:   []canvas.PatchOp{{SegID: seg.ID, Op: "replace", DisplayText: &text}},
+	})
+	rec := &recordingSession{visual: NewVisualCaptureCollector(time.Now())}
+	rec.visual.Add([]byte{1, 2, 3}, "image/png", 10, 10, time.Now())
+	cs := &canvasSession{doc: doc, rec: rec}
+	if _, ok := cs.tryZeroLatencyCommit("fix this error", domain.DefaultSettings(), domain.ActiveAppContext{}, domain.Scene{ID: "polish", Kind: domain.ScenePolish}); ok {
+		t.Fatal("tryZeroLatencyCommit must return false when screenshots are attached")
 	}
 }
 
@@ -103,10 +230,10 @@ func TestPolishDictationSilentImageFallback(t *testing.T) {
 	}
 }
 
-func TestControllerVisualCaptureFullAndNotice(t *testing.T) {
+func TestControllerVisualCaptureFullRemoveAndNotice(t *testing.T) {
 	c := NewController(Deps{})
 	c.mu.Lock()
-	c.rec = &recordingSession{visual: NewVisualCaptureCollector(time.Now())}
+	c.rec = &recordingSession{visual: NewVisualCaptureCollector(time.Now()), partial: domain.PartialTranscript{Text: "hello world"}}
 	c.snapshot.Capsule.Phase = domain.CapsuleListening
 	c.mu.Unlock()
 
@@ -121,8 +248,18 @@ func TestControllerVisualCaptureFullAndNotice(t *testing.T) {
 	if !c.VisualCaptureFull() || c.VisualCaptureCount() != 3 {
 		t.Fatalf("expected full at 3 captures, got count=%d full=%v", c.VisualCaptureCount(), c.VisualCaptureFull())
 	}
+	if len(c.Snapshot().Capsule.VisualThumbs) != 3 {
+		t.Fatalf("expected 3 visual thumbs in snapshot, got %d", len(c.Snapshot().Capsule.VisualThumbs))
+	}
 	if c.AddVisualCapture([]byte{4, 5}, "image/jpeg", 100, 100) {
 		t.Fatal("expected 4th capture to be rejected")
+	}
+
+	if !c.RemoveVisualCapture(2) {
+		t.Fatal("expected RemoveVisualCapture(2) to succeed")
+	}
+	if c.VisualCaptureCount() != 2 || len(c.Snapshot().Capsule.VisualThumbs) != 2 {
+		t.Fatalf("expected 2 captures after removal, got %d", c.VisualCaptureCount())
 	}
 
 	c.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})

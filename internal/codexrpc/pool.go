@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -181,6 +183,7 @@ type ToolTurnOptions struct {
 	AppName        string
 	OutputText     func() string
 	Input          string
+	Images         []domain.ImageAttachment
 	// RejectDirty refuses to dispatch turn/start if the thread was left dirty
 	// by an earlier unsettled interrupt or early exit, returning ErrCodexThreadDirty.
 	RejectDirty bool
@@ -1647,12 +1650,19 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 	})
 	defer t.proc.unregisterTurnSink(t.threadID)
 
+	inputText := opts.Input
+	if len(opts.Images) > 0 {
+		if dir, paths, err := writeCodexVisualTempImages(opts.Images); err == nil {
+			defer os.RemoveAll(dir)
+			inputText += "\nAttached screen captures:\n" + strings.Join(paths, "\n")
+		}
+	}
 	params := map[string]any{
 		"threadId": t.threadID,
 		"input": []map[string]any{
 			{
 				"type":          "text",
-				"text":          opts.Input,
+				"text":          inputText,
 				"text_elements": []any{},
 			},
 		},
@@ -2064,4 +2074,35 @@ func (t *Thread) Close() error {
 	t.mu.Unlock()
 	t.proc.unregisterTurnSink(t.threadID)
 	return nil
+}
+
+func writeCodexVisualTempImages(images []domain.ImageAttachment) (string, []string, error) {
+	dir, err := os.MkdirTemp("", "mypeless-canvas-visual-*")
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	paths := make([]string, 0, len(images))
+	for i, img := range images {
+		if len(img.Data) == 0 {
+			continue
+		}
+		ext := ".jpg"
+		if strings.Contains(strings.ToLower(img.MIME), "png") {
+			ext = ".png"
+		}
+		name := filepath.Join(dir, fmt.Sprintf("image-%d%s", i+1, ext))
+		if err := os.WriteFile(name, img.Data, 0o600); err != nil {
+			continue
+		}
+		paths = append(paths, name)
+	}
+	if len(paths) == 0 {
+		_ = os.RemoveAll(dir)
+		return "", nil, errors.New("no valid image files written")
+	}
+	return dir, paths, nil
 }

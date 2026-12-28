@@ -49,14 +49,16 @@ type softNewlineTyper interface {
 }
 
 type bridge struct {
-	platform       func() (desktop, error)
-	pasteDelay     time.Duration
-	verifyTimeout  time.Duration
-	verifyInterval time.Duration
-	postPasteDelay time.Duration
-	clockNow       func() time.Time
-	inject         sync.Mutex
-	restore        *pendingClipboardRestore
+	platform               func() (desktop, error)
+	pasteDelay             time.Duration
+	interleavedPasteWait   time.Duration
+	interleavedRestoreWait time.Duration
+	verifyTimeout          time.Duration
+	verifyInterval         time.Duration
+	postPasteDelay         time.Duration
+	clockNow               func() time.Time
+	inject                 sync.Mutex
+	restore                *pendingClipboardRestore
 }
 
 type pendingClipboardRestore struct {
@@ -68,11 +70,13 @@ type pendingClipboardRestore struct {
 // NewNativeBridge creates a bridge to foreground apps and macOS services.
 func NewNativeBridge() domain.NativeBridge {
 	return &bridge{
-		platform:       sync.OnceValues(newDesktop),
-		pasteDelay:     250 * time.Millisecond,
-		verifyTimeout:  defaultPasteVerifyTimeout,
-		verifyInterval: defaultPasteVerifyInterval,
-		postPasteDelay: defaultPostPasteDelay,
+		platform:               sync.OnceValues(newDesktop),
+		pasteDelay:             250 * time.Millisecond,
+		interleavedPasteWait:   defaultInterleavedPasteWait,
+		interleavedRestoreWait: defaultInterleavedRestoreWait,
+		verifyTimeout:          defaultPasteVerifyTimeout,
+		verifyInterval:         defaultPasteVerifyInterval,
+		postPasteDelay:         defaultPostPasteDelay,
 	}
 }
 
@@ -84,9 +88,11 @@ func (b *bridge) backend(ctx context.Context) (desktop, error) {
 }
 
 var (
-	_ domain.ActiveAppPeeker  = (*bridge)(nil)
-	_ domain.AppActivator     = (*bridge)(nil)
-	_ domain.ProcessActivator = (*bridge)(nil)
+	_ domain.ActiveAppPeeker      = (*bridge)(nil)
+	_ domain.AppActivator         = (*bridge)(nil)
+	_ domain.ProcessActivator     = (*bridge)(nil)
+	_ domain.ImageClipboardWriter = (*bridge)(nil)
+	_ domain.MultimodalInjector   = (*bridge)(nil)
 )
 
 func (b *bridge) ActiveApp(ctx context.Context) (domain.ActiveAppContext, error) {

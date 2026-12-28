@@ -242,13 +242,13 @@ func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 		t.mu.Unlock()
 		return event
 	case cgMouseMoved:
-		if MouseShakeActive() && t.api.location != nil {
+		if MouseShakeActive() && !MouseShakeSuspended() && t.api.location != nil {
 			pt := t.api.location(event)
-			ProcessMouseMove(pt.X, time.Now())
+			ProcessMouseMove2D(pt.X, pt.Y, time.Now())
 		}
 		return event
 	case cgLeftMouseDown:
-		if MouseShakeActive() {
+		if MouseShakeActive() && !MouseShakeSuspended() {
 			flags := t.api.flags(event)
 			if flags&cgMaskAlternate != 0 && t.api.field(event, cgMouseClickState) == 2 {
 				ProcessOptionDoubleClick(2, true)
@@ -268,9 +268,16 @@ func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 	if isSelfInjectedEvent(a, event) {
 		return event
 	}
+	keyCode := uint16(a.field(event, cgKeyCode))
+	// Highest-priority Esc interception: when the visual selection overlay is
+	// open, swallow Esc here so it only closes the overlay and never cancels
+	// the active voice recording.
+	if handleVisualSelectEsc(keyCode, action) {
+		return 0
+	}
 	flags := a.flags(event)
 	if t.handle(keyEvent{
-		action: action, key: uint16(a.field(event, cgKeyCode)),
+		action: action, key: keyCode,
 		mods: macModifiers(flags), sides: sides(flags & 0x207f),
 		repeat: action == keyDown && a.field(event, cgAutoRepeat) != 0,
 		at:     time.Now(),

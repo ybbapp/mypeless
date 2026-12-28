@@ -280,6 +280,78 @@ func (d *SubtitleDocument) AppendListening(text string) domain.SubtitleSegment {
 	return out
 }
 
+// AppendVisualMarker inserts a locked visual marker segment (e.g. "[img_1]")
+// that cannot be modified by streaming STT or deleted by the editing agent.
+func (d *SubtitleDocument) AppendVisualMarker(seq int, marker string) domain.SubtitleSegment {
+	return d.InsertVisualMarkerBefore("", seq, marker)
+}
+
+// InsertVisualMarkerBefore inserts a locked visual marker segment immediately
+// before beforeSegID (or at the tail if beforeSegID is empty or missing).
+func (d *SubtitleDocument) InsertVisualMarkerBefore(beforeSegID string, seq int, marker string) domain.SubtitleSegment {
+	if marker == "" {
+		marker = domain.VisualMarker(seq)
+	}
+	d.mu.Lock()
+	d.nextID++
+	id := fmt.Sprintf("s%d", d.nextID)
+	nowMS := d.nowMS()
+	d.docVersion++
+	seg := domain.SubtitleSegment{
+		ID:          id,
+		Kind:        "visual_marker",
+		RawText:     marker,
+		DisplayText: marker,
+		State:       domain.SegmentCommitted,
+		Revision:    1,
+		UpdatedAtMS: nowMS,
+		Spans:       []domain.CanvasSpan{{Text: marker, Kind: "visual_marker"}},
+	}
+	d.entries[id] = &docEntry{seg: seg}
+	inserted := false
+	if beforeSegID != "" {
+		for i, eid := range d.order {
+			if eid == beforeSegID {
+				d.order = slices.Insert(d.order, i, id)
+				inserted = true
+				break
+			}
+		}
+	}
+	if !inserted {
+		d.order = append(d.order, id)
+	}
+	out := cloneSegment(seg)
+	d.mu.Unlock()
+
+	d.emitSnapshot()
+	return out
+}
+
+// RemoveVisualMarker deletes a previously inserted locked visual marker segment.
+func (d *SubtitleDocument) RemoveVisualMarker(segID, marker string) bool {
+	d.mu.Lock()
+	removed := false
+	for i, id := range d.order {
+		e := d.entries[id]
+		if e == nil || e.seg.Kind != "visual_marker" {
+			continue
+		}
+		if (segID != "" && id == segID) || (marker != "" && e.seg.DisplayText == marker) {
+			d.order = slices.Delete(d.order, i, i+1)
+			delete(d.entries, id)
+			d.docVersion++
+			removed = true
+			break
+		}
+	}
+	d.mu.Unlock()
+	if removed {
+		d.emitSnapshot()
+	}
+	return removed
+}
+
 // UpdateListening updates the text of an existing listening segment.
 // Returns ErrSegmentNotFound or ErrSegmentLiveLocked if not in listening state.
 func (d *SubtitleDocument) UpdateListening(segID, text string) (domain.SubtitleSegment, error) {

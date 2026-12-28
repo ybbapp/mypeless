@@ -190,3 +190,15 @@ type AppActivator interface {
 type ProcessActivator interface {
 	ActivateProcess(ctx context.Context, pid int) error
 }
+
+// ImageClipboardWriter writes PNG image data to the system clipboard.
+type ImageClipboardWriter interface {
+	WriteClipboardImage(ctx context.Context, png []byte) error
+}
+
+// MultimodalInjector inserts text containing inline [img_N] placeholders
+// interleaved with real clipboard image Cmd+V pastes, restoring the user's
+// clipboard afterward.
+type MultimodalInjector interface {
+	InjectMultimodal(ctx context.Context, request InjectionRequest, images []ImageAttachment) (InjectionResult, error)
+}

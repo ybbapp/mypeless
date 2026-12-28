@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -9,6 +10,99 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/screen"
 )
+
+func TestVisualSelect1AClickAndSmallDragCancel(t *testing.T) {
+	t0 := time.Unix(2000, 0)
+	var dragStarts, cancels, selects int
+	state := NewVisualSelectState(VisualSelectConfig{
+		Bounds:      screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800},
+		Cursor:      screen.Point{X: 300, Y: 250},
+		HasCursor:   true,
+		NextSeq:     1,
+		ArmedAt:     t0,
+		OnDragStart: func() { dragStarts++ },
+		OnCancel:    func() { cancels++ },
+		OnSelect:    func(screen.Rect) { selects++ },
+	})
+
+	// Single click (0px drag) silently cancels.
+	state.PointerDown(200, 200)
+	state.PointerUp(200, 200)
+	if state.Phase() != VisualSelectCancelled || dragStarts != 1 || cancels != 1 || selects != 0 {
+		t.Fatalf("single click should cancel: phase=%v drag=%d cancel=%d select=%d", state.Phase(), dragStarts, cancels, selects)
+	}
+
+	// Small drag (<12px) silently cancels.
+	cancels, selects, dragStarts = 0, 0, 0
+	state = NewVisualSelectState(VisualSelectConfig{
+		Bounds:      screen.Rect{X: 0, Y: 0, Width: 1200, Height: 800},
+		ArmedAt:     t0,
+		OnDragStart: func() { dragStarts++ },
+		OnCancel:    func() { cancels++ },
+		OnSelect:    func(screen.Rect) { selects++ },
+	})
+	state.PointerDown(100, 100)
+	state.PointerMove(108, 109)
+	state.PointerUp(108, 109)
+	if state.Phase() != VisualSelectCancelled || cancels != 1 || selects != 0 {
+		t.Fatalf("<12px drag should cancel: phase=%v cancel=%d select=%d", state.Phase(), cancels, selects)
+	}
+}
+
+func TestVisualSelectDragTimeoutAndRightClick(t *testing.T) {
+	t0 := time.Unix(2000, 0)
+	var gotRect screen.Rect
+	dragStarted := false
+	state := NewVisualSelectState(VisualSelectConfig{
+		Bounds:      screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800},
+		Cursor:      screen.Point{X: 200, Y: 150},
+		HasCursor:   true,
+		NextSeq:     2,
+		ArmedAt:     t0,
+		OnDragStart: func() { dragStarted = true },
+		OnSelect:    func(r screen.Rect) { gotRect = r },
+	})
+
+	opts := VisualSelectWindowOptions(screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800}, state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish })
+	if !opts.Transparent || !opts.Frameless || !opts.AlwaysOnTop || !opts.Panel || !opts.Hidden {
+		t.Fatalf("unexpected zero-dim select window options: %+v", opts)
+	}
+
+	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 1200, 800)
+	if _, ok := tester.Find("visual-select-hint"); !ok {
+		t.Fatal("expected cursor hint pill in armed state")
+	}
+
+	// Drag >= 12px selects global rect and hides hint pill.
+	state.PointerDown(50, 60)
+	if !dragStarted {
+		t.Fatal("expected OnDragStart on PointerDown")
+	}
+	state.PointerMove(250, 180)
+	tester.Advance(16 * time.Millisecond)
+	if !tester.HasText("[img_2] · 200×120") {
+		t.Fatalf("expected live marker+size badge while dragging, got texts=%v", tester.Texts())
+	}
+	state.PointerUp(250, 180)
+	want := screen.Rect{X: 150, Y: 110, Width: 200, Height: 120}
+	if state.Phase() != VisualSelectCompleted || gotRect != want {
+		t.Fatalf("unexpected select result: phase=%v got=%+v want=%+v", state.Phase(), gotRect, want)
+	}
+
+	// 4s arm timeout cancels cleanly.
+	var timedOut bool
+	timeoutState := NewVisualSelectState(VisualSelectConfig{
+		Bounds:   screen.Rect{Width: 1200, Height: 800},
+		ArmedAt:  t0,
+		OnCancel: func() { timedOut = true },
+	})
+	if timeoutState.Expire(t0.Add(3 * time.Second)) {
+		t.Fatal("should not expire before 4s")
+	}
+	if !timeoutState.Expire(t0.Add(4 * time.Second)) || !timedOut {
+		t.Fatal("expected 4s arm timeout to cancel")
+	}
+}
 
 func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
 	t0 := time.Unix(1000, 0)
@@ -48,7 +142,6 @@ func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
 		t.Fatal("pulse must report Done at duration")
 	}
 
-	// View renders cleanly with no blocking hint/overlay text (only the accessible element label).
 	tester := ui.NewTester(NewVisualPulseView(state), visualPulseWindowSize, visualPulseWindowSize)
 	if texts := tester.Texts(); len(texts) != 1 || texts[0] != "visual-capture-pulse" {
 		t.Fatalf("expected no hint/overlay text on pulse view, got %v", texts)
@@ -58,6 +151,25 @@ func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
 	}
 	tester.Advance(visualPulseDuration / 2)
 	tester.Advance(visualPulseDuration)
+
+	shimmer := ui.NewTester(VisualRectShimmerView(NewVisualPulseState(t0, visualShimmerDuration), 3), 240, 140)
+	if !shimmer.HasText("[img_3]") {
+		t.Fatalf("expected [img_3] badge on shimmer view, got %v", shimmer.Texts())
+	}
+}
+
+type fakeVisualController struct {
+	*fakeController
+	removedSeqs []int
+}
+
+func (f *fakeVisualController) SnapshotVisualAnchor() domain.VisualAnchor { return domain.VisualAnchor{} }
+func (f *fakeVisualController) AddVisualCaptureWithAnchor([]byte, string, int, int, domain.VisualAnchor) bool {
+	return true
+}
+func (f *fakeVisualController) RemoveVisualCapture(seq int) bool {
+	f.removedSeqs = append(f.removedSeqs, seq)
+	return true
 }
 
 func TestCapsuleShowsVisualCountBadge(t *testing.T) {
@@ -102,5 +214,51 @@ func TestCapsuleDisplaysVisualNoticeDuringListening(t *testing.T) {
 	tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleCompactHeight+40)
 	if !tester.HasText("Up to 3 captures per dictation") {
 		t.Fatalf("expected limit-reached notice during listening, got %v", tester.Texts())
+	}
+}
+
+func TestCapsuleVisualThumbStripAndInlineMarkerBadge(t *testing.T) {
+	baseCtrl := newFakeController(domain.AppSnapshot{
+		Settings: domain.Settings{Language: domain.LanguageEnglish},
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			VisualCount: 1,
+			VisualThumbs: []domain.VisualThumb{
+				{Seq: 1, Marker: "[img_1]", Width: 300, Height: 200},
+			},
+			Canvas: &domain.SubtitleCanvas{
+				SessionID:  "s",
+				Epoch:      1,
+				DocVersion: 1,
+				Segments: []domain.SubtitleSegment{
+					{ID: "s1", State: domain.SegmentDraft, DisplayText: "Compare ", Spans: []domain.CanvasSpan{{Text: "Compare ", Kind: "text"}}},
+					{ID: "s2", Kind: "visual_marker", State: domain.SegmentCommitted, DisplayText: "[img_1]", Spans: []domain.CanvasSpan{{Text: "[img_1]", Kind: "visual_marker"}}},
+					{ID: "s3", State: domain.SegmentListening, DisplayText: " please", Spans: []domain.CanvasSpan{{Text: " please", Kind: "raw"}}},
+				},
+			},
+		},
+	})
+	ctrl := &fakeVisualController{fakeController: baseCtrl}
+
+	_, hWithout := desiredCapsuleSize(domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "hello"})
+	_, hWith := desiredCapsuleSize(domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "hello", VisualThumbs: []domain.VisualThumb{{Seq: 1, Marker: "[img_1]"}}})
+	if hWith-hWithout != capsuleThumbStripHeight {
+		t.Fatalf("expected thumb strip height delta %d, got %d (%d -> %d)", capsuleThumbStripHeight, hWith-hWithout, hWithout, hWith)
+	}
+
+	tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight+capsuleThumbStripHeight)
+	if _, ok := tester.Find("visual-thumb-strip"); !ok {
+		t.Fatalf("expected visual-thumb-strip to render, got texts=%v", tester.Texts())
+	}
+	if !tester.HasText("img_1") {
+		t.Fatalf("expected inline/thumb img_1 badge text, got texts=%v", tester.Texts())
+	}
+	if err := tester.Click("Remove capture [img_1]"); err != nil {
+		t.Fatalf("expected to click remove button for [img_1]: %v (texts=%v)", err, tester.Texts())
+	}
+	_ = context.Background()
+	if len(ctrl.removedSeqs) != 1 || ctrl.removedSeqs[0] != 1 {
+		t.Fatalf("expected RemoveVisualCapture(1), got %v", ctrl.removedSeqs)
 	}
 }

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -192,11 +193,24 @@ type PolishRequest struct {
 
 type ImageAttachment struct {
 	Seq          int    `json:"seq"`
+	Marker       string `json:"marker,omitempty"`
 	CapturedAtMS int64  `json:"capturedAtMs"`
+	AnchorAtMS   int64  `json:"anchorAtMs,omitempty"`
 	MIME         string `json:"mime"`
 	Width        int    `json:"width"`
 	Height       int    `json:"height"`
 	Data         []byte `json:"-"`
+	ThumbJPEG    []byte `json:"-"`
+	LocalPath    string `json:"localPath,omitempty"`
+}
+
+// VisualMarker returns the canonical inline placeholder for screenshot seq,
+// e.g. "[img_1]".
+func VisualMarker(seq int) string {
+	if seq <= 0 {
+		seq = 1
+	}
+	return "[img_" + strconv.Itoa(seq) + "]"
 }
 
 type TranslateRequest struct {
