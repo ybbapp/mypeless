@@ -824,6 +824,49 @@ func TestStreamingDictationRejectsPartialAfterBatchFailure(t *testing.T) {
 	}
 }
 
+func TestStreamingDictationPreservesPartialOnBackendFinalizeError(t *testing.T) {
+	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{.2, .3}, Duration: 6 * time.Second}}
+	native := &fakeNative{}
+	ready := make(chan struct{})
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTSGLangOmni, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{}, stt.ErrOmniClosed
+		}},
+		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			partial(domain.PartialTranscript{Text: "这里的话看着非常的难受，应该是查询。", Language: "zh"})
+			close(ready)
+			return &fakeStreamSession{
+				push: func(domain.AudioChunk) error { return nil },
+				finish: func(context.Context) (domain.Transcription, error) {
+					return domain.Transcription{}, stt.ErrOmniClosed
+				},
+				cancel: func() {},
+			}, nil
+		},
+	}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:            audio,
+		Native:           native,
+		SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) { return "/tmp/partial-saved.caf", nil },
+	}, engine, func(settings *domain.Settings) {
+		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Language: "zh"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, ready)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	const wantText = "这里的话看着非常的难受，应该是查询。"
+	if len(native.injections) != 1 || native.injections[0].Text != wantText {
+		t.Fatalf("injections = %+v, want single injection %q", native.injections, wantText)
+	}
+	assertDictationHistory(t, ctrl, wantText, wantText, "")
+}
+
 func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 	streamErr := errors.New("stream unavailable")
 	for _, failure := range []string{"start", "push", "finish", "shrink", "dropped samples", "different source", "stalled push"} {

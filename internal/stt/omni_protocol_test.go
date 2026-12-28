@@ -422,33 +422,34 @@ func makeAmbientNoiseChunk(seconds float64) domain.AudioChunk {
 }
 
 func TestOmniSilentTailWindowRMS(t *testing.T) {
-	if !omniSilentTail(nil) || !omniSilentTail([]byte{}) {
+	loudSessionVAD := omniAdaptiveVAD{P15: 0.007, P90: 0.3, Threshold: omniAdaptiveMaxThreshold}
+	if !omniSilentTail(nil, loudSessionVAD) || !omniSilentTail([]byte{}, loudSessionVAD) {
 		t.Fatal("empty buffer must be silent")
 	}
 
-	// Real-world ambient noise floor (RMS ~0.0071, peak 0.025) must be treated as silent.
+	// Real-world ambient noise floor (RMS ~0.0071, peak 0.025) under a loud-mic session must be treated as silent.
 	ambientPCM := convertChunkToPCM16(makeAmbientNoiseChunk(1.4))
-	if !omniSilentTail(ambientPCM) {
+	if !omniSilentTail(ambientPCM, loudSessionVAD) {
 		t.Fatal("ambient noise tail (RMS ~0.007, peak 0.025) should be silent")
 	}
 
 	// Speech window (RMS 0.03) must be treated as voiced.
 	speechPCM := convertChunkToPCM16(makeLoudChunk(0.2, 0.03))
-	if omniSilentTail(speechPCM) {
+	if omniSilentTail(speechPCM, loudSessionVAD) {
 		t.Fatal("speech window (RMS 0.03) should not be silent")
 	}
 
 	// Ambient noise followed by a short trailing partial window of speech (20ms at RMS 0.03) must be voiced.
 	mixed := append(convertChunkToPCM16(makeAmbientNoiseChunk(0.5)), convertChunkToPCM16(makeLoudChunk(0.02, 0.03))...)
-	if omniSilentTail(mixed) {
+	if omniSilentTail(mixed, loudSessionVAD) {
 		t.Fatal("ambient noise with voiced trailing partial window should not be silent")
 	}
 
-	// Single loud spike producing window RMS >= 0.012 (0.5 / sqrt(800) ≈ 0.0177) must be non-silent.
+	// Single loud spike producing window RMS >= 0.015 (0.5 / sqrt(800) ≈ 0.0177) must be non-silent.
 	spikeChunk := makeSilentChunk(0.05)
 	spikeChunk.Samples[10] = 0.5
-	if omniSilentTail(convertChunkToPCM16(spikeChunk)) {
-		t.Fatal("loud spike with window RMS >= 0.012 should not be silent")
+	if omniSilentTail(convertChunkToPCM16(spikeChunk), loudSessionVAD) {
+		t.Fatal("loud spike with window RMS >= adaptive threshold should not be silent")
 	}
 }
 

@@ -27,10 +27,15 @@ const (
 	omniMaxQueuedBytes     = 30 * omniSampleRate * 2 // 30s preview backlog ceiling
 	omniWSRolloverBytes    = 90 * omniSampleRate * 2 // roll WS before server's 128s final_audio_ cap
 	omniWSOutQueueCap      = 512                     // 51.2s of 100ms frames
-	omniWSReconnectInitial = 200 * time.Millisecond
-	omniWSReconnectMax     = 2 * time.Second
-	omniPauseThreshold     = 0.012 // ~-38 dBFS RMS for silence cut detection
-	omniPauseWindowMS      = 50    // 50ms energy window
+	omniWSReconnectInitial   = 200 * time.Millisecond
+	omniWSReconnectMax       = 2 * time.Second
+	omniPauseWindowMS        = 50 // 50ms energy window
+	omniAdaptiveMinThreshold = 0.0003
+	omniAdaptiveMaxThreshold = 0.015
+	omniSilentGuardP90       = 0.0005
+	omniAdaptiveNoiseMult    = 2.5
+	omniAdaptiveSpeechRatio  = 0.22
+	omniAdaptiveSpeechCap    = 0.50
 )
 
 type omniRealtimeEvent struct {
@@ -133,6 +138,8 @@ type omniStreamSession struct {
 
 	audio           []byte // PCM16 mono 16kHz retained for unrecognised tail
 	audioStart      int    // absolute byte offset of audio[0]
+	windowRMS       []float64
+	rmsNextOffset   int // absolute byte offset of next unmeasured 50ms RMS window
 	frameBuf        []byte // staging buffer to flush 100ms WS frames
 	queued          int
 	preview         bool
@@ -503,6 +510,7 @@ func (s *omniStreamSession) PushAudio(chunk domain.AudioChunk) error {
 		s.firstAudioAt = time.Now()
 	}
 	s.audio = append(s.audio, pcm...)
+	s.appendWindowRMSLocked()
 	select {
 	case s.pieceWake <- struct{}{}:
 	default:
@@ -747,6 +755,7 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 		}
 		start := s.pieceCommitted
 		pending := append([]byte(nil), s.audio[start-s.audioStart:]...)
+		vad := s.adaptiveVADLocked()
 		s.mu.Unlock()
 
 		totalSamples := (start + len(pending)) / 2
@@ -755,7 +764,7 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 			continue
 		}
 		lookedSamples = totalSamples
-		cutSamples, ok := omniFindPieceCut(pending, minSamples, maxSamples, pauseSamples, windowSamples)
+		cutSamples, ok := omniFindPieceCutWithVAD(pending, minSamples, maxSamples, pauseSamples, windowSamples, vad)
 		if !ok {
 			continue
 		}
@@ -807,8 +816,8 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 			})
 		}
 
-		log.Printf("sglang-omni early piece: model=%s idx=%d start_sec=%.2f end_sec=%.2f piece_end=%d lang=%q session_reuse=%v guess_auto_lang=%v detected=%q took=%s err=%v",
-			s.spec.ID, pieceIdx, pieceStartSec, pieceEndSec, pieceEndSample, s.langHint, known.session != "", known.guessAutoLanguage, res.language, time.Since(pieceBegin).Round(time.Millisecond), err)
+		log.Printf("sglang-omni early piece: model=%s idx=%d start_sec=%.2f end_sec=%.2f piece_end=%d p15=%.5f p90=%.5f adaptive_thresh=%.5f lang=%q session_reuse=%v guess_auto_lang=%v detected=%q took=%s err=%v",
+			s.spec.ID, pieceIdx, pieceStartSec, pieceEndSec, pieceEndSample, vad.P15, vad.P90, vad.Threshold, s.langHint, known.session != "", known.guessAutoLanguage, res.language, time.Since(pieceBegin).Round(time.Millisecond), err)
 
 		s.mu.Lock()
 		close(doneCh)
@@ -836,20 +845,129 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 	}
 }
 
+type omniAdaptiveVAD struct {
+	P15       float64
+	P90       float64
+	Threshold float64
+	AllSilent bool
+}
+
+func omniPauseStepSamples() int {
+	step := omniSampleRate * omniPauseWindowMS / 1000
+	if step <= 0 {
+		return 800
+	}
+	return step
+}
+
+func omniWindowRMSSeries(pcm []byte) []float64 {
+	total := len(pcm) / 2
+	if total == 0 {
+		return nil
+	}
+	step := omniPauseStepSamples()
+	nFull := total / step
+	if nFull == 0 {
+		return []float64{omniWindowRMS(pcm, 0, total)}
+	}
+	out := make([]float64, 0, nFull)
+	for pos := 0; pos+step <= total; pos += step {
+		out = append(out, omniWindowRMS(pcm, pos, step))
+	}
+	return out
+}
+
+func omniPercentile(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	if p <= 0 {
+		return sorted[0]
+	}
+	if p >= 1 {
+		return sorted[len(sorted)-1]
+	}
+	idx := int(math.Round(float64(len(sorted)-1) * p))
+	idx = max(0, min(len(sorted)-1, idx))
+	return sorted[idx]
+}
+
+// omniComputeAdaptiveVAD derives a session-adaptive silence/pause RMS threshold
+// from 50ms window RMS values, protecting both quiet high-SNR microphones and
+// high-gain microphones while guarding against pure silence/noise-only audio.
+func omniComputeAdaptiveVAD(windowRMS []float64) omniAdaptiveVAD {
+	if len(windowRMS) == 0 {
+		return omniAdaptiveVAD{Threshold: omniAdaptiveMinThreshold, AllSilent: true}
+	}
+	sorted := slices.Clone(windowRMS)
+	slices.Sort(sorted)
+	p15 := omniPercentile(sorted, 0.15)
+	p90 := omniPercentile(sorted, 0.90)
+	if p90 < omniAdaptiveMinThreshold || (p90 < omniSilentGuardP90 && p90 < p15*omniAdaptiveNoiseMult) {
+		return omniAdaptiveVAD{
+			P15:       p15,
+			P90:       p90,
+			Threshold: omniAdaptiveMinThreshold,
+			AllSilent: true,
+		}
+	}
+	thresh := max(p15*omniAdaptiveNoiseMult, p90*omniAdaptiveSpeechRatio)
+	if speechCap := p90 * omniAdaptiveSpeechCap; thresh > speechCap {
+		thresh = speechCap
+	}
+	thresh = max(omniAdaptiveMinThreshold, min(thresh, omniAdaptiveMaxThreshold))
+	return omniAdaptiveVAD{
+		P15:       p15,
+		P90:       p90,
+		Threshold: thresh,
+		AllSilent: false,
+	}
+}
+
+func (s *omniStreamSession) appendWindowRMSLocked() {
+	step := omniPauseStepSamples()
+	stepBytes := step * 2
+	audioEnd := s.audioStart + len(s.audio)
+	if s.rmsNextOffset < s.audioStart {
+		s.rmsNextOffset = s.audioStart
+	}
+	for audioEnd-s.rmsNextOffset >= stepBytes {
+		startSample := (s.rmsNextOffset - s.audioStart) / 2
+		s.windowRMS = append(s.windowRMS, omniWindowRMS(s.audio, startSample, step))
+		s.rmsNextOffset += stepBytes
+	}
+}
+
+func (s *omniStreamSession) adaptiveVADLocked() omniAdaptiveVAD {
+	if len(s.windowRMS) == 0 {
+		return omniComputeAdaptiveVAD(omniWindowRMSSeries(s.audio))
+	}
+	return omniComputeAdaptiveVAD(s.windowRMS)
+}
+
 func omniFindPieceCut(pending []byte, lo, hi, pauseMin, window int) (int, bool) {
+	vad := omniComputeAdaptiveVAD(omniWindowRMSSeries(pending))
+	return omniFindPieceCutWithVAD(pending, lo, hi, pauseMin, window, vad)
+}
+
+func omniFindPieceCutWithVAD(pending []byte, lo, hi, pauseMin, window int, vad omniAdaptiveVAD) (int, bool) {
 	total := len(pending) / 2
 	to := min(total, hi)
 	if to <= lo {
 		return 0, false
 	}
-	step := omniSampleRate * omniPauseWindowMS / 1000
-	if step <= 0 {
-		step = 800
+	if vad.AllSilent {
+		if total < hi {
+			return 0, false
+		}
+		return omniQuietestSample(pending, lo, hi, window), true
 	}
+	step := omniPauseStepSamples()
+	thresh := max(vad.Threshold, omniAdaptiveMinThreshold)
 	bestStart, bestLen := -1, 0
 	runStart := -1
 	for pos := lo; pos+step <= to; pos += step {
-		if omniWindowRMS(pending, pos, step) < omniPauseThreshold {
+		if omniWindowRMS(pending, pos, step) < thresh {
 			if runStart < 0 {
 				runStart = pos
 			}
@@ -907,9 +1025,10 @@ func (s *omniStreamSession) previewForFinish(ctx context.Context) (string, int) 
 		}
 		text, end := s.asm.text(), s.streamedBytes
 		tail := s.audio[end:]
+		vad := s.adaptiveVADLocked()
 		s.mu.Unlock()
 		if text != "" && end > 0 {
-			if omniSilentTail(tail) || (expired && len(tail) <= omniFrameBytes) {
+			if omniSilentTail(tail, vad) || (expired && len(tail) <= omniFrameBytes) {
 				return text, end + len(tail)
 			}
 			if expired && len(tail) <= 3*omniSampleRate*2 {
@@ -931,18 +1050,19 @@ func (s *omniStreamSession) previewForFinish(ctx context.Context) (string, int) 
 	}
 }
 
-func omniSilentTail(pcm []byte) bool {
+func omniSilentTail(pcm []byte, vad omniAdaptiveVAD) bool {
 	total := len(pcm) / 2
 	if total == 0 {
 		return true
 	}
-	step := omniSampleRate * omniPauseWindowMS / 1000
-	if step <= 0 {
-		step = 800
+	if vad.AllSilent {
+		return true
 	}
+	thresh := max(vad.Threshold, omniAdaptiveMinThreshold)
+	step := omniPauseStepSamples()
 	for pos := 0; pos < total; pos += step {
 		count := min(step, total-pos)
-		if omniWindowRMS(pcm, pos, count) >= omniPauseThreshold {
+		if omniWindowRMS(pcm, pos, count) >= thresh {
 			return false
 		}
 	}
@@ -986,6 +1106,7 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 		done = covered
 	}
 	tail := s.audio[done-s.audioStart:]
+	vad := s.adaptiveVADLocked()
 	previewText := s.asm.text()
 	sessionID := s.sessionID
 	wsBaseByte := s.wsBaseByte
@@ -1001,7 +1122,7 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 	sessionReused := false
 	tailSkippedSilent := false
 	var err error
-	if len(tail) > 0 && done > 0 && omniSilentTail(tail) {
+	if len(tail) > 0 && done > 0 && omniSilentTail(tail, vad) {
 		tailSkippedSilent = true
 	} else if len(tail) > 0 {
 		var known omniPrior
@@ -1014,8 +1135,8 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 		}
 		tailText, tailLang, err = s.engine.transcribeFinal(ctx, leasePtr, s.spec, tail, s.langHint, s.bias, known)
 		if err != nil {
-			log.Printf("sglang-omni stream finish failed: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q session_reuse=%v err=%v",
-				s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, sessionReused, err)
+			log.Printf("sglang-omni stream finish failed: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f p15=%.5f p90=%.5f adaptive_thresh=%.5f lang=%q session_reuse=%v err=%v",
+				s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), vad.P15, vad.P90, vad.Threshold, s.langHint, sessionReused, err)
 			return domain.Transcription{}, false, err
 		}
 	}
@@ -1026,8 +1147,8 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 	if tailSkippedSilent {
 		tailSec = 0
 	}
-	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f skipped_silent_tail=%v lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
-		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), tailSec, tailSkippedSilent, s.langHint, lang, sessionReused)
+	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f skipped_silent_tail=%v p15=%.5f p90=%.5f adaptive_thresh=%.5f lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
+		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), tailSec, tailSkippedSilent, vad.P15, vad.P90, vad.Threshold, s.langHint, lang, sessionReused)
 	fullText := joinOmniParts(append(texts, tailText))
 	result, err := transcription(fullText, lang)
 	if err == nil && (usedPreview || tailSkippedSilent || len(tail) == 0) {

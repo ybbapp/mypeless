@@ -1064,6 +1064,23 @@ func (c *Controller) runDictationPipeline(
 	if isCancelled() {
 		return
 	}
+	preservedPartial := false
+	if err != nil && !errors.Is(err, domain.ErrNoSpeech) && strings.TrimSpace(trans.Text) == "" {
+		c.mu.Lock()
+		partialFallback := rec.partial
+		c.mu.Unlock()
+		if strings.TrimSpace(partialFallback.Text) != "" {
+			log.Printf("stt finalize failed (provider=%s, duration=%s): %v; preserving non-empty streaming partial (runes=%d)",
+				settings.STT.Provider, buf.Duration, err, utf8.RuneCountInString(partialFallback.Text))
+			trans = domain.Transcription{
+				Text:     partialFallback.Text,
+				Language: partialFallback.Language,
+			}
+			streamed = true
+			preservedPartial = true
+			err = nil
+		}
+	}
 	if err != nil || strings.TrimSpace(trans.Text) == "" {
 		if err == nil {
 			err = domain.ErrNoSpeech
@@ -1082,7 +1099,7 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	rawText := trans.Text
-	if rec.paper != nil && rec.canvas == nil {
+	if !preservedPartial && rec.paper != nil && rec.canvas == nil {
 		rawText = rec.paper.text + rec.paper.tail(rawText)
 	}
 	if rec.canvas == nil && rec.visual != nil && rec.visual.Count() > 0 {

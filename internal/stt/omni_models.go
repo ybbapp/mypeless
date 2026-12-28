@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -256,7 +257,43 @@ func (s OmniModelSpec) buildContextBias(hints []string) omniContextBias {
 	}
 }
 
+const (
+	omniShrankMinRunes     = 32
+	omniShrankRelNumerator = 85 // >15% relative shrink triggers fallback
+	omniShrankRelDenom     = 100
+	omniShrankMaxAbsLoss   = 15
+)
+
+func normalizedTranscriptRuneCount(text string) int {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return 0
+	}
+	var count int
+	inSpace := false
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				count++
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		count++
+	}
+	return count
+}
+
 func TranscriptShrank(longest int, text string) bool {
-	return longest >= 48 && utf8.RuneCountInString(text)*3 < longest*2
+	if longest < omniShrankMinRunes {
+		return false
+	}
+	kept := normalizedTranscriptRuneCount(text)
+	lost := longest - kept
+	if lost <= 0 {
+		return false
+	}
+	return kept*omniShrankRelDenom < longest*omniShrankRelNumerator || lost >= omniShrankMaxAbsLoss
 }
 func RecommendedOmniModelForHost() string { return RecommendOmniModel(detectTotalRAMBytes(), nil) }
