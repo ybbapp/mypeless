@@ -89,6 +89,9 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 		return capsuleWindowWidth, capsuleManualCopyHeight
 	}
 	h := desiredTypewriterCapsuleHeight(capsuleSubtitleLineCount(cs))
+	if len(cs.VisualThumbs) > 0 {
+		h += capsuleThumbStripHeight
+	}
 	if cs.Phase == domain.CapsuleListening && cs.VisualNotice.Key != "" {
 		h += 30
 	}

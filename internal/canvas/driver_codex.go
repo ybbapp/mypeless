@@ -123,8 +123,13 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 	if turn.Final {
 		kind = "final_canvas"
 	}
+	var turnImages []domain.ImageAttachment
+	if turn.Final && len(turn.Images) > 0 {
+		turnImages = turn.Images
+	}
 	res, err := s.thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
 		Input:          FormatDeltaEnvelope(turn),
+		Images:         turnImages,
 		Kind:           kind,
 		RawInput:       raw.String(),
 		ContextSummary: turn.Context,

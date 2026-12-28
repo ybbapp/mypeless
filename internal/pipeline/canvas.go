@@ -672,6 +672,9 @@ func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.S
 	if cs == nil || cs.doc == nil || cs.isSkipped() {
 		return canvasCommitResult{}, false
 	}
+	if cs.rec != nil && cs.rec.visual != nil && cs.rec.visual.Count() > 0 {
+		return canvasCommitResult{}, false
+	}
 	if settings.DisablePolishFastPath {
 		return canvasCommitResult{}, false
 	}
@@ -814,6 +817,15 @@ func (cs *canvasSession) flushFinal(ctx context.Context, finalRaw string, allowF
 	cs.stopTicker()
 
 	started := time.Now()
+	if cs.rec != nil && cs.rec.visual != nil && cs.rec.visual.Count() > 0 {
+		imgs := cs.rec.visual.Images()
+		cs.rec.ocrMu.Lock()
+		ocrText := cs.rec.ocrText
+		cs.rec.ocrMu.Unlock()
+		cs.orch.SetFinalVisualContext(imgs, CombineScreenContext(VisualMarkers(imgs), ocrText))
+	} else {
+		cs.orch.SetFinalVisualContext(nil, "")
+	}
 	cs.orch.BeginFinalWithOptions(allowFullASRReplay)
 	// Feed final STT transcript safely so trailing words are included without duplicating frozen text.
 	if strings.TrimSpace(finalRaw) != "" {

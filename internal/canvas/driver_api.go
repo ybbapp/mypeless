@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,9 +75,14 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 		return TurnMeta{Driver: "api"}, llm.ErrToolsUnsupported
 	}
 	checkpoint := len(s.messages)
+	var turnImages []domain.ImageAttachment
+	if turn.Final && len(turn.Images) > 0 {
+		turnImages = turn.Images
+	}
 	s.messages = append(s.messages, llm.ToolMessage{
 		Role:    "user",
 		Content: FormatDeltaEnvelope(turn),
+		Images:  turnImages,
 	})
 	msgs := cloneToolMessages(s.messages)
 	s.mu.Unlock()
@@ -106,6 +112,26 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 			PromptCacheKey: s.cacheKey,
 			Temperature:    &temp,
 		})
+		if err != nil && step == 0 && len(turnImages) > 0 && isCanvasImageUnsupportedError(err) {
+			// Graceful text-only degradation when the configured model rejects image_url.
+			turnImages = nil
+			msgs = cloneToolMessages(msgs)
+			if checkpoint < len(msgs) {
+				msgs[checkpoint].Images = nil
+			}
+			s.mu.Lock()
+			if checkpoint < len(s.messages) {
+				s.messages[checkpoint].Images = nil
+			}
+			s.mu.Unlock()
+			resp, err = s.caller.ChatTools(ctx, s.config, llm.ToolChatRequest{
+				Messages:       msgs,
+				Tools:          s.tools,
+				ToolChoice:     "auto",
+				PromptCacheKey: s.cacheKey,
+				Temperature:    &temp,
+			})
+		}
 		if err != nil {
 			s.mu.Lock()
 			if errors.Is(err, llm.ErrToolsUnsupported) {
@@ -230,6 +256,10 @@ func cloneToolMessages(in []llm.ToolMessage) []llm.ToolMessage {
 	out := make([]llm.ToolMessage, len(in))
 	for i, m := range in {
 		cp := m
+		if len(m.Images) > 0 {
+			cp.Images = make([]domain.ImageAttachment, len(m.Images))
+			copy(cp.Images, m.Images)
+		}
 		if len(m.ToolCalls) > 0 {
 			cp.ToolCalls = make([]llm.ToolCall, len(m.ToolCalls))
 			copy(cp.ToolCalls, m.ToolCalls)
@@ -237,4 +267,30 @@ func cloneToolMessages(in []llm.ToolMessage) []llm.ToolMessage {
 		out[i] = cp
 	}
 	return out
+}
+
+func isCanvasImageUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"image_url",
+		"does not support image",
+		"not support image",
+		"image input",
+		"images are not supported",
+		"multimodal",
+		"vision is not supported",
+		"vision not supported",
+		"unsupported content type",
+		"invalid content type",
+		"unknown variant `image`",
+		"no endpoints found that support image",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
 }

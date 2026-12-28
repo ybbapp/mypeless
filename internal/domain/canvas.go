@@ -47,7 +47,7 @@ type CanvasTermAnnotation struct {
 // CanvasSpan describes a styled slice of segment text for rendering.
 type CanvasSpan struct {
 	Text      string           `json:"text"`
-	Kind      string           `json:"kind"` // "raw"|"text"|"term"|"correction"
+	Kind      string           `json:"kind"` // "raw"|"text"|"term"|"correction"|"visual_marker"
 	Source    CanvasTermSource `json:"source,omitempty"`
 	Original  string           `json:"original,omitempty"`
 	OpSeq     uint64           `json:"opSeq,omitempty"`
@@ -57,6 +57,7 @@ type CanvasSpan struct {
 // SubtitleSegment is one addressed unit on the live subtitle canvas.
 type SubtitleSegment struct {
 	ID              string                 `json:"id"`
+	Kind            string                 `json:"kind,omitempty"` // "" | "visual_marker"
 	RawText         string                 `json:"rawText"`
 	DisplayText     string                 `json:"displayText"`
 	TranslationText string                 `json:"translationText,omitempty"`

@@ -277,6 +277,78 @@ func (f *FeedPolicy) Flush() (domain.SubtitleSegment, bool) {
 	return seg, true
 }
 
+// InsertVisualMarker pins a locked visual marker segment (e.g. "[img_1]") at
+// the exact speech position locked by anchorRawFull without ever polluting
+// f.frozenText (which stays pure speech for future STT alignment).
+func (f *FeedPolicy) InsertVisualMarker(seq int, marker, anchorRawFull string, now time.Time) string {
+	if marker == "" {
+		marker = domain.VisualMarker(seq)
+	}
+	if f.liveSegID == "" {
+		seg := f.doc.AppendVisualMarker(seq, marker)
+		return seg.ID
+	}
+
+	// Determine the pure-speech prefix inside f.liveText that belonged to the
+	// moment MouseDown occurred, versus any trailing words spoken during drag.
+	prefix := f.liveText
+	rest := ""
+	if strings.TrimSpace(anchorRawFull) != "" {
+		anchorTail := f.sliceAfterFrozenAnchor(anchorRawFull)
+		anchorTail = strings.TrimLeftFunc(anchorTail, unicode.IsSpace)
+		if anchorTail == "" {
+			prefix = ""
+			rest = f.liveText
+		} else {
+			tailAfterAnchor := sliceAfterAnchor([]rune(anchorTail), []rune(f.liveText))
+			if tailAfterAnchor != "" {
+				// Find exact split boundary in f.liveText.
+				if strings.HasSuffix(f.liveText, tailAfterAnchor) {
+					prefix = strings.TrimRightFunc(strings.TrimSuffix(f.liveText, tailAfterAnchor), unicode.IsSpace)
+					rest = strings.TrimLeftFunc(tailAfterAnchor, unicode.IsSpace)
+				} else {
+					prefix = anchorTail
+					rest = strings.TrimLeftFunc(tailAfterAnchor, unicode.IsSpace)
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(prefix) == "" {
+		seg := f.doc.InsertVisualMarkerBefore(f.liveSegID, seq, marker)
+		return seg.ID
+	}
+
+	// Seal the pure-speech prefix (advancing f.frozenText with pure speech only),
+	// append the locked visual marker segment, then recreate any trailing rest.
+	if _, err := f.sealCurrentWithText(prefix, "", false, now); err != nil {
+		seg := f.doc.AppendVisualMarker(seq, marker)
+		return seg.ID
+	}
+	seg := f.doc.AppendVisualMarker(seq, marker)
+	if strings.TrimSpace(rest) != "" {
+		nextSeg := f.doc.AppendListening(rest)
+		f.liveSegID = nextSeg.ID
+		f.liveText = rest
+		f.segStartedAt = now
+		f.lastChangeAt = now
+	}
+	return seg.ID
+}
+
+// SliceAfterAnchor exposes FeedPolicy's normalized frozen-anchor slicing for
+// stateless transcript marker projection.
+func SliceAfterAnchor(frozenRunes, fullRunes []rune) string {
+	return sliceAfterAnchor(frozenRunes, fullRunes)
+}
+
+// NormalizeForAnchor exposes FeedPolicy's punctuation/space-stripping normalizer
+// and original rune position map.
+func NormalizeForAnchor(runes []rune) ([]rune, []int) {
+	nt := normalizeForAnchor(runes)
+	return nt.norm, nt.origPos
+}
+
 func (f *FeedPolicy) sealCurrent(provisional bool) (domain.SubtitleSegment, error) {
 	segID := f.liveSegID
 	text := f.liveText

@@ -270,17 +270,30 @@ func (c *Controller) applyPartialLocked(rec *recordingSession) {
 		return
 	}
 	if rec.partial.Text != "" {
-		c.snapshot.Capsule.PartialText = rec.partial.Text
+		display := rec.partial.Text
+		if rec.visual != nil && rec.visual.Count() > 0 {
+			audioMS := int64(0)
+			if !rec.startedAt.IsZero() {
+				audioMS = max(int64(0), c.now().Sub(rec.startedAt).Milliseconds())
+			}
+			display = ProjectMarkersIntoTranscript(display, audioMS, rec.visual.Anchors())
+		}
+		c.snapshot.Capsule.PartialText = display
 		if live := rec.live; live != nil && live.draft != "" {
-			_, tail, keep := live.tails(rec.partial.Text)
-			if !keep {
-				// Display the revised raw text until the replacement is validated.
+			if rec.visual != nil && rec.visual.Count() > 0 {
+				// Keep projected markers visible instead of letting an un-anchored live draft overwrite them.
 				c.snapshot.Capsule.LiveRevision = nil
 			} else {
-				if trimTrailingPunct(live.draft) != live.draft {
-					tail = strings.TrimLeft(tail, livePunctuation)
+				_, tail, keep := live.tails(rec.partial.Text)
+				if !keep {
+					// Display the revised raw text until the replacement is validated.
+					c.snapshot.Capsule.LiveRevision = nil
+				} else {
+					if trimTrailingPunct(live.draft) != live.draft {
+						tail = strings.TrimLeft(tail, livePunctuation)
+					}
+					c.snapshot.Capsule.PartialText = live.draft + tail
 				}
-				c.snapshot.Capsule.PartialText = live.draft + tail
 			}
 		}
 	}

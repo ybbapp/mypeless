@@ -169,6 +169,22 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 	}
 	var b strings.Builder
 	ctxText := turn.Context
+	if len(turn.Images) > 0 {
+		const visualHint = "Inline markers [img_1], [img_2]... mark the exact points where screenshots image-1, image-2... were captured. Use the screenshots to verify code/UI/error terms, and preserve each [img_N] marker in its corresponding semantic position unless instructed otherwise."
+		if ctxText != "" {
+			ctxText += "\n" + visualHint
+		} else {
+			ctxText = visualHint
+		}
+	}
+	if strings.TrimSpace(turn.ScreenContext) != "" {
+		sc := "Screen context:\n" + strings.TrimSpace(turn.ScreenContext)
+		if ctxText != "" {
+			ctxText += "\n" + sc
+		} else {
+			ctxText = sc
+		}
+	}
 	if turn.Final && turn.AllowFullASRReplay {
 		const replayHint = "ASR replay option: This final draft came from fast incremental streaming ASR. Only if there is severe recognition garbling, broken word seams, missing clauses, or unintelligible homophones that prevent faithful editing, call subtitle_patch with ops: [] and request_full_asr: true to trigger one full-audio re-transcription. Otherwise, edit normally without setting request_full_asr."
 		if ctxText != "" {
@@ -195,6 +211,11 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 		}
 		if raw == "" {
 			raw = seg.DisplayText
+		}
+		if seg.Kind == "visual_marker" {
+			fmt.Fprintf(&b, "  <seg id=\"%s\" rev=\"%d\" state=\"%s\" kind=\"visual_marker\">%s</seg>\n",
+				seg.ID, seg.Revision, seg.State, EscapeXMLSeg(raw))
+			continue
 		}
 		fmt.Fprintf(&b, "  <seg id=\"%s\" rev=\"%d\" state=\"%s\">%s</seg>\n",
 			seg.ID, seg.Revision, seg.State, EscapeXMLSeg(raw))

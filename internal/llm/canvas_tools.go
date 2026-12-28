@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,11 +34,49 @@ type ToolCall struct {
 
 // ToolMessage is a message in a multi-turn Chat Completions tool conversation.
 type ToolMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role       string                   `json:"role"`
+	Content    string                   `json:"content,omitempty"`
+	Images     []domain.ImageAttachment `json:"-"`
+	ToolCalls  []ToolCall               `json:"tool_calls,omitempty"`
+	ToolCallID string                   `json:"tool_call_id,omitempty"`
+	Name       string                   `json:"name,omitempty"`
+}
+
+// MarshalJSON encodes ToolMessage as standard OpenAI multimodal content parts
+// when Images are attached.
+func (m ToolMessage) MarshalJSON() ([]byte, error) {
+	if len(m.Images) == 0 {
+		type plain ToolMessage
+		return json.Marshal(plain(m))
+	}
+	parts := make([]map[string]any, 0, len(m.Images)+1)
+	parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+	for _, img := range m.Images {
+		if len(img.Data) == 0 {
+			continue
+		}
+		mime := img.MIME
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)},
+		})
+	}
+	return json.Marshal(struct {
+		Role       string     `json:"role"`
+		Content    any        `json:"content"`
+		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+		ToolCallID string     `json:"tool_call_id,omitempty"`
+		Name       string     `json:"name,omitempty"`
+	}{
+		Role:       m.Role,
+		Content:    parts,
+		ToolCalls:  m.ToolCalls,
+		ToolCallID: m.ToolCallID,
+		Name:       m.Name,
+	})
 }
 
 // ToolFunctionDef describes a callable function tool schema.

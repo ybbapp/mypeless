@@ -695,23 +695,33 @@ func renderPlainPaperLines(linesFn func() []domain.TypewriterLine) {
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Height(capsulePaperLineH-1),
+			style.Gap(2),
 			style.NoShrink(true),
 		).Children(func() {
-			ui.Text(func() string {
+			lineText := func() string {
 				lines := linesFn()
 				if idx < len(lines) {
 					return lines[idx].Text
 				}
 				return ""
-			}).Style(
-				style.FontSize(13),
-				style.LineHeight(1.48),
-				style.TextColor(colorPaperText),
-				style.SingleLine(true),
-				style.MaxLines(1),
-				style.Ellipsis("…"),
-				style.Shrink(1),
-			)
+			}
+			ui.DynamicOn(func() bool {
+				return strings.Contains(lineText(), "[img_")
+			}, func(hasMarker bool) {
+				if !hasMarker {
+					ui.Text(lineText).Style(
+						style.FontSize(13),
+						style.LineHeight(1.48),
+						style.TextColor(colorPaperText),
+						style.SingleLine(true),
+						style.MaxLines(1),
+						style.Ellipsis("…"),
+						style.Shrink(1),
+					)
+					return
+				}
+				renderInlineMarkerSegments(lineText(), 13, colorPaperText)
+			})
 		})
 	})
 }

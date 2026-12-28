@@ -82,6 +82,9 @@ func flattenCanvasSpans(canvas *domain.SubtitleCanvas) []domain.CanvasSpan {
 		if seg.State == domain.SegmentListening {
 			kind = "raw"
 		}
+		if seg.Kind == "visual_marker" {
+			kind = "visual_marker"
+		}
 		out = append(out, domain.CanvasSpan{
 			Text: text,
 			Kind: kind,
@@ -1562,6 +1565,12 @@ func renderCanvasLine(
 							return style.TextColor(colorCanvasTermFg)
 						}),
 					)
+				})
+
+			case "visual_marker":
+				renderVisualMarkerBadge(spanText, func() bool {
+					_, isOld := spanAt()
+					return isOld
 				})
 
 			case "raw":

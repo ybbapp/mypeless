@@ -1084,6 +1084,9 @@ func (c *Controller) runDictationPipeline(
 	if rec.paper != nil && rec.canvas == nil {
 		rawText = rec.paper.text + rec.paper.tail(rawText)
 	}
+	if rec.canvas == nil && rec.visual != nil && rec.visual.Count() > 0 {
+		rawText = ProjectMarkersIntoTranscript(rawText, buf.Duration.Milliseconds(), rec.visual.Anchors())
+	}
 	processedText := rawText
 	c.mu.Lock()
 	if !c.procActive || c.procGen != procGen {
@@ -1168,6 +1171,9 @@ func (c *Controller) runDictationPipeline(
 		}
 		if reErr == nil && strings.TrimSpace(reTrans.Text) != "" {
 			finalRaw = reTrans.Text
+			if rec.visual != nil && rec.visual.Count() > 0 {
+				finalRaw = ProjectMarkersIntoTranscript(finalRaw, buf.Duration.Milliseconds(), rec.visual.Anchors())
+			}
 			if lang := strings.TrimSpace(reTrans.Language); lang != "" {
 				trans.Language = lang
 			}
@@ -1312,6 +1318,9 @@ func (c *Controller) runDictationPipeline(
 					reText := ""
 					if reErr == nil && strings.TrimSpace(reTrans.Text) != "" {
 						reText = reTrans.Text
+						if rec.visual != nil && rec.visual.Count() > 0 {
+							reText = ProjectMarkersIntoTranscript(reText, buf.Duration.Milliseconds(), rec.visual.Anchors())
+						}
 						rawText = reText
 						if lang := strings.TrimSpace(reTrans.Language); lang != "" {
 							trans.Language = lang
@@ -1472,7 +1481,8 @@ func (c *Controller) runDictationPipeline(
 		resolved := c.resolvePolishStructured(procCtx, target, settings)
 		resolvedScene, combinedInst := resolved.scene, resolved.instructions
 
-		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
+		hasVisual := rec.visual != nil && rec.visual.Count() > 0
+		if !hasVisual && shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
 			direct = true
 			polishSuccessKey = "capsule.fastPathSuccess"
 			polishStatus = domain.PolishFastPath
@@ -1564,6 +1574,9 @@ func (c *Controller) runDictationPipeline(
 	if rec.visual != nil {
 		retainedVisual = rec.visual.Images()
 	}
+	if len(retainedVisual) > 0 && strings.TrimSpace(processedText) != "" {
+		processedText = EnsureVisualMarkersPreserved(rawText, processedText, retainedVisual)
+	}
 	c.mu.Lock()
 	if len(retainedVisual) > 0 {
 		c.lastVisual = cloneImageAttachments(retainedVisual)
@@ -1595,14 +1608,29 @@ func (c *Controller) runDictationPipeline(
 		if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" && sceneID != "" && mode != domain.HotkeyTranslate && revision.MatchString(rawText) {
 			injectionMode = domain.InjectReplaceSelection
 		}
-		result, err := c.injectCapsuleText(procCtx, domain.InjectionRequest{
+		req := domain.InjectionRequest{
 			Target:           target,
 			Text:             processedText,
 			Mode:             injectionMode,
 			Method:           settings.OutputMethod,
 			ProtectClipboard: settings.ProtectClipboard,
-		})
+		}
+		var result domain.InjectionResult
+		var err error
+		if len(retainedVisual) > 0 {
+			if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
+				result, err = mm.InjectMultimodal(procCtx, req, retainedVisual)
+			} else {
+				result, err = c.injectCapsuleText(procCtx, req)
+			}
+		} else {
+			result, err = c.injectCapsuleText(procCtx, req)
+		}
 		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
+		if len(retainedVisual) > 0 && errors.Is(outputErr, domain.ErrSecureField) {
+			// Restricted password field: strip [img_N] placeholders and skip image paste.
+			processedText = StripVisualMarkerTokens(processedText)
+		}
 
 		// For normal dictation (InjectAtCursor), follow a newly focused external
 		// window instead of giving up into a clipboard-only dead end.
@@ -1616,13 +1644,24 @@ func (c *Controller) runDictationPipeline(
 				observedFrontmost = actual
 				hasObservedFrontmost = true
 				if isValidExternalApp(actual, c.bufferSelfPID()) {
-					retryResult, retryErr := c.injectCapsuleText(procCtx, domain.InjectionRequest{
+					retryReq := domain.InjectionRequest{
 						Target:           actual,
 						Text:             processedText,
 						Mode:             domain.InjectAtCursor,
 						Method:           settings.OutputMethod,
 						ProtectClipboard: settings.ProtectClipboard,
-					})
+					}
+					var retryResult domain.InjectionResult
+					var retryErr error
+					if len(retainedVisual) > 0 {
+						if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
+							retryResult, retryErr = mm.InjectMultimodal(procCtx, retryReq, retainedVisual)
+						} else {
+							retryResult, retryErr = c.injectCapsuleText(procCtx, retryReq)
+						}
+					} else {
+						retryResult, retryErr = c.injectCapsuleText(procCtx, retryReq)
+					}
 					outputStatus, outputMessage, outputErr = retryResult.Status, retryResult.Message, retryErr
 					if outputErr == nil {
 						injectTarget = actual

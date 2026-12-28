@@ -233,11 +233,11 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Capsul
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, stageElapsed, paperState, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
+								renderCapsuleListening(ctrl, tr, snapSig, levels, stageElapsed, paperState, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleTranscribing:
-								renderCapsuleTranscribing(tr, snapSig, stageElapsed, paperState, lang, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsuleTranscribing(ctrl, tr, snapSig, stageElapsed, paperState, lang, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, stageElapsed, paperState, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
+								renderCapsulePolishing(ctrl, tr, snapSig, stageElapsed, paperState, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleInjecting:
 								renderCapsuleInjecting(tr, snapSig, stageElapsed, lang)
 							case domain.CapsuleSuccess:
@@ -354,6 +354,7 @@ func renderCapsuleIdle(
 }
 
 func renderCapsuleListening(
+	ctrl domain.Controller,
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	levels *ui.Signal[[]float32],
@@ -505,6 +506,9 @@ func renderCapsuleListening(
 		})
 	})
 
+	// Compact thumbnail strip between control bar and subtitle area.
+	capsuleVisualThumbStrip(ctrl, tr, snapSig, lang)
+
 	// Transient visual-capture feedback banner (e.g., 3-capture limit or permission error).
 	ui.Show(func() bool {
 		return snapSig.Get().Capsule.VisualNotice.Key != ""
@@ -590,6 +594,7 @@ func renderCapsuleListening(
 }
 
 func renderCapsuleTranscribing(
+	ctrl domain.Controller,
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	stageElapsed func() time.Duration,
@@ -701,6 +706,9 @@ func renderCapsuleTranscribing(
 		})
 	})
 
+	// Compact thumbnail strip between control bar and subtitle area.
+	capsuleVisualThumbStrip(ctrl, tr, snapSig, lang)
+
 	// Preserve any live transcript while finalizing transcription to avoid flicker.
 	ui.Show(hasPartial, func() {
 		ui.DynamicOn(func() bool {
@@ -729,6 +737,7 @@ func renderCapsuleTranscribing(
 }
 
 func renderCapsulePolishing(
+	ctrl domain.Controller,
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	stageElapsed func() time.Duration,
@@ -918,6 +927,9 @@ func renderCapsulePolishing(
 			capsuleCancelButton(func() string { return tr.T(lang(), "capsule.cancelPolishing") }, onCancel)
 		})
 	})
+
+	// Compact thumbnail strip between control bar and subtitle area.
+	capsuleVisualThumbStrip(ctrl, tr, snapSig, lang)
 
 	// Show raw draft before the first AI token arrives, then switch smoothly to
 	// streaming polished/translated text with a breathing caret.
@@ -1293,23 +1305,32 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 						style.NoShrink(true),
 						style.Gap(2),
 					).Children(func() {
-						ui.Text(func() string {
+						carriageLine := func() string {
 							lines := carriageLinesMemo.Get()
 							if idx < len(lines) {
 								return lines[idx]
 							}
 							return ""
-						}).Style(
-							style.FontSize(13.5),
-							style.LineHeight(1.38),
-							style.SingleLine(true),
-							style.MaxLines(1),
-							style.Ellipsis("…"),
-							style.Shrink(1),
-							style.Dynamic(func() style.Attr {
-								return style.TextColor(spec.textCol())
-							}),
-						)
+						}
+						ui.DynamicOn(func() bool {
+							return strings.Contains(carriageLine(), "[img_")
+						}, func(hasMarker bool) {
+							if !hasMarker {
+								ui.Text(carriageLine).Style(
+									style.FontSize(13.5),
+									style.LineHeight(1.38),
+									style.SingleLine(true),
+									style.MaxLines(1),
+									style.Ellipsis("…"),
+									style.Shrink(1),
+									style.Dynamic(func() style.Attr {
+										return style.TextColor(spec.textCol())
+									}),
+								)
+								return
+							}
+							renderInlineMarkerSegments(carriageLine(), 13.5, spec.textCol())
+						})
 
 						if spec.showCursor != nil {
 							ui.Show(func() bool {
