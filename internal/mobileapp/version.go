@@ -13,7 +13,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 )
 
-const mobileVersion = "0.3.104"
+const mobileVersion = "0.3.200"
 
 func currentMobileVersion() string {
 	var appVer string
