@@ -325,6 +325,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		defer server.Close()
 		phoneMic.Close()
 		stopErr := ctrl.Stop(context.Background())
+		_ = codexPool.Close()
+		omniMgr.Close()
 		if errors.Is(stopErr, context.DeadlineExceeded) {
 			log.Printf("sync shutdown timed out; leaving database open until exit")
 			return
@@ -513,8 +515,6 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	closeOmniOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
-		_ = codexPool.Close()
-		omniMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
 	})
