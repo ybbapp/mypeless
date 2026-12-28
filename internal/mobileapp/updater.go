@@ -22,7 +22,7 @@ import (
 var mobileChannel = "stable"
 
 const (
-	mobileVersionCode        = 3200
+	mobileVersionCode        = 3201
 	mobileUpdateStateKey     = "mobile-update-state"
 	defaultUpdateInitDelay   = 5 * time.Second
 	defaultUpdateCooldown    = 6 * time.Hour
