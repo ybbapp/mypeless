@@ -2,17 +2,24 @@ package dev.mygo
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
+import android.media.ExifInterface
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -24,6 +31,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
@@ -38,6 +46,7 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +57,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
@@ -89,6 +99,7 @@ class RemoteInput : MyGoPlugin {
     private val lexiconQueue = Executors.newSingleThreadExecutor()
     private val clipboardQueue = Executors.newSingleThreadExecutor()
     private val updateQueue = Executors.newSingleThreadExecutor()
+    private val photoQueue = Executors.newSingleThreadExecutor()
 
     private val micLifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -628,6 +639,10 @@ class RemoteInput : MyGoPlugin {
                 "showBuiltinKeyboard" -> embeddedKeyboard.show(args)
                 "updateBuiltinKeyboard" -> embeddedKeyboard.update(args)
                 "hideBuiltinKeyboard" -> embeddedKeyboard.hide()
+                "pickPhotos" -> {
+                    handlePickPhotos(args, reply)
+                    return
+                }
                 "startLANDiscovery" -> lanBrowser.start()
                 "stopLANDiscovery" -> lanBrowser.stop()
                 "keyboardStatus" -> return reply.success(keyboardStatus())
@@ -898,6 +913,365 @@ class RemoteInput : MyGoPlugin {
             pendingOrientationRunnable = null
             pendingOrientation = null
             orientationListener?.disable()
+        }
+    }
+
+    private fun handlePickPhotos(args: JSONObject, reply: PluginReply) {
+        val rawLimit = args.optInt("limit", 9)
+        val limit = if (rawLimit <= 0) 9 else rawLimit.coerceAtMost(50)
+        val allowCamera = args.optBoolean("allowCamera", false)
+        val cameraTitle = args.optString("cameraTitle", "").ifBlank { "拍照" }
+        val libraryTitle = args.optString("libraryTitle", "").ifBlank { "从相册选取" }
+        val cancelTitle = args.optString("cancelTitle", "").ifBlank { "取消" }
+
+        val activity = PluginHost.activity ?: return reply.failure(PluginFailure("NoActivity"))
+        val answered = AtomicBoolean(false)
+        val replyPaths: (List<String>) -> Unit = { paths ->
+            if (answered.compareAndSet(false, true)) {
+                reply.success(JSONObject().put("paths", JSONArray(paths)))
+            }
+        }
+        val replyError: (String, String) -> Unit = { code, message ->
+            if (answered.compareAndSet(false, true)) {
+                reply.failure(PluginFailure(code, message))
+            }
+        }
+
+        val hasCamera = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        if (allowCamera && hasCamera) {
+            val choiceHandled = AtomicBoolean(false)
+            runOnMain {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    replyError("NoActivity", "activity unavailable")
+                    return@runOnMain
+                }
+                val shown = runCatching<Boolean> {
+                    AlertDialog.Builder(activity)
+                        .setItems(arrayOf(cameraTitle, libraryTitle)) { _, which ->
+                            if (choiceHandled.compareAndSet(false, true)) {
+                                if (which == 0) {
+                                    launchCameraCapture(replyPaths, replyError)
+                                } else {
+                                    launchPhotoLibrary(limit, replyPaths, replyError)
+                                }
+                            }
+                        }
+                        .setNegativeButton(cancelTitle) { _, _ ->
+                            if (choiceHandled.compareAndSet(false, true)) {
+                                replyPaths(emptyList())
+                            }
+                        }
+                        .setOnCancelListener {
+                            if (choiceHandled.compareAndSet(false, true)) {
+                                replyPaths(emptyList())
+                            }
+                        }
+                        .show()
+                    true
+                }.getOrDefault(false)
+                if (!shown) {
+                    replyError("NoActivity", "failed to show photo source dialog")
+                }
+            }
+        } else {
+            launchPhotoLibrary(limit, replyPaths, replyError)
+        }
+    }
+
+    private fun launchCameraCapture(
+        replyPaths: (List<String>) -> Unit,
+        replyError: (String, String) -> Unit
+    ) {
+        val activity = PluginHost.activity ?: return replyError("NoActivity", "activity unavailable")
+        val ctx = PluginHost.context
+        if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            PluginHost.requestPermissions(arrayOf(Manifest.permission.CAMERA)) { granted ->
+                if (!granted) {
+                    replyError("CameraDenied", "camera permission denied")
+                } else {
+                    startCameraIntent(ctx, replyPaths, replyError)
+                }
+            }
+            return
+        }
+        startCameraIntent(ctx, replyPaths, replyError)
+    }
+
+    private fun startCameraIntent(
+        ctx: Context,
+        replyPaths: (List<String>) -> Unit,
+        replyError: (String, String) -> Unit
+    ) {
+        runOnMain {
+            val dir = File(ctx.cacheDir, "camera").apply { mkdirs() }
+            val outFile = File(dir, "photo-${System.currentTimeMillis()}.jpg")
+            val uri = try {
+                FileProvider.getUriForFile(ctx, "${ctx.packageName}.mygo.files", outFile)
+            } catch (_: Exception) {
+                outFile.delete()
+                replyError("PhotoLoadFailed", "failed to prepare camera output")
+                return@runOnMain
+            }
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                clipData = ClipData.newRawUri("photo", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+            try {
+                PluginHost.startForResult(intent) { resultCode, _ ->
+                    if (resultCode != Activity.RESULT_OK || !outFile.isFile || outFile.length() <= 0L) {
+                        outFile.delete()
+                        replyPaths(emptyList())
+                        return@startForResult
+                    }
+                    photoQueue.execute {
+                        normalizeImageFileToJpeg(outFile, outFile, maxLongEdge = 2048, quality = 85, keepOriginalIfSmall = false)
+                        if (outFile.isFile && outFile.length() > 0L) {
+                            replyPaths(listOf(outFile.absolutePath))
+                        } else {
+                            outFile.delete()
+                            replyError("PhotoLoadFailed", "failed to process captured photo")
+                        }
+                    }
+                }
+            } catch (_: ActivityNotFoundException) {
+                outFile.delete()
+                replyError("NoCamera", "no camera activity found")
+            } catch (_: Exception) {
+                outFile.delete()
+                replyError("NoCamera", "failed to launch camera")
+            }
+        }
+    }
+
+    private fun launchPhotoLibrary(
+        limit: Int,
+        replyPaths: (List<String>) -> Unit,
+        replyError: (String, String) -> Unit
+    ) {
+        runOnMain {
+            val primaryIntent = if (Build.VERSION.SDK_INT >= 33) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    if (limit > 1) {
+                        val maxSupported = runCatching<Int> { MediaStore.getPickImagesMaxLimit() }.getOrDefault(limit)
+                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, minOf(limit, maxSupported))
+                    }
+                }
+            } else {
+                null
+            }
+            val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "image/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, limit > 1)
+            }
+            val handleResult: (Int, Intent?) -> Unit = { resultCode, data ->
+                if (resultCode != Activity.RESULT_OK || data == null) {
+                    replyPaths(emptyList())
+                } else {
+                    val uris = ArrayList<Uri>()
+                    val clip = data.clipData
+                    if (clip != null && clip.itemCount > 0) {
+                        for (i in 0 until clip.itemCount) {
+                            clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                            if (uris.size >= limit) break
+                        }
+                    } else {
+                        data.data?.let { uris.add(it) }
+                    }
+                    if (uris.isEmpty()) {
+                        replyPaths(emptyList())
+                    } else {
+                        photoQueue.execute {
+                            val paths = stagePickedUris(uris)
+                            if (paths.isEmpty()) {
+                                replyError("PhotoLoadFailed", "failed to load selected photos")
+                            } else {
+                                replyPaths(paths)
+                            }
+                        }
+                    }
+                }
+            }
+            if (primaryIntent != null) {
+                try {
+                    PluginHost.startForResult(primaryIntent, handleResult)
+                    return@runOnMain
+                } catch (_: ActivityNotFoundException) {
+                    // Fall back to ACTION_GET_CONTENT below.
+                } catch (_: Exception) {
+                    // Fall back to ACTION_GET_CONTENT below.
+                }
+            }
+            try {
+                PluginHost.startForResult(fallbackIntent, handleResult)
+            } catch (_: ActivityNotFoundException) {
+                replyError("PhotoLoadFailed", "no photo picker available")
+            } catch (_: Exception) {
+                replyError("PhotoLoadFailed", "failed to open photo picker")
+            }
+        }
+    }
+
+    private fun stagePickedUris(uris: List<Uri>): List<String> {
+        val ctx = PluginHost.context
+        val resolver = ctx.contentResolver
+        val dir = File(File(ctx.cacheDir, "picked"), System.currentTimeMillis().toString()).apply { mkdirs() }
+        val resolved = ArrayList<String>(uris.size)
+        for ((index, uri) in uris.withIndex()) {
+            val mime = runCatching<String?> { resolver.getType(uri) }.getOrNull()?.lowercase().orEmpty()
+            val guessedExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
+            val rawExt = guessedExt?.takeIf { it.isNotBlank() } ?: "bin"
+            val rawFile = File(dir, "raw-$index.$rawExt")
+            val copied = runCatching<Boolean> {
+                resolver.openInputStream(uri)?.use { input ->
+                    rawFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 65536)
+                    }
+                } ?: return@runCatching false
+                rawFile.isFile && rawFile.length() > 0L
+            }.getOrDefault(false)
+            if (!copied) {
+                rawFile.delete()
+                continue
+            }
+            if (mime == "image/gif" || rawExt == "gif") {
+                val gifFile = File(dir, "photo-$index.gif")
+                if (rawFile.renameTo(gifFile) && gifFile.isFile && gifFile.length() > 0L) {
+                    resolved.add(gifFile.absolutePath)
+                } else if (rawFile.isFile && rawFile.length() > 0L) {
+                    resolved.add(rawFile.absolutePath)
+                }
+                continue
+            }
+            val jpgFile = File(dir, "photo-$index.jpg")
+            val isLosslessCandidate = mime == "image/jpeg" || mime == "image/png" || rawExt == "jpg" || rawExt == "jpeg" || rawExt == "png"
+            val outcome = normalizeImageFileToJpeg(
+                srcFile = rawFile,
+                dstFile = jpgFile,
+                maxLongEdge = 2048,
+                quality = 85,
+                keepOriginalIfSmall = isLosslessCandidate
+            )
+            when (outcome) {
+                NormalizeOutcome.WRITTEN_JPEG -> {
+                    rawFile.delete()
+                    if (jpgFile.isFile && jpgFile.length() > 0L) {
+                        resolved.add(jpgFile.absolutePath)
+                    }
+                }
+                NormalizeOutcome.KEPT_ORIGINAL, NormalizeOutcome.FAILED -> {
+                    jpgFile.delete()
+                    if (rawFile.isFile && rawFile.length() > 0L) {
+                        resolved.add(rawFile.absolutePath)
+                    }
+                }
+            }
+        }
+        return resolved
+    }
+
+    private enum class NormalizeOutcome {
+        WRITTEN_JPEG,
+        KEPT_ORIGINAL,
+        FAILED
+    }
+
+    private fun normalizeImageFileToJpeg(
+        srcFile: File,
+        dstFile: File,
+        maxLongEdge: Int,
+        quality: Int,
+        keepOriginalIfSmall: Boolean
+    ): NormalizeOutcome {
+        if (!srcFile.isFile || srcFile.length() <= 0L) return NormalizeOutcome.FAILED
+        val orientation = runCatching<Int> {
+            ExifInterface(srcFile.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(srcFile.absolutePath, bounds) }
+        val origW = bounds.outWidth
+        val origH = bounds.outHeight
+        if (origW <= 0 || origH <= 0) return NormalizeOutcome.FAILED
+
+        val origLongEdge = maxOf(origW, origH)
+        if (keepOriginalIfSmall &&
+            orientation == ExifInterface.ORIENTATION_NORMAL &&
+            origLongEdge <= maxLongEdge &&
+            srcFile.length() <= 8L * 1024L * 1024L
+        ) {
+            return NormalizeOutcome.KEPT_ORIGINAL
+        }
+
+        var sampleSize = 1
+        while (origLongEdge / (sampleSize * 2) >= maxLongEdge) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = runCatching<Bitmap?> {
+            BitmapFactory.decodeFile(srcFile.absolutePath, decodeOpts)
+        }.getOrNull() ?: return NormalizeOutcome.FAILED
+
+        var transformed: Bitmap? = null
+        val tmpFile = File(dstFile.parentFile, "${dstFile.name}.tmp")
+        try {
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+            }
+            val decodedLongEdge = maxOf(decoded.width, decoded.height)
+            if (decodedLongEdge > maxLongEdge) {
+                val scale = maxLongEdge.toFloat() / decodedLongEdge.toFloat()
+                matrix.postScale(scale, scale)
+            }
+            val outBitmap = if (matrix.isIdentity) {
+                decoded
+            } else {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            }
+            transformed = outBitmap
+            val compressed = runCatching<Boolean> {
+                tmpFile.outputStream().use { out ->
+                    outBitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                } && tmpFile.isFile && tmpFile.length() > 0L
+            }.getOrDefault(false)
+            if (!compressed) {
+                tmpFile.delete()
+                return NormalizeOutcome.FAILED
+            }
+            if (dstFile.exists() && !dstFile.delete()) {
+                tmpFile.delete()
+                return NormalizeOutcome.FAILED
+            }
+            if (!tmpFile.renameTo(dstFile)) {
+                tmpFile.delete()
+                return NormalizeOutcome.FAILED
+            }
+            return NormalizeOutcome.WRITTEN_JPEG
+        } catch (_: Exception) {
+            tmpFile.delete()
+            return NormalizeOutcome.FAILED
+        } finally {
+            if (transformed != null && transformed !== decoded) {
+                transformed.recycle()
+            }
+            decoded.recycle()
         }
     }
 

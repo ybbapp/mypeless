@@ -335,7 +335,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var syncedClipboard: SyncedClipboardStore?
     private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
     private lazy var embeddedKeyboard = EmbeddedKeyboardManager()
-    private lazy var photoPicker = PhotoPickerManager()
+    private lazy var photoPicker = PhotoPickerManager { [weak self] in
+        self?.recoverAudioAfterCamera()
+    }
 
     private func lexiconStore() -> UserLexiconStore {
         if let existing = userLexicon { return existing }
@@ -668,6 +670,25 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         bridge.stop()
         bridgePaused = true
         bridgeAlert?.title = "录音中断，可发送已录部分"
+    }
+
+    private func recoverAudioAfterCamera() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.keyboardCapturing else { return }
+            let shouldBeLive = self.recording || self.bridge != nil || self.keepAlive ||
+                self.hostVoiceBridge.isArmed || (self.activeCallUUID != nil && self.callAudioActive)
+            guard shouldBeLive else { return }
+            let sessionInterrupted = self.interrupted
+            let engineStopped = self.engine?.isRunning != true
+            if sessionInterrupted {
+                self.interrupted = false
+                self.reportCallReady()
+                self.hostVoiceBridge.handleInterruption(began: false)
+            }
+            if sessionInterrupted || engineStopped {
+                self.recoverAudio()
+            }
+        }
     }
 
     private func recoverAudio() {

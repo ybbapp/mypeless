@@ -1,9 +1,26 @@
+import AVFoundation
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
-final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+final class PhotoPickerManager: NSObject,
+    PHPickerViewControllerDelegate,
+    UIImagePickerControllerDelegate,
+    UINavigationControllerDelegate,
+    UIAdaptivePresentationControllerDelegate
+{
     private var pendingReply: PluginReply?
+    private var cameraPresented = false
+    private let onCameraDismissed: (() -> Void)?
+
+    private static let maxLongEdge: CGFloat = 2048
+    private static let jpegQuality: CGFloat = 0.85
+    private static let keepOriginalMaxBytes: Int64 = 8 * 1024 * 1024
+
+    init(onCameraDismissed: (() -> Void)? = nil) {
+        self.onCameraDismissed = onCameraDismissed
+        super.init()
+    }
 
     func pick(args: [String: Any], reply: @escaping PluginReply) {
         DispatchQueue.main.async { [weak self] in
@@ -15,21 +32,172 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
             }
             self.pendingReply = reply
 
-            var cfg = PHPickerConfiguration()
-            cfg.filter = .images
-            cfg.preferredAssetRepresentationMode = .compatible
-            let limit = args["limit"] as? Int ?? 1
-            cfg.selectionLimit = limit < 0 ? 0 : limit
+            let rawLimit = args["limit"] as? Int ?? 9
+            let selectionLimit = rawLimit < 0 ? 0 : rawLimit
+            let allowCamera = args["allowCamera"] as? Bool ?? false
+            let cameraTitle = Self.nonEmptyTitle(args["cameraTitle"], fallback: "拍照")
+            let libraryTitle = Self.nonEmptyTitle(args["libraryTitle"], fallback: "从相册选取")
+            let cancelTitle = Self.nonEmptyTitle(args["cancelTitle"], fallback: "取消")
 
-            let vc = PHPickerViewController(configuration: cfg)
-            vc.delegate = self
-            vc.presentationController?.delegate = self
-            PluginHost.present(vc)
+            if allowCamera && UIImagePickerController.isSourceTypeAvailable(.camera) {
+                self.presentSourceSheet(
+                    limit: selectionLimit,
+                    cameraTitle: cameraTitle,
+                    libraryTitle: libraryTitle,
+                    cancelTitle: cancelTitle
+                )
+            } else {
+                self.openLibrary(limit: selectionLimit)
+            }
         }
     }
 
+    private func presentSourceSheet(
+        limit: Int,
+        cameraTitle: String,
+        libraryTitle: String,
+        cancelTitle: String
+    ) {
+        let alert = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: cameraTitle, style: .default) { [weak self] _ in
+            self?.openCamera()
+        })
+        alert.addAction(UIAlertAction(title: libraryTitle, style: .default) { [weak self] _ in
+            self?.openLibrary(limit: limit)
+        })
+        alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { [weak self] _ in
+            self?.finishReply(.success(["paths": [String]()]))
+        })
+        Self.presentFromTop(alert) { presenter in
+            if let popover = alert.popoverPresentationController, let view = presenter.view {
+                popover.sourceView = view
+                let bounds = view.bounds
+                popover.sourceRect = CGRect(
+                    x: bounds.midX,
+                    y: max(bounds.maxY - 24, bounds.midY),
+                    width: 1,
+                    height: 1
+                )
+                popover.permittedArrowDirections = []
+            }
+        }
+    }
+
+    private func openLibrary(limit: Int) {
+        var cfg = PHPickerConfiguration()
+        cfg.filter = .images
+        cfg.preferredAssetRepresentationMode = .compatible
+        cfg.selectionLimit = limit
+
+        let vc = PHPickerViewController(configuration: cfg)
+        vc.delegate = self
+        vc.presentationController?.delegate = self
+        Self.presentFromTop(vc)
+    }
+
+    private func openCamera() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            finishReply(.failure(PluginFailure("NoCamera", "camera is unavailable on this device")))
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            presentCameraPicker()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted {
+                        self.presentCameraPicker()
+                    } else {
+                        self.finishReply(.failure(PluginFailure("CameraDenied", "camera permission denied")))
+                    }
+                }
+            }
+        case .denied, .restricted:
+            finishReply(.failure(PluginFailure("CameraDenied", "camera permission denied")))
+        @unknown default:
+            finishReply(.failure(PluginFailure("CameraDenied", "camera permission denied")))
+        }
+    }
+
+    private func presentCameraPicker() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            finishReply(.failure(PluginFailure("NoCamera", "camera is unavailable on this device")))
+            return
+        }
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.cameraCaptureMode = .photo
+        picker.allowsEditing = false
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        cameraPresented = true
+        Self.presentFromTop(picker)
+    }
+
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        notifyCameraDismissedIfNeeded()
         finishReply(.success(["paths": [String]()]))
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true) { [weak self] in
+            self?.notifyCameraDismissedIfNeeded()
+        }
+        finishReply(.success(["paths": [String]()]))
+    }
+
+    func imagePickerController(
+        _ picker: UIImagePickerController,
+        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+    ) {
+        let image = info[.originalImage] as? UIImage
+        picker.dismiss(animated: true) { [weak self] in
+            self?.notifyCameraDismissedIfNeeded()
+        }
+        guard let reply = consumeReply() else { return }
+        guard let image else {
+            reply(.failure(PluginFailure("PhotoLoadFailed", "failed to load captured photo")))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mypeless-photos-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ts = Int64(Date().timeIntervalSince1970 * 1000)
+            let dest = dir.appendingPathComponent("photo-\(ts).jpg")
+            guard let data = Self.fixedOrientationAndResizeJPEG(
+                image,
+                maxLongEdge: Self.maxLongEdge,
+                quality: Self.jpegQuality
+            ) else {
+                try? FileManager.default.removeItem(at: dir)
+                DispatchQueue.main.async {
+                    reply(.failure(PluginFailure("PhotoLoadFailed", "failed to encode captured photo")))
+                }
+                return
+            }
+            do {
+                try data.write(to: dest, options: .atomic)
+                guard Self.isNonEmptyRegularFile(dest) else {
+                    try? FileManager.default.removeItem(at: dir)
+                    DispatchQueue.main.async {
+                        reply(.failure(PluginFailure("PhotoLoadFailed", "captured photo file is empty")))
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    reply(.success(["paths": [dest.path]]))
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: dir)
+                DispatchQueue.main.async {
+                    reply(.failure(PluginFailure("PhotoLoadFailed", "failed to save captured photo")))
+                }
+            }
+        }
     }
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
@@ -71,6 +239,12 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
         }
     }
 
+    private func notifyCameraDismissedIfNeeded() {
+        guard cameraPresented else { return }
+        cameraPresented = false
+        onCameraDismissed?()
+    }
+
     private func consumeReply() -> PluginReply? {
         guard let reply = pendingReply else { return nil }
         pendingReply = nil
@@ -80,6 +254,49 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
     private func finishReply(_ result: Result<Any?, PluginFailure>) {
         guard let reply = consumeReply() else { return }
         reply(result)
+    }
+
+    private static func nonEmptyTitle(_ raw: Any?, fallback: String) -> String {
+        guard let s = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return fallback
+        }
+        return s
+    }
+
+    private static func topPresenterViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = activeScene?.windows.first { $0.isKeyWindow } ?? activeScene?.windows.first
+        guard var top = window?.rootViewController else { return nil }
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    private static func presentFromTop(
+        _ vc: UIViewController,
+        tries: Int = 20,
+        configure: ((UIViewController) -> Void)? = nil
+    ) {
+        guard let top = topPresenterViewController() else {
+            if tries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    presentFromTop(vc, tries: tries - 1, configure: configure)
+                }
+            } else {
+                PluginHost.present(vc)
+            }
+            return
+        }
+        if (top.isBeingDismissed || top.isBeingPresented) && tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                presentFromTop(vc, tries: tries - 1, configure: configure)
+            }
+            return
+        }
+        configure?(top)
+        top.present(vc, animated: true)
     }
 
     private func extractPhoto(
@@ -175,7 +392,7 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
             }
             let payload: Data?
             let ext: String
-            if let jpg = image.jpegData(compressionQuality: 0.92), !jpg.isEmpty {
+            if let jpg = fixedOrientationAndResizeJPEG(image, maxLongEdge: maxLongEdge, quality: jpegQuality) {
                 payload = jpg
                 ext = "jpg"
             } else if let png = image.pngData(), !png.isEmpty {
@@ -193,7 +410,8 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
                 dir: dir,
                 index: index,
                 rawName: suggestedName,
-                fallbackExt: ext
+                fallbackExt: ext,
+                forceExt: ext
             )
             do {
                 try data.write(to: dest, options: .atomic)
@@ -202,6 +420,66 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
                 completion(nil)
             }
         }
+    }
+
+    /// Bakes `imageOrientation` into pixels, scales long edge down to `maxLongEdge`,
+    /// and encodes as JPEG. Transparent images are composited onto a white background.
+    static func fixedOrientationAndResizeJPEG(
+        _ image: UIImage,
+        maxLongEdge: CGFloat = 2048,
+        quality: CGFloat = 0.85
+    ) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let pixelW = size.width * image.scale
+        let pixelH = size.height * image.scale
+        let longEdge = max(pixelW, pixelH)
+        let ratio = longEdge > maxLongEdge ? (maxLongEdge / longEdge) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (pixelW * ratio).rounded()),
+            height: max(1, (pixelH * ratio).rounded())
+        )
+        let hasAlpha: Bool
+        if let alpha = image.cgImage?.alphaInfo {
+            switch alpha {
+            case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+                hasAlpha = true
+            default:
+                hasAlpha = false
+            }
+        } else {
+            hasAlpha = false
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let rendered = renderer.image { ctx in
+            if hasAlpha {
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: targetSize))
+            }
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        guard let data = rendered.jpegData(compressionQuality: quality), !data.isEmpty else {
+            return nil
+        }
+        return data
+    }
+
+    private static func shouldKeepOriginal(image: UIImage, ext: String, byteCount: Int64) -> Bool {
+        let lower = ext.lowercased()
+        guard lower == "jpg" || lower == "jpeg" || lower == "png" else {
+            return false
+        }
+        guard byteCount > 0 && byteCount <= keepOriginalMaxBytes else {
+            return false
+        }
+        guard image.imageOrientation == .up else {
+            return false
+        }
+        let longEdge = max(image.size.width, image.size.height) * image.scale
+        return longEdge > 0 && longEdge <= maxLongEdge
     }
 
     /// Selects a flat, non-package image UTType offered by the provider, avoiding
@@ -285,7 +563,35 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
         }
 
         let rawName = fileURL.lastPathComponent.isEmpty ? suggestedName : fileURL.lastPathComponent
-        let effectiveExt = fileURL.pathExtension.isEmpty ? fallbackExt : fileURL.pathExtension
+        let effectiveExt = (fileURL.pathExtension.isEmpty ? fallbackExt : fileURL.pathExtension).lowercased()
+        let fileSize = ((try? fm.attributesOfItem(atPath: fileURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+
+        if effectiveExt != "gif" {
+            let loadedImage = autoreleasepool { () -> (keep: Bool, jpeg: Data?)? in
+                guard let img = UIImage(contentsOfFile: fileURL.path) else { return nil }
+                if shouldKeepOriginal(image: img, ext: effectiveExt, byteCount: fileSize) {
+                    return (true, nil)
+                }
+                let data = fixedOrientationAndResizeJPEG(img, maxLongEdge: maxLongEdge, quality: jpegQuality)
+                return data != nil ? (false, data) : nil
+            }
+            if let loadedImage, !loadedImage.keep, let jpegData = loadedImage.jpeg {
+                let jpgDest = buildDestinationURL(
+                    dir: dir,
+                    index: index,
+                    rawName: rawName,
+                    fallbackExt: "jpg",
+                    forceExt: "jpg"
+                )
+                do {
+                    try jpegData.write(to: jpgDest, options: .atomic)
+                    if isNonEmptyRegularFile(jpgDest) {
+                        return jpgDest.path
+                    }
+                } catch {}
+            }
+        }
+
         let dest = buildDestinationURL(dir: dir, index: index, rawName: rawName, fallbackExt: effectiveExt)
         do {
             try fm.copyItem(at: fileURL, to: dest)
@@ -296,12 +602,7 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
             // Fall through to Data copy for providers where cross-container copyItem fails.
         }
         if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
-            do {
-                try data.write(to: dest, options: .atomic)
-                if isNonEmptyRegularFile(dest) {
-                    return dest.path
-                }
-            } catch {}
+            return writeImageData(data, index: index, dir: dir, suggestedName: rawName)
         }
         return nil
     }
@@ -313,6 +614,30 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
         suggestedName: String
     ) -> String? {
         let ext = sniffImageExtension(data) ?? "jpg"
+        if ext != "gif" {
+            let normalized = autoreleasepool { () -> Data? in
+                guard let img = UIImage(data: data) else { return nil }
+                if shouldKeepOriginal(image: img, ext: ext, byteCount: Int64(data.count)) {
+                    return nil
+                }
+                return fixedOrientationAndResizeJPEG(img, maxLongEdge: maxLongEdge, quality: jpegQuality)
+            }
+            if let normalized {
+                let jpgDest = buildDestinationURL(
+                    dir: dir,
+                    index: index,
+                    rawName: suggestedName,
+                    fallbackExt: "jpg",
+                    forceExt: "jpg"
+                )
+                do {
+                    try normalized.write(to: jpgDest, options: .atomic)
+                    if isNonEmptyRegularFile(jpgDest) {
+                        return jpgDest.path
+                    }
+                } catch {}
+            }
+        }
         let dest = buildDestinationURL(dir: dir, index: index, rawName: suggestedName, fallbackExt: ext)
         do {
             try data.write(to: dest, options: .atomic)
@@ -326,17 +651,24 @@ final class PhotoPickerManager: NSObject, PHPickerViewControllerDelegate, UIAdap
         dir: URL,
         index: Int,
         rawName: String,
-        fallbackExt: String
+        fallbackExt: String,
+        forceExt: String? = nil
     ) -> URL {
-        let cleanExt = fallbackExt.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+        let cleanExt = (forceExt ?? fallbackExt).trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
         let ext = cleanExt.isEmpty ? "jpg" : cleanExt
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         var base = trimmed.isEmpty ? "photo.\(ext)" : trimmed
-        // Avoid keeping package extensions like ".pvt" on an extracted still image.
         let currentExt = (base as NSString).pathExtension.lowercased()
-        if currentExt.isEmpty {
+        if let forceExt, !forceExt.isEmpty {
+            if !currentExt.isEmpty {
+                base = (base as NSString).deletingPathExtension + ".\(ext)"
+            } else {
+                base += ".\(ext)"
+            }
+        } else if currentExt.isEmpty {
             base += ".\(ext)"
         } else if currentExt == "pvt" {
+            // Avoid keeping package extensions like ".pvt" on an extracted still image.
             base = (base as NSString).deletingPathExtension + ".\(ext)"
         }
         return dir.appendingPathComponent("\(index)-\(base)")
