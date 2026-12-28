@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -30,10 +31,12 @@ const (
 	diagProtoMagic0     = 0x4D // 'M'
 	diagProtoProbe1     = 0x50 // 'P'
 	diagProtoPing1      = 0x52 // 'R'
-	diagProbePacketSize = 1200
+	diagProbePacketSize = 1152 // <= pion/sctp 1160B max payload (MTU 1191)
+	diagHTTPStreamCount = 4
+	diagHTTPReadBufSize = 256 << 10
 )
 
-var diagLadderStepsMbps = []int{10, 20, 35, 60}
+var diagLadderStepsMbps = []int{10, 20, 35, 60, 90, 120}
 
 type diagIPProbe struct {
 	IP         string
@@ -467,8 +470,8 @@ func computeMeanP95(samples []float64) (avg, p95 float64) {
 }
 
 // runWebRTCLadderSpeedTest opens an unreliable unordered "diag" DataChannel
-// on the active PeerConnection and runs a stepped downlink probe (10/20/35/60 Mbps)
-// alongside 100ms "MR" RTT echo pings.
+// on the active PeerConnection and runs a stepped downlink probe
+// (10/20/35/60/90/120 Mbps) alongside 100ms "MR" RTT echo pings.
 func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onProgress func(int, float64)) (speedTestResult, error) {
 	if peer == nil || peer.pc == nil {
 		return speedTestResult{}, errors.New("webrtc unavailable")
@@ -502,12 +505,18 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 		} `json:"steps"`
 	}
 
+	testID := fmt.Sprintf("st-%d", time.Now().UnixNano())
+	ctrlDoneCh := make(chan []byte, 4)
+	peer.registerDiagDone(testID, ctrlDoneCh)
+	defer peer.unregisterDiagDone(testID)
+
+	stepSlots := max(len(diagLadderStepsMbps), 8)
 	var (
 		mu          sync.Mutex
-		stepRecv    = make([]int, len(diagLadderStepsMbps))
-		stepBytes   = make([]int64, len(diagLadderStepsMbps))
-		stepFirstAt = make([]time.Time, len(diagLadderStepsMbps))
-		stepLastAt  = make([]time.Time, len(diagLadderStepsMbps))
+		stepRecv    = make([]int, stepSlots)
+		stepBytes   = make([]int64, stepSlots)
+		stepFirstAt = make([]time.Time, stepSlots)
+		stepLastAt  = make([]time.Time, stepSlots)
 		totalRecv   int
 		totalBytes  int64
 		maxSeq      uint32
@@ -519,6 +528,19 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 		gotAnyProbe bool
 	)
 	doneCh := make(chan diagServerDone, 1)
+	var doneOnce sync.Once
+	acceptDone := func(raw []byte) {
+		var done diagServerDone
+		if json.Unmarshal(raw, &done) != nil {
+			return
+		}
+		if done.ID != "" && done.ID != testID {
+			return
+		}
+		doneOnce.Do(func() {
+			doneCh <- done
+		})
+	}
 	errCh := make(chan error, 1)
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -594,13 +616,7 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 			default:
 			}
 		case "speedtest-done":
-			var done diagServerDone
-			if json.Unmarshal(msg.Data, &done) == nil {
-				select {
-				case doneCh <- done:
-				default:
-				}
-			}
+			acceptDone(msg.Data)
 		}
 	})
 
@@ -612,7 +628,6 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 		return speedTestResult{}, errDiagUnsupported
 	}
 
-	testID := fmt.Sprintf("st-%d", time.Now().UnixMilli())
 	startPayload, _ := json.Marshal(map[string]any{
 		"type":        "speedtest-start",
 		"id":          testID,
@@ -649,6 +664,8 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 			return speedTestResult{}, ctx.Err()
 		case err := <-errCh:
 			return speedTestResult{}, err
+		case raw := <-ctrlDoneCh:
+			acceptDone(raw)
 		case done := <-doneCh:
 			cp := done
 			serverDone = &cp
@@ -688,24 +705,37 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 
 	avgRTT, p95RTT := computeMeanP95(rttSamples)
 	jitterMs := jitterUs / 1000.0
-	stepDurSec := float64(durSec) / float64(len(diagLadderStepsMbps))
+	activeTargets := diagLadderStepsMbps
+	if serverDone != nil && len(serverDone.Steps) > 0 {
+		activeTargets = make([]int, len(serverDone.Steps))
+		for i, s := range serverDone.Steps {
+			activeTargets[i] = s.Mbps
+		}
+	}
+	stepDurSec := float64(durSec) / float64(max(1, len(activeTargets)))
 
-	steps := make([]speedTestStepResult, 0, len(diagLadderStepsMbps))
+	steps := make([]speedTestStepResult, 0, len(activeTargets))
 	var bestPassMbps float64
 	var maxRecvMbps float64
-	for i, targetMbps := range diagLadderStepsMbps {
+	for i, targetMbps := range activeTargets {
 		sentPkts := 0
 		if serverDone != nil && i < len(serverDone.Steps) {
 			sentPkts = serverDone.Steps[i].SentPackets
 		}
-		recvPkts := stepRecv[i]
-		dur := stepLastAt[i].Sub(stepFirstAt[i]).Seconds()
+		var recvPkts int
+		var sBytes int64
+		var dur float64
+		if i < len(stepRecv) {
+			recvPkts = stepRecv[i]
+			sBytes = stepBytes[i]
+			dur = stepLastAt[i].Sub(stepFirstAt[i]).Seconds()
+		}
 		if dur < stepDurSec*0.5 {
 			dur = stepDurSec
 		}
 		recvMbps := 0.0
 		if dur > 0 {
-			recvMbps = float64(stepBytes[i]) * 8.0 / (dur * 1_000_000.0)
+			recvMbps = float64(sBytes) * 8.0 / (dur * 1_000_000.0)
 		}
 		if recvMbps > maxRecvMbps {
 			maxRecvMbps = recvMbps
@@ -761,8 +791,19 @@ func runWebRTCLadderSpeedTest(ctx context.Context, peer *client, durSec int, onP
 	}, nil
 }
 
-// runHTTPRawSpeedTest measures RTT via /api/compute/route and streams
-// GET /api/compute/speedtest/down?seconds=2|5 with Bearer auth.
+type atomicByteCounter struct {
+	n *atomic.Int64
+}
+
+func (c atomicByteCounter) Write(p []byte) (int, error) {
+	c.n.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// runHTTPRawSpeedTest measures RTT via /api/compute/route and streams up to 4
+// parallel GET /api/compute/speedtest/down?seconds=2|5&testId=... connections
+// with Bearer auth. Against legacy hosts that enforce single-stream 429, it
+// seamlessly completes on the winning single stream without error.
 func runHTTPRawSpeedTest(ctx context.Context, targetIP string, port int, token, deviceID string, durSec int, transport http.RoundTripper, onProgress func(int, float64)) (speedTestResult, error) {
 	if targetIP == "" || token == "" {
 		return speedTestResult{}, errors.New("missing target or token")
@@ -771,7 +812,29 @@ func runHTTPRawSpeedTest(ctx context.Context, targetIP string, port int, token, 
 		durSec = 2
 	}
 	if transport == nil {
-		tr := &http.Transport{DisableKeepAlives: false, MaxIdleConnsPerHost: 2}
+		dialer := &net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		tr := &http.Transport{
+			DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := dialer.DialContext(dctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.SetReadBuffer(mobileICEUDPSocketBufBytes)
+					_ = tc.SetWriteBuffer(mobileICEUDPSocketBufBytes)
+				}
+				return conn, nil
+			},
+			DisableKeepAlives:   false,
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 8,
+			MaxConnsPerHost:     8,
+			ReadBufferSize:      diagHTTPReadBufSize,
+			WriteBufferSize:     diagHTTPReadBufSize,
+		}
 		defer tr.CloseIdleConnections()
 		transport = tr
 	}
@@ -805,71 +868,140 @@ func runHTTPRawSpeedTest(ctx context.Context, targetIP string, port int, token, 
 		jitterMs = diffSum / float64(len(rttSamples)-1)
 	}
 
-	// 2. Stream raw downlink bytes.
-	rawURL := fmt.Sprintf("http://%s/api/compute/speedtest/down?seconds=%d", addr, durSec)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return speedTestResult{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if deviceID != "" {
-		req.Header.Set("X-Mypeless-Device-ID", deviceID)
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return speedTestResult{}, err
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusConflict:
-		return speedTestResult{}, errDiagScreenActive
-	case http.StatusTooManyRequests:
-		return speedTestResult{}, errDiagBusy
-	case http.StatusNotFound:
-		return speedTestResult{}, errDiagUnsupported
-	default:
-		return speedTestResult{}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	buf := make([]byte, 64<<10)
+	// 2. Stream raw downlink bytes across 4 parallel Keep-Alive streams (gracefully
+	// falling back to 1 stream when a legacy host replies 429 on extra streams).
+	testID := fmt.Sprintf("http-%d", time.Now().UnixNano())
 	started := time.Now()
 	totalDur := time.Duration(durSec) * time.Second
-	var totalBytes int64
-	var windowBytes int64
-	lastTick := started
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			totalBytes += int64(n)
-			windowBytes += int64(n)
-			now := time.Now()
-			if dt := now.Sub(lastTick); dt >= 150*time.Millisecond {
-				liveMbps := float64(windowBytes) * 8.0 / (dt.Seconds() * 1_000_000.0)
-				pct := int(now.Sub(started).Seconds() / totalDur.Seconds() * 100)
-				if onProgress != nil {
-					onProgress(min(99, max(1, pct)), liveMbps)
+
+	var totalBytes atomic.Int64
+	var okStreams atomic.Int32
+	var screenActiveCount atomic.Int32
+	var busyCount atomic.Int32
+	var unsupportedCount atomic.Int32
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	doneProgress := make(chan struct{})
+	var progressWG sync.WaitGroup
+	if onProgress != nil {
+		progressWG.Add(1)
+		go func() {
+			defer progressWG.Done()
+			ticker := time.NewTicker(150 * time.Millisecond)
+			defer ticker.Stop()
+			var prevBytes int64
+			lastTick := started
+			for {
+				select {
+				case <-doneProgress:
+					return
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					cur := totalBytes.Load()
+					dt := now.Sub(lastTick).Seconds()
+					if dt > 0 {
+						liveMbps := float64(cur-prevBytes) * 8.0 / (dt * 1_000_000.0)
+						pct := int(now.Sub(started).Seconds() / totalDur.Seconds() * 100)
+						onProgress(min(99, max(1, pct)), liveMbps)
+					}
+					prevBytes = cur
+					lastTick = now
 				}
-				windowBytes = 0
-				lastTick = now
 			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			if ctx.Err() != nil {
-				return speedTestResult{}, ctx.Err()
+		}()
+	}
+
+	var wg sync.WaitGroup
+	for streamIdx := 0; streamIdx < diagHTTPStreamCount; streamIdx++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rawURL := fmt.Sprintf("http://%s/api/compute/speedtest/down?seconds=%d&testId=%s&stream=%d", addr, durSec, testID, idx)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+			if err != nil {
+				recordErr(err)
+				return
 			}
-			return speedTestResult{}, readErr
+			req.Header.Set("Authorization", "Bearer "+token)
+			if deviceID != "" {
+				req.Header.Set("X-Mypeless-Device-ID", deviceID)
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			defer resp.Body.Close()
+
+			switch resp.StatusCode {
+			case http.StatusOK:
+				okStreams.Add(1)
+			case http.StatusConflict:
+				_, _ = io.Copy(io.Discard, resp.Body)
+				screenActiveCount.Add(1)
+				return
+			case http.StatusTooManyRequests:
+				_, _ = io.Copy(io.Discard, resp.Body)
+				busyCount.Add(1)
+				return
+			case http.StatusNotFound:
+				_, _ = io.Copy(io.Discard, resp.Body)
+				unsupportedCount.Add(1)
+				return
+			default:
+				_, _ = io.Copy(io.Discard, resp.Body)
+				recordErr(fmt.Errorf("HTTP %d", resp.StatusCode))
+				return
+			}
+
+			buf := make([]byte, diagHTTPReadBufSize)
+			if _, copyErr := io.CopyBuffer(atomicByteCounter{n: &totalBytes}, resp.Body, buf); copyErr != nil {
+				recordErr(copyErr)
+			}
+		}(streamIdx)
+	}
+	wg.Wait()
+	close(doneProgress)
+	progressWG.Wait()
+
+	if ctx.Err() != nil {
+		return speedTestResult{}, ctx.Err()
+	}
+	if okStreams.Load() == 0 {
+		switch {
+		case screenActiveCount.Load() > 0:
+			return speedTestResult{}, errDiagScreenActive
+		case busyCount.Load() > 0:
+			return speedTestResult{}, errDiagBusy
+		case unsupportedCount.Load() > 0:
+			return speedTestResult{}, errDiagUnsupported
+		case firstErr != nil:
+			return speedTestResult{}, firstErr
+		default:
+			return speedTestResult{}, errors.New("speedtest failed")
 		}
 	}
+	if totalBytes.Load() == 0 && firstErr != nil {
+		return speedTestResult{}, firstErr
+	}
+
 	elapsed := time.Since(started).Seconds()
 	if elapsed <= 0 {
 		elapsed = 0.001
 	}
-	downMbps := float64(totalBytes) * 8.0 / (elapsed * 1_000_000.0)
+	downMbps := float64(totalBytes.Load()) * 8.0 / (elapsed * 1_000_000.0)
 	return speedTestResult{
 		Channel:       diagChannelHTTP,
 		TargetIP:      targetIP,
@@ -914,6 +1046,28 @@ func recommendQualityFromSpeedTest(res speedTestResult, lang domain.Language) (h
 	default:
 		return i18n.T(lang, "mobile.diag.recSmooth", rounded), screenQualitySmooth
 	}
+}
+
+// diagnoseLinkBottleneck inspects the active ICE candidate pair and speed-test
+// result to emit a concise, human-readable topology/ceiling hint when a clear
+// physical or routing bottleneck is detected.
+func diagnoseLinkBottleneck(ice icePairInfo, res speedTestResult, lang domain.Language) string {
+	localType := strings.ToLower(strings.TrimSpace(ice.LocalType))
+	remoteType := strings.ToLower(strings.TrimSpace(ice.RemoteType))
+	if ice.Available && (localType == "relay" || remoteType == "relay" || localType == "prflx" || remoteType == "prflx") {
+		return i18n.T(lang, "mobile.diag.bottleneckNAT")
+	}
+	if res.Channel == diagChannelHTTP && res.DownMbps > 0 {
+		switch {
+		case res.DownMbps > 960.0:
+			return i18n.T(lang, "mobile.diag.bottleneckGigabitPlus")
+		case res.DownMbps >= 820.0:
+			return i18n.T(lang, "mobile.diag.bottleneck1GbE")
+		case ice.Available && localType == "host" && remoteType == "host" && res.DownMbps >= 150.0 && res.DownMbps <= 320.0:
+			return i18n.T(lang, "mobile.diag.bottleneckDoubleHopWiFi")
+		}
+	}
+	return ""
 }
 
 func (remote *app) currentICEPairForDiag() icePairInfo {
@@ -1300,6 +1454,16 @@ func (remote *app) debugDiagPage() {
 					})
 				}
 			})
+
+			if hint := diagnoseLinkBottleneck(ice, *res, lang); hint != "" {
+				ui.Box().Style(
+					s.Width(s.Fill), s.Padding(8, 12),
+					s.Radius(radiusControl), s.Background(cardControlBg(th)),
+					s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+				).Children(func() {
+					ui.Text(hint).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
+				})
+			}
 		}
 	})
 }

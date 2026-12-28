@@ -1,6 +1,9 @@
 package phonemic
 
 import (
+	"errors"
+	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,4 +195,130 @@ func TestLANBandwidthEstimatorTWCCAndCallback(t *testing.T) {
 	if gotBitrate < lanBWEMinBitrate || gotBitrate > lanBWEMaxBitrate {
 		t.Fatalf("expected target bitrate %d within [%d, %d]", gotBitrate, lanBWEMinBitrate, lanBWEMaxBitrate)
 	}
+}
+
+type mockBufSetter struct {
+	limit    int
+	gotRead  int
+	gotWrite int
+	calls    int
+}
+
+func (m *mockBufSetter) SetReadBuffer(n int) error {
+	m.calls++
+	if n > m.limit {
+		return errors.New("enobufs")
+	}
+	m.gotRead = n
+	return nil
+}
+
+func (m *mockBufSetter) SetWriteBuffer(n int) error {
+	m.calls++
+	if n > m.limit {
+		return errors.New("enobufs")
+	}
+	m.gotWrite = n
+	return nil
+}
+
+func TestTuneUDPSocketBuffersFallback(t *testing.T) {
+	// Full 4 MiB allowed.
+	mFull := &mockBufSetter{limit: 4 << 20}
+	tuneUDPSocketBuffers(mFull, iceUDPSocketBufBytes)
+	if mFull.gotRead != 4<<20 || mFull.gotWrite != 4<<20 {
+		t.Fatalf("expected 4 MiB read/write, got read=%d write=%d", mFull.gotRead, mFull.gotWrite)
+	}
+
+	// Tight OS rmem_max (1.5 MiB) gracefully falls back to 1 MiB.
+	mTight := &mockBufSetter{limit: 1500 << 10}
+	tuneUDPSocketBuffers(mTight, iceUDPSocketBufBytes)
+	if mTight.gotRead != 1<<20 || mTight.gotWrite != 1<<20 {
+		t.Fatalf("expected 1 MiB fallback, got read=%d write=%d", mTight.gotRead, mTight.gotWrite)
+	}
+
+	// Total rejection does not panic or fail.
+	mReject := &mockBufSetter{limit: 0}
+	tuneUDPSocketBuffers(mReject, iceUDPSocketBufBytes)
+	if mReject.gotRead != 0 || mReject.gotWrite != 0 || mReject.calls == 0 {
+		t.Fatalf("expected silent fallback on total rejection, got %+v", mReject)
+	}
+}
+
+func TestBufferedUDPNetListenDialCloseAndRace(t *testing.T) {
+	n, err := newBufferedUDPNet(iceUDPSocketBufBytes)
+	if err != nil {
+		t.Fatalf("newBufferedUDPNet failed: %v", err)
+	}
+
+	srv, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP failed: %v", err)
+	}
+	defer srv.Close()
+
+	srvAddr, ok := srv.LocalAddr().(*net.UDPAddr)
+	if !ok || srvAddr == nil || srvAddr.Port == 0 {
+		t.Fatalf("unexpected LocalAddr: %v", srv.LocalAddr())
+	}
+
+	cli, err := n.DialUDP("udp4", nil, srvAddr)
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	defer cli.Close()
+
+	payload := []byte("mypeless-udp-4mb-ping")
+	if _, err := cli.Write(payload); err != nil {
+		t.Fatalf("DialUDP Write failed: %v", err)
+	}
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	rn, _, err := srv.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ListenUDP ReadFromUDP failed: %v", err)
+	}
+	if string(buf[:rn]) != string(payload) {
+		t.Fatalf("payload mismatch: got %q want %q", buf[:rn], payload)
+	}
+
+	// ListenPacket & CreateListenConfig paths.
+	pc, err := n.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket failed: %v", err)
+	}
+	if pc.LocalAddr() == nil {
+		t.Fatal("ListenPacket LocalAddr is nil")
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("ListenPacket Close failed: %v", err)
+	}
+
+	lc := n.CreateListenConfig(&net.ListenConfig{})
+	pc2, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("CreateListenConfig.ListenPacket failed: %v", err)
+	}
+	_ = pc2.Close()
+
+	// Concurrent ListenUDP + LocalAddr + Close under -race.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if err != nil {
+				t.Errorf("concurrent ListenUDP failed: %v", err)
+				return
+			}
+			if c.LocalAddr() == nil {
+				t.Errorf("concurrent LocalAddr nil")
+			}
+			if err := c.Close(); err != nil {
+				t.Errorf("concurrent Close failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
