@@ -3,7 +3,9 @@ package overlay
 import (
 	"fmt"
 	"math"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -18,12 +20,33 @@ import (
 const (
 	visualPulseWindowSize     = 180
 	visualPulseDuration       = 400 * time.Millisecond
-	visualSelectArmTimeout    = 4 * time.Second
-	visualSelectFadeTail      = 400 * time.Millisecond
-	visualSelectIntroDuration = 320 * time.Millisecond
+	visualSelectArmTimeout    = 4500 * time.Millisecond
+	visualSelectFadeTail      = 500 * time.Millisecond
+	visualSelectIntroDuration = 260 * time.Millisecond
+	visualSelectWavePeriod    = 1650 * time.Millisecond
+	visualSelectWaveCount     = 3
 	visualSelectMinDragSize   = 12.0
 	visualShimmerDuration     = 180 * time.Millisecond
+	visualCaptureSettleDelay  = 16 * time.Millisecond
 )
+
+// prepareTransparentOverlayView clears MyGo's implicit root element background.
+// Without this, MyGo's ui.engine initializes e.root with Palette.Background
+// (#18181b dark charcoal grey in DarkTheme, #ffffff in LightTheme) and paints
+// an opaque full-window fill before any child view runs, veiling the entire
+// screen even when WindowOptions.Transparent is true.
+func prepareTransparentOverlayView(c *ui.Context) {
+	configureOverlayThemes(c)
+	c.Root().Style(style.Background(style.Transparent))
+}
+
+func compactVisualSelectHint(tr *i18n.Translator, lang domain.Language) string {
+	full := strings.TrimSpace(translatorOrDefault(tr).T(lang, "screen.select.hint"))
+	if head, _, ok := strings.Cut(full, " · "); ok && strings.TrimSpace(head) != "" {
+		return strings.TrimSpace(head)
+	}
+	return full
+}
 
 // VisualSelectPhase describes the lifecycle phase of the zero-dim box-select overlay.
 type VisualSelectPhase int
@@ -41,6 +64,7 @@ type VisualSelectConfig struct {
 	Cursor      screen.Point
 	HasCursor   bool
 	NextSeq     int
+	HintSeen    bool
 	MinDragSize float64
 	Timeout     time.Duration
 	ArmedAt     time.Time
@@ -60,6 +84,7 @@ type VisualSelectState struct {
 	current     screen.Point
 	phase       VisualSelectPhase
 	nextSeq     int
+	hintSeen    bool
 	minDragSize float64
 	timeout     time.Duration
 	armedAt     time.Time
@@ -94,6 +119,7 @@ func NewVisualSelectState(cfg VisualSelectConfig) *VisualSelectState {
 		hasCursor:   hasCur,
 		phase:       VisualSelectArmed,
 		nextSeq:     seq,
+		hintSeen:    cfg.HintSeen,
 		minDragSize: minSize,
 		timeout:     timeout,
 		armedAt:     armedAt,
@@ -113,6 +139,12 @@ func (s *VisualSelectState) Phase() VisualSelectPhase {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.phase
+}
+
+func (s *VisualSelectState) ShouldShowHint() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.phase == VisualSelectArmed && !s.hintSeen
 }
 
 func (s *VisualSelectState) SelectionRect() screen.Rect {
@@ -246,7 +278,7 @@ func (s *VisualSelectState) Expire(now time.Time) bool {
 	return true
 }
 
-func (s *VisualSelectState) renderSnapshot() (phase VisualSelectPhase, localCur screen.Point, hasCur bool, rect screen.Rect, nextSeq int, armedAt time.Time, timeout time.Duration) {
+func (s *VisualSelectState) renderSnapshot() (phase VisualSelectPhase, localCur screen.Point, hasCur bool, rect screen.Rect, nextSeq int, hintSeen bool, armedAt time.Time, timeout time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	phase = s.phase
@@ -256,6 +288,7 @@ func (s *VisualSelectState) renderSnapshot() (phase VisualSelectPhase, localCur 
 		rect = normalizedRect(s.start, s.current)
 	}
 	nextSeq = s.nextSeq
+	hintSeen = s.hintSeen
 	armedAt = s.armedAt
 	timeout = s.timeout
 	return
@@ -295,6 +328,120 @@ func VisualSelectWindowOptions(bounds screen.Rect, state *VisualSelectState, tr 
 	}
 }
 
+func circleRect(cx, cy, r float32) ui.Rect {
+	return ui.Rect{X: cx - r, Y: cy - r, W: r * 2, H: r * 2}
+}
+
+// drawArmedCursorHalo paints the 0%-dim continuous cursor light-ripple halo:
+// soft ambient glow + 3 staggered outward-feathering ripples + 4 delicate
+// breathing viewfinder corners + luminous ice-blue/white center core.
+func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Duration) bool {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	remaining := timeout - elapsed
+	if remaining <= 0 {
+		return false
+	}
+
+	// Smooth fade-in on wake (starts softly visible at frame 0 so wake feels instant).
+	introAlpha := float32(1.0)
+	if elapsed < visualSelectIntroDuration {
+		t := float32(elapsed) / float32(visualSelectIntroDuration)
+		introAlpha = 0.22 + 0.78*(t*t*(3-2*t))
+	}
+
+	// Soft shrink + fade-out during the exit tail.
+	tailAlpha := float32(1.0)
+	tailScale := float32(1.0)
+	if remaining < visualSelectFadeTail {
+		u := float32(remaining) / float32(visualSelectFadeTail)
+		tailAlpha = u * u
+		tailScale = 0.72 + 0.28*u
+	}
+
+	alpha := introAlpha * tailAlpha
+	if alpha <= 0.005 {
+		return true
+	}
+
+	sec := elapsed.Seconds()
+	breath := float32(0.5 + 0.5*math.Sin(sec*2*math.Pi/1.4))
+
+	// 1. Subtle ambient radial aura centered under the pointer.
+	auraR := (28 + 4*breath) * tailScale
+	p.FillRadialGradient(circleRect(cx, cy, auraR), ui.RadialGradient{
+		Stops: []ui.GradientStop{
+			{Color: style.RGBA(56, 189, 248, (0.16+0.06*breath)*alpha), At: 0},
+			{Color: style.RGBA(125, 211, 252, (0.065+0.025*breath)*alpha), At: 0.48},
+			{Color: style.Transparent, At: 1},
+		},
+	}, auraR)
+
+	// 2. Three staggered continuous expanding light ripples (14px -> 52px).
+	periodSec := visualSelectWavePeriod.Seconds()
+	for i := range visualSelectWaveCount {
+		phase := math.Mod(sec/periodSec+float64(i)/float64(visualSelectWaveCount), 1.0)
+		inv := 1.0 - phase
+		eased := 1.0 - inv*inv*inv
+		radius := float32(14.0+38.0*eased) * tailScale
+
+		fadeIn := 1.0
+		if phase < 0.14 {
+			fadeIn = math.Sin((phase / 0.14) * (math.Pi / 2))
+		}
+		fadeOut := math.Pow(inv, 1.85)
+		waveAlpha := float32(fadeIn*fadeOut) * alpha
+		if waveAlpha <= 0.01 {
+			continue
+		}
+
+		ring := circleRect(cx, cy, radius)
+		// Soft feathered sky-blue outer halo.
+		outerW := max(1.0, float32(3.4-1.8*eased))
+		p.Border(ring, style.RGBA(56, 189, 248, 0.24*waveAlpha), outerW, radius)
+		// Crisp ice-blue inner wave crest.
+		innerW := max(0.75, float32(1.55-0.75*eased))
+		p.Border(ring, style.RGBA(186, 230, 253, 0.78*waveAlpha), innerW, radius)
+	}
+
+	// 3. Four delicate breathing viewfinder micro-corners around the pointer.
+	half := (12.0 + 1.8*breath) * tailScale
+	arm := 4.5 * tailScale
+	shadowCol := style.RGBA(15, 23, 42, 0.24*alpha)
+	cornerCol := style.RGBA(224, 242, 254, 0.88*alpha)
+	drawTick := func(x1, y1, x2, y2 float32) {
+		p.Line(x1, y1, x2, y2, 2.3, shadowCol)
+		p.Line(x1, y1, x2, y2, 1.25, cornerCol)
+	}
+	l, t, ri, b := cx-half, cy-half, cx+half, cy+half
+	drawTick(l, t, l+arm, t)
+	drawTick(l, t, l, t+arm)
+	drawTick(ri-arm, t, ri, t)
+	drawTick(ri, t, ri, t+arm)
+	drawTick(l, b, l+arm, b)
+	drawTick(l, b-arm, l, b)
+	drawTick(ri-arm, b, ri, b)
+	drawTick(ri, b-arm, ri, b)
+
+	// 4. Luminous sky-blue center core with bright specular nucleus.
+	bloomR := 9.5 * tailScale
+	p.FillRadialGradient(circleRect(cx, cy, bloomR), ui.RadialGradient{
+		Stops: []ui.GradientStop{
+			{Color: style.RGBA(56, 189, 248, 0.42*alpha), At: 0},
+			{Color: style.Transparent, At: 1},
+		},
+	}, bloomR)
+	contrastR := 4.0 * tailScale
+	p.Fill(circleRect(cx, cy, contrastR), style.RGBA(15, 23, 42, 0.24*alpha), contrastR)
+	coreR := 3.0 * tailScale
+	p.Fill(circleRect(cx, cy, coreR), style.RGBA(56, 189, 248, 0.94*alpha), coreR)
+	specR := 1.45 * tailScale
+	p.Fill(circleRect(cx, cy, specR), style.RGBA(255, 255, 255, 0.98*alpha), specR)
+
+	return true
+}
+
 // NewVisualSelectView renders the 0% dim interactive box-selection overlay.
 func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang func() domain.Language) func() {
 	tr = translatorOrDefault(tr)
@@ -302,11 +449,14 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 		lang = func() domain.Language { return domain.LanguageEnglish }
 	}
 	return func() {
+		prepareTransparentOverlayView(ui.Current())
+
 		rev := ui.NewSignal(0)
 		state.setOnChange(func() {
 			rev.Set(rev.Peek() + 1)
 		})
 
+		var animOrigin time.Time
 		var overlayEl ui.Element
 		overlayEl = ui.Box().
 			Label("visual-select-overlay").
@@ -342,58 +492,31 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			})
 
 		overlayEl.Draw(func(p *ui.Painter, r ui.Rect) {
-			phase, cur, hasCur, rect, nextSeq, armedAt, timeout := state.renderSnapshot()
+			phase, cur, hasCur, rect, nextSeq, _, armedAt, timeout := state.renderSnapshot()
 			now := p.Now()
 
 			if phase == VisualSelectCancelled || phase == VisualSelectCompleted {
 				return
 			}
 
-			// 0% dim backdrop across all phases!
+			// 0% dim backdrop across all phases — every pixel outside the cursor
+			// halo or selection box stays strictly RGBA(0, 0, 0, 0).
 			if phase == VisualSelectArmed {
-				elapsed := now.Sub(armedAt)
-				alpha := float32(1.0)
-				if remaining := timeout - elapsed; remaining < visualSelectFadeTail {
-					if remaining <= 0 {
-						return
+				if animOrigin.IsZero() {
+					if !armedAt.IsZero() && !now.Before(armedAt) && now.Sub(armedAt) < timeout {
+						animOrigin = armedAt
+					} else {
+						animOrigin = now
 					}
-					alpha = float32(remaining) / float32(visualSelectFadeTail)
 				}
-
+				elapsed := now.Sub(animOrigin)
 				cx, cy := float32(cur.X), float32(cur.Y)
 				if !hasCur {
 					cx, cy = r.W/2, r.H/2
 				}
-
-				// 320ms sky-blue wake halo converging onto the crosshair.
-				if elapsed < visualSelectIntroDuration {
-					t := float32(elapsed) / float32(visualSelectIntroDuration)
-					inv := 1 - t
-					eased := 1 - inv*inv*inv
-					haloR := 36 - 22*eased
-					p.Border(
-						ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2},
-						style.RGBA(56, 189, 248, (0.85-0.35*eased)*alpha),
-						2.2-0.8*eased,
-						haloR,
-					)
+				if drawArmedCursorHalo(p, cx, cy, elapsed, timeout) {
+					p.AnimationFrame()
 				}
-
-				// Crisp white-outlined sky-blue crosshair arms + center dot.
-				arm := float32(10)
-				gap := float32(4)
-				outer := style.RGBA(255, 255, 255, 0.85*alpha)
-				inner := style.RGBA(56, 189, 248, 0.98*alpha)
-				drawArm := func(x1, y1, x2, y2 float32) {
-					p.Line(x1, y1, x2, y2, 3.0, outer)
-					p.Line(x1, y1, x2, y2, 1.5, inner)
-				}
-				drawArm(cx-gap-arm, cy, cx-gap, cy)
-				drawArm(cx+gap, cy, cx+gap+arm, cy)
-				drawArm(cx, cy-gap-arm, cx, cy-gap)
-				drawArm(cx, cy+gap, cx, cy+gap+arm)
-				p.Fill(ui.Rect{X: cx - 1.5, Y: cy - 1.5, W: 3, H: 3}, inner, 1.5)
-				p.AnimationFrame()
 				return
 			}
 
@@ -407,7 +530,9 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			if box.W < 1 || box.H < 1 {
 				return
 			}
-			p.Fill(box, style.RGBA(56, 189, 248, 0.08), 3)
+			p.Fill(box, style.RGBA(56, 189, 248, 0.07), 3)
+			// Subtle luminous halo border + crisp primary border.
+			p.Border(box, style.RGBA(56, 189, 248, 0.24), 3.5, 3)
 			p.Border(box, style.RGBA(56, 189, 248, 0.95), 1.5, 3)
 
 			// Four 10px x 2px viewfinder corner brackets.
@@ -424,53 +549,52 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			p.Line(ri-arm, b, ri, b, stroke, cornerCol)
 			p.Line(ri, b-arm, ri, b, stroke, cornerCol)
 
-			// Keep unused nextSeq referenced for badge child.
 			_ = nextSeq
 		}).Children(func() {
-			// Cursor-following tiny translucent hint pill (hidden immediately on PointerDown).
+			// First-time minimal hint pill near the cursor ripple; hidden immediately
+			// on PointerDown and never shown again once VisualSelectHintSeen is true.
 			ui.Show(func() bool {
 				_ = rev.Get()
-				phase, _, _, _, _, _, _ := state.renderSnapshot()
-				return phase == VisualSelectArmed
+				return state.ShouldShowHint()
 			}, func() {
 				ui.Row().
 					Label("visual-select-hint").
 					PassThrough(true).
 					Style(style.Dynamic(func() style.Attr {
 						_ = rev.Get()
-						_, cur, hasCur, _, _, _, _ := state.renderSnapshot()
+						_, cur, hasCur, _, _, _, _, _ := state.renderSnapshot()
 						state.mu.Lock()
 						bw, bh := float32(state.bounds.Width), float32(state.bounds.Height)
 						state.mu.Unlock()
-						x, y := float32(cur.X)+16, float32(cur.Y)+18
+						x, y := float32(cur.X)+26, float32(cur.Y)+26
 						if !hasCur {
-							x, y = bw/2+16, bh/2+18
+							x, y = bw/2+26, bh/2+26
 						}
-						const estW, estH = float32(190), float32(24)
+						const estW, estH = float32(124), float32(22)
 						if bw > 0 && x+estW > bw-8 {
-							x = max(8, float32(cur.X)-estW-12)
+							x = max(8, float32(cur.X)-estW-22)
 						}
 						if bh > 0 && y+estH > bh-8 {
-							y = max(8, float32(cur.Y)-estH-12)
+							y = max(8, float32(cur.Y)-estH-22)
 						}
 						return style.Of(
 							style.Position(style.Absolute),
 							style.Left(x),
 							style.Top(y),
-							style.Padding(3, 8),
+							style.Padding(2.5, 8),
 							style.Radius(999),
-							style.Background(style.RGBA(15, 23, 42, 0.78)),
+							style.Background(style.RGBA(15, 23, 42, 0.76)),
 							style.BorderWidth(1),
-							style.BorderColor(style.RGBA(56, 189, 248, 0.35)),
+							style.BorderColor(style.RGBA(125, 211, 252, 0.36)),
 						)
 					})).
 					Children(func() {
 						ui.Text(func() string {
-							return tr.T(lang(), "screen.select.hint")
+							return compactVisualSelectHint(tr, lang())
 						}).Style(
 							style.FontSize(11),
 							style.FontWeight(style.Medium),
-							style.TextColor(style.RGBA(241, 245, 249, 0.96)),
+							style.TextColor(style.RGBA(248, 250, 252, 0.96)),
 							style.NoWrap(true),
 						)
 					})
@@ -479,7 +603,7 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			// Live size & marker badge hugging the bottom-right corner while dragging.
 			ui.Show(func() bool {
 				_ = rev.Get()
-				phase, _, _, rect, _, _, _ := state.renderSnapshot()
+				phase, _, _, rect, _, _, _, _ := state.renderSnapshot()
 				return phase == VisualSelectDragging && (rect.Width >= 4 || rect.Height >= 4)
 			}, func() {
 				ui.Row().
@@ -487,7 +611,7 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 					PassThrough(true).
 					Style(style.Dynamic(func() style.Attr {
 						_ = rev.Get()
-						_, _, _, rect, _, _, _ := state.renderSnapshot()
+						_, _, _, rect, _, _, _, _ := state.renderSnapshot()
 						state.mu.Lock()
 						bw, bh := float32(state.bounds.Width), float32(state.bounds.Height)
 						state.mu.Unlock()
@@ -516,7 +640,7 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 					Children(func() {
 						ui.Text(func() string {
 							_ = rev.Get()
-							_, _, _, rect, nextSeq, _, _ := state.renderSnapshot()
+							_, _, _, rect, nextSeq, _, _, _ := state.renderSnapshot()
 							return fmt.Sprintf("%s · %d×%d", domain.VisualMarker(nextSeq), int(math.Round(rect.Width)), int(math.Round(rect.Height)))
 						}).Style(
 							style.FontSize(10.5),
@@ -627,6 +751,8 @@ func NewVisualPulseView(state *VisualPulseState) func() {
 		state = NewVisualPulseState(time.Time{}, visualPulseDuration)
 	}
 	return func() {
+		prepareTransparentOverlayView(ui.Current())
+
 		pulseEl := ui.Box().
 			Label("visual-capture-pulse").
 			Style(
@@ -698,6 +824,8 @@ func VisualRectShimmerView(state *VisualPulseState, seq int) func() {
 	}
 	badge := domain.VisualMarker(seq)
 	return func() {
+		prepareTransparentOverlayView(ui.Current())
+
 		el := ui.Box().
 			Label("visual-capture-shimmer").
 			Style(
@@ -749,6 +877,8 @@ type VisualSelectOverlay struct {
 	onCapture func(screen.Rect)
 
 	mu           sync.Mutex
+	hintSeen     func() bool
+	hintMarked   atomic.Bool
 	selectWin    *mygo.Window
 	selectState  *VisualSelectState
 	armTimer     *time.Timer
@@ -772,6 +902,29 @@ func NewVisualSelectOverlay(app *mygo.Application, tr *i18n.Translator, lang fun
 	}
 }
 
+// SetHintSeenProvider wires a reader for the persisted VisualSelectHintSeen setting.
+func (o *VisualSelectOverlay) SetHintSeenProvider(fn func() bool) {
+	o.mu.Lock()
+	o.hintSeen = fn
+	o.mu.Unlock()
+}
+
+// MarkHintSeen immediately suppresses future armed hints in-memory once a
+// capture succeeds, complementing persisted settings updates.
+func (o *VisualSelectOverlay) MarkHintSeen() {
+	o.hintMarked.Store(true)
+}
+
+func (o *VisualSelectOverlay) isHintSeen() bool {
+	if o.hintMarked.Load() {
+		return true
+	}
+	o.mu.Lock()
+	fn := o.hintSeen
+	o.mu.Unlock()
+	return fn != nil && fn()
+}
+
 // IsOpen reports whether the interactive box-selection overlay is open.
 func (o *VisualSelectOverlay) IsOpen() bool {
 	o.mu.Lock()
@@ -791,6 +944,20 @@ func (o *VisualSelectOverlay) HandleEsc() bool {
 		return false
 	}
 	return state.Cancel()
+}
+
+// closeBeforeCapture guarantees the overlay window is torn down BEFORE
+// capturing clean screen pixels underneath it.
+func closeBeforeCapture(closeWindow func(afterClose func()), settle time.Duration, capture func(screen.Rect), rect screen.Rect) {
+	closeWindow(func() {
+		if capture == nil {
+			return
+		}
+		if settle > 0 {
+			time.Sleep(settle)
+		}
+		capture(rect)
+	})
 }
 
 // BeginSelect opens the zero-dim box-selection overlay on the cursor's display.
@@ -857,6 +1024,7 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		Cursor:      cur,
 		HasCursor:   true,
 		NextSeq:     nextSeq,
+		HintSeen:    o.isHintSeen(),
 		MinDragSize: visualSelectMinDragSize,
 		Timeout:     visualSelectArmTimeout,
 		ArmedAt:     time.Now(),
@@ -864,12 +1032,7 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		OnSelect: func(globalRect screen.Rect) {
 			// Critical ordering: close/hide the overlay window FIRST, then let
 			// the compositor drop a frame (~16ms) before capturing clean pixels.
-			closeOverlay(func() {
-				if onSelect != nil {
-					time.Sleep(16 * time.Millisecond)
-					onSelect(globalRect)
-				}
-			})
+			closeBeforeCapture(closeOverlay, visualCaptureSettleDelay, onSelect, globalRect)
 		},
 		OnCancel: func() {
 			closeOverlay(nil)

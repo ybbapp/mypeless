@@ -367,7 +367,8 @@ type Settings struct {
 	HideCapsuleWhenIdle     bool                     `json:"hideCapsuleWhenIdle"`
 	HideCaptionTelemetry    bool                     `json:"hideCaptionTelemetry,omitempty"`
 	HideTrayIcon            bool                     `json:"hideTrayIcon,omitempty"`
-	DefaultSceneID        string                   `json:"defaultSceneId,omitempty"`
+	VisualSelectHintSeen    bool                     `json:"visualSelectHintSeen,omitempty"`
+	DefaultSceneID          string                   `json:"defaultSceneId,omitempty"`
 	PolishInstructions    string                   `json:"polishInstructions,omitempty"`
 	ContextAdaptation     bool                     `json:"contextAdaptation"`
 	UseSelectedText       bool                     `json:"useSelectedText"`

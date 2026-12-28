@@ -2,6 +2,9 @@ package overlay
 
 import (
 	"context"
+	"encoding/json"
+	"image/color"
+	"slices"
 	"testing"
 	"time"
 
@@ -49,8 +52,156 @@ func TestVisualSelect1AClickAndSmallDragCancel(t *testing.T) {
 	}
 }
 
-func TestVisualSelectDragTimeoutAndRightClick(t *testing.T) {
+func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) {
 	t0 := time.Unix(2000, 0)
+	state := NewVisualSelectState(VisualSelectConfig{
+		Bounds:    screen.Rect{X: 0, Y: 0, Width: 600, Height: 400},
+		Cursor:    screen.Point{X: 300, Y: 200},
+		HasCursor: true,
+		NextSeq:   1,
+		HintSeen:  true,
+		ArmedAt:   t0,
+	})
+
+	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+
+	// Advance into the steady continuous ripple phase (~400ms after wake).
+	tester.Advance(400 * time.Millisecond)
+	img1 := tester.Image()
+
+	// Pixels far from the cursor halo must be 100.00% transparent RGBA(0,0,0,0)
+	// (proves MyGo's root Palette.Background is cleared and zero grey veil exists).
+	zero := color.RGBA{0, 0, 0, 0}
+	for _, pt := range [][2]int{{4, 4}, {595, 4}, {4, 395}, {595, 395}, {60, 60}, {540, 340}} {
+		if got := img1.RGBAAt(pt[0], pt[1]); got != zero {
+			t.Fatalf("armed background pixel (%d,%d) = %+v, want strictly transparent %+v", pt[0], pt[1], got, zero)
+		}
+	}
+
+	// Pixels at the cursor core and expanding ripple ring must render visible sky-blue light.
+	core := img1.RGBAAt(300, 200)
+	if core.A == 0 {
+		t.Fatalf("expected luminous cursor core at (300,200), got transparent %+v", core)
+	}
+	haloNonZero := 0
+	for dx := 14; dx <= 54; dx++ {
+		if c := img1.RGBAAt(300+dx, 200); c.A > 0 {
+			haloNonZero++
+		}
+	}
+	if haloNonZero == 0 {
+		t.Fatal("expected expanding cursor ripple halo pixels along radius 14..54px")
+	}
+
+	// Advancing animation time must smoothly animate the ripple pattern.
+	tester.Advance(350 * time.Millisecond)
+	img2 := tester.Image()
+	changed := 0
+	for dx := 14; dx <= 54; dx++ {
+		if img1.RGBAAt(300+dx, 200) != img2.RGBAAt(300+dx, 200) {
+			changed++
+		}
+	}
+	if changed == 0 {
+		t.Fatal("expected continuous cursor halo ripples to animate across frames")
+	}
+
+	// While dragging, exterior pixels outside the box must also remain 100% transparent.
+	state.PointerDown(120, 90)
+	state.PointerMove(280, 210)
+	tester.Advance(16 * time.Millisecond)
+	dragImg := tester.Image()
+	for _, pt := range [][2]int{{10, 10}, {580, 10}, {10, 380}, {580, 380}} {
+		if got := dragImg.RGBAAt(pt[0], pt[1]); got != zero {
+			t.Fatalf("dragging exterior pixel (%d,%d) = %+v, want strictly transparent %+v", pt[0], pt[1], got, zero)
+		}
+	}
+	if inside := dragImg.RGBAAt(200, 150); inside.A == 0 {
+		t.Fatalf("expected faint sky-blue wash inside selection box, got %+v", inside)
+	}
+}
+
+func TestVisualSelectHintShownOnceThenHiddenForever(t *testing.T) {
+	t0 := time.Unix(2000, 0)
+
+	// 1. First use (HintSeen=false): compact hint is shown in Armed state and hides on PointerDown.
+	firstState := NewVisualSelectState(VisualSelectConfig{
+		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		Cursor:    screen.Point{X: 200, Y: 200},
+		HasCursor: true,
+		HintSeen:  false,
+		ArmedAt:   t0,
+	})
+	firstEN := ui.NewTester(NewVisualSelectView(firstState, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 800, 600)
+	if _, ok := firstEN.Find("visual-select-hint"); !ok {
+		t.Fatal("expected first-time visual-select-hint when HintSeen=false")
+	}
+	if !firstEN.HasText("Drag to capture") {
+		t.Fatalf("expected concise first-time hint 'Drag to capture', got texts=%v", firstEN.Texts())
+	}
+	if firstEN.HasText("Right-click/Esc") {
+		t.Fatalf("first-time hint should stay concise without verbose suffix, got texts=%v", firstEN.Texts())
+	}
+	firstState.PointerDown(200, 200)
+	firstEN.Advance(16 * time.Millisecond)
+	if _, ok := firstEN.Find("visual-select-hint"); ok {
+		t.Fatal("expected first-time hint to hide immediately on PointerDown")
+	}
+
+	// Chinese locale concise hint.
+	zhState := NewVisualSelectState(VisualSelectConfig{
+		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		Cursor:    screen.Point{X: 200, Y: 200},
+		HasCursor: true,
+		HintSeen:  false,
+		ArmedAt:   t0,
+	})
+	firstZH := ui.NewTester(NewVisualSelectView(zhState, &i18n.Translator{}, func() domain.Language { return domain.LanguageChinese }), 800, 600)
+	if !firstZH.HasText("拖选截图") {
+		t.Fatalf("expected concise Chinese hint '拖选截图', got texts=%v", firstZH.Texts())
+	}
+
+	// 2. Subsequent use (HintSeen=true): hint never appears.
+	seenState := NewVisualSelectState(VisualSelectConfig{
+		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		Cursor:    screen.Point{X: 200, Y: 200},
+		HasCursor: true,
+		HintSeen:  true,
+		ArmedAt:   t0,
+	})
+	afterTester := ui.NewTester(NewVisualSelectView(seenState, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 800, 600)
+	if _, ok := afterTester.Find("visual-select-hint"); ok {
+		t.Fatalf("expected no hint once HintSeen=true, got texts=%v", afterTester.Texts())
+	}
+
+	// 3. Overlay provider + MarkHintSeen transition & Settings JSON round-trip.
+	persisted := false
+	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, nil, nil)
+	ov.SetHintSeenProvider(func() bool { return persisted })
+	if ov.isHintSeen() {
+		t.Fatal("expected isHintSeen=false before first capture")
+	}
+	ov.MarkHintSeen()
+	if !ov.isHintSeen() {
+		t.Fatal("expected isHintSeen=true immediately after MarkHintSeen")
+	}
+
+	raw, err := json.Marshal(domain.Settings{VisualSelectHintSeen: true})
+	if err != nil {
+		t.Fatalf("marshal settings: %v", err)
+	}
+	var decoded domain.Settings
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal settings: %v", err)
+	}
+	if !decoded.VisualSelectHintSeen {
+		t.Fatalf("expected VisualSelectHintSeen to round-trip via JSON, raw=%s", string(raw))
+	}
+}
+
+func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
+	t0 := time.Unix(2000, 0)
+	var events []string
 	var gotRect screen.Rect
 	dragStarted := false
 	state := NewVisualSelectState(VisualSelectConfig{
@@ -60,7 +211,17 @@ func TestVisualSelectDragTimeoutAndRightClick(t *testing.T) {
 		NextSeq:     2,
 		ArmedAt:     t0,
 		OnDragStart: func() { dragStarted = true },
-		OnSelect:    func(r screen.Rect) { gotRect = r },
+		OnSelect: func(r screen.Rect) {
+			closeBeforeCapture(func(after func()) {
+				events = append(events, "close-window")
+				if after != nil {
+					after()
+				}
+			}, 0, func(captured screen.Rect) {
+				events = append(events, "capture-rect")
+				gotRect = captured
+			}, r)
+		},
 	})
 
 	opts := VisualSelectWindowOptions(screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800}, state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish })
@@ -73,7 +234,7 @@ func TestVisualSelectDragTimeoutAndRightClick(t *testing.T) {
 		t.Fatal("expected cursor hint pill in armed state")
 	}
 
-	// Drag >= 12px selects global rect and hides hint pill.
+	// Drag >= 12px selects global rect, closes overlay BEFORE capture, and hides hint pill.
 	state.PointerDown(50, 60)
 	if !dragStarted {
 		t.Fatal("expected OnDragStart on PointerDown")
@@ -88,19 +249,22 @@ func TestVisualSelectDragTimeoutAndRightClick(t *testing.T) {
 	if state.Phase() != VisualSelectCompleted || gotRect != want {
 		t.Fatalf("unexpected select result: phase=%v got=%+v want=%+v", state.Phase(), gotRect, want)
 	}
+	if wantOrder := []string{"close-window", "capture-rect"}; !slices.Equal(events, wantOrder) {
+		t.Fatalf("expected close before capture ordering %v, got %v", wantOrder, events)
+	}
 
-	// 4s arm timeout cancels cleanly.
+	// 4.5s arm timeout cancels cleanly.
 	var timedOut bool
 	timeoutState := NewVisualSelectState(VisualSelectConfig{
 		Bounds:   screen.Rect{Width: 1200, Height: 800},
 		ArmedAt:  t0,
 		OnCancel: func() { timedOut = true },
 	})
-	if timeoutState.Expire(t0.Add(3 * time.Second)) {
-		t.Fatal("should not expire before 4s")
+	if timeoutState.Expire(t0.Add(4 * time.Second)) {
+		t.Fatal("should not expire before 4.5s")
 	}
-	if !timeoutState.Expire(t0.Add(4 * time.Second)) || !timedOut {
-		t.Fatal("expected 4s arm timeout to cancel")
+	if !timeoutState.Expire(t0.Add(visualSelectArmTimeout)) || !timedOut {
+		t.Fatal("expected 4.5s arm timeout to cancel")
 	}
 }
 
@@ -149,12 +313,18 @@ func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
 	if _, ok := tester.Find("visual-capture-pulse"); !ok {
 		t.Fatal("expected accessible visual-capture-pulse element")
 	}
+	if corner := tester.Image().RGBAAt(2, 2); corner != (color.RGBA{0, 0, 0, 0}) {
+		t.Fatalf("pulse window corner must be transparent, got %+v", corner)
+	}
 	tester.Advance(visualPulseDuration / 2)
 	tester.Advance(visualPulseDuration)
 
 	shimmer := ui.NewTester(VisualRectShimmerView(NewVisualPulseState(t0, visualShimmerDuration), 3), 240, 140)
 	if !shimmer.HasText("[img_3]") {
 		t.Fatalf("expected [img_3] badge on shimmer view, got %v", shimmer.Texts())
+	}
+	if corner := shimmer.Image().RGBAAt(1, 1); corner != (color.RGBA{0, 0, 0, 0}) {
+		t.Fatalf("shimmer window corner must be transparent, got %+v", corner)
 	}
 }
 
