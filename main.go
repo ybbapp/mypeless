@@ -66,6 +66,7 @@ func main() {
 		defer closeLog()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		installSIGHUPGuard(ctx)
 		if err := unattended.RunDaemon(ctx, unattended.DefaultConfig()); err != nil {
 			log.Fatal(err)
 		}
@@ -76,6 +77,7 @@ func main() {
 		defer closeLog()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		installSIGHUPGuard(ctx)
 		if err := unattended.RunAgent(ctx, unattended.DefaultConfig(), newHeadlessUnattendedService); err != nil {
 			log.Fatal(err)
 		}
@@ -119,6 +121,7 @@ func run(app *mygo.Application) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	installSIGHUPGuard(ctx)
 
 	var startupErr error
 	app.OnNotificationClick(dispatchPairNotificationClick)
