@@ -2,6 +2,6 @@
 
 package stt
 
-func readProcessResidentMB(int) int {
-	return 0
+func readProcessMemoryMB(int) (int, int) {
+	return 0, 0
 }
