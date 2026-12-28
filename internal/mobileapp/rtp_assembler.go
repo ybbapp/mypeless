@@ -11,6 +11,7 @@ const (
 	rtpAssemblerWindow = 1024
 	rtpAssemblerMask   = rtpAssemblerWindow - 1
 	rtpDefaultMaxDelay = 35 * time.Millisecond
+	rtpMinMaxLateDelay = 90 * time.Millisecond // covers 2 frames at 24fps (83.3ms = 7500 ticks)
 	rtpVideoClockRate  = 90000
 )
 
@@ -71,7 +72,8 @@ func newRTPAssemblerWithFactory(
 	}
 	var maxLateTicks uint32
 	if clockRate > 0 && maxDelay > 0 {
-		maxLateTicks = uint32(int64(clockRate) * maxDelay.Milliseconds() / 1000)
+		lateDelay := max(maxDelay, rtpMinMaxLateDelay)
+		maxLateTicks = uint32(int64(clockRate) * lateDelay.Milliseconds() / 1000)
 	}
 	return &rtpAssembler{
 		newDepacketizer: factory,

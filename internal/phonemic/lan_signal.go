@@ -182,6 +182,7 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 					}
 					p = next
 					watchPeer(p)
+					prioritizer.resetRemoteHostIPs()
 				}
 				if p == nil {
 					continue
@@ -202,15 +203,17 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 				if offerStats.filtered > 0 {
 					p.remoteFiltered.Add(int32(offerStats.filtered))
 				}
+				prioritizer.observeRemoteCandidates(embedded)
 				for _, candidate := range embedded {
-					p.addCandidate(prioritizeCandidateInit(candidate, prioritizer))
+					p.addCandidate(prioritizeRemoteCandidateInit(candidate, prioritizer))
 				}
 				answer = prioritizeSDPCandidates(answer, prioritizer)
 				if err := writeSignal(ctx, ws, signalMessage{Type: "answer", SDP: answer}); err != nil {
 					return err
 				}
 			case p != nil && msg.Type == "candidate" && msg.Candidate != nil:
-				p.addCandidate(prioritizeCandidateInit(*msg.Candidate, prioritizer))
+				prioritizer.observeRemoteCandidateInit(*msg.Candidate)
+				p.addCandidate(prioritizeRemoteCandidateInit(*msg.Candidate, prioritizer))
 			}
 		case candidate := <-candidates:
 			if current, _ := s.lookupPeer(room, clientID); candidate.peer == current {

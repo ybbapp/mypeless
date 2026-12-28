@@ -186,3 +186,32 @@ func TestScreenPacerFastPathInjectsPlayoutDelayZero(t *testing.T) {
 		t.Fatal("timed out waiting for fast-path RTP packet")
 	}
 }
+
+func TestScreenPacerSpreadAndChunksScaling(t *testing.T) {
+	// Medium frames (<=32KB) keep the original 4ms cap and 4-chunk cap.
+	spreadMed, chunkMed := screenPacerSpreadAndChunks(30*1024, 30, false, 32_000_000)
+	if spreadMed != 4*time.Millisecond {
+		t.Fatalf("medium frame spread = %s, want 4ms", spreadMed)
+	}
+	if chunkMed != 24 {
+		t.Fatalf("medium frame chunkSize = %d, want 24", chunkMed)
+	}
+
+	// Large keyframes (>32KB) smoothly widen up to 10ms without exceeding it.
+	spread64, _ := screenPacerSpreadAndChunks(64*1024, 60, true, 32_000_000)
+	if spread64 <= 4*time.Millisecond || spread64 > 10*time.Millisecond {
+		t.Fatalf("64KB keyframe spread = %s, want in (4ms, 10ms]", spread64)
+	}
+	spread240, chunk240 := screenPacerSpreadAndChunks(240*1024, 210, true, 32_000_000)
+	if spread240 != 10*time.Millisecond {
+		t.Fatalf("240KB keyframe spread = %s, want 10ms", spread240)
+	}
+	if chunk240 > 27 {
+		t.Fatalf("240KB keyframe chunkSize = %d, expected finer chunks (<=27)", chunk240)
+	}
+	// Large non-key delta frames cap modestly at 6ms.
+	spreadDelta, _ := screenPacerSpreadAndChunks(240*1024, 210, false, 32_000_000)
+	if spreadDelta != 6*time.Millisecond {
+		t.Fatalf("240KB delta spread = %s, want 6ms", spreadDelta)
+	}
+}
