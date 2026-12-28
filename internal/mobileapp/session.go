@@ -190,30 +190,39 @@ func (remote *app) savePreferences() {
 }
 
 type powerState struct {
-	alive, callKit, proximity, screen bool
-	host                              string
+	alive, micKeepAlive, standbyOff, callKit, proximity, screen bool
+	host                                                        string
 }
 
 func (remote *app) suppressProximitySensor() bool {
 	return remote.desktop.open || (remote.desktop.viewportW > 0 && remote.desktop.viewportW > remote.desktop.viewportH)
 }
 
+func (remote *app) currentPowerState() powerState {
+	active := remote.connected || remote.connecting
+	standbyOff := remote.isStandbyOff()
+	alive := active && remote.prefs.KeepAlive
+	micKeepAlive := alive && !standbyOff
+	return powerState{
+		alive:        alive,
+		micKeepAlive: micKeepAlive,
+		standbyOff:   standbyOff,
+		callKit:      micKeepAlive && remote.prefs.CallKitKeepAlive,
+		proximity:    micKeepAlive && remote.prefs.ProximityAudio && !remote.suppressProximitySensor(),
+		screen:       active && remote.prefs.KeepScreenOn,
+		host:         remote.info.HostName,
+	}
+}
+
 func (remote *app) syncPower() {
 	if remote.power == nil {
 		return
 	}
-	active := remote.connected || remote.connecting
 	select {
 	case <-remote.power:
 	default:
 	}
-	remote.power <- powerState{
-		alive:     active && remote.prefs.KeepAlive,
-		callKit:   active && remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive,
-		proximity: active && remote.prefs.ProximityAudio && !remote.suppressProximitySensor(),
-		screen:    active && remote.prefs.KeepScreenOn,
-		host:      remote.info.HostName,
-	}
+	remote.power <- remote.currentPowerState()
 }
 
 func shouldSyncPowerOnHostInfo(goos string, prefs preferences) bool {
@@ -225,6 +234,8 @@ func (remote *app) managePower(states <-chan powerState) {
 	var (
 		hasLastKeepAlive bool
 		lastAlive        bool
+		lastMicKeepAlive bool
+		lastStandbyOff   bool
 		lastProximity    bool
 		lastKeepAliveErr bool
 	)
@@ -233,16 +244,22 @@ func (remote *app) managePower(states <-chan powerState) {
 			hasLastKeepAlive &&
 			!lastKeepAliveErr &&
 			state.alive == lastAlive &&
+			state.micKeepAlive == lastMicKeepAlive &&
+			state.standbyOff == lastStandbyOff &&
 			state.proximity == lastProximity
 		if !skipKeepAlive {
 			err := plugin.Call(context.Background(), "keepAlive", map[string]any{
-				"enabled":   state.alive,
-				"callKit":   state.callKit,
-				"proximity": state.proximity,
-				"host":      state.host,
+				"enabled":      state.alive,
+				"micKeepAlive": state.micKeepAlive,
+				"standbyOff":   state.standbyOff,
+				"callKit":      state.callKit,
+				"proximity":    state.proximity,
+				"host":         state.host,
 			}, nil)
 			hasLastKeepAlive = true
 			lastAlive = state.alive
+			lastMicKeepAlive = state.micKeepAlive
+			lastStandbyOff = state.standbyOff
 			lastProximity = state.proximity
 			lastKeepAliveErr = err != nil
 			remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
@@ -391,6 +408,8 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.pad.haptic.Success()
 		remote.setMuted(remote.muted)
 	}
+	remote.syncStandbyMicTimer()
+	remote.syncPower()
 	remote.syncMic()
 	remote.syncVolumeControl()
 	if remote.hasControl() {
@@ -408,6 +427,7 @@ func (remote *app) requestControl(now time.Time) {
 		remote.control.PendingRequest = nil
 		remote.pad.send(command{Type: "cancel-control-request"})
 	} else {
+		remote.noteVoiceActivity()
 		remote.control.IsRequester = true
 		remote.control.PendingRequest = &controlRequest{RemainingMS: 3000, TotalMS: 3000}
 		remote.deadline = now.Add(3 * time.Second)
