@@ -837,6 +837,13 @@ enum ReturnAppRegistry {
         guard let raw = bundleID else { return false }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return false }
+        if let ownRaw = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ownRaw.isEmpty {
+            let ownHost = MypelessBundleIdentity.hostBaseID(from: ownRaw).lowercased()
+            if normalized == ownHost || normalized.hasPrefix(ownHost + ".") {
+                return true
+            }
+        }
         return excludedBundlePrefixes.contains { prefix in
             normalized == prefix || normalized.hasPrefix(prefix + ".") || normalized.hasPrefix(prefix)
         }
@@ -864,7 +871,7 @@ enum ReturnAppRegistry {
 /// forwarding straight to the original implementation.
 enum ReturnAppSourceCapture {
     private static let log = OSLog(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.ybbapp.mypeless.remote",
+        subsystem: Bundle.main.bundleIdentifier ?? MypelessBundleIdentity.officialStableHostID,
         category: "ReturnApp"
     )
     private static let handledSchemes: Set<String> = [

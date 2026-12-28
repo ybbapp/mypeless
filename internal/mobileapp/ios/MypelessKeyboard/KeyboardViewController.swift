@@ -396,7 +396,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }, IMEStore.resultNotification, nil, .deliverImmediately)
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeHostVoiceState, object: nil) }
-        }, HostVoiceBridgeSpec.stateNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
+        }, HostVoiceBridgeSpec.stateNotification(bundleID: Bundle.main.bundleIdentifier) as CFString, nil, .deliverImmediately)
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeSyncedClipboardUpdated, object: nil) }
         }, SyncedClipboardStore.updatedNotification, nil, .deliverImmediately)
@@ -405,10 +405,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }, IMEStore.configUpdatedNotification, nil, .deliverImmediately)
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyResponse, object: nil) }
-        }, HostVoiceBridgeSpec.proxyResponseNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
+        }, HostVoiceBridgeSpec.proxyResponseNotification(bundleID: Bundle.main.bundleIdentifier) as CFString, nil, .deliverImmediately)
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyStateUpdated, object: nil) }
-        }, HostVoiceBridgeSpec.proxyStateUpdatedNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
+        }, HostVoiceBridgeSpec.proxyStateUpdatedNotification(bundleID: Bundle.main.bundleIdentifier) as CFString, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleSyncedClipboardUpdated), name: .imeSyncedClipboardUpdated, object: nil)
@@ -2470,7 +2470,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         proxyRequestID = nil
         proxyAudioPath = nil
         if let oldID {
-            let cancelNotif = HostVoiceBridgeSpec.proxyRequestNotification(isBeta: Self.isBetaChannel) as CFString
+            let cancelNotif = HostVoiceBridgeSpec.proxyRequestNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
             storeQueue.async {
                 IMEStore.removeTempProxyAudio(oldPath)
                 try? IMEStore.save(["id": oldID, "op": "cancel", "time": Date().timeIntervalSince1970],
@@ -2587,9 +2587,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         polish()
     }
 
-    private static let isBetaChannel: Bool = {
-        (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
-    }()
+    private static let isBetaChannel: Bool = MypelessBundleIdentity.isBeta()
 
     private static let hostAppScheme: String = {
         isBetaChannel ? "mypeless-remote-beta" : "mypeless-remote"
@@ -3696,7 +3694,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 "sessionId": sid,
                 "time": Date().timeIntervalSince1970
             ]
-            let skipNotif = HostVoiceBridgeSpec.skipPolishNotification(isBeta: Self.isBetaChannel) as CFString
+            let skipNotif = HostVoiceBridgeSpec.skipPolishNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
             storeQueue.async {
                 try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
                 CFNotificationCenterPostNotification(
@@ -4053,7 +4051,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 guard let self, self.generation == current else { return }
                 runDirect()
             }
-            let reqNotif = HostVoiceBridgeSpec.proxyRequestNotification(isBeta: Self.isBetaChannel) as CFString
+            let reqNotif = HostVoiceBridgeSpec.proxyRequestNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
             storeQueue.async {
                 try? IMEStore.save(reqPayload, account: HostVoiceBridgeSpec.proxyRequestAccount)
                 CFNotificationCenterPostNotification(
@@ -4329,7 +4327,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func probeBackgroundHostApp(generation current: Int) {
         awaitingHostPing = true
         hostPingTimer?.invalidate()
-        let pingNotif = HostVoiceBridgeSpec.pingNotification(isBeta: Self.isBetaChannel) as CFString
+        let pingNotif = HostVoiceBridgeSpec.pingNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName(pingNotif),
@@ -4362,7 +4360,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         started = Date()
         lastChunk = started
 
-        let startNotif = HostVoiceBridgeSpec.startNotification(isBeta: Self.isBetaChannel) as CFString
+        let startNotif = HostVoiceBridgeSpec.startNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
         storeQueue.async {
             try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
             CFNotificationCenterPostNotification(
@@ -4500,7 +4498,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             "sessionId": sessionID,
             "time": Date().timeIntervalSince1970
         ]
-        let stopNotif = HostVoiceBridgeSpec.stopNotification(isBeta: Self.isBetaChannel) as CFString
+        let stopNotif = HostVoiceBridgeSpec.stopNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
         storeQueue.async {
             try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
             CFNotificationCenterPostNotification(
@@ -4770,7 +4768,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     "sessionId": sid,
                     "time": Date().timeIntervalSince1970
                 ]
-                let cancelNotif = HostVoiceBridgeSpec.cancelNotification(isBeta: Self.isBetaChannel) as CFString
+                let cancelNotif = HostVoiceBridgeSpec.cancelNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
                 storeQueue.async {
                     try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
                     CFNotificationCenterPostNotification(

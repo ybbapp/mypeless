@@ -267,7 +267,7 @@ final class LiveActivityManager {
 
         // Start a fresh Live Activity after clearing any stale/orphan activities.
         let orphans = Activity<MypelessActivityAttributes>.activities
-        let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
+        let isBeta = MypelessBundleIdentity.isBeta()
         let attributes = MypelessActivityAttributes(appChannel: isBeta ? "beta" : "stable")
         let staleDate: Date? = (desired.phase == .armed) ? desired.armedUntil : nil
         let content = ActivityContent(state: desired, staleDate: staleDate)

@@ -3127,3 +3127,69 @@ do {
     check(imeKt.contains("if (drawerSubPage == DrawerSubPage.HOSTS) {"))
 }
 print("IME persistent connection & Keep-Alive regression checks (iOS + Android) passed")
+
+// MARK: - Section: Team-scoped Bundle ID Identity & Keychain/Notification Isolation
+do {
+    let officialStable = "com.ybbapp.mypeless.remote"
+    let officialBeta = "com.ybbapp.mypeless.remote.beta"
+    let teamStable = "com.ybbapp.mypeless.abc123def4.remote"
+    let teamBeta = "com.ybbapp.mypeless.abc123def4.remote.beta"
+
+    // Host base stripping across all extension suffixes
+    for (raw, want) in [
+        (officialStable, officialStable),
+        (officialStable + ".keyboard", officialStable),
+        (officialStable + ".liveactivity", officialStable),
+        (officialStable + ".watchkitapp", officialStable),
+        (teamStable, teamStable),
+        (teamStable + ".keyboard", teamStable),
+        (teamStable + ".liveactivity", teamStable),
+        (teamStable + ".watchkitapp", teamStable),
+        (teamBeta, teamBeta),
+        (teamBeta + ".keyboard", teamBeta),
+        (teamBeta + ".liveactivity", teamBeta),
+        (teamBeta + ".watchkitapp", teamBeta),
+    ] {
+        check(MypelessBundleIdentity.hostBaseID(from: raw) == want)
+    }
+
+    // Beta detection strictly checks trailing .beta on host base ID
+    check(!MypelessBundleIdentity.isBeta(bundleIdentifier: officialStable))
+    check(!MypelessBundleIdentity.isBeta(bundleIdentifier: officialStable + ".keyboard"))
+    check(MypelessBundleIdentity.isBeta(bundleIdentifier: officialBeta))
+    check(MypelessBundleIdentity.isBeta(bundleIdentifier: officialBeta + ".keyboard"))
+    check(!MypelessBundleIdentity.isBeta(bundleIdentifier: teamStable))
+    check(MypelessBundleIdentity.isBeta(bundleIdentifier: teamBeta))
+    check(MypelessBundleIdentity.isBeta(bundleIdentifier: teamBeta + ".liveactivity"))
+    check(!MypelessBundleIdentity.isBeta(bundleIdentifier: "com.beta.example.remote"))
+
+    // Legacy official Keychain & notification names remain 100% unchanged
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: officialStable) == "com.ybbapp.mypeless.ime.config")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: officialStable + ".keyboard") == "com.ybbapp.mypeless.ime.config")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: officialBeta) == "com.ybbapp.mypeless.ime.config.beta")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: officialBeta + ".keyboard") == "com.ybbapp.mypeless.ime.config.beta")
+    check(MypelessBundleIdentity.notificationSuffix(bundleIdentifier: officialStable) == "")
+    check(MypelessBundleIdentity.notificationSuffix(bundleIdentifier: officialBeta) == ".beta")
+    check(HostVoiceBridgeSpec.stateNotification(bundleID: officialStable) == "mypeless.ime.voice.state")
+    check(HostVoiceBridgeSpec.stateNotification(bundleID: officialBeta + ".keyboard") == "mypeless.ime.voice.state.beta")
+
+    // Team-scoped builds share Keychain & Darwin notifications between host and all extensions,
+    // while staying isolated from official and from other teams.
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: teamStable) == teamStable + ".ime.config")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: teamStable + ".keyboard") == teamStable + ".ime.config")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: teamStable + ".liveactivity") == teamStable + ".ime.config")
+    check(MypelessBundleIdentity.sharedKeychainService(bundleIdentifier: teamBeta + ".keyboard") == teamBeta + ".ime.config")
+    check(MypelessBundleIdentity.watchSyncService(bundleIdentifier: teamStable) == teamStable + ".watch.sync")
+    check(MypelessBundleIdentity.watchSyncService(bundleIdentifier: teamStable + ".watchkitapp") == teamStable + ".watch.sync")
+    check(MypelessBundleIdentity.keyboardBundleID(bundleIdentifier: teamStable) == teamStable + ".keyboard")
+    check(MypelessBundleIdentity.keyboardBundleID(bundleIdentifier: teamStable + ".keyboard") == teamStable + ".keyboard")
+    check(HostVoiceBridgeSpec.pingNotification(bundleID: teamStable) == "mypeless.ime.voice.ping." + teamStable)
+    check(HostVoiceBridgeSpec.pingNotification(bundleID: teamStable + ".keyboard") == "mypeless.ime.voice.ping." + teamStable)
+    check(HostVoiceBridgeSpec.proxyRequestNotification(bundleID: teamBeta + ".keyboard") == "mypeless.ime.proxy.request." + teamBeta)
+    check(HostVoiceBridgeSpec.proxyResponseNotification(bundleID: teamBeta) == "mypeless.ime.proxy.response." + teamBeta)
+    check(HostVoiceBridgeSpec.proxyStateUpdatedNotification(bundleID: teamBeta) == "mypeless.ime.proxy.state.updated." + teamBeta)
+    check(HostVoiceBridgeSpec.skipPolishNotification(bundleID: teamStable + ".keyboard") == "mypeless.ime.voice.skipPolish." + teamStable)
+    check(ReturnAppRegistry.resolve(bundleID: teamStable) == nil)
+    check(ReturnAppRegistry.resolve(bundleID: teamBeta) == nil)
+}
+print("Team-scoped Bundle ID identity & isolation checks passed")

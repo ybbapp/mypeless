@@ -52,7 +52,9 @@ struct MypelessActivityAttributes: ActivityAttributes {
     }
 
     var deepLinkScheme: String {
-        if appChannel == "beta" || (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta") {
+        let rawID = (Bundle.main.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostID = rawID.hasSuffix(".liveactivity") ? String(rawID.dropLast(".liveactivity".count)) : rawID
+        if appChannel == "beta" || hostID.hasSuffix(".beta") {
             return "mypeless-remote-beta"
         }
         return "mypeless"

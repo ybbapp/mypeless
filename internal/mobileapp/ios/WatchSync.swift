@@ -7,12 +7,10 @@ final class WatchSync: NSObject, WCSessionDelegate {
     static let shared = WatchSync()
 
     private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.ybbapp.mypeless.remote",
+        subsystem: Bundle.main.bundleIdentifier ?? MypelessBundleIdentity.officialStableHostID,
         category: "WatchSync"
     )
-    private static let service = "com.ybbapp.mypeless.watch.sync" + (
-        (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta") ? ".beta" : ""
-    )
+    private static let service = MypelessBundleIdentity.watchSyncService()
     private static let account = "devices"
 
     private struct CachedSnapshot {

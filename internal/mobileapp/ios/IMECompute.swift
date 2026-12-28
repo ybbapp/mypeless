@@ -40,8 +40,7 @@ func mypelessDeviceName() -> String {
 }
 
 enum IMEStore {
-    private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
-    private static let channelSuffix = isBeta ? ".beta" : ""
+    private static let channelSuffix = MypelessBundleIdentity.notificationSuffix()
 
     static let captureBegin = ("mypeless.ime.capture.begin" + channelSuffix) as CFString
     static let captureEnd = ("mypeless.ime.capture.end" + channelSuffix) as CFString
@@ -97,7 +96,7 @@ enum IMEStore {
         try? FileManager.default.removeItem(atPath: path)
     }
 
-    private static let service = "com.ybbapp.mypeless.ime.config" + channelSuffix
+    private static let service = MypelessBundleIdentity.sharedKeychainService()
     private static let group: String? = {
         let probe: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service + ".prefix", kSecAttrAccount as String: "prefix",
