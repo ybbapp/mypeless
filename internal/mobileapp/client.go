@@ -530,7 +530,7 @@ const (
 	directLANIPStagger     = 175 * time.Millisecond
 	directLANStagger       = 450 * time.Millisecond
 	directLANTimeout       = 1800 * time.Millisecond
-	maxDirectLANCandidates = 4
+	maxDirectLANCandidates = 6
 	peerFailedDebounce     = 400 * time.Millisecond
 	peerDisconnectedGrace  = 4500 * time.Millisecond
 )

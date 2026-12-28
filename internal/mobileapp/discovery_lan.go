@@ -733,10 +733,14 @@ func (remote *app) verifyPairedLANRoutes(devices []lanDevice, pairedLinks map[st
 				verifyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				addr := net.JoinHostPort(candidateIP, strconv.Itoa(candidateDev.Port))
+				start := time.Now()
 				// Never allow primary=true 401 fallback for newly discovered LAN endpoints.
 				if !verifyRoute(verifyCtx, addr, token, false, transport) {
 					return
 				}
+				latency := time.Since(start)
+				networks, _ := net.InterfaceAddrs()
+				sameSubnet := isSameSubnetWithAddrs(candidateIP, networks)
 				remote.runLANUI(func() {
 					rt.mu.Lock()
 					sameSession := rt.sessionCounter == counter
@@ -744,24 +748,37 @@ func (remote *app) verifyPairedLANRoutes(devices []lanDevice, pairedLinks map[st
 					if !sameSession {
 						return
 					}
-					remote.applyVerifiedLANRoute(candidateLink, candidateDev, candidateIP)
+					remote.applyVerifiedLANRoute(candidateLink, candidateDev, candidateIP, latency, sameSubnet)
 				})
 			}()
 		}
 	}
 }
 
-func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP string) {
+func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP string, latency time.Duration, sameSubnet bool) {
 	if !slices.Contains(remote.recent, link) {
 		return
 	}
 	if remote.hostsMeta == nil {
 		remote.hostsMeta = make(map[string]recentHost)
 	}
+	candidateRoute := hostRoute{
+		online:     true,
+		sameSubnet: sameSubnet,
+		latency:    latency,
+		bestIP:     verifiedIP,
+	}
+	oldRoute, hadOld := remote.found[link]
+	promotePrimary := !hadOld || !oldRoute.online || oldRoute.bestIP == "" || oldRoute.bestIP == verifiedIP || compareRoutes(candidateRoute, oldRoute) < 0
+
 	meta := remote.hostsMeta[link]
-	meta.ConnectedIP = verifiedIP
 	meta.ComputePort = computePort(dev.Port)
-	meta.LocalIPs = mergeLocalIPs(verifiedIP, nil, meta.LocalIPs)
+	if promotePrimary {
+		meta.ConnectedIP = verifiedIP
+		meta.LocalIPs = mergeLocalIPs(verifiedIP, nil, meta.LocalIPs)
+	} else {
+		meta.LocalIPs = mergeLocalIPs(meta.ConnectedIP, []string{verifiedIP}, meta.LocalIPs)
+	}
 	if strings.TrimSpace(meta.HostName) == "" && strings.TrimSpace(dev.Host) != "" {
 		meta.HostName = strings.TrimSpace(dev.Host)
 	}
@@ -770,7 +787,8 @@ func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP 
 			meta.OS = osKind
 		}
 	}
-	if recentHostEqual(remote.hostsMeta[link], meta) {
+	metaUnchanged := recentHostEqual(remote.hostsMeta[link], meta)
+	if metaUnchanged && (!promotePrimary || (hadOld && oldRoute == candidateRoute)) {
 		return
 	}
 	remote.hostsMeta[link] = meta
@@ -781,7 +799,9 @@ func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP 
 	if remote.found == nil {
 		remote.found = make(map[string]hostRoute)
 	}
-	remote.found[link] = hostRoute{online: true, sameSubnet: true, latency: time.Millisecond}
+	if promotePrimary {
+		remote.found[link] = candidateRoute
+	}
 	remote.syncIME()
 	remote.routes.Set(remote.routes.Peek() + 1)
 
@@ -894,6 +914,103 @@ func (remote *app) requestLANPairing(dev lanDevice) {
 	go remote.runLANPairFlow(ctx, rt, pairSeq, dev, hostName, ips, port, platform, deviceName, ts, transport, resolveKey, pollInterval, maxWait)
 }
 
+func prioritizeLANPairIPs(ctx context.Context, ips []string, port int, networks []net.Addr, allowTCPProbe bool) []string {
+	if len(ips) <= 1 {
+		return slices.Clone(ips)
+	}
+	ordered := slices.Clone(ips)
+	slices.SortStableFunc(ordered, func(a, b string) int {
+		aSame := isSameSubnetWithAddrs(a, networks)
+		bSame := isSameSubnetWithAddrs(b, networks)
+		if aSame != bSame {
+			if aSame {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	if !allowTCPProbe || port < 1 || port > 65535 {
+		return ordered
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+	type probeResult struct {
+		ip         string
+		sameSubnet bool
+		latency    time.Duration
+		ok         bool
+	}
+	results := make(chan probeResult, len(ordered))
+	var dialer net.Dialer
+	for _, ip := range ordered {
+		addr := net.JoinHostPort(ip, strconv.Itoa(port))
+		same := isSameSubnetWithAddrs(ip, networks)
+		go func(ip, addr string, same bool) {
+			start := time.Now()
+			conn, err := dialer.DialContext(probeCtx, "tcp", addr)
+			if err != nil {
+				results <- probeResult{ip: ip, sameSubnet: same}
+				return
+			}
+			_ = conn.Close()
+			results <- probeResult{ip: ip, sameSubnet: same, latency: time.Since(start), ok: true}
+		}(ip, addr, same)
+	}
+
+	var reachable []probeResult
+	var coalesce *time.Timer
+	var coalesceCh <-chan time.Time
+	defer func() {
+		if coalesce != nil {
+			coalesce.Stop()
+		}
+	}()
+	for range len(ordered) {
+		select {
+		case <-ctx.Done():
+			return ordered
+		case <-coalesceCh:
+			cancel()
+			goto done
+		case r := <-results:
+			if r.ok {
+				reachable = append(reachable, r)
+				if coalesce == nil {
+					coalesce = time.NewTimer(25 * time.Millisecond)
+					coalesceCh = coalesce.C
+				}
+			}
+		}
+	}
+done:
+	if len(reachable) == 0 {
+		return ordered
+	}
+	slices.SortFunc(reachable, func(a, b probeResult) int {
+		if a.sameSubnet != b.sameSubnet {
+			if a.sameSubnet {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.latency, b.latency)
+	})
+	out := make([]string, 0, len(ordered))
+	seen := make(map[string]struct{}, len(ordered))
+	for _, r := range reachable {
+		out = append(out, r.ip)
+		seen[r.ip] = struct{}{}
+	}
+	for _, ip := range ordered {
+		if _, ok := seen[ip]; !ok {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 func (remote *app) runLANPairFlow(
 	ctx context.Context,
 	rt *lanRuntime,
@@ -944,7 +1061,9 @@ func (remote *app) runLANPairFlow(
 		pairResp   lanPairRequestResponse
 		gotHTTP    bool
 	)
-	for _, ip := range ips {
+	networks, _ := net.InterfaceAddrs()
+	orderedIPs := prioritizeLANPairIPs(ctx, ips, port, networks, transport == nil)
+	for _, ip := range orderedIPs {
 		if ctx.Err() != nil {
 			return
 		}

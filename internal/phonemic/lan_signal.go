@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/coder/websocket"
@@ -26,11 +28,22 @@ func (s *Service) handleDirectLANSignal(room *pairing, w http.ResponseWriter, r 
 	if len(clientID) > 20 {
 		clientID = clientID[:20]
 	}
-	log.Printf("phonemic: direct LAN signaling connected (client=%s, remote=%s)", clientID, r.RemoteAddr)
-	_ = s.serveDirectSignal(room, ws, clientID)
+	var localAddr net.Addr
+	if v, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		localAddr = v
+	}
+	directLocalIP := parseNetAddrIP(localAddr)
+	directRemoteIP := parseHostPortIP(r.RemoteAddr)
+	log.Printf("phonemic: direct LAN signaling connected (client=%s, local=%s, remote=%s)", clientID, directLocalIP, r.RemoteAddr)
+	_ = s.serveDirectSignalWithEndpoints(room, ws, clientID, directLocalIP, directRemoteIP)
 }
 
 func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID string) error {
+	return s.serveDirectSignalWithEndpoints(room, ws, clientID, netip.Addr{}, netip.Addr{})
+}
+
+func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Conn, clientID string, directLocalIP, directRemoteIP netip.Addr) error {
+	prioritizer := newCandidatePrioritizer(directLocalIP, directRemoteIP)
 	ws.SetReadLimit(64 << 10)
 	ctx, cancel := context.WithCancel(room.ctx)
 	defer cancel()
@@ -190,17 +203,19 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 					p.remoteFiltered.Add(int32(offerStats.filtered))
 				}
 				for _, candidate := range embedded {
-					p.addCandidate(candidate)
+					p.addCandidate(prioritizeCandidateInit(candidate, prioritizer))
 				}
+				answer = prioritizeSDPCandidates(answer, prioritizer)
 				if err := writeSignal(ctx, ws, signalMessage{Type: "answer", SDP: answer}); err != nil {
 					return err
 				}
 			case p != nil && msg.Type == "candidate" && msg.Candidate != nil:
-				p.addCandidate(*msg.Candidate)
+				p.addCandidate(prioritizeCandidateInit(*msg.Candidate, prioritizer))
 			}
 		case candidate := <-candidates:
 			if current, _ := s.lookupPeer(room, clientID); candidate.peer == current {
-				if err := writeSignal(ctx, ws, signalMessage{Type: "candidate", Candidate: &candidate.init}); err != nil {
+				init := prioritizeCandidateInit(candidate.init, prioritizer)
+				if err := writeSignal(ctx, ws, signalMessage{Type: "candidate", Candidate: &init}); err != nil {
 					return err
 				}
 			}

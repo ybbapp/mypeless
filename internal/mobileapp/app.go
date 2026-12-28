@@ -1090,6 +1090,10 @@ func (remote *app) discoveredDirectForCode(code string) directTarget {
 }
 
 func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMeta bool, discovered directTarget) directTarget {
+	return buildDirectTargetWithPreferred(room, extra, meta, hasMeta, discovered, "")
+}
+
+func buildDirectTargetWithPreferred(room pairing, extra directTarget, meta recentHost, hasMeta bool, discovered directTarget, preferredIP string) directTarget {
 	var merged []string
 	seen := make(map[string]struct{}, 8)
 	addIP := func(raw string) {
@@ -1103,6 +1107,9 @@ func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMet
 		}
 		seen[canon] = struct{}{}
 		merged = append(merged, canon)
+	}
+	if preferredIP != "" {
+		addIP(preferredIP)
 	}
 	for _, ip := range room.lanIPs {
 		addIP(ip)
@@ -1119,9 +1126,21 @@ func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMet
 	for _, ip := range discovered.IPs {
 		addIP(ip)
 	}
-	// If the previously successful IP is already present among the authoritative
-	// QR/extra targets, promote it to index 0 so the first staggered dial hits it.
-	if hasMeta && meta.ConnectedIP != "" {
+	// Prefer the freshly probed fastest bestIP over stale historical meta.ConnectedIP.
+	hasPreferred := false
+	if preferredIP != "" {
+		if pref := net.ParseIP(strings.TrimSpace(preferredIP)); pref != nil && localIP(pref) {
+			canon := pref.String()
+			if idx := slices.Index(merged, canon); idx > 0 {
+				copy(merged[1:idx+1], merged[:idx])
+				merged[0] = canon
+			}
+			hasPreferred = len(merged) > 0 && merged[0] == canon
+		}
+	}
+	// Otherwise, if the previously successful IP is already present among the
+	// authoritative QR/extra targets, promote it to index 0.
+	if !hasPreferred && hasMeta && meta.ConnectedIP != "" {
 		if pref := net.ParseIP(strings.TrimSpace(meta.ConnectedIP)); pref != nil && localIP(pref) {
 			canon := pref.String()
 			inAuthoritative := slices.ContainsFunc(room.lanIPs, func(s string) bool {
@@ -1159,13 +1178,51 @@ func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMet
 	return directTarget{IPs: merged, Port: computePort(port)}
 }
 
+func (remote *app) applyDiscoveredBestIPs(found map[string]hostRoute) bool {
+	if len(found) == 0 || len(remote.recent) == 0 {
+		return false
+	}
+	changed := false
+	for link, route := range found {
+		if !route.online || route.bestIP == "" || !slices.Contains(remote.recent, link) {
+			continue
+		}
+		ip := net.ParseIP(strings.TrimSpace(route.bestIP))
+		if ip == nil || !localIP(ip) {
+			continue
+		}
+		canon := ip.String()
+		if remote.hostsMeta == nil {
+			remote.hostsMeta = make(map[string]recentHost)
+		}
+		meta := remote.hostsMeta[link]
+		if meta.ConnectedIP == canon {
+			continue
+		}
+		meta.ConnectedIP = canon
+		meta.LocalIPs = mergeLocalIPs(canon, nil, meta.LocalIPs)
+		remote.hostsMeta[link] = meta
+		changed = true
+	}
+	if changed && remote.window != nil {
+		data, _ := json.Marshal(remote.hostsMeta)
+		go mygo.Secrets.Set("mobile-recent-meta", data)
+	}
+	return changed
+}
+
 func (remote *app) resolveDirectTarget(room pairing) directTarget {
+	link := room.canonicalLink()
 	var meta recentHost
 	var hasMeta bool
 	if remote.hostsMeta != nil {
-		meta, hasMeta = remote.hostsMeta[room.canonicalLink()]
+		meta, hasMeta = remote.hostsMeta[link]
 	}
-	return buildDirectTarget(room, remote.directHint, meta, hasMeta, remote.discoveredHint)
+	preferredIP := ""
+	if route, ok := remote.found[link]; ok && route.online && route.bestIP != "" {
+		preferredIP = route.bestIP
+	}
+	return buildDirectTargetWithPreferred(room, remote.directHint, meta, hasMeta, remote.discoveredHint, preferredIP)
 }
 
 func (remote *app) openPairing(raw string) {

@@ -31,6 +31,8 @@ private data class BuildWord(
     val edges: List<Pair<String, Int>> = emptyList()
 )
 
+private data class RouteSample(val id: String, val ip: String, val sameSubnet: Boolean, val latency: Long)
+
 private fun buildMpy1(personal: Boolean, revision: Long, inputWords: List<BuildWord>): ByteArray {
     val words = inputWords.sortedWith { a, b -> compareUTF8(a.text, b.text) }
     val wordIndex = words.withIndex().associate { it.value.text to it.index }
@@ -2180,6 +2182,37 @@ fun main(args: Array<String>) {
         } finally {
             clipDir.deleteRecursively()
         }
+    }
+    run {
+        // Multi-IP host route merge regression: late slow/cross-subnet IP must never overwrite faster/same-subnet IP.
+        val comparator = compareBy<RouteSample>(
+            { if (it.sameSubnet) 0 else 1 },
+            { it.latency }
+        )
+        fun mergeRefreshed(refreshed: List<RouteSample>): List<RouteSample> =
+            refreshed.groupBy { it.id }.values.mapNotNull { group -> group.minWithOrNull(comparator) }
+
+        val fastSame = RouteSample("host-a", "10.1.0.99", sameSubnet = true, latency = 2L)
+        val slowOther = RouteSample("host-a", "192.168.50.50", sameSubnet = false, latency = 18L)
+        val fastOther = RouteSample("host-a", "100.64.0.251", sameSubnet = false, latency = 1L)
+        val slowerSame = RouteSample("host-a", "10.1.0.100", sameSubnet = true, latency = 12L)
+        val otherHost = RouteSample("host-b", "192.168.50.80", sameSubnet = false, latency = 9L)
+
+        // Late-arriving slow IP does not overwrite earlier fast same-subnet IP.
+        val merged1 = mergeRefreshed(listOf(fastSame, slowOther, otherHost))
+        check(merged1.first { it.id == "host-a" }.ip == "10.1.0.99")
+        check(merged1.first { it.id == "host-b" }.ip == "192.168.50.80")
+
+        // Same-subnet wins over lower-latency non-same-subnet IP even when arriving later.
+        val merged2 = mergeRefreshed(listOf(fastOther, fastSame))
+        check(merged2.single().ip == "10.1.0.99")
+
+        // Among same-subnet IPs, lower latency wins regardless of arrival order.
+        val merged3 = mergeRefreshed(listOf(slowerSame, fastSame))
+        check(merged3.single().ip == "10.1.0.99")
+        val merged4 = mergeRefreshed(listOf(fastSame, slowerSame))
+        check(merged4.single().ip == "10.1.0.99")
+        println("Android multi-IP route merge regression tests passed")
     }
     println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")
 }

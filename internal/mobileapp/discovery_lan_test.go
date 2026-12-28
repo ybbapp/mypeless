@@ -209,6 +209,66 @@ func TestLANDiscoveryKnownHostVerifyRouteBeforeCacheUpdate(t *testing.T) {
 	})
 }
 
+func TestApplyVerifiedLANRoutePreservesFasterPrimaryAndRecordsRealMetrics(t *testing.T) {
+	const roomCode = "3eb1bd439947eb762998e566ccc2e099"
+	link := "https://example.org/m#" + roomCode
+	remote := newApp(nil, nil)
+	remote.recent = []string{link}
+	remote.hostsMeta = map[string]recentHost{
+		link: {HostName: "Studio", OS: "macos", ConnectedIP: "10.1.0.99", LocalIPs: []string{"10.1.0.99"}, ComputePort: 19421},
+	}
+	remote.found = map[string]hostRoute{
+		link: {online: true, sameSubnet: true, latency: 2 * time.Millisecond, bestIP: "10.1.0.99"},
+	}
+	remote.lan.onIMESync = func() {}
+	remote.lan.onWatchSync = func() {}
+	remote.lan.persistMeta = func(map[string]recentHost) {}
+
+	dev := lanDevice{ID: "mac-1", Host: "Studio", OS: "darwin", Port: 19421}
+	// Slower cross-subnet IP arrives later: must NOT overwrite faster ConnectedIP or found[link].
+	remote.applyVerifiedLANRoute(link, dev, "192.168.50.50", 25*time.Millisecond, false)
+	if got := remote.hostsMeta[link].ConnectedIP; got != "10.1.0.99" {
+		t.Fatalf("slower IP overwrote faster ConnectedIP: got %q", got)
+	}
+	if !slices.Contains(remote.hostsMeta[link].LocalIPs, "192.168.50.50") {
+		t.Fatalf("secondary verified IP should still be kept in LocalIPs: %v", remote.hostsMeta[link].LocalIPs)
+	}
+	if got := remote.found[link]; got.bestIP != "10.1.0.99" || got.latency != 2*time.Millisecond || !got.sameSubnet {
+		t.Fatalf("found[link] should keep faster route, got %+v", got)
+	}
+
+	// Faster same-subnet IP arrives: MUST promote and record real measured latency/sameSubnet.
+	remote.applyVerifiedLANRoute(link, dev, "10.1.0.100", 500*time.Microsecond, true)
+	if got := remote.hostsMeta[link].ConnectedIP; got != "10.1.0.100" {
+		t.Fatalf("faster IP should promote ConnectedIP, got %q", got)
+	}
+	if got := remote.found[link]; got.bestIP != "10.1.0.100" || got.latency != 500*time.Microsecond || !got.sameSubnet {
+		t.Fatalf("expected real latency/sameSubnet recorded, got %+v", got)
+	}
+}
+
+func TestPrioritizeLANPairIPsPrefersSameSubnet(t *testing.T) {
+	_, net10, _ := net.ParseCIDR("10.1.0.168/24")
+	got := prioritizeLANPairIPs(context.Background(), []string{"192.168.50.50", "100.64.0.251", "10.1.0.99"}, 19421, []net.Addr{net10}, false)
+	want := []string{"10.1.0.99", "192.168.50.50", "100.64.0.251"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// With real TCP probing, reachable loopback listener should beat unreachable IP.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	gotTCP := prioritizeLANPairIPs(context.Background(), []string{"192.0.2.1", "127.0.0.1"}, port, nil, true)
+	if gotTCP[0] != "127.0.0.1" {
+		t.Fatalf("expected reachable 127.0.0.1 first, got %v", gotTCP)
+	}
+}
+
 func TestLANDiscoverySelectPairedVsUnknownHost(t *testing.T) {
 	const roomCode = "3eb1bd439947eb762998e566ccc2e099"
 	link := "https://example.org/m#" + roomCode

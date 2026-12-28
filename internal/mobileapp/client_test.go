@@ -752,6 +752,40 @@ func TestBuildDirectTargetPromotesConnectedIPInAuthoritativeList(t *testing.T) {
 	}
 }
 
+func TestBuildDirectTargetPreferredIPBeatsStaleConnectedIP(t *testing.T) {
+	room := pairing{origin: "https://example.org", code: code, lanIPs: []string{"192.168.50.81", "192.168.50.50"}, lanPort: 19421}
+	meta := recentHost{ConnectedIP: "192.168.50.50", LocalIPs: []string{"192.168.50.50", "192.168.50.81", "10.1.0.99"}}
+	got := buildDirectTargetWithPreferred(room, directTarget{}, meta, true, directTarget{}, "10.1.0.99")
+	want := []string{"10.1.0.99", "192.168.50.81", "192.168.50.50"}
+	if !slices.Equal(got.IPs, want) {
+		t.Fatalf("got %v, want %v", got.IPs, want)
+	}
+}
+
+func TestMaxDirectLANCandidatesIsSix(t *testing.T) {
+	if maxDirectLANCandidates != 6 {
+		t.Fatalf("maxDirectLANCandidates = %d, want 6", maxDirectLANCandidates)
+	}
+	room := pairing{origin: "https://example.org", code: code}
+	ips := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7"}
+	var mu sync.Mutex
+	var attempted []string
+	_, _, _ = dialSignalingSocketWithStaggers(t.Context(), room, directTarget{IPs: ips, Port: 19421}, 5*time.Millisecond, 500*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+		mu.Lock()
+		attempted = append(attempted, target)
+		mu.Unlock()
+		return nil, errors.New("unreachable")
+	})
+	if len(attempted) != 7 { // 6 LAN + 1 cloud fallback
+		t.Fatalf("expected 6 LAN dials + 1 cloud fallback (7 total), got %d: %v", len(attempted), attempted)
+	}
+	for _, target := range attempted {
+		if strings.Contains(target, "10.0.0.7") {
+			t.Fatalf("7th LAN IP must be capped out: %v", attempted)
+		}
+	}
+}
+
 func TestVerifyRouteClosesConnectionWithoutKeepAlive(t *testing.T) {
 	states := make(chan http.ConnState, 16)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
