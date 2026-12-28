@@ -14,17 +14,17 @@ type processMemSample struct {
 	sampled  time.Time
 }
 
-// processMemSampler caches PID resident memory samples for processMemCacheTTL
-// and tracks the session peak per PID. Safe for concurrent use.
+// processMemSampler caches PID physical memory footprint samples for
+// processMemCacheTTL and tracks the session peak per PID. Safe for concurrent use.
 type processMemSampler struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	nowFn   func() time.Time
-	readFn  func(pid int) int
+	readFn  func(pid int) (memMB, peakMB int)
 	entries map[int]processMemSample
 }
 
-func newProcessMemSampler(readFn func(pid int) int, ttl time.Duration) *processMemSampler {
+func newProcessMemSampler(readFn func(pid int) (memMB, peakMB int), ttl time.Duration) *processMemSampler {
 	if ttl <= 0 {
 		ttl = processMemCacheTTL
 	}
@@ -51,9 +51,12 @@ func (s *processMemSampler) Sample(pid int) (memMB, peakMB int) {
 	prevPeak := s.entries[pid].peakMB
 	s.mu.Unlock()
 
-	measured := s.readFn(pid)
+	measured, measuredPeak := s.readFn(pid)
 	if measured < 0 {
 		measured = 0
+	}
+	if measuredPeak < 0 {
+		measuredPeak = 0
 	}
 
 	s.mu.Lock()
@@ -65,7 +68,10 @@ func (s *processMemSampler) Sample(pid int) (memMB, peakMB int) {
 	if measured > peak {
 		peak = measured
 	}
-	if measured == 0 && prevPeak == 0 {
+	if measuredPeak > peak {
+		peak = measuredPeak
+	}
+	if measured == 0 && peak == 0 {
 		delete(s.entries, pid)
 		return 0, 0
 	}
@@ -88,10 +94,11 @@ func (s *processMemSampler) Reset(pid int) {
 	s.mu.Unlock()
 }
 
-var defaultProcMemSampler = newProcessMemSampler(readProcessResidentMB, processMemCacheTTL)
+var defaultProcMemSampler = newProcessMemSampler(readProcessMemoryMB, processMemCacheTTL)
 
-// SampleProcessMemoryMB returns the cached (2s TTL) resident memory and peak MB
-// for pid on supported platforms, or (0, 0) elsewhere.
+// SampleProcessMemoryMB returns the cached (2s TTL) physical memory footprint
+// and peak MB for pid on supported platforms (including Metal/unified memory on
+// macOS via proc_pid_rusage(RUSAGE_INFO_V4)), or (0, 0) elsewhere.
 func SampleProcessMemoryMB(pid int) (memMB, peakMB int) {
 	return defaultProcMemSampler.Sample(pid)
 }
