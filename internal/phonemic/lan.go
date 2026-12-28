@@ -21,6 +21,8 @@ import (
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/mdns/v2"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v4"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -494,10 +496,102 @@ func sharedDefaultTCPMux() ice.TCPMux {
 }
 
 const (
-	lanBWEInitialBitrate = 6_000_000
-	lanBWEMinBitrate     = 1_500_000
-	lanBWEMaxBitrate     = 40_000_000
+	lanBWEInitialBitrate  = 6_000_000
+	lanBWEMinBitrate      = 1_500_000
+	lanBWEMaxBitrate      = 40_000_000
+	iceUDPSocketBufBytes  = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
+	sctpMaxRecvBufferSize = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
 )
+
+var iceUDPBufferFallbackSizes = []int{
+	4 << 20,
+	2 << 20,
+	1 << 20,
+	512 << 10,
+}
+
+func tuneUDPSocketBuffers(conn any, targetBytes int) {
+	if conn == nil || targetBytes <= 0 {
+		return
+	}
+	type readBufSetter interface{ SetReadBuffer(int) error }
+	type writeBufSetter interface{ SetWriteBuffer(int) error }
+
+	trySet := func(set func(int) error) {
+		if set(targetBytes) == nil {
+			return
+		}
+		for _, sz := range iceUDPBufferFallbackSizes {
+			if sz < targetBytes && set(sz) == nil {
+				return
+			}
+		}
+	}
+	if rc, ok := conn.(readBufSetter); ok {
+		trySet(rc.SetReadBuffer)
+	}
+	if wc, ok := conn.(writeBufSetter); ok {
+		trySet(wc.SetWriteBuffer)
+	}
+}
+
+type bufferedUDPNet struct {
+	transport.Net
+	bufBytes int
+}
+
+type bufferedListenConfig struct {
+	transport.ListenConfig
+	bufBytes int
+}
+
+func (c bufferedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	conn, err := c.ListenConfig.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	tuneUDPSocketBuffers(conn, c.bufBytes)
+	return conn, nil
+}
+
+func newBufferedUDPNet(bufBytes int) (transport.Net, error) {
+	base, err := stdnet.NewNet()
+	if err != nil {
+		return nil, err
+	}
+	return &bufferedUDPNet{Net: base, bufBytes: bufBytes}, nil
+}
+
+func (n *bufferedUDPNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	conn, err := n.Net.ListenUDP(network, locAddr)
+	if err != nil {
+		return nil, err
+	}
+	tuneUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *bufferedUDPNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+	conn, err := n.Net.DialUDP(network, laddr, raddr)
+	if err != nil {
+		return nil, err
+	}
+	tuneUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *bufferedUDPNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	conn, err := n.Net.ListenPacket(network, address)
+	if err != nil {
+		return nil, err
+	}
+	tuneUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *bufferedUDPNet) CreateListenConfig(lc *net.ListenConfig) transport.ListenConfig {
+	return bufferedListenConfig{ListenConfig: n.Net.CreateListenConfig(lc), bufBytes: n.bufBytes}
+}
 
 func newLANBandwidthEstimator() (cc.BandwidthEstimator, error) {
 	return gcc.NewSendSideBWE(
@@ -538,6 +632,10 @@ func lanPeerConnectionWithTCPMux(tcpMux ice.TCPMux) (*webrtc.PeerConnection, err
 	settings.SetRemoteIPFilter(remoteFilter)
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4})
+	if netStack, err := newBufferedUDPNet(iceUDPSocketBufBytes); err == nil {
+		settings.SetNet(netStack)
+	}
+	settings.SetSCTPMaxReceiveBufferSize(sctpMaxRecvBufferSize)
 	if tcpMux != nil {
 		settings.SetICETCPMux(tcpMux)
 	}

@@ -14,23 +14,27 @@ import (
 )
 
 const (
-	diagPacketSize        = 1200
-	diagMagicProbe0       = 0x4D // 'M'
-	diagMagicProbe1       = 0x50 // 'P'
-	diagMagicPing1        = 0x52 // 'R' (RTT echo ping/pong)
-	diagMinDurationSec    = 1
-	diagDefaultDuration   = 2
-	diagMaxDurationSec    = 5
-	diagMaxSteps          = 4
-	diagMaxStepMbps       = 80
-	diagDCMaxBytes        = 64 << 20  // 64 MiB hard cap for WebRTC diag channel
-	diagHTTPMaxBytes      = 128 << 20 // 128 MiB hard cap for HTTP speedtest
-	diagDCBufferedCap     = 1 << 20   // 1 MiB SCTP send buffer backpressure ceiling
-	diagHTTPChunkSize     = 64 << 10
+	diagPacketSize          = 1152 // <= pion/sctp 1160B max payload (MTU 1191) to avoid 2x fragmentation
+	diagMagicProbe0         = 0x4D // 'M'
+	diagMagicProbe1         = 0x50 // 'P'
+	diagMagicPing1          = 0x52 // 'R' (RTT echo ping/pong)
+	diagMinDurationSec      = 1
+	diagDefaultDuration     = 2
+	diagMaxDurationSec      = 5
+	diagMaxSteps            = 8
+	diagMaxStepMbps         = 160
+	diagDCMaxBytes          = 128 << 20 // 128 MiB hard cap for WebRTC diag channel (120M x 5s)
+	diagHTTPMaxBytes        = 1 << 30   // 1 GiB hard cap for HTTP speedtest (bounded by 5s deadline)
+	diagDCBufferedCap       = 1 << 20   // 1 MiB SCTP send buffer backpressure ceiling
+	diagHTTPChunkSize       = 256 << 10 // 256 KiB write chunks for HTTP speedtest
+	diagHTTPMaxStreams      = 4         // max concurrent HTTP speedtest streams per testId
+	diagPacingBurstSec      = 0.0015    // 1.5ms fine-grained pacing window to avoid 5ms bursts
+	diagDoneRetransmitCount = 3
+	diagDoneRetransmitGap   = 20 * time.Millisecond
 )
 
 var (
-	diagDefaultStepsMbps = []int{10, 20, 35, 60}
+	diagDefaultStepsMbps = []int{10, 20, 35, 60, 90, 120}
 	diagHTTPStaticChunk  = makeDiagChunk(diagHTTPChunkSize)
 	diagHTTPMaxBytesHook = int64(diagHTTPMaxBytes)
 
@@ -39,8 +43,14 @@ var (
 )
 
 type diagSlot struct {
-	id     string
-	cancel context.CancelFunc
+	id        string
+	cancel    context.CancelFunc
+	multiHTTP bool
+	leases    map[*diagHTTPLease]context.CancelFunc
+}
+
+type diagHTTPLease struct {
+	slot *diagSlot
 }
 
 func makeDiagChunk(size int) []byte {
@@ -73,15 +83,57 @@ func (s *Service) releaseDiagSlot(slot *diagSlot) {
 	diagSlotsMu.Unlock()
 }
 
+func (s *Service) acquireHTTPDiagLease(testID string, cancel context.CancelFunc) (*diagHTTPLease, bool) {
+	diagSlotsMu.Lock()
+	defer diagSlotsMu.Unlock()
+	if existing, busy := diagSlots[s]; busy {
+		if !existing.multiHTTP || existing.id != testID || len(existing.leases) >= diagHTTPMaxStreams {
+			return nil, false
+		}
+		lease := &diagHTTPLease{slot: existing}
+		existing.leases[lease] = cancel
+		return lease, true
+	}
+	slot := &diagSlot{
+		id:        testID,
+		multiHTTP: true,
+		leases:    make(map[*diagHTTPLease]context.CancelFunc, diagHTTPMaxStreams),
+	}
+	lease := &diagHTTPLease{slot: slot}
+	slot.leases[lease] = cancel
+	diagSlots[s] = slot
+	return lease, true
+}
+
+func (s *Service) releaseHTTPDiagLease(lease *diagHTTPLease) {
+	if lease == nil || lease.slot == nil {
+		return
+	}
+	diagSlotsMu.Lock()
+	slot := lease.slot
+	delete(slot.leases, lease)
+	if len(slot.leases) == 0 && diagSlots[s] == slot {
+		delete(diagSlots, s)
+	}
+	diagSlotsMu.Unlock()
+}
+
 func (s *Service) cancelDiagSlot(id string) {
 	diagSlotsMu.Lock()
 	slot := diagSlots[s]
-	var cancel context.CancelFunc
+	var cancels []context.CancelFunc
 	if slot != nil && (id == "" || slot.id == id) {
-		cancel = slot.cancel
+		if slot.cancel != nil {
+			cancels = append(cancels, slot.cancel)
+		}
+		for _, fn := range slot.leases {
+			if fn != nil {
+				cancels = append(cancels, fn)
+			}
+		}
 	}
 	diagSlotsMu.Unlock()
-	if cancel != nil {
+	for _, cancel := range cancels {
 		cancel()
 	}
 }
@@ -242,13 +294,21 @@ func (s *Service) attachDiagChannel(room *pairing, p *peer, dc *webrtc.DataChann
 					setActiveCancel(nil)
 					s.releaseDiagSlot(slot)
 				}()
-				runDiagLadder(ctx, dc, cmd.ID, time.Duration(durSec)*time.Second, steps)
+				getCtrlDC := func() *webrtc.DataChannel {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if s.room == room && p != nil {
+						return p.control
+					}
+					return nil
+				}
+				runDiagLadder(ctx, dc, getCtrlDC, cmd.ID, time.Duration(durSec)*time.Second, steps)
 			}()
 		}
 	})
 }
 
-func runDiagLadder(ctx context.Context, dc *webrtc.DataChannel, id string, totalDur time.Duration, steps []int) {
+func runDiagLadder(ctx context.Context, dc *webrtc.DataChannel, getCtrlDC func() *webrtc.DataChannel, id string, totalDur time.Duration, steps []int) {
 	if len(steps) == 0 || dc == nil {
 		return
 	}
@@ -267,6 +327,25 @@ func runDiagLadder(ctx context.Context, dc *webrtc.DataChannel, id string, total
 	var totalBytes int64
 	var seq uint32
 	summaries := make([]diagStepSummary, len(steps))
+	pacingTimer := time.NewTimer(time.Hour)
+	pacingTimer.Stop()
+	defer pacingTimer.Stop()
+	waitFor := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		if !pacingTimer.Stop() {
+			select {
+			case <-pacingTimer.C:
+			default:
+			}
+		}
+		pacingTimer.Reset(d)
+		select {
+		case <-ctx.Done():
+		case <-pacingTimer.C:
+		}
+	}
 
 	for stepIdx, mbps := range steps {
 		summaries[stepIdx].Mbps = mbps
@@ -285,29 +364,24 @@ func runDiagLadder(ctx context.Context, dc *webrtc.DataChannel, id string, total
 				break
 			}
 			if dc.BufferedAmount() >= diagDCBufferedCap {
-				select {
-				case <-ctx.Done():
-				case <-time.After(2 * time.Millisecond):
-				}
+				waitFor(time.Millisecond)
 				continue
 			}
 			elapsed := now.Sub(stepStart).Seconds()
-			allowedBytes := int64((elapsed + 0.005) * bytesPerSec)
+			allowedBytes := int64((elapsed + diagPacingBurstSec) * bytesPerSec)
 			if stepSentBytes >= allowedBytes {
-				waitBytes := float64(stepSentBytes - int64(elapsed*bytesPerSec))
+				waitBytes := float64(stepSentBytes) - elapsed*bytesPerSec
 				sleepDur := time.Duration(waitBytes / bytesPerSec * float64(time.Second))
-				if sleepDur < time.Millisecond {
-					sleepDur = time.Millisecond
+				if sleepDur < 500*time.Microsecond {
+					sleepDur = 500 * time.Microsecond
+				}
+				if sleepDur > 2*time.Millisecond {
+					sleepDur = 2 * time.Millisecond
 				}
 				if rem := stepEnd.Sub(now); sleepDur > rem {
 					sleepDur = rem
 				}
-				timer := time.NewTimer(sleepDur)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-				case <-timer.C:
-				}
+				waitFor(sleepDur)
 				continue
 			}
 			seq++
@@ -330,18 +404,37 @@ func runDiagLadder(ctx context.Context, dc *webrtc.DataChannel, id string, total
 		}
 	}
 
-	if dc.ReadyState() == webrtc.DataChannelStateOpen {
-		done := diagDoneMsg{
-			Type:        "speedtest-done",
-			ID:          id,
-			SentPackets: totalPackets,
-			SentBytes:   totalBytes,
-			ElapsedMs:   time.Since(started).Milliseconds(),
-			Steps:       summaries,
+	done := diagDoneMsg{
+		Type:        "speedtest-done",
+		ID:          id,
+		SentPackets: totalPackets,
+		SentBytes:   totalBytes,
+		ElapsedMs:   time.Since(started).Milliseconds(),
+		Steps:       summaries,
+	}
+	data, err := json.Marshal(done)
+	if err != nil {
+		return
+	}
+	doneText := string(data)
+	// Deliver completion reliably over the ordered control channel so high-loss
+	// ladder steps never stall waiting for an unreliable speedtest-done packet.
+	if getCtrlDC != nil {
+		if ctrl := getCtrlDC(); ctrl != nil && ctrl.ReadyState() == webrtc.DataChannelStateOpen {
+			_ = ctrl.SendText(doneText)
 		}
-		if data, err := json.Marshal(done); err == nil {
-			_ = dc.SendText(string(data))
+	}
+	// Also send 3 redundant copies on the diag channel for older clients that only
+	// listen on "diag" and as backup; clients deduplicate idempotently by test ID.
+	for attempt := 0; attempt < diagDoneRetransmitCount; attempt++ {
+		if dc.ReadyState() != webrtc.DataChannelStateOpen {
+			break
 		}
+		_ = dc.SendText(doneText)
+		if attempt+1 >= diagDoneRetransmitCount || ctx.Err() != nil {
+			break
+		}
+		waitFor(diagDoneRetransmitGap)
 	}
 }
 
@@ -370,13 +463,27 @@ func (s *Service) handleSpeedtestDown(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(sec)*time.Second)
 	defer cancel()
-	slot, ok := s.acquireDiagSlot("http-down", cancel)
-	if !ok {
-		w.WriteHeader(http.StatusTooManyRequests)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "busy"})
-		return
+	testID := strings.TrimSpace(r.URL.Query().Get("testId"))
+	if len(testID) > 64 {
+		testID = testID[:64]
 	}
-	defer s.releaseDiagSlot(slot)
+	if testID != "" {
+		lease, ok := s.acquireHTTPDiagLease(testID, cancel)
+		if !ok {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "busy"})
+			return
+		}
+		defer s.releaseHTTPDiagLease(lease)
+	} else {
+		slot, ok := s.acquireDiagSlot("http-down", cancel)
+		if !ok {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "busy"})
+			return
+		}
+		defer s.releaseDiagSlot(slot)
+	}
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -388,8 +495,6 @@ func (s *Service) handleSpeedtestDown(w http.ResponseWriter, r *http.Request) {
 		maxBytes = diagHTTPMaxBytes
 	}
 	var written int64
-	flusher, _ := w.(http.Flusher)
-	chunks := 0
 	for written < maxBytes && ctx.Err() == nil && time.Now().Before(deadline) {
 		chunk := diagHTTPStaticChunk
 		if rem := maxBytes - written; int64(len(chunk)) > rem {
@@ -397,15 +502,8 @@ func (s *Service) handleSpeedtestDown(w http.ResponseWriter, r *http.Request) {
 		}
 		n, err := w.Write(chunk)
 		written += int64(n)
-		chunks++
-		if flusher != nil && chunks%8 == 0 {
-			flusher.Flush()
-		}
 		if err != nil {
 			return
 		}
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 }

@@ -24,6 +24,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/twcc"
+	piontransport "github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
@@ -441,11 +443,57 @@ type client struct {
 	pc                          *webrtc.PeerConnection
 	signalingDirect             atomic.Bool
 	lastScreenDiag              atomic.Pointer[screenDiagState]
+	diagDoneMu                  sync.Mutex
+	diagDone                    map[string]chan []byte
 	pack                        *packLink
 	proxy                       computeProxyClient
 	sendRawControl              func(string) error
 	video                       atomic.Pointer[screenFeed]
 	control, input, audio, file *webrtc.DataChannel
+}
+
+func (peer *client) registerDiagDone(id string, ch chan []byte) {
+	if peer == nil || id == "" || ch == nil {
+		return
+	}
+	peer.diagDoneMu.Lock()
+	if peer.diagDone == nil {
+		peer.diagDone = make(map[string]chan []byte)
+	}
+	peer.diagDone[id] = ch
+	peer.diagDoneMu.Unlock()
+}
+
+func (peer *client) unregisterDiagDone(id string) {
+	if peer == nil || id == "" {
+		return
+	}
+	peer.diagDoneMu.Lock()
+	delete(peer.diagDone, id)
+	peer.diagDoneMu.Unlock()
+}
+
+func (peer *client) handleDiagDone(raw []byte) {
+	if peer == nil || len(raw) == 0 {
+		return
+	}
+	var peek struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &peek) != nil || peek.ID == "" {
+		return
+	}
+	peer.diagDoneMu.Lock()
+	ch := peer.diagDone[peek.ID]
+	peer.diagDoneMu.Unlock()
+	if ch == nil {
+		return
+	}
+	cp := append([]byte(nil), raw...)
+	select {
+	case ch <- cp:
+	default:
+	}
 }
 
 func (peer *client) iceCandidatePairInfo() icePairInfo {
@@ -917,6 +965,101 @@ func dialSignalingSocketWithStaggers(parent context.Context, room pairing, direc
 	}
 }
 
+const (
+	mobileICEUDPSocketBufBytes  = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
+	mobileSCTPMaxRecvBufferSize = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
+)
+
+var mobileUDPBufferFallbackSizes = []int{
+	4 << 20,
+	2 << 20,
+	1 << 20,
+	512 << 10,
+}
+
+func tuneMobileUDPSocketBuffers(conn any, targetBytes int) {
+	if conn == nil || targetBytes <= 0 {
+		return
+	}
+	type readBufSetter interface{ SetReadBuffer(int) error }
+	type writeBufSetter interface{ SetWriteBuffer(int) error }
+
+	trySet := func(set func(int) error) {
+		if set(targetBytes) == nil {
+			return
+		}
+		for _, sz := range mobileUDPBufferFallbackSizes {
+			if sz < targetBytes && set(sz) == nil {
+				return
+			}
+		}
+	}
+	if rc, ok := conn.(readBufSetter); ok {
+		trySet(rc.SetReadBuffer)
+	}
+	if wc, ok := conn.(writeBufSetter); ok {
+		trySet(wc.SetWriteBuffer)
+	}
+}
+
+type mobileBufferedUDPNet struct {
+	piontransport.Net
+	bufBytes int
+}
+
+type mobileBufferedListenConfig struct {
+	piontransport.ListenConfig
+	bufBytes int
+}
+
+func (c mobileBufferedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	conn, err := c.ListenConfig.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	tuneMobileUDPSocketBuffers(conn, c.bufBytes)
+	return conn, nil
+}
+
+func newMobileBufferedUDPNet(bufBytes int) (piontransport.Net, error) {
+	base, err := stdnet.NewNet()
+	if err != nil {
+		return nil, err
+	}
+	return &mobileBufferedUDPNet{Net: base, bufBytes: bufBytes}, nil
+}
+
+func (n *mobileBufferedUDPNet) ListenUDP(network string, locAddr *net.UDPAddr) (piontransport.UDPConn, error) {
+	conn, err := n.Net.ListenUDP(network, locAddr)
+	if err != nil {
+		return nil, err
+	}
+	tuneMobileUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *mobileBufferedUDPNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (piontransport.UDPConn, error) {
+	conn, err := n.Net.DialUDP(network, laddr, raddr)
+	if err != nil {
+		return nil, err
+	}
+	tuneMobileUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *mobileBufferedUDPNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	conn, err := n.Net.ListenPacket(network, address)
+	if err != nil {
+		return nil, err
+	}
+	tuneMobileUDPSocketBuffers(conn, n.bufBytes)
+	return conn, nil
+}
+
+func (n *mobileBufferedUDPNet) CreateListenConfig(lc *net.ListenConfig) piontransport.ListenConfig {
+	return mobileBufferedListenConfig{ListenConfig: n.Net.CreateListenConfig(lc), bufBytes: n.bufBytes}
+}
+
 func connect(parent context.Context, room pairing, direct directTarget, notify func(event), opened func(*client)) error {
 	key, err := identity()
 	if err != nil {
@@ -934,6 +1077,10 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	settings.SetIPFilter(localIP)
 	settings.SetRemoteIPFilter(localIP)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4})
+	if netStack, err := newMobileBufferedUDPNet(mobileICEUDPSocketBufBytes); err == nil {
+		settings.SetNet(netStack)
+	}
+	settings.SetSCTPMaxReceiveBufferSize(mobileSCTPMaxRecvBufferSize)
 	engine := &webrtc.MediaEngine{}
 	if err := engine.RegisterDefaultCodecs(); err != nil {
 		return err
@@ -1097,6 +1244,9 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 					return
 				case "screen-diag":
 					peer.handleScreenDiag(data.Data)
+					return
+				case "speedtest-done":
+					peer.handleDiagDone(data.Data)
 					return
 				}
 			}

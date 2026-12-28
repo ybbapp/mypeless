@@ -118,9 +118,107 @@ func TestSpeedtestHTTPDownAuthGuardsAndCaps(t *testing.T) {
 	}
 }
 
+func TestSpeedtestHTTPDownMultiStreamAndGuards(t *testing.T) {
+	if diagPacketSize != 1152 || diagPacketSize > 1160 {
+		t.Fatalf("expected diagPacketSize=1152 (<=1160 SCTP payload), got %d", diagPacketSize)
+	}
+	if diagHTTPMaxBytes != 1<<30 || diagHTTPChunkSize != 256<<10 {
+		t.Fatalf("unexpected HTTP caps: maxBytes=%d chunk=%d", diagHTTPMaxBytes, diagHTTPChunkSize)
+	}
+	if diagMaxStepMbps != 160 || len(diagDefaultStepsMbps) != 6 || diagDefaultStepsMbps[5] != 120 {
+		t.Fatalf("unexpected ladder defaults: max=%d steps=%v", diagMaxStepMbps, diagDefaultStepsMbps)
+	}
+	if got := normalizeDiagSteps([]int{10, 20, 35, 60, 90, 120}); len(got) != 6 || got[5] != 120 {
+		t.Fatalf("normalizeDiagSteps truncated 6-step 120M ladder: %v", got)
+	}
+
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	service.state.HostName = "desk"
+	handler := service.computeHandler(room, &testCompute{})
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	// Same testId can acquire up to 4 concurrent HTTP leases; 5th, different testId,
+	// legacy no-testId, and exclusive DC slot are all rejected with 429/busy.
+	leases := make([]*diagHTTPLease, 0, diagHTTPMaxStreams)
+	for i := 0; i < diagHTTPMaxStreams; i++ {
+		lease, ok := service.acquireHTTPDiagLease("http-session-1", func() {})
+		if !ok {
+			t.Fatalf("expected lease %d for same testId to succeed", i)
+		}
+		leases = append(leases, lease)
+	}
+	if _, ok := service.acquireHTTPDiagLease("http-session-1", func() {}); ok {
+		t.Fatal("5th concurrent stream for same testId must be rejected")
+	}
+	if _, ok := service.acquireHTTPDiagLease("http-session-other", func() {}); ok {
+		t.Fatal("different testId must be rejected while session active")
+	}
+	if _, ok := service.acquireDiagSlot("dc-other", func() {}); ok {
+		t.Fatal("exclusive DC slot must be rejected while HTTP multi-stream active")
+	}
+
+	// HTTP handler rejects unrelated testId and legacy no-testId with 429.
+	for _, path := range []string{
+		"/api/compute/speedtest/down?seconds=1&testId=other-id",
+		"/api/compute/speedtest/down?seconds=1",
+		"/api/compute/speedtest/down?seconds=1&testId=http-session-1&stream=4",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", bearer)
+		req.Header.Set("X-Mypeless-Device-ID", "phone")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("path %s: expected 429, got %d (%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Release 1 lease -> 4th stream with same testId is allowed again via HTTP handler.
+	origCap := diagHTTPMaxBytesHook
+	diagHTTPMaxBytesHook = 256 << 10
+	t.Cleanup(func() { diagHTTPMaxBytesHook = origCap })
+	service.releaseHTTPDiagLease(leases[0])
+	leases = leases[1:]
+
+	reqJoin := httptest.NewRequest(http.MethodGet, "/api/compute/speedtest/down?seconds=1&testId=http-session-1&stream=3", nil)
+	reqJoin.Header.Set("Authorization", bearer)
+	reqJoin.Header.Set("X-Mypeless-Device-ID", "phone")
+	recJoin := httptest.NewRecorder()
+	handler.ServeHTTP(recJoin, reqJoin)
+	if recJoin.Code != http.StatusOK || int64(recJoin.Body.Len()) != 256<<10 {
+		t.Fatalf("expected joining same testId to succeed with 256KiB, got code=%d bytes=%d", recJoin.Code, recJoin.Body.Len())
+	}
+
+	for _, lease := range leases {
+		service.releaseHTTPDiagLease(lease)
+	}
+	// After all leases released, a brand new session succeeds.
+	reqFresh := httptest.NewRequest(http.MethodGet, "/api/compute/speedtest/down?seconds=1&testId=http-session-2&stream=0", nil)
+	reqFresh.Header.Set("Authorization", bearer)
+	reqFresh.Header.Set("X-Mypeless-Device-ID", "phone")
+	recFresh := httptest.NewRecorder()
+	handler.ServeHTTP(recFresh, reqFresh)
+	if recFresh.Code != http.StatusOK {
+		t.Fatalf("expected fresh session after release to succeed, got %d", recFresh.Code)
+	}
+}
+
 func TestDiagDataChannelLadderAndGuards(t *testing.T) {
 	loop := newLoopback(t)
 	phone := newSender(t)
+	ctrlDoneCh := make(chan diagDoneMsg, 4)
+	phone.control.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !msg.IsString {
+			return
+		}
+		var done diagDoneMsg
+		if json.Unmarshal(msg.Data, &done) == nil && done.Type == "speedtest-done" {
+			ctrlDoneCh <- done
+		}
+	})
 	loop.send(t, signalMessage{Type: "ready"})
 	loop.negotiate(t, phone)
 
@@ -252,6 +350,16 @@ func TestDiagDataChannelLadderAndGuards(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for speedtest-done")
+	}
+
+	// Verify speedtest-done is also delivered reliably over the control DataChannel.
+	select {
+	case ctrlDone := <-ctrlDoneCh:
+		if ctrlDone.ID != "st-1" || ctrlDone.SentPackets == 0 || len(ctrlDone.Steps) != 2 {
+			t.Fatalf("unexpected control speedtest-done: %+v", ctrlDone)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reliable speedtest-done on control DataChannel")
 	}
 
 	mu.Lock()
