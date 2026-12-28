@@ -98,10 +98,74 @@ func TestDiscoverSavedHosts(t *testing.T) {
 	if !remote.found[local].sameSubnet || !remote.found[other].online || remote.hostStatus(offline) != "离线" || !slices.Equal(remote.sortedHosts(), []string{local, other, offline}) {
 		t.Fatal(remote.found)
 	}
+	if remote.found[local].bestIP != "10.0.1.3" {
+		t.Fatalf("expected bestIP 10.0.1.3 for local host, got %q", remote.found[local].bestIP)
+	}
 	remote.found[offline] = hostRoute{online: true, sameSubnet: true, latency: 5 * time.Millisecond}
 	remote.found[local] = hostRoute{online: true, sameSubnet: true, latency: 10 * time.Millisecond}
 	if remote.sortedHosts()[0] != offline || remote.hostStatus(offline) != "在线 · 5 ms" {
 		t.Fatal(remote.sortedHosts())
+	}
+}
+
+func TestDiscoverHostsSelectsFastestBestIPOverStaleConnectedIP(t *testing.T) {
+	link := "https://example.org/m#" + strings.Repeat("f", 32)
+	remote := newApp(nil, nil)
+	remote.recent = []string{link}
+	remote.hostsMeta = map[string]recentHost{
+		link: {
+			HostName:    "Studio",
+			ConnectedIP: "192.168.50.50", // stale slow cross-subnet IP
+			LocalIPs:    []string{"192.168.50.50", "10.1.0.99", "100.64.0.251"},
+			ComputePort: 19421,
+		},
+	}
+	cfg := remote.computeHost(link)
+	fake := transport(func(req *http.Request) (*http.Response, error) {
+		ip := req.URL.Hostname()
+		if req.URL.Path == "/api/compute/route" {
+			mac := hmac.New(sha256.New, []byte(cfg.ComputeToken))
+			mac.Write([]byte("mypeless-route:" + req.Header.Get("X-Mypeless-Nonce")))
+			h := make(http.Header)
+			h.Set("X-Mypeless-Proof", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			return &http.Response{StatusCode: http.StatusNoContent, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		switch ip {
+		case "192.168.50.50":
+			time.Sleep(35 * time.Millisecond)
+		case "100.64.0.251":
+			time.Sleep(55 * time.Millisecond)
+		case "10.1.0.99":
+			time.Sleep(2 * time.Millisecond)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})
+	_, sameNet, _ := net.ParseCIDR("10.1.0.168/24")
+	found := discoverHosts(context.Background(), map[string]imeConfig{link: cfg}, "mobile", []net.Addr{sameNet}, fake)
+	got := found[link]
+	if !got.online || !got.sameSubnet || got.bestIP != "10.1.0.99" || got.latency <= 0 {
+		t.Fatalf("unexpected best route: %+v", got)
+	}
+	remote.found = found
+	room, err := parsePairing(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room.lanIPs = []string{"192.168.50.50", "10.1.0.99"}
+	room.lanPort = 19421
+	target := remote.resolveDirectTarget(room)
+	if len(target.IPs) == 0 || target.IPs[0] != "10.1.0.99" {
+		t.Fatalf("resolveDirectTarget must promote bestIP 10.1.0.99 over stale ConnectedIP, got %v", target.IPs)
+	}
+	if !remote.applyDiscoveredBestIPs(found) {
+		t.Fatal("expected applyDiscoveredBestIPs to report change")
+	}
+	if remote.hostsMeta[link].ConnectedIP != "10.1.0.99" {
+		t.Fatalf("expected ConnectedIP updated to 10.1.0.99, got %q", remote.hostsMeta[link].ConnectedIP)
+	}
+	// Repeating with same bestIP should be a no-op.
+	if remote.applyDiscoveredBestIPs(found) {
+		t.Fatal("expected second applyDiscoveredBestIPs with identical bestIP to return false")
 	}
 }
 

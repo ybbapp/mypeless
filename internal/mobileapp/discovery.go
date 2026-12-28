@@ -16,6 +16,20 @@ import (
 type hostRoute struct {
 	online, sameSubnet bool
 	latency            time.Duration
+	bestIP             string
+}
+
+func isSameSubnetWithAddrs(rawIP string, networks []net.Addr) bool {
+	ip := net.ParseIP(strings.TrimSpace(rawIP))
+	if ip == nil {
+		return false
+	}
+	for _, network := range networks {
+		if subnet, ok := network.(*net.IPNet); ok && subnet.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func compareRoutes(a, b hostRoute) int {
@@ -82,12 +96,11 @@ func discoverHosts(ctx context.Context, hosts map[string]imeConfig, deviceID str
 				if _, ok := pingOne(ctx, candidate, transport); !ok {
 					return
 				}
-				route = hostRoute{online: true, latency: time.Since(start)}
-				for _, network := range networks {
-					if subnet, ok := network.(*net.IPNet); ok && subnet.Contains(net.ParseIP(ip)) {
-						route.sameSubnet = true
-						break
-					}
+				route = hostRoute{
+					online:     true,
+					latency:    time.Since(start),
+					sameSubnet: isSameSubnetWithAddrs(ip, networks),
+					bestIP:     ip,
 				}
 			}()
 		}
@@ -208,6 +221,7 @@ func (remote *app) watchHosts() {
 							break
 						}
 					}
+					bestIPChanged := remote.applyDiscoveredBestIPs(found)
 					remote.found = found
 					remote.routes.Set(remote.routes.Peek() + 1)
 					newBest := remote.preferredHostLink()
@@ -218,7 +232,7 @@ func (remote *app) watchHosts() {
 							break
 						}
 					}
-					if newBest != prevBest || newOnline != prevOnline {
+					if newBest != prevBest || newOnline != prevOnline || bestIPChanged {
 						remote.syncIME()
 					}
 					remote.maybeAutoSwitchHost(found)

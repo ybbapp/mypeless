@@ -1021,14 +1021,32 @@ class MypelessIME : InputMethodService() {
                     if (ok) {
                         refreshed.removeAll { it.id == route.id && it.ip == route.ip }
                         refreshed.add(route)
+                        val bestForHost = refreshed
+                            .filter { it.id == route.id }
+                            .minWithOrNull(
+                                compareBy<ComputeRoute>(
+                                    { if (it.sameSubnet) 0 else 1 },
+                                    { it.latency }
+                                )
+                            ) ?: route
                         online = rankComputeRoutes(
-                            (online.filterNot { it.id == route.id } + route).distinctBy { it.id },
+                            online.filterNot { it.id == route.id } + bestForHost,
                             choice,
                             activeHostID
                         )
                     } else if (pending == 0) {
-                        val aliveIDs = refreshed.map { it.id }.toSet()
-                        online = rankComputeRoutes(online.filter { it.id in aliveIDs }, choice, activeHostID)
+                        val bestByHost = refreshed
+                            .groupBy { it.id }
+                            .values
+                            .mapNotNull { group ->
+                                group.minWithOrNull(
+                                    compareBy<ComputeRoute>(
+                                        { if (it.sameSubnet) 0 else 1 },
+                                        { it.latency }
+                                    )
+                                )
+                            }
+                        online = rankComputeRoutes(bestByHost, choice, activeHostID)
                     }
                     if (::keyboard.isInitialized) {
                         if (drawerVisible) renderDrawer()
