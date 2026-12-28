@@ -298,9 +298,9 @@ func TestScreenValidation(t *testing.T) {
 		wantTrans string
 	}{
 		{`{"type":"screen","action":"start","zoom":1,"follow":false,"cursorSep":true,"maxEdge":1920,"transport":"webrtc"}`, "start", "webrtc"},
-		{`{"type":"screen","action":"start","zoom":1,"follow":false,"cursorSep":true,"maxEdge":1920,"transport":"udp_fec"}`, "start", "udp_fec"},
+		{`{"type":"screen","action":"start","zoom":1,"follow":false,"cursorSep":true,"maxEdge":1920,"transport":"udp_fec"}`, "start", "webrtc"},
 		{`{"type":"screen","action":"transport","transport":"webrtc"}`, "transport", "webrtc"},
-		{`{"type":"screen","action":"transport","transport":"udp_fec"}`, "transport", "udp_fec"},
+		{`{"type":"screen","action":"transport","transport":"udp_fec"}`, "transport", "webrtc"},
 	} {
 		msg, ok := parseControl([]byte(tc.raw))
 		if !ok || msg.Type != "screen" || msg.Action != tc.wantAct || msg.Transport != tc.wantTrans {
@@ -326,6 +326,67 @@ func TestScreenValidation(t *testing.T) {
 	clean, candidates, err := filterOffer(offer.SDP + video + "a=candidate:" + candidateLine("8.8.8.8", "host") + "\r\na=candidate:" + candidateLine("10.0.0.2", "host") + "\r\n")
 	if err != nil || len(candidates) != 1 || strings.Contains(clean, "candidate:") || !strings.Contains(candidates[0].Candidate, "10.0.0.2") {
 		t.Fatal(err, candidates)
+	}
+}
+
+func TestScreenLegacyUDPFECFallsBackToWebRTC(t *testing.T) {
+	loop := newLoopback(t)
+	fake := &fakeScreen{keys: make(chan bool, 4)}
+	fake.permission.Store(true)
+	loop.svc.SetScreenStreamer(fake)
+	loop.svc.SetRemoteState(true, false)
+
+	phone := newSender(t)
+	tracks := make(chan *webrtc.TrackRemote, 1)
+	phone.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { tracks <- track })
+	if _, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+
+	messages := make(chan map[string]any, 16)
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var msg map[string]any
+		if json.Unmarshal(data.Data, &msg) == nil && msg["type"] == "screen-state" {
+			messages <- msg
+		}
+	})
+	next := func() map[string]any { t.Helper(); return receive(t, loop.ctx, messages) }
+	assertNoUDP := func(msg map[string]any) {
+		t.Helper()
+		if _, has := msg["udpPort"]; has {
+			t.Fatalf("unexpected udpPort in screen-state: %+v", msg)
+		}
+		if _, has := msg["udpKey"]; has {
+			t.Fatalf("unexpected udpKey in screen-state: %+v", msg)
+		}
+		if tr, has := msg["transport"]; has && tr == "udp_fec" {
+			t.Fatalf("unexpected udp_fec transport in screen-state: %+v", msg)
+		}
+	}
+
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	assertNoUDP(next())
+
+	if err := phone.control.SendText(`{"type":"screen","action":"transport","transport":"udp_fec"}`); err != nil {
+		t.Fatal(err)
+	}
+	assertNoUDP(next())
+
+	if err := phone.control.SendText(`{"type":"screen","action":"start","zoom":1,"follow":false,"transport":"udp_fec"}`); err != nil {
+		t.Fatal(err)
+	}
+	started := next()
+	assertNoUDP(started)
+	if active, _ := started["active"].(bool); !active {
+		t.Fatalf("expected legacy udp_fec start to activate WebRTC screen stream, got %+v", started)
+	}
+	track := receive(t, loop.ctx, tracks)
+	if err := track.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := track.ReadRTP(); err != nil {
+		t.Fatalf("expected WebRTC RTP video frame after legacy udp_fec start: %v", err)
 	}
 }
 

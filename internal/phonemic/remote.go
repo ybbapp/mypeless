@@ -765,6 +765,10 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			valid = true
 		case "transport":
 			valid = values.take("transport", &msg.Transport) && (msg.Transport == "webrtc" || msg.Transport == "udp_fec")
+			if valid && msg.Transport == "udp_fec" {
+				// Legacy UDP·FEC transport has been retired; normalize to WebRTC.
+				msg.Transport = "webrtc"
+			}
 		case "select-display", "solo-display":
 			if _, exists := values["displayId"]; exists {
 				valid = values.take("displayId", &msg.DisplayID)
@@ -801,6 +805,10 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			if valid {
 				if _, hasTransport := values["transport"]; hasTransport {
 					valid = values.take("transport", &msg.Transport) && (msg.Transport == "webrtc" || msg.Transport == "udp_fec")
+					if valid && msg.Transport == "udp_fec" {
+						// Legacy UDP·FEC transport has been retired; normalize to WebRTC.
+						msg.Transport = "webrtc"
+					}
 				}
 			}
 		}
