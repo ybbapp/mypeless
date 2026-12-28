@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"log"
 	"os"
 	"os/exec"
@@ -456,6 +461,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
 		}
 	})
+	phoneMic.SetIncomingImageHandler(func(_ context.Context, path, mime string) (bool, error) {
+		return attachIncomingPhoneImage(ctrl, path, mime)
+	})
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		hotkey.SetVisualSelectEscInterceptor(nil)
 		hotkey.SetMouseShakeActive(false)
@@ -795,6 +803,42 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		showMain()
 	}
 	return nil
+}
+
+const maxIncomingVisualBytes = 12 << 20
+
+func attachIncomingPhoneImage(ctrl *pipeline.Controller, path, _ string) (bool, error) {
+	if ctrl == nil || !ctrl.HasActiveRecording() || ctrl.VisualCaptureFull() {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxIncomingVisualBytes {
+		return false, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > maxIncomingVisualBytes {
+		return false, nil
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return false, nil
+	}
+	var mime string
+	switch format {
+	case "jpeg":
+		mime = "image/jpeg"
+	case "png":
+		mime = "image/png"
+	case "gif":
+		mime = "image/gif"
+	default:
+		return false, nil
+	}
+	anchor := ctrl.SnapshotVisualAnchor()
+	if !ctrl.AddVisualCaptureWithAnchor(data, mime, cfg.Width, cfg.Height, anchor) {
+		return false, nil
+	}
+	return true, nil
 }
 
 type pairClickTarget struct {

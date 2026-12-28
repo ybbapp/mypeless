@@ -1,6 +1,7 @@
 package phonemic
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,11 +39,12 @@ type fileControlMessage struct {
 }
 
 type fileResultMessage struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Name  string `json:"name,omitempty"`
-	Error string `json:"error,omitempty"`
+	Type           string `json:"type"`
+	ID             string `json:"id"`
+	OK             bool   `json:"ok"`
+	Name           string `json:"name,omitempty"`
+	AttachedVisual bool   `json:"attachedVisual,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 type activeFileTransfer struct {
@@ -89,6 +91,29 @@ func (rx *fileReceiver) close() {
 func WithDropDir(dir string) Option {
 	return func(s *Service) {
 		s.dropDir = strings.TrimSpace(dir)
+	}
+}
+
+// SetIncomingImageHandler registers a callback invoked when a dropped image
+// finishes transfer and passes validation. Returning (true, nil) consumes the
+// image (for example, attaching it to an active dictation session) and skips
+// pasting it into the foreground window.
+func (s *Service) SetIncomingImageHandler(fn func(ctx context.Context, path, mime string) (attached bool, err error)) {
+	s.mu.Lock()
+	s.onIncomingImage = fn
+	s.mu.Unlock()
+}
+
+func isDroppedImage(path, mime string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0]))
+	if strings.HasPrefix(base, "image/") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -394,6 +419,22 @@ func (s *Service) handleFileEnd(room *pairing, p *peer, dc *webrtc.DataChannel, 
 		_ = os.Remove(cur.path)
 		sendFileResult(dc, fileResultMessage{ID: cur.id, OK: false, Name: cur.name, Error: reason})
 		return
+	}
+
+	if isDroppedImage(cur.path, cur.mime) {
+		s.mu.Lock()
+		handler := s.onIncomingImage
+		s.mu.Unlock()
+		if handler != nil {
+			attached, err := handler(p.ctx, cur.path, cur.mime)
+			if err != nil {
+				log.Printf("phonemic: incoming image handler failed, falling back to paste: %v", err)
+			} else if attached {
+				_ = os.Remove(cur.path)
+				sendFileResult(dc, fileResultMessage{ID: cur.id, OK: true, Name: cur.name, AttachedVisual: true})
+				return
+			}
+		}
 	}
 
 	if err := desk.PasteFile(p.ctx, cur.path, cur.mime); err != nil {

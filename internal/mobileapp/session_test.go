@@ -318,7 +318,7 @@ func TestFileResultMatchesTransfer(t *testing.T) {
 	view := render(t, nil)
 	view.click("展开键盘")
 	view.click("传图或文件")
-	view.bounds("相册")
+	view.bounds("照片")
 	view.bounds("文件")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
