@@ -380,4 +380,96 @@ func TestRTPAssemblerH264AndH265RealPayloaderParity(t *testing.T) {
 			t.Fatalf("H265 Annex-B mismatch: got len=%d want len=%d", len(got.Data), len(annexB))
 		}
 	})
+
+	t.Run("H265DefaultAggregationAPAndFU", func(t *testing.T) {
+		payloader := &codecs.H265Payloader{} // SkipAggregation: false (default production mode)
+		bigIDR := make([]byte, 3000)
+		bigIDR[0] = 0x26 // IDR_W_RADL
+		bigIDR[1] = 0x01
+		for i := 2; i < len(bigIDR); i++ {
+			bigIDR[i] = byte(i * 3)
+		}
+		nalus := [][]byte{
+			{0x40, 0x01, 0x0c, 0x01, 0xff, 0xff}, // VPS
+			{0x42, 0x01, 0x01, 0x01, 0x60, 0x00}, // SPS
+			{0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62}, // PPS
+			bigIDR,                               // fragmented via H265 FU
+		}
+		var annexB []byte
+		var pkts []*rtp.Packet
+		seq := uint16(1000)
+		for _, nalu := range nalus {
+			annexB = append(annexB, 0, 0, 0, 1)
+			annexB = append(annexB, nalu...)
+			for _, p := range payloader.Payload(1200, nalu) {
+				pkts = append(pkts, makeRTP(seq, 27000, false, p))
+				seq++
+			}
+		}
+		// Flush any buffered aggregation packet (AP containing VPS+SPS+PPS).
+		if tail := payloader.Payload(1200, nil); len(tail) > 0 {
+			for _, p := range tail {
+				pkts = append(pkts, makeRTP(seq, 27000, false, p))
+				seq++
+			}
+		}
+		pkts[len(pkts)-1].Marker = true
+
+		a := newRTPAssembler(true, rtpDefaultMaxDelay, nil)
+		for _, p := range pkts {
+			a.Push(p)
+		}
+		got := a.Pop()
+		if got == nil {
+			t.Fatal("H265 default aggregation AP+FU frame did not pop immediately")
+		}
+		if !bytes.Equal(got.Data, annexB) {
+			t.Fatalf("H265 AP+FU Annex-B mismatch: got len=%d want len=%d", len(got.Data), len(annexB))
+		}
+	})
+}
+
+func TestRTPAssembler24fpsDoesNotFalseTimeout(t *testing.T) {
+	now := time.Unix(300, 0)
+	var drops int
+	a := newRTPAssembler(true, rtpDefaultMaxDelay, func(n uint16) {
+		drops += int(n)
+	})
+	a.now = func() time.Time { return now }
+
+	if a.maxLateTicks < 8100 {
+		t.Fatalf("maxLateTicks = %d, want >= 8100 (90ms to cover 2 frames at 24fps)", a.maxLateTicks)
+	}
+
+	// Emit an initial keyframe so hasPopped=true.
+	a.Push(makeRTP(1, 0, true, []byte{0x26, 0x01, 0xAA}))
+	if a.Pop() == nil {
+		t.Fatal("expected initial keyframe")
+	}
+
+	// 24fps frame spacing is 41.67ms = 3750 ticks (previously > 3150 maxLateTicks).
+	// Frame 2 (TS=3750) arrives with slight intra-frame reordering while frame 3
+	// (TS=7500) starts arriving early; wall clock is only +10ms (< 35ms).
+	fuStart := []byte{0x62, 0x01, 0x81, 0x11, 0x22} // H265 FU (type 49), S=1, nalType=1 (TRAIL_R)
+	fuEnd := []byte{0x62, 0x01, 0x41, 0x33, 0x44}   // H265 FU, E=1
+
+	a.Push(makeRTP(2, 3750, false, fuStart))
+	now = now.Add(5 * time.Millisecond)
+	// Next frame (TS=7500, +3750 ticks) arrives BEFORE fuEnd (seq 3).
+	a.Push(makeRTP(4, 7500, true, []byte{0x02, 0x01, 0x55}))
+	if a.Pop() != nil || drops != 0 {
+		t.Fatalf("24fps single-frame TS gap (3750 ticks) must not false-timeout (drops=%d)", drops)
+	}
+
+	// Now seq 3 arrives inside the wall-clock window: both frame 2 and frame 3 assemble cleanly!
+	now = now.Add(5 * time.Millisecond)
+	a.Push(makeRTP(3, 3750, true, fuEnd))
+	got2 := a.Pop()
+	if got2 == nil || got2.Timestamp != 3750 || drops != 0 {
+		t.Fatalf("expected clean frame 2 after mild reordering at 24fps, got=%+v drops=%d", got2, drops)
+	}
+	got3 := a.Pop()
+	if got3 == nil || got3.Timestamp != 7500 || got3.PrevDroppedPackets != 0 {
+		t.Fatalf("expected clean frame 3 at 24fps, got=%+v", got3)
+	}
 }

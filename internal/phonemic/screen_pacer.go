@@ -12,14 +12,40 @@ import (
 )
 
 const (
-	screenRTPMTU         = 1200
-	screenRTPClockRate   = 90000
-	screenPacerDirectMax = 24 // frames <= ~28 KB bypass pacer for 0ms latency
-	screenPacerMaxChunks = 4  // at most 3 tiny sleeps (<= 3-4ms total) even on huge keyframes
-	screenPacerMaxSpread = 4 * time.Millisecond
-	screenPacerQueueCap  = 16
-	screenPacerSlabSlots = 1024
+	screenRTPMTU               = 1200
+	screenRTPClockRate         = 90000
+	screenPacerDirectMax       = 24 // frames <= ~28 KB bypass pacer for 0ms latency
+	screenPacerMaxChunks       = 4  // at most 3 tiny sleeps (<= 3-4ms total) on medium frames
+	screenPacerMaxSpread       = 4 * time.Millisecond
+	screenPacerLargeFrameBytes = 32 * 1024
+	screenPacerLargeMaxChunks  = 8
+	screenPacerLargeMaxSpread  = 10 * time.Millisecond
+	screenPacerQueueCap        = 16
+	screenPacerSlabSlots       = 1024
 )
+
+func screenPacerSpreadAndChunks(bytes, numPackets int, keyframe bool, bps int64) (time.Duration, int) {
+	if bps < 32_000_000 {
+		bps = 32_000_000
+	}
+	maxSpread := screenPacerMaxSpread
+	maxChunks := screenPacerMaxChunks
+	if bytes > screenPacerLargeFrameBytes {
+		extra := time.Duration(bytes-screenPacerLargeFrameBytes) * (screenPacerLargeMaxSpread - screenPacerMaxSpread) / (128 * 1024)
+		if keyframe {
+			maxSpread = min(screenPacerLargeMaxSpread, screenPacerMaxSpread+extra)
+		} else {
+			maxSpread = min(6*time.Millisecond, screenPacerMaxSpread+extra)
+		}
+		maxChunks = screenPacerLargeMaxChunks
+	}
+	totalSpread := time.Duration(float64(bytes*8) / float64(bps) * float64(time.Second))
+	if totalSpread > maxSpread {
+		totalSpread = maxSpread
+	}
+	chunkSize := max(screenPacerDirectMax, (numPackets+maxChunks-1)/maxChunks)
+	return totalSpread, chunkSize
+}
 
 type pacedFrame struct {
 	packets  []*rtp.Packet
@@ -185,21 +211,15 @@ func (p *screenPacer) writePaced(ctx context.Context, frame pacedFrame) {
 		p.mu.Unlock()
 		return
 	}
-	// Never sleep more than screenPacerMaxChunks-1 times per frame, and track
-	// wall-clock budget so macOS timer slack can NEVER make the pacer fall
-	// behind 60fps scroll frames.
-	chunkSize := max(screenPacerDirectMax, (n+screenPacerMaxChunks-1)/screenPacerMaxChunks)
-	chunks := (n + chunkSize - 1) / chunkSize
+	// Never sleep more than maxChunks-1 times per frame, and track wall-clock
+	// budget so macOS timer slack can NEVER make the pacer fall behind 60fps
+	// scroll frames. Large keyframes (>32KB) get a modestly wider spread (<=10ms)
+	// so they don't overrun Android's default 224KB UDP receive buffer.
 	p.mu.Lock()
 	bps := p.targetBps
 	p.mu.Unlock()
-	if bps < 32_000_000 {
-		bps = 32_000_000
-	}
-	totalSpread := time.Duration(float64(frame.bytes*8) / float64(bps) * float64(time.Second))
-	if totalSpread > screenPacerMaxSpread {
-		totalSpread = screenPacerMaxSpread
-	}
+	totalSpread, chunkSize := screenPacerSpreadAndChunks(frame.bytes, n, frame.keyframe, bps)
+	chunks := (n + chunkSize - 1) / chunkSize
 	// If more frames are already queued behind us, skip sleeping to drain immediately.
 	start := time.Now()
 	var timer *time.Timer

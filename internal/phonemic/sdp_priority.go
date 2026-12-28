@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pion/webrtc/v4"
 )
@@ -14,10 +15,12 @@ const (
 	iceTypePrefHost uint32 = 126
 
 	// localPreference tiers for UDP host candidates (zero candidate dropping).
-	iceLocalPrefDirectLAN uint32 = 65535 // matches direct signaling localIP or same subnet physical interface
-	iceLocalPrefOtherLAN  uint32 = 49152 // other physical private LAN IPv4
-	iceLocalPrefVirtual   uint32 = 32768 // virtual bridge / VLAN / non-primary interface
-	iceLocalPrefOverlay   uint32 = 16384 // Tailscale CGNAT (100.64.0.0/10) / utun / link-local
+	iceLocalPrefSameSubnetLAN uint32 = 65535 // physical NIC sharing an L2 subnet with a peer host IP or direct non-NAT signaling
+	iceLocalPrefDirectLAN     uint32 = iceLocalPrefSameSubnetLAN
+	iceLocalPrefSignalingNAT  uint32 = 57344 // direct signaling localIP when signaling crossed a router/NAT
+	iceLocalPrefOtherLAN      uint32 = 49152 // other physical private LAN IPv4
+	iceLocalPrefVirtual       uint32 = 32768 // virtual bridge / VLAN / non-primary interface
+	iceLocalPrefOverlay       uint32 = 16384 // Tailscale CGNAT (100.64.0.0/10) / utun / link-local
 )
 
 type localInterfaceClass int
@@ -40,9 +43,12 @@ type candidatePrioritizer struct {
 	directPrefixes []netip.Prefix
 	byIP           map[netip.Addr]localInterfaceEntry
 	allPrefixes    []localInterfaceEntry
+
+	mu            sync.RWMutex
+	remoteHostIPs map[netip.Addr]struct{}
 }
 
-func newCandidatePrioritizer(directLocalIP, directRemoteIP netip.Addr) candidatePrioritizer {
+func newCandidatePrioritizer(directLocalIP, directRemoteIP netip.Addr) *candidatePrioritizer {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return newCandidatePrioritizerFromInterfaces(directLocalIP, directRemoteIP, nil, nil)
@@ -54,11 +60,12 @@ func newCandidatePrioritizerFromInterfaces(
 	directLocalIP, directRemoteIP netip.Addr,
 	ifaces []net.Interface,
 	addrs func(*net.Interface) ([]net.Addr, error),
-) candidatePrioritizer {
-	p := candidatePrioritizer{
+) *candidatePrioritizer {
+	p := &candidatePrioritizer{
 		directLocalIP:  directLocalIP.Unmap().WithZone(""),
 		directRemoteIP: directRemoteIP.Unmap().WithZone(""),
 		byIP:           make(map[netip.Addr]localInterfaceEntry),
+		remoteHostIPs:  make(map[netip.Addr]struct{}),
 	}
 	if addrs == nil {
 		return p
@@ -112,7 +119,122 @@ func rfc8445Priority(typePref, localPref, componentID uint32) uint32 {
 	return (typePref << 24) + (localPref << 8) + (256 - componentID)
 }
 
-func (p candidatePrioritizer) localPreference(ip netip.Addr) uint32 {
+func (p *candidatePrioritizer) resetRemoteHostIPs() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	clear(p.remoteHostIPs)
+	p.mu.Unlock()
+}
+
+func (p *candidatePrioritizer) observeRemoteCandidateInit(init webrtc.ICECandidateInit) {
+	if p == nil || init.Candidate == "" {
+		return
+	}
+	ip, ok := extractPrivateHostIP(init.Candidate)
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	if p.remoteHostIPs == nil {
+		p.remoteHostIPs = make(map[netip.Addr]struct{})
+	}
+	p.remoteHostIPs[ip] = struct{}{}
+	p.mu.Unlock()
+}
+
+func (p *candidatePrioritizer) observeRemoteCandidates(inits []webrtc.ICECandidateInit) {
+	if p == nil || len(inits) == 0 {
+		return
+	}
+	for _, init := range inits {
+		p.observeRemoteCandidateInit(init)
+	}
+}
+
+func extractPrivateHostIP(raw string) (netip.Addr, bool) {
+	body := strings.TrimPrefix(raw, "a=candidate:")
+	body = strings.TrimPrefix(body, "candidate:")
+	fields := strings.Fields(body)
+	if len(fields) < 8 {
+		return netip.Addr{}, false
+	}
+	if !strings.EqualFold(fields[2], "udp") || fields[6] != "typ" || !strings.EqualFold(fields[7], "host") {
+		return netip.Addr{}, false
+	}
+	ip, err := netip.ParseAddr(fields[4])
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	ip = ip.Unmap().WithZone("")
+	if !lanIP(ip) || isCGNATIP(ip) || ip.IsLinkLocalUnicast() || !ip.Is4() || !ip.IsPrivate() {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+func (p *candidatePrioritizer) isDirectSameSubnet() bool {
+	if p == nil || !p.directLocalIP.IsValid() || !p.directRemoteIP.IsValid() {
+		return false
+	}
+	for _, prefix := range p.directPrefixes {
+		if prefix.Contains(p.directRemoteIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *candidatePrioritizer) localMatchesRemoteHostSubnet(entry localInterfaceEntry) bool {
+	if p == nil || entry.class != ifaceClassPhysical || !entry.prefix.IsValid() {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for remoteIP := range p.remoteHostIPs {
+		if entry.prefix.Contains(remoteIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *candidatePrioritizer) hasAnyRemoteHostSubnetMatch() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.remoteHostIPs) == 0 {
+		return false
+	}
+	for _, entry := range p.allPrefixes {
+		if entry.class != ifaceClassPhysical || !entry.prefix.IsValid() {
+			continue
+		}
+		for remoteIP := range p.remoteHostIPs {
+			if entry.prefix.Contains(remoteIP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *candidatePrioritizer) matchesAnyLocalPrefixClass(ip netip.Addr, class localInterfaceClass) bool {
+	if p == nil || !ip.IsValid() {
+		return false
+	}
+	for _, entry := range p.allPrefixes {
+		if entry.class == class && entry.prefix.IsValid() && entry.prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *candidatePrioritizer) localPreference(ip netip.Addr) uint32 {
 	ip = ip.Unmap().WithZone("")
 	if !ip.IsValid() {
 		return iceLocalPrefVirtual
@@ -133,21 +255,44 @@ func (p candidatePrioritizer) localPreference(ip netip.Addr) uint32 {
 		}
 	}
 
-	// Tier 1: exact match to direct signaling localIP or same subnet on a physical interface.
-	if p.directLocalIP.IsValid() && ip == p.directLocalIP {
-		return iceLocalPrefDirectLAN
+	// Tier 1a: local physical NIC sharing an L2 subnet with any observed remote
+	// private physical host IP (e.g. en1=10.1.0.99/16 matching peer 10.1.0.209).
+	if isLocal && p.localMatchesRemoteHostSubnet(entry) {
+		return iceLocalPrefSameSubnetLAN
 	}
-	if p.directRemoteIP.IsValid() && ip == p.directRemoteIP {
-		return iceLocalPrefDirectLAN
-	}
-	for _, prefix := range p.directPrefixes {
-		if prefix.Contains(ip) {
-			return iceLocalPrefDirectLAN
+
+	// Tier 1b: direct non-NAT signaling (directLocalIP and directRemoteIP share
+	// the same subnet on a physical interface).
+	if p.isDirectSameSubnet() {
+		if p.directLocalIP.IsValid() && ip == p.directLocalIP {
+			return iceLocalPrefSameSubnetLAN
 		}
-	}
-	if isLocal && entry.class == ifaceClassPhysical && entry.prefix.IsValid() {
-		if p.directRemoteIP.IsValid() && entry.prefix.Contains(p.directRemoteIP) {
-			return iceLocalPrefDirectLAN
+		if p.directRemoteIP.IsValid() && ip == p.directRemoteIP {
+			return iceLocalPrefSameSubnetLAN
+		}
+		for _, prefix := range p.directPrefixes {
+			if prefix.Contains(ip) {
+				return iceLocalPrefSameSubnetLAN
+			}
+		}
+		if isLocal && entry.class == ifaceClassPhysical && entry.prefix.IsValid() {
+			if p.directRemoteIP.IsValid() && entry.prefix.Contains(p.directRemoteIP) {
+				return iceLocalPrefSameSubnetLAN
+			}
+		}
+	} else {
+		if isLocal && entry.class == ifaceClassPhysical && entry.prefix.IsValid() {
+			if p.directRemoteIP.IsValid() && entry.prefix.Contains(p.directRemoteIP) {
+				return iceLocalPrefSameSubnetLAN
+			}
+		}
+		// Signaling crossed a router/NAT: keep signaling localIP above unrelated
+		// LANs, VLANs, and Tailscale, but strictly below true same-subnet NICs.
+		if p.directLocalIP.IsValid() && ip == p.directLocalIP {
+			if p.directRemoteIP.IsValid() || p.hasAnyRemoteHostSubnetMatch() {
+				return iceLocalPrefSignalingNAT
+			}
+			return iceLocalPrefSameSubnetLAN
 		}
 	}
 
@@ -166,12 +311,56 @@ func (p candidatePrioritizer) localPreference(ip netip.Addr) uint32 {
 	return iceLocalPrefVirtual
 }
 
+// remoteLocalPreference scores a peer's UDP host candidate without ever using
+// directLocalIP/directRemoteIP to demote a peer's physical private LAN address.
+func (p *candidatePrioritizer) remoteLocalPreference(ip netip.Addr) uint32 {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() {
+		return iceLocalPrefVirtual
+	}
+
+	// Tier 4: Tailscale CGNAT (100.64.0.0/10), overlay, or link-local.
+	if isCGNATIP(ip) || ip.IsLinkLocalUnicast() {
+		return iceLocalPrefOverlay
+	}
+
+	// Tier 1: remote host candidate sharing an L2 subnet with any local physical NIC.
+	if p.matchesAnyLocalPrefixClass(ip, ifaceClassPhysical) {
+		return iceLocalPrefSameSubnetLAN
+	}
+
+	// Tier 3/4: remote IP matching only a local virtual/overlay NIC subnet.
+	if p.matchesAnyLocalPrefixClass(ip, ifaceClassVirtual) {
+		return iceLocalPrefVirtual
+	}
+	if p.matchesAnyLocalPrefixClass(ip, ifaceClassOverlay) {
+		return iceLocalPrefOverlay
+	}
+
+	// Tier 2: other private LAN / loopback address on the peer.
+	if ip.Is4() && (ip.IsPrivate() || ip.IsLoopback()) {
+		return iceLocalPrefOtherLAN
+	}
+	if ip.IsPrivate() {
+		return iceLocalPrefOtherLAN
+	}
+	return iceLocalPrefVirtual
+}
+
 // prioritizeCandidateValue rewrites the RFC 8445 priority field of a UDP host
 // candidate attribute value (without the "a=candidate:" prefix; an optional
 // "candidate:" prefix is preserved). All other candidate fields, TCP
 // candidates, non-host candidates, mDNS addresses, and malformed inputs are
 // returned unmodified. No candidates are ever dropped.
-func prioritizeCandidateValue(raw string, p candidatePrioritizer) string {
+func prioritizeCandidateValue(raw string, p *candidatePrioritizer) string {
+	return rewriteCandidatePriority(raw, p.localPreference)
+}
+
+func prioritizeRemoteCandidateValue(raw string, p *candidatePrioritizer) string {
+	return rewriteCandidatePriority(raw, p.remoteLocalPreference)
+}
+
+func rewriteCandidatePriority(raw string, score func(netip.Addr) uint32) string {
 	prefix := ""
 	body := raw
 	if strings.HasPrefix(body, "candidate:") {
@@ -199,13 +388,13 @@ func prioritizeCandidateValue(raw string, p candidatePrioritizer) string {
 	if !lanIP(ip) {
 		return raw
 	}
-	localPref := p.localPreference(ip)
+	localPref := score(ip)
 	newPrio := rfc8445Priority(iceTypePrefHost, localPref, uint32(comp))
 	fields[3] = strconv.FormatUint(uint64(newPrio), 10)
 	return prefix + strings.Join(fields, " ")
 }
 
-func prioritizeCandidateInit(init webrtc.ICECandidateInit, p candidatePrioritizer) webrtc.ICECandidateInit {
+func prioritizeCandidateInit(init webrtc.ICECandidateInit, p *candidatePrioritizer) webrtc.ICECandidateInit {
 	if init.Candidate == "" {
 		return init
 	}
@@ -213,10 +402,26 @@ func prioritizeCandidateInit(init webrtc.ICECandidateInit, p candidatePrioritize
 	return init
 }
 
+func prioritizeRemoteCandidateInit(init webrtc.ICECandidateInit, p *candidatePrioritizer) webrtc.ICECandidateInit {
+	if init.Candidate == "" {
+		return init
+	}
+	init.Candidate = prioritizeRemoteCandidateValue(init.Candidate, p)
+	return init
+}
+
 // prioritizeSDPCandidates rewrites priorities of UDP host candidate lines
 // in an SDP payload while preserving line endings, all other attributes, and
 // every candidate line (zero drops).
-func prioritizeSDPCandidates(rawSDP string, p candidatePrioritizer) string {
+func prioritizeSDPCandidates(rawSDP string, p *candidatePrioritizer) string {
+	return rewriteSDPCandidates(rawSDP, p.localPreference)
+}
+
+func prioritizeRemoteSDPCandidates(rawSDP string, p *candidatePrioritizer) string {
+	return rewriteSDPCandidates(rawSDP, p.remoteLocalPreference)
+}
+
+func rewriteSDPCandidates(rawSDP string, score func(netip.Addr) uint32) string {
 	if rawSDP == "" || !strings.Contains(rawSDP, "a=candidate:") {
 		return rawSDP
 	}
@@ -231,7 +436,7 @@ func prioritizeSDPCandidates(rawSDP string, p candidatePrioritizer) string {
 			continue
 		}
 		val := strings.TrimPrefix(line, "a=candidate:")
-		updated := prioritizeCandidateValue(val, p)
+		updated := rewriteCandidatePriority(val, score)
 		if updated != val {
 			lines[i] = "a=candidate:" + updated
 			changed = true
