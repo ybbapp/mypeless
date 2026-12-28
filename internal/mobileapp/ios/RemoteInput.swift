@@ -320,7 +320,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var savedSystemVolume: Float = 0.5
     private var volumeBaseline: Float = 0.5
     private var lastObservedVolume: Float = 0.5
-    private var volumeNeedsRestore = false
+    private var volumeTouchedByUser = false
     private var volumeStartupIgnoreUntil: TimeInterval = 0
     private var pendingVolumeResetTarget: Float?
     private var pendingVolumeResetDeadline: TimeInterval = 0
@@ -1824,50 +1824,30 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             volumeSessionActivatedByUs = false
         }
 
-        let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 120, height: 40))
+        let volumeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         volumeView.alpha = 0.01
         volumeView.clipsToBounds = true
         volumeView.isUserInteractionEnabled = false
         volumeView.isAccessibilityElement = false
         volumeView.accessibilityElementsHidden = true
         window.addSubview(volumeView)
-        volumeView.layoutIfNeeded()
         hiddenVolumeView = volumeView
 
         savedSystemVolume = session.outputVolume
-        // Keep the working baseline well away from 0.0 and 1.0 so hardware
-        // volume-down (when phone starts at 0%) and volume-up (at 100%) both
-        // always trigger AVAudioSession.outputVolume KVO events.
-        volumeBaseline = min(max(savedSystemVolume, 0.25), 0.75)
+        volumeBaseline = savedSystemVolume
         lastObservedVolume = savedSystemVolume
-        let needsInitialNudge = abs(savedSystemVolume - volumeBaseline) > 0.005
-        volumeNeedsRestore = needsInitialNudge
+        volumeTouchedByUser = false
         volumeControlActive = true
         volumeResetGeneration += 1
         pendingVolumeResetTarget = nil
         pendingVolumeResetDeadline = 0
-        volumeStartupIgnoreUntil = ProcessInfo.processInfo.systemUptime + (needsInitialNudge ? 0.25 : 0.12)
+        volumeStartupIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.15
 
         volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
             guard let newValue = change.newValue else { return }
             let oldValue = change.oldValue
             DispatchQueue.main.async { [weak self] in
                 self?.handleOutputVolumeChange(oldValue: oldValue, newValue: newValue)
-            }
-        }
-
-        if needsInitialNudge {
-            let startGen = volumeResetGeneration
-            scheduleVolumeReset(delay: 0.04)
-            // Retry once in case MPVolumeSlider finishes binding a tick later.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                guard let self, self.volumeControlActive, self.volumeResetGeneration == startGen + 1 else { return }
-                let current = AVAudioSession.sharedInstance().outputVolume
-                if abs(current - self.volumeBaseline) > 0.03 {
-                    self.pendingVolumeResetTarget = self.volumeBaseline
-                    self.pendingVolumeResetDeadline = ProcessInfo.processInfo.systemUptime + 0.35
-                    self.setSystemVolume(self.volumeBaseline, in: self.hiddenVolumeView)
-                }
             }
         }
     }
@@ -1901,7 +1881,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         let delta = newValue - previous
         lastObservedVolume = newValue
         guard abs(delta) > 0.001 else { return }
-        volumeNeedsRestore = true
+        volumeTouchedByUser = true
         let action = delta > 0 ? "volume-up" : "volume-down"
         PluginHost.emit("remoteinput", "volumeKey", ["action": action])
         let resetDelay: TimeInterval = (newValue <= 0.125 || newValue >= 0.875) ? 0.04 : 0.08
@@ -1915,21 +1895,21 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         pendingVolumeResetTarget = nil
         pendingVolumeResetDeadline = 0
         guard volumeControlActive else {
-            volumeNeedsRestore = false
+            volumeTouchedByUser = false
             hiddenVolumeView?.removeFromSuperview()
             hiddenVolumeView = nil
             return
         }
         volumeControlActive = false
-        let needsRestore = volumeNeedsRestore
-        volumeNeedsRestore = false
+        let touched = volumeTouchedByUser
+        volumeTouchedByUser = false
         let viewToRemove = hiddenVolumeView
         hiddenVolumeView = nil
         let current = AVAudioSession.sharedInstance().outputVolume
         let restore = savedSystemVolume
-        if needsRestore && abs(current - restore) > 0.005, let viewToRemove {
+        if touched && abs(current - restore) > 0.005, let viewToRemove {
             setSystemVolume(restore, in: viewToRemove)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 viewToRemove.removeFromSuperview()
             }
         } else {
