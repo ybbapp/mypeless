@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -122,6 +123,7 @@ internal class IMEKeyboard(
     val bodyHeight = IMELayoutSpec.bodyHeightPx(landscape, density, heightPreset)
     var secureCollapsed: Boolean = false
         private set
+    var onHeightChanged: (() -> Unit)? = null
     val currentHeightPx: Int
         get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density, preset = heightPreset)
 
@@ -359,6 +361,7 @@ internal class IMEKeyboard(
                 popupOverlay.layoutParams = it
             }
         }
+        onHeightChanged?.invoke()
         requestLayout()
         invalidate()
     }
@@ -921,6 +924,21 @@ internal class KeyboardSurface(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         layoutKeyRects()
+        updateSystemGestureExclusion(w, h)
+    }
+
+    private fun updateSystemGestureExclusion(w: Int, h: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (w <= 0 || h <= 0) {
+            systemGestureExclusionRects = emptyList()
+            return
+        }
+        val bands = IMELayoutSpec.computeSystemGestureExclusionRects(
+            widthPx = w,
+            heightPx = h,
+            density = resources.displayMetrics.density
+        )
+        systemGestureExclusionRects = bands.map { Rect(it.left, it.top, it.right, it.bottom) }
     }
 
     private fun layoutKeyRects() {
@@ -1044,20 +1062,22 @@ internal class KeyboardSurface(
     }
 
     private fun shouldSuppressFastTypingSwitch(key: KeySpec, x: Float, y: Float, nowMs: Long): Boolean {
-        val isSwitch = key.kind == KeyKind.LANG_TOGGLE ||
-            (page == KeyboardPage.LETTERS && (key.kind == KeyKind.PAGE_NUMBERS || key.kind == KeyKind.PAGE_SYMBOLS))
+        val isPageSwitch = page == KeyboardPage.LETTERS &&
+            (key.kind == KeyKind.PAGE_NUMBERS || key.kind == KeyKind.PAGE_SYMBOLS)
+        val isSwitch = key.kind == KeyKind.LANG_TOGGLE || isPageSwitch
         if (!isSwitch) return false
         val elapsed = if (lastLetterKeyMs > 0L) nowMs - lastLetterKeyMs else Long.MAX_VALUE
-        if (elapsed !in 0L until 180L) return false
         val r = key.hitRect
         if (r.width() <= 0f || r.height() <= 0f) return false
         val nx = (x - r.left) / r.width()
         val ny = (y - r.top) / r.height()
-        return if (ime.imeSession.composing) {
-            nx < 0.24f || nx > 0.76f || ny < 0.34f
-        } else {
-            nx < 0.18f || nx > 0.82f || ny < 0.24f
-        }
+        return IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(
+            elapsedSinceLetterMs = elapsed,
+            composing = ime.imeSession.composing,
+            nx = nx,
+            ny = ny,
+            isLeftEdgeKey = isPageSwitch
+        )
     }
 
     private fun activeCompoundSwipeTrack(key: KeySpec): PointerTrack? {

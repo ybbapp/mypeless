@@ -26,14 +26,17 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsetsController
 import android.view.WindowManager
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -159,7 +162,9 @@ class MypelessIME : InputMethodService() {
     private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
     private val syncedClipboardStore by lazy { SyncedClipboardStore(noBackupFilesDir) }
 
+    private lateinit var imeRoot: FrameLayout
     private lateinit var keyboard: IMEKeyboard
+    private var imeInsets = ImeInsets(0, 0, 0)
     private lateinit var preview: TextView
     private lateinit var scroll: ScrollView
 
@@ -415,21 +420,121 @@ class MypelessIME : InputMethodService() {
     private fun readKeyboardHeightPreset(): KeyboardHeightPreset =
         KeyboardHeightPreset.fromPref(imePrefs.getString("keyboardHeight", null))
 
-    private fun ensureKeyboardUpToDate() {
+    private fun createImeRoot(): FrameLayout {
+        val root = FrameLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        // Attach on imeRoot inside mInputFrame (not decorView) so OEMs with
+        // mImeDrawsImeNavBar=true that already consume navigationBars.bottom do not double-pad.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val next = IMELayoutSpec.resolveImeInsets(
+                navLeftPx = nav.left,
+                navRightPx = nav.right,
+                navBottomPx = nav.bottom,
+                cutoutLeftPx = cutout.left,
+                cutoutRightPx = cutout.right,
+                cutoutBottomPx = cutout.bottom
+            )
+            applyImeInsets(next)
+            insets
+        }
+        return root
+    }
+
+    private fun applyImeInsets(next: ImeInsets) {
+        if (!::imeRoot.isInitialized) return
+        imeInsets = next
+        if (imeRoot.paddingLeft != next.left ||
+            imeRoot.paddingTop != 0 ||
+            imeRoot.paddingRight != next.right ||
+            imeRoot.paddingBottom != next.bottom
+        ) {
+            imeRoot.setPadding(next.left, 0, next.right, next.bottom)
+        }
+        syncImeRootLayout()
+    }
+
+    private fun syncImeRootLayout() {
+        if (!::imeRoot.isInitialized || !::keyboard.isInitialized) return
+        imeRoot.setBackgroundColor(keyboard.canvasBg)
+        val kbH = keyboard.currentHeightPx
+        val kbLp = keyboard.layoutParams as? FrameLayout.LayoutParams
+        if (kbLp == null) {
+            keyboard.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                kbH,
+                Gravity.TOP
+            )
+        } else if (kbLp.height != kbH || kbLp.gravity != Gravity.TOP || kbLp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+            kbLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            kbLp.height = kbH
+            kbLp.gravity = Gravity.TOP
+            keyboard.layoutParams = kbLp
+        }
+        val totalH = kbH + imeInsets.bottom
+        val rootLp = imeRoot.layoutParams
+        if (rootLp == null) {
+            imeRoot.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                totalH
+            )
+        } else if (rootLp.height != totalH || rootLp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+            rootLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            rootLp.height = totalH
+            imeRoot.layoutParams = rootLp
+        }
+    }
+
+    private fun buildKeyboardInRoot(preset: KeyboardHeightPreset, freshRoot: Boolean) {
+        if (::keyboard.isInitialized) {
+            keyboard.onHeightChanged = null
+            keyboard.cleanup()
+        }
+        if (!::imeRoot.isInitialized || freshRoot) {
+            if (::imeRoot.isInitialized) {
+                imeRoot.removeAllViews()
+            }
+            imeRoot = createImeRoot()
+        } else {
+            imeRoot.removeAllViews()
+        }
+        keyboard = IMEKeyboard(keyboardHost, preset).apply {
+            onHeightChanged = { syncImeRootLayout() }
+        }
+        imeRoot.setBackgroundColor(keyboard.canvasBg)
+        imeRoot.setPadding(imeInsets.left, 0, imeInsets.right, imeInsets.bottom)
+        imeRoot.addView(
+            keyboard,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                keyboard.currentHeightPx,
+                Gravity.TOP
+            )
+        )
+        if (!freshRoot) {
+            setInputView(imeRoot)
+        }
+        syncImeRootLayout()
+        ViewCompat.requestApplyInsets(imeRoot)
+    }
+
+    private fun ensureKeyboardUpToDate(): Boolean {
         val desiredPreset = readKeyboardHeightPreset()
         val currentDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val currentLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (!::keyboard.isInitialized ||
+            !::imeRoot.isInitialized ||
             keyboard.heightPreset != desiredPreset ||
             keyboard.dark != currentDark ||
             keyboard.landscape != currentLandscape
         ) {
-            if (::keyboard.isInitialized) {
-                keyboard.cleanup()
-            }
-            keyboard = IMEKeyboard(keyboardHost, desiredPreset)
-            setInputView(keyboard)
+            buildKeyboardInRoot(desiredPreset, freshRoot = false)
+            return true
         }
+        syncImeRootLayout()
+        return false
     }
 
     private fun syncImeWindowSystemBars() {
@@ -444,52 +549,77 @@ class MypelessIME : InputMethodService() {
         } else {
             Color.parseColor(if (dark) "#0E1219" else "#ECEFF4")
         }
+        if (::imeRoot.isInitialized) {
+            imeRoot.setBackgroundColor(navColor)
+        }
         runCatching {
-            win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-            @Suppress("DEPRECATION")
-            win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
-            @Suppress("DEPRECATION")
-            win.navigationBarColor = navColor
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                win.navigationBarDividerColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                @Suppress("DEPRECATION")
+                win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
+                @Suppress("DEPRECATION")
+                win.navigationBarColor = navColor
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    @Suppress("DEPRECATION")
+                    win.navigationBarDividerColor = Color.TRANSPARENT
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 win.isNavigationBarContrastEnforced = false
             }
-            val decor = win.decorView
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val appearance = if (dark) 0 else WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                win.insetsController?.setSystemBarsAppearance(
-                    appearance,
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                @Suppress("DEPRECATION")
-                var flags = decor.systemUiVisibility
-                @Suppress("DEPRECATION")
-                flags = if (dark) {
-                    flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
-                } else {
-                    flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                }
-                @Suppress("DEPRECATION")
-                decor.systemUiVisibility = flags
-            }
+            WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = !dark
         }
     }
 
     override fun onCreateInputView(): View {
-        if (::keyboard.isInitialized) {
-            keyboard.cleanup()
-        }
-        keyboard = IMEKeyboard(keyboardHost, readKeyboardHeightPreset())
+        buildKeyboardInRoot(readKeyboardHeightPreset(), freshRoot = true)
         syncImeWindowSystemBars()
-        return keyboard
+        return imeRoot
     }
 
     override fun onWindowShown() {
         super.onWindowShown()
         syncImeWindowSystemBars()
+        if (::imeRoot.isInitialized) {
+            ViewCompat.requestApplyInsets(imeRoot)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!::keyboard.isInitialized) {
+            syncImeWindowSystemBars()
+            return
+        }
+        val rebuilt = ensureKeyboardUpToDate()
+        if (rebuilt) {
+            currentInputEditorInfo?.let { keyboard.reset(it, currentProfile, oneHandedMode) }
+            keyboard.setSecureCollapsed(
+                IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
+            )
+            when {
+                voiceVisible -> {
+                    keyboard.setBodyMode(BodyMode.VOICE)
+                    lastVoicePanelSignature = ""
+                    renderVoicePanel()
+                }
+                drawerVisible -> {
+                    keyboard.setBodyMode(BodyMode.DRAWER)
+                    renderDrawer()
+                }
+                candidateExpanded -> {
+                    keyboard.setBodyMode(BodyMode.CANDIDATE_GRID)
+                }
+                else -> {
+                    keyboard.setBodyMode(BodyMode.TYPING)
+                }
+            }
+            refreshTopStrip()
+        }
+        syncImeWindowSystemBars()
+        if (::imeRoot.isInitialized) {
+            ViewCompat.requestApplyInsets(imeRoot)
+        }
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false

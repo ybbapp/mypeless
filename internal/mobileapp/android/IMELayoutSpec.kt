@@ -114,6 +114,10 @@ internal object IMELayoutSpec {
     // Subtle top edge corner radius for seamless transition into host app content
     const val KEYBOARD_TOP_CORNER_RADIUS_DP = 12
 
+    // Android API 29+ View.setSystemGestureExclusionRects cap per vertical edge
+    const val SYSTEM_GESTURE_EXCLUSION_MAX_HEIGHT_DP = 200
+    const val SYSTEM_GESTURE_EXCLUSION_EDGE_WIDTH_DP = 48
+
     // Inline Autofill chip geometry inside TopStrip (API 30+)
     const val PORTRAIT_INLINE_CHIP_HEIGHT_DP = 34
     const val LANDSCAPE_INLINE_CHIP_HEIGHT_DP = 28
@@ -239,6 +243,49 @@ internal object IMELayoutSpec {
     }
 
     /**
+     * Resolves safe-area insets for the outer IME container from navigationBars and
+     * displayCutout without ever adding top/statusBar insets.
+     */
+    fun resolveImeInsets(
+        navLeftPx: Int,
+        navRightPx: Int,
+        navBottomPx: Int,
+        cutoutLeftPx: Int,
+        cutoutRightPx: Int,
+        cutoutBottomPx: Int
+    ): ImeInsets = ImeInsets(
+        left = maxOf(0, navLeftPx, cutoutLeftPx),
+        right = maxOf(0, navRightPx, cutoutRightPx),
+        bottom = maxOf(0, navBottomPx, cutoutBottomPx)
+    )
+
+    /**
+     * Computes bottom-anchored left/right system gesture exclusion bands for API 29+.
+     * Floors maxHeightDp * density so each side stays strictly <= 200dp across all DPIs
+     * while prioritizing rows 3 -> 2 -> 1 against side back-gesture hijacking.
+     */
+    fun computeSystemGestureExclusionRects(
+        widthPx: Int,
+        heightPx: Int,
+        density: Float,
+        edgeWidthDp: Int = SYSTEM_GESTURE_EXCLUSION_EDGE_WIDTH_DP,
+        maxHeightDp: Int = SYSTEM_GESTURE_EXCLUSION_MAX_HEIGHT_DP
+    ): List<GestureExclusionBand> {
+        if (widthPx <= 0 || heightPx <= 0 || density <= 0f || edgeWidthDp <= 0 || maxHeightDp <= 0) {
+            return emptyList()
+        }
+        val maxHeightPx = (maxHeightDp * density).toInt().coerceAtLeast(0)
+        val excludedHeightPx = minOf(heightPx, maxHeightPx)
+        val edgeWidthPx = dpToPx(edgeWidthDp, density).coerceIn(0, widthPx / 2)
+        if (excludedHeightPx <= 0 || edgeWidthPx <= 0) return emptyList()
+        val topPx = (heightPx - excludedHeightPx).coerceAtLeast(0)
+        return listOf(
+            GestureExclusionBand(left = 0, top = topPx, right = edgeWidthPx, bottom = heightPx),
+            GestureExclusionBand(left = widthPx - edgeWidthPx, top = topPx, right = widthPx, bottom = heightPx)
+        )
+    }
+
+    /**
      * Computes contentTopInsets/visibleTopInsets relative to the IME window's decorView.
      * - When SoftInputWindow wraps content (decorH = keyboardHeight + navInset, kbTop = 0),
      *   returns 0 so the app stops right above the keyboard without overlapping TopStrip.
@@ -306,6 +353,19 @@ internal object IMELayoutSpec {
     }
 }
 
+internal data class ImeInsets(
+    val left: Int,
+    val right: Int,
+    val bottom: Int
+)
+
+internal data class GestureExclusionBand(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+)
+
 internal enum class OneHandedMode(val prefValue: String, val label: String) {
     NORMAL("normal", "单手模式"),
     LEFT("left", "左手模式"),
@@ -355,6 +415,26 @@ internal data class CompoundPunctuation(
 internal object IMEKeyboardLayoutSpec {
     const val COMPOUND_SWIPE_UP_THRESHOLD_DP = 16f
     const val DOUBLE_SPACE_PERIOD_MS = 400L
+    const val FAST_TYPING_SWITCH_GUARD_MS = 120L
+
+    /**
+     * Guards against accidental thumb rollovers onto bottom-row `123` / `中⇄英` right after
+     * a letter key without swallowing deliberate taps on the key face or outer left edge.
+     */
+    fun shouldSuppressFastTypingSwitch(
+        elapsedSinceLetterMs: Long,
+        composing: Boolean,
+        nx: Float,
+        ny: Float,
+        isLeftEdgeKey: Boolean = false
+    ): Boolean {
+        if (elapsedSinceLetterMs !in 0L until FAST_TYPING_SWITCH_GUARD_MS) return false
+        val topLimit = if (composing) 0.16f else 0.12f
+        val sideLimit = if (composing) 0.10f else 0.08f
+        val nearLeft = !isLeftEdgeKey && nx < sideLimit
+        val nearRight = nx > 1f - sideLimit
+        return nearLeft || nearRight || ny < topLimit
+    }
 
     private val LETTERS_ROWS = listOf(
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
