@@ -667,7 +667,7 @@ func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *we
 				if s.lease != nil {
 					ep := s.lease.Endpoint()
 					pid = ep.PID
-					modelName = configValue(ep.Model, ep.ModelID)
+					modelName = configValue(ep.ModelID, ep.Model)
 				}
 				if modelName == "" {
 					modelName = s.spec.ID
@@ -1039,7 +1039,7 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 		if s.lease != nil {
 			ep := s.lease.Endpoint()
 			pid = ep.PID
-			modelName = configValue(ep.Model, ep.ModelID)
+			modelName = configValue(ep.ModelID, ep.Model)
 		}
 		if modelName == "" {
 			modelName = s.spec.ID

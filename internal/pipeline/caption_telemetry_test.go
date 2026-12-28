@@ -85,3 +85,55 @@ func TestPipelineTelemetryMergeAndLLMWithoutUsageStore(t *testing.T) {
 		t.Fatalf("unexpected cloud fallback telemetry: %+v", cloudSnap)
 	}
 }
+
+func TestMicDeviceResolutionAndRemotePropagation(t *testing.T) {
+	audio := &fakeAudio{
+		devices: []domain.AudioDevice{
+			{ID: "builtin", Name: "MacBook Pro 麦克风", Default: true},
+			{ID: "airpods", Name: "AirPods Pro"},
+			{ID: domain.PhoneMicDeviceID, Name: "Phone WebRTC Mic · 鱼@iPhone", Remote: true},
+		},
+	}
+	c := &Controller{
+		deps: Deps{Audio: audio},
+		snapshot: domain.AppSnapshot{
+			Settings: domain.DefaultSettings(),
+		},
+	}
+
+	// Default local mic name.
+	if got := c.resolveDictationMicDevice(t.Context(), domain.Settings{}); got != "MacBook Pro 麦克风" {
+		t.Fatalf("default mic = %q, want MacBook Pro 麦克风", got)
+	}
+	// Explicitly selected AirPods mic.
+	if got := c.resolveDictationMicDevice(t.Context(), domain.Settings{AudioDeviceID: "airpods"}); got != "AirPods Pro" {
+		t.Fatalf("selected mic = %q, want AirPods Pro", got)
+	}
+	// Explicitly selected WebRTC phone mic strips transport prefix.
+	if got := c.resolveDictationMicDevice(t.Context(), domain.Settings{AudioDeviceID: domain.PhoneMicDeviceID}); got != "鱼@iPhone" {
+		t.Fatalf("phone mic = %q, want 鱼@iPhone", got)
+	}
+
+	// Remote dictation capsule cleans verbose generation suffix and stores in both CapsuleState and Telemetry.
+	c.BeginRemoteDictationCapsule("iPhone SE (3rd generation)", "sess-1")
+	cs := c.Snapshot().Capsule
+	if cs.MicDeviceName != "iPhone SE" {
+		t.Fatalf("MicDeviceName = %q, want iPhone SE", cs.MicDeviceName)
+	}
+	if cs.Telemetry == nil || cs.Telemetry.MicDevice != "iPhone SE" {
+		t.Fatalf("Telemetry.MicDevice = %+v, want iPhone SE", cs.Telemetry)
+	}
+
+	// STT metric update preserves MicDevice.
+	c.mu.Lock()
+	c.applySTTMetricsLocked(c.snapshot.Settings.STT, nil, domain.STTMetrics{
+		Engine:    "sglang-omni",
+		Backend:   "MLX",
+		Model:     "voxt-qwen3_asr-00fe8e3ae95c",
+		LatencyMS: 180,
+	})
+	c.mu.Unlock()
+	if got := c.CaptionTelemetrySnapshot(); got == nil || got.MicDevice != "iPhone SE" {
+		t.Fatalf("MicDevice lost after STT metrics update: %+v", got)
+	}
+}

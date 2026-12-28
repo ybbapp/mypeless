@@ -322,6 +322,7 @@ func (c *Controller) BeginRemoteDictationCapsule(deviceName, sessionID string) {
 	c.remoteCapsuleDevice = label
 
 	meta := c.remoteCapsuleMetadata(c.snapshot.Settings, remoteAudioSource(label, true))
+	applyCapsuleMicDevice(&meta, label)
 	meta.Phase = domain.CapsuleListening
 	meta.Mode = domain.HotkeyPTT
 	meta.Message = domain.Message{Key: "capsule.watchListening", Args: []any{label}}
@@ -388,6 +389,7 @@ func (c *Controller) beginRemoteComputeCapsule(req domain.ComputeRequest, settin
 	c.remoteCapsuleDevice = device
 
 	meta := c.remoteCapsuleMetadata(settings, remoteAudioSource(device, false))
+	applyCapsuleMicDevice(&meta, device)
 	if engine != nil && meta.STTModel == "" {
 		meta.STTModel = engine.Name()
 	}
@@ -1211,6 +1213,7 @@ func (c *Controller) RunRemoteStream(
 		}
 
 		metadata := c.remoteCapsuleMetadata(settings, remoteAudioSource(req.DeviceName, true))
+		applyCapsuleMicDevice(&metadata, req.DeviceName)
 		if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
 			settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
 			rec.settings.LLM.CachedModel = settings.LLM.CachedModel

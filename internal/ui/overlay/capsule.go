@@ -2437,7 +2437,7 @@ func capsuleRoutePill(
 ) {
 	ui.Row().
 		Style(style.Dynamic(func() style.Attr {
-			_, localOnly := formatRouteBadge(tr, lang(), snapSig.Get())
+			_, localOnly := formatCapsuleRouteBadge(tr, lang(), snapSig.Get())
 			bg, bdr := colorRouteCloudBg, colorRouteCloudBdr
 			if localOnly {
 				bg, bdr = colorRouteLocalBg, colorRouteLocalBdr
@@ -2461,7 +2461,7 @@ func capsuleRoutePill(
 				style.Radius(2.5),
 				style.NoShrink(true),
 				style.Dynamic(func() style.Attr {
-					_, localOnly := formatRouteBadge(tr, lang(), snapSig.Get())
+					_, localOnly := formatCapsuleRouteBadge(tr, lang(), snapSig.Get())
 					if localOnly {
 						return style.Background(colorRouteLocalFg)
 					}
@@ -2469,16 +2469,18 @@ func capsuleRoutePill(
 				}),
 			)
 			ui.Text(func() string {
-				lbl, _ := formatRouteBadge(tr, lang(), snapSig.Get())
+				lbl, _ := formatCapsuleRouteBadge(tr, lang(), snapSig.Get())
 				return lbl
 			}).
 				Style(
 					style.FontSize(10.5),
 					style.FontWeight(style.Medium),
-					style.NoWrap(true),
+					style.SingleLine(true),
 					style.MaxLines(1),
+					style.MaxWidth(210),
+					style.Ellipsis("…"),
 					style.Dynamic(func() style.Attr {
-						_, localOnly := formatRouteBadge(tr, lang(), snapSig.Get())
+						_, localOnly := formatCapsuleRouteBadge(tr, lang(), snapSig.Get())
 						if localOnly {
 							return style.TextColor(colorRouteLocalFg)
 						}

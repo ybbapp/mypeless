@@ -11,14 +11,24 @@ import (
 
 const debugFooterHeight = 18
 
+func desktopDebugFooterMicDevice(cs domain.CapsuleState) string {
+	if mic := domain.FormatMicDeviceName(cs.MicDeviceName); mic != "" {
+		return mic
+	}
+	if cs.Telemetry != nil {
+		return domain.FormatMicDeviceName(cs.Telemetry.MicDevice)
+	}
+	return ""
+}
+
 func desktopDebugFooterText(snap domain.AppSnapshot, version string) string {
 	var model string
 	var memMB int
 	var latMS int64
 	if tel := snap.Capsule.Telemetry; tel != nil && !tel.IsEmpty() {
-		model = strings.TrimSpace(tel.STTModel)
+		model = domain.FormatDisplaySTTModel(tel.STTModel)
 		if model == "" {
-			model = strings.TrimSpace(tel.STTEngine)
+			model = domain.FormatDisplaySTTModel(tel.STTEngine)
 		}
 		memMB = tel.STTMemMB
 		latMS = tel.STTLatencyMS
@@ -26,7 +36,33 @@ func desktopDebugFooterText(snap domain.AppSnapshot, version string) string {
 			latMS = tel.STTFirstMS
 		}
 	}
-	return buildinfo.FormatDebugFooter(model, memMB, latMS, version)
+	base := buildinfo.FormatDebugFooter(model, memMB, latMS, version)
+	mic := desktopDebugFooterMicDevice(snap.Capsule)
+	if mic == "" {
+		return base
+	}
+	if base == "" {
+		return mic
+	}
+	// Place mic device right before version/buildTime when present.
+	ver := strings.TrimLeft(strings.TrimSpace(version), "vV")
+	if ver == "" {
+		ver = strings.TrimLeft(strings.TrimSpace(buildinfo.Version), "vV")
+	}
+	bt := strings.TrimSpace(buildinfo.BuildTime)
+	parts := strings.Split(base, " · ")
+	insertAt := len(parts)
+	for i, p := range parts {
+		if (ver != "" && p == ver) || (bt != "" && p == bt) {
+			insertAt = i
+			break
+		}
+	}
+	out := make([]string, 0, len(parts)+1)
+	out = append(out, parts[:insertAt]...)
+	out = append(out, mic)
+	out = append(out, parts[insertAt:]...)
+	return strings.Join(out, " · ")
 }
 
 func renderDebugFooter(s *appState) {

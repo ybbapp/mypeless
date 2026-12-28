@@ -3,7 +3,9 @@ package domain
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -80,6 +82,112 @@ type CaptionTelemetry struct {
 	LLMTokensPerSec float64 `json:"llmTokensPerSec,omitempty"`
 	STTMemMB        int     `json:"sttMemMb,omitempty"`
 	STTMemPeakMB    int     `json:"sttMemPeakMb,omitempty"`
+	MicDevice       string  `json:"micDevice,omitempty"`
+}
+
+var (
+	reTrailingHexHash = regexp.MustCompile(`-[0-9a-fA-F]{8,}$`)
+	reHexHashOnly     = regexp.MustCompile(`^[0-9a-fA-F]{8,}$`)
+	reTrailingQuant   = regexp.MustCompile(`(?i)-(?:[0-9]+bit|fp16|fp32|bf16|int4|int8|q[0-9]+(?:_[a-z0-9]+)*)$`)
+	reGenerationParen = regexp.MustCompile(`(?i)\s*\(\s*(?:\d+(?:st|nd|rd|th)\s+generation|generation\s+\d+)\s*\)`)
+	reMultiSpace      = regexp.MustCompile(`\s{2,}`)
+)
+
+const phoneWebRTCMicPrefix = "Phone WebRTC Mic"
+
+func isModelParamSize(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	last := s[len(s)-1]
+	if last != 'b' && last != 'B' && last != 'm' && last != 'M' {
+		return false
+	}
+	num := s[:len(s)-1]
+	dots := 0
+	for i := 0; i < len(num); i++ {
+		ch := num[i]
+		if ch == '.' {
+			dots++
+			if dots > 1 || i == 0 || i == len(num)-1 {
+				return false
+			}
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatDisplaySTTModel cleans internal runtime slugs (such as
+// "voxt-qwen3_asr-00fe8e3ae95c") into concise, human-readable names for UI and
+// debug telemetry without altering the underlying model ID sent to APIs.
+func FormatDisplaySTTModel(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	strippedInternal := false
+	if len(name) > 5 && strings.EqualFold(name[:5], "voxt-") {
+		name = strings.TrimSpace(name[5:])
+		strippedInternal = true
+	}
+	if cleaned := reTrailingHexHash.ReplaceAllString(name, ""); cleaned != name {
+		name = cleaned
+		strippedInternal = true
+	}
+	name = strings.Trim(name, "-_ ")
+	if name == "" || (strippedInternal && reHexHashOnly.MatchString(name)) {
+		return ""
+	}
+
+	norm := strings.ReplaceAll(name, "_", "-")
+	lower := strings.ToLower(norm)
+	if lower == "qwen3-asr" || strings.HasPrefix(lower, "qwen3-asr-") {
+		rest := ""
+		if len(norm) > len("qwen3-asr-") {
+			rest = norm[len("qwen3-asr-"):]
+		}
+		if rest == "" {
+			return "Qwen3-ASR"
+		}
+		rest = reTrailingQuant.ReplaceAllString(rest, "")
+		size, tail, hasTail := strings.Cut(rest, "-")
+		if isModelParamSize(size) && (!hasTail || reTrailingQuant.MatchString("-"+tail)) {
+			return "Qwen3-ASR " + strings.ToUpper(size)
+		}
+		return "Qwen3-ASR-" + rest
+	}
+
+	if strippedInternal && strings.Contains(name, "_") && !strings.Contains(name, " ") {
+		name = strings.ReplaceAll(name, "_", "-")
+	}
+	return name
+}
+
+// FormatMicDeviceName cleans verbose transport prefixes and generation suffixes
+// from audio device names for compact capsule and debug display.
+func FormatMicDeviceName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	if strings.EqualFold(name, phoneWebRTCMicPrefix) {
+		return ""
+	}
+	if len(name) > len(phoneWebRTCMicPrefix) && strings.EqualFold(name[:len(phoneWebRTCMicPrefix)], phoneWebRTCMicPrefix) {
+		rest := strings.TrimSpace(name[len(phoneWebRTCMicPrefix):])
+		rest = strings.TrimLeft(rest, "·:-–— ")
+		name = strings.TrimSpace(rest)
+		if name == "" {
+			return ""
+		}
+	}
+	name = reGenerationParen.ReplaceAllString(name, "")
+	name = reMultiSpace.ReplaceAllString(name, " ")
+	return strings.TrimSpace(name)
 }
 
 // IsEmpty reports whether no meaningful telemetry metric has been populated.
@@ -130,6 +238,7 @@ type CapsuleState struct {
 	CanSkipPolish     bool   // true during CapsulePolishing
 	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
 	AudioSource       string // "local" or "lan"
+	MicDeviceName     string `json:"micDeviceName,omitempty"`
 	STTRoute          string // "local" or "cloud"
 	VisualCount       int           `json:"visualCount,omitempty"`
 	VisualThumbs      []VisualThumb `json:"visualThumbs,omitempty"`

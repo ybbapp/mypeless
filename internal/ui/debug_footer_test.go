@@ -40,6 +40,20 @@ func TestDesktopDebugFooterText(t *testing.T) {
 	if got := desktopDebugFooterText(domain.AppSnapshot{}, "0.3.104"); got != "0.3.104 · 261227-1743" {
 		t.Fatalf("degraded footer = %q", got)
 	}
+	hashSnap := domain.AppSnapshot{
+		Capsule: domain.CapsuleState{
+			MicDeviceName: "iPhone SE (3rd generation)",
+			Telemetry: &domain.CaptionTelemetry{
+				STTModel:     "voxt-qwen3_asr-00fe8e3ae95c",
+				STTMemMB:     56,
+				STTLatencyMS: 1880,
+				MicDevice:    "iPhone SE (3rd generation)",
+			},
+		},
+	}
+	if got := desktopDebugFooterText(hashSnap, "0.3.104"); got != "Qwen3-ASR · 56M · 1880ms · iPhone SE · 0.3.104 · 261227-1743" {
+		t.Fatalf("hash+mic footer = %q", got)
+	}
 }
 
 func TestMainWindowDebugFooterVisibility(t *testing.T) {

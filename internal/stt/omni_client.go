@@ -348,7 +348,7 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 		domain.EmitSTTMetrics(ctx, domain.STTMetrics{
 			Engine:          "sglang-omni",
 			Backend:         "MLX",
-			Model:           modelName,
+			Model:           configValue(ep.ModelID, modelName),
 			ComputeHost:     "local",
 			AudioDurationMS: audioDur.Milliseconds(),
 			LatencyMS:       took.Milliseconds(),
