@@ -490,14 +490,7 @@ func Open() {
 	offBuiltinKbdEvent := plugin.On("builtinKeyboardEvent", func(raw []byte) {
 		remote.handleBuiltinKeyboardEvent(raw)
 	})
-	onHide := func() {
-		remote.releaseModifiersOnBackground()
-		remote.stopLANDiscovery()
-		remote.hideWithScreen()
-		if remote.isBuiltinKeyboardActive() {
-			remote.dismissKeyboard()
-		}
-	}
+	onHide := remote.handleHide
 	remote.window.OnHide(onHide)
 	offBackground := plugin.On("background", func([]byte) { onHide() })
 	if runtime.GOOS != "ios" {
@@ -1447,7 +1440,7 @@ func (remote *app) receive(message event) {
 	case "file-result":
 		if message.ID != "" && message.ID == remote.transferID {
 			if message.OK {
-				remote.finishTransfer("已发送到电脑")
+				remote.finishTransferWithVisual("已发送到电脑", message.AttachedVisual)
 			} else {
 				remote.finishTransfer("发送失败，请检查电脑端远控权限")
 			}

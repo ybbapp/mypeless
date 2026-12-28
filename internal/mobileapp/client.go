@@ -241,6 +241,7 @@ type event struct {
 	pack packJob
 	screenState
 	IsController, IsRequester, Muted, CanSkipPolish, AutoPolish, OK bool
+	AttachedVisual                                                  bool `json:"attachedVisual,omitempty"`
 	ControllerDeviceID, ControllerName, Code, ID, Error             string
 	ConnectedCount                                                  int
 	Devices                                                         []connectedDevice

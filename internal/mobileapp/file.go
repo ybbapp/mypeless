@@ -15,10 +15,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/imagepicker"
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 const (
@@ -39,27 +42,95 @@ var (
 	errFileIsDir      = errors.New("暂不支持直接发送文件夹")
 )
 
-var pickFilesFn = defaultPickFiles
+var (
+	pickFilesFn      func(ctx context.Context, photo bool) ([]string, error)
+	callPickPhotosFn = func(ctx context.Context, payload map[string]any, out any) error {
+		return mygo.Native("remoteinput").Call(ctx, "pickPhotos", payload, out)
+	}
+	fallbackPickImagesFn = func(ctx context.Context, limit int) ([]string, error) {
+		return imagepicker.Pick(ctx, imagepicker.Options{Kind: imagepicker.Images, Limit: limit})
+	}
+)
+
+func pickPhotosSupported(goos string) bool {
+	return goos == "ios" || goos == "android"
+}
+
+func buildPickPhotosPayload(lang domain.Language) map[string]any {
+	return map[string]any{
+		"limit":        maxBatchFiles,
+		"allowCamera":  true,
+		"cameraTitle":  i18n.T(lang, "mobile.composer.takePhoto"),
+		"libraryTitle": i18n.T(lang, "mobile.composer.chooseLibrary"),
+		"cancelTitle":  i18n.T(lang, "common.cancel"),
+	}
+}
+
+func pickPhotosErrorMessage(lang domain.Language, err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "NoCamera"):
+		return i18n.T(lang, "mobile.file.noCamera")
+	case strings.Contains(msg, "CameraDenied"):
+		return i18n.T(lang, "mobile.file.cameraDenied")
+	case strings.Contains(msg, "PhotoLoadFailed"):
+		return "无法读取所选照片，请确认照片已下载到本地后重试"
+	default:
+		return "发送失败，请检查连接或文件权限"
+	}
+}
+
+func (remote *app) setPickingAttachment(picking bool) {
+	if remote != nil {
+		remote.transferState().pickingAttachment.Store(picking)
+	}
+}
+
+func (remote *app) isPickingAttachment() bool {
+	return remote != nil && remote.transferState().pickingAttachment.Load()
+}
+
+func (remote *app) handleHide() {
+	remote.releaseModifiersOnBackground()
+	remote.stopLANDiscovery()
+	if !remote.isPickingAttachment() {
+		remote.hideWithScreen()
+	}
+	if remote.isBuiltinKeyboardActive() {
+		remote.dismissKeyboard()
+	}
+}
 
 func defaultPickFiles(ctx context.Context, photo bool) ([]string, error) {
+	return defaultPickFilesWithLang(ctx, photo, domain.LanguageChinese)
+}
+
+func defaultPickFilesWithLang(ctx context.Context, photo bool, lang domain.Language) ([]string, error) {
+	return pickFilesForPlatform(ctx, photo, lang, runtime.GOOS)
+}
+
+func pickFilesForPlatform(ctx context.Context, photo bool, lang domain.Language, goos string) ([]string, error) {
 	if photo {
-		if runtime.GOOS == "ios" {
+		if pickPhotosSupported(goos) {
 			var r struct {
 				Paths []string `json:"paths"`
 			}
-			if err := mygo.Native("remoteinput").Call(ctx, "pickPhotos", map[string]any{"limit": maxBatchFiles}, &r); err == nil {
+			if err := callPickPhotosFn(ctx, buildPickPhotosPayload(lang), &r); err == nil {
 				return r.Paths, nil
 			} else if !strings.Contains(err.Error(), "NoMethod") {
 				return nil, err
 			}
 		}
-		return imagepicker.Pick(ctx, imagepicker.Options{Kind: imagepicker.Images, Limit: maxBatchFiles})
+		return fallbackPickImagesFn(ctx, maxBatchFiles)
 	}
 	return mygo.Dialog.Open(mygo.OpenDialogOptions{Multiple: true})
 }
 
 func pickFiles(ctx context.Context, photo bool) ([]string, error) {
-	return pickFilesFn(ctx, photo)
+	if pickFilesFn != nil {
+		return pickFilesFn(ctx, photo)
+	}
+	return defaultPickFiles(ctx, photo)
 }
 
 func defaultCleanupPickedFiles() bool {
@@ -160,18 +231,20 @@ func resolveLivePhotoBundleImage(dirPath string) (string, os.FileInfo, bool) {
 }
 
 type transferBatchState struct {
-	mu            sync.Mutex
-	total         int
-	index         int
-	sent          int
-	failed        int
-	skipped       int
-	batchBytes    int64
-	notice        string
-	pickFn        func(ctx context.Context, photo bool) ([]string, error)
-	cleanupPicked func() bool
-	channelFn     func() fileChannel
-	dispatchUI    func(func())
+	mu                sync.Mutex
+	pickingAttachment atomic.Bool
+	total             int
+	index             int
+	sent              int
+	attachedVisual    int
+	failed            int
+	skipped           int
+	batchBytes        int64
+	notice            string
+	pickFn            func(ctx context.Context, photo bool) ([]string, error)
+	cleanupPicked     func() bool
+	channelFn         func() fileChannel
+	dispatchUI        func(func())
 }
 
 var (
@@ -236,6 +309,7 @@ func (remote *app) resetBatchCounters() {
 	st.total = 0
 	st.index = 0
 	st.sent = 0
+	st.attachedVisual = 0
 	st.failed = 0
 	st.skipped = 0
 	st.batchBytes = 0
@@ -244,6 +318,10 @@ func (remote *app) resetBatchCounters() {
 }
 
 func (remote *app) finishTransfer(status string) {
+	remote.finishTransferWithVisual(status, false)
+}
+
+func (remote *app) finishTransferWithVisual(status string, attachedVisual bool) {
 	st := remote.transferState()
 	hadActive := false
 	if remote.stopTransfer != nil {
@@ -254,6 +332,9 @@ func (remote *app) finishTransfer(status string) {
 		st.mu.Lock()
 		if status == "已发送到电脑" {
 			st.sent++
+			if attachedVisual {
+				st.attachedVisual++
+			}
 		} else if status != "" {
 			st.failed++
 		}
@@ -275,9 +356,12 @@ func (remote *app) finishTransfer(status string) {
 		st.mu.Lock()
 		total := st.total
 		sent := st.sent
+		attached := st.attachedVisual
 		failed := st.failed
 		notice := st.notice
 		st.mu.Unlock()
+
+		attachedLabel := i18n.T(remote.currentLang(), "mobile.file.attachedToDictation")
 
 		switch {
 		case status == "":
@@ -287,8 +371,16 @@ func (remote *app) finishTransfer(status string) {
 			switch {
 			case failed == 0 && sent > 0:
 				summary = fmt.Sprintf("已发送 %d 个文件到电脑", sent)
+				if attached == sent {
+					summary += " · " + attachedLabel
+				} else if attached > 0 {
+					summary += fmt.Sprintf("（%d 个%s）", attached, attachedLabel)
+				}
 			case sent > 0 && failed > 0:
 				summary = fmt.Sprintf("已发送 %d/%d 个文件，%d 个失败", sent, total, failed)
+				if attached > 0 {
+					summary += fmt.Sprintf("（%d 个%s）", attached, attachedLabel)
+				}
 			default:
 				summary = status
 			}
@@ -297,10 +389,14 @@ func (remote *app) finishTransfer(status string) {
 			}
 			remote.status = summary
 		default:
+			resolved := status
+			if status == "已发送到电脑" && attached > 0 {
+				resolved = attachedLabel
+			}
 			if notice != "" {
-				remote.status = status + "（" + notice + "）"
+				remote.status = resolved + "（" + notice + "）"
 			} else {
-				remote.status = status
+				remote.status = resolved
 			}
 		}
 	}
@@ -640,20 +736,29 @@ func (remote *app) transfer(photo bool) {
 	remote.status = "正在选择文件…"
 	remote.refresh()
 
+	lang := remote.currentLang()
 	st := remote.transferState()
 	st.mu.Lock()
 	pick := st.pickFn
 	cleanupFn := st.cleanupPicked
 	st.mu.Unlock()
 	if pick == nil {
-		pick = pickFiles
+		if pickFilesFn != nil {
+			pick = pickFilesFn
+		} else {
+			pick = func(ctx context.Context, photo bool) ([]string, error) {
+				return defaultPickFilesWithLang(ctx, photo, lang)
+			}
+		}
 	}
 	if cleanupFn == nil {
 		cleanupFn = defaultCleanupPickedFiles
 	}
 	cleanupTemp := cleanupFn()
 
+	remote.setPickingAttachment(true)
 	go func() {
+		defer remote.setPickingAttachment(false)
 		paths, err := pick(ctx, photo)
 		entries := make([]droppedEntry, 0, len(paths))
 		for _, p := range paths {
@@ -687,10 +792,8 @@ func (remote *app) transfer(photo bool) {
 				}
 				if errors.Is(err, context.Canceled) {
 					remote.status = ""
-				} else if strings.Contains(err.Error(), "PhotoLoadFailed") {
-					remote.status = "无法读取所选照片，请确认照片已下载到本地后重试"
 				} else {
-					remote.status = "发送失败，请检查连接或文件权限"
+					remote.status = pickPhotosErrorMessage(lang, err)
 				}
 				remote.resetBatchCounters()
 				remote.refresh()

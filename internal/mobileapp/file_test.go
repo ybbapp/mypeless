@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 type batchFileSink struct {
@@ -137,7 +141,7 @@ func TestMultiSelectBatchUploadSequentialAndProgress(t *testing.T) {
 
 	// Initiate from voice mode via the single left attach button.
 	v.click("传图或文件")
-	v.click("相册")
+	v.click("照片")
 	// Picker callback runs on UI thread and starts file 1/3.
 	drainUI(t, v, uiCh, 1)
 
@@ -419,5 +423,182 @@ func TestValidateBatchEntriesExtractsLivePhotoBundleImage(t *testing.T) {
 	removeIfTemp(accepted[0])
 	if _, err := os.Stat(pvt); !os.IsNotExist(err) {
 		t.Fatalf("expected entire temp-owned .pvt bundle cleaned up, err=%v", err)
+	}
+}
+
+func TestPickPhotosPayloadErrorsAndFallback(t *testing.T) {
+	if !pickPhotosSupported("ios") || !pickPhotosSupported("android") {
+		t.Fatal("expected pickPhotos supported on both ios and android")
+	}
+	if pickPhotosSupported("darwin") || pickPhotosSupported("windows") {
+		t.Fatal("expected pickPhotos unsupported on desktop platforms")
+	}
+
+	zhPayload := buildPickPhotosPayload(domain.LanguageChinese)
+	if zhPayload["limit"] != maxBatchFiles || zhPayload["allowCamera"] != true ||
+		zhPayload["cameraTitle"] != "拍照" || zhPayload["libraryTitle"] != "从相册选取" || zhPayload["cancelTitle"] != "取消" {
+		t.Fatalf("unexpected zh pickPhotos payload: %+v", zhPayload)
+	}
+	enPayload := buildPickPhotosPayload(domain.LanguageEnglish)
+	if enPayload["limit"] != maxBatchFiles || enPayload["allowCamera"] != true ||
+		enPayload["cameraTitle"] != "Take Photo" || enPayload["libraryTitle"] != "Choose from Library" || enPayload["cancelTitle"] != "Cancel" {
+		t.Fatalf("unexpected en pickPhotos payload: %+v", enPayload)
+	}
+
+	if got := pickPhotosErrorMessage(domain.LanguageChinese, errors.New("plugin: NoCamera")); got != i18n.T(domain.LanguageChinese, "mobile.file.noCamera") {
+		t.Fatalf("unexpected zh NoCamera message: %q", got)
+	}
+	if got := pickPhotosErrorMessage(domain.LanguageEnglish, errors.New("plugin: NoCamera")); got != i18n.T(domain.LanguageEnglish, "mobile.file.noCamera") {
+		t.Fatalf("unexpected en NoCamera message: %q", got)
+	}
+	if got := pickPhotosErrorMessage(domain.LanguageChinese, errors.New("plugin: CameraDenied")); got != i18n.T(domain.LanguageChinese, "mobile.file.cameraDenied") {
+		t.Fatalf("unexpected zh CameraDenied message: %q", got)
+	}
+	if got := pickPhotosErrorMessage(domain.LanguageEnglish, errors.New("plugin: CameraDenied")); got != i18n.T(domain.LanguageEnglish, "mobile.file.cameraDenied") {
+		t.Fatalf("unexpected en CameraDenied message: %q", got)
+	}
+
+	// Verify NoMethod fallback triggers imagepicker path cleanly on both iOS and Android.
+	origCall, origFallback := callPickPhotosFn, fallbackPickImagesFn
+	defer func() {
+		callPickPhotosFn = origCall
+		fallbackPickImagesFn = origFallback
+	}()
+	for _, goos := range []string{"ios", "android"} {
+		callCount := 0
+		fallbackCalled := false
+		callPickPhotosFn = func(_ context.Context, payload map[string]any, _ any) error {
+			callCount++
+			if payload["allowCamera"] != true || payload["limit"] != maxBatchFiles {
+				t.Fatalf("%s: unexpected pickPhotos payload: %+v", goos, payload)
+			}
+			return errors.New("NoMethod: pickPhotos")
+		}
+		fallbackPickImagesFn = func(_ context.Context, limit int) ([]string, error) {
+			fallbackCalled = true
+			if limit != maxBatchFiles {
+				t.Fatalf("%s: expected fallback limit %d, got %d", goos, maxBatchFiles, limit)
+			}
+			return []string{"/tmp/fallback.jpg"}, nil
+		}
+		paths, err := pickFilesForPlatform(context.Background(), true, domain.LanguageChinese, goos)
+		if err != nil || len(paths) != 1 || paths[0] != "/tmp/fallback.jpg" {
+			t.Fatalf("%s: unexpected fallback result: paths=%v err=%v", goos, paths, err)
+		}
+		if callCount != 1 || !fallbackCalled {
+			t.Fatalf("%s: expected pickPhotos called once and fallback invoked, callCount=%d fallback=%v", goos, callCount, fallbackCalled)
+		}
+	}
+
+	// Verify real error (e.g. CameraDenied) is returned without silently falling back.
+	fallbackCalled := false
+	callPickPhotosFn = func(context.Context, map[string]any, any) error {
+		return errors.New("CameraDenied")
+	}
+	fallbackPickImagesFn = func(context.Context, int) ([]string, error) {
+		fallbackCalled = true
+		return nil, nil
+	}
+	if _, err := pickFilesForPlatform(context.Background(), true, domain.LanguageEnglish, "android"); err == nil || !strings.Contains(err.Error(), "CameraDenied") {
+		t.Fatalf("expected CameraDenied propagated, got %v", err)
+	}
+	if fallbackCalled {
+		t.Fatal("CameraDenied must not fall back to imagepicker")
+	}
+}
+
+func TestFileResultAttachedVisualFeedback(t *testing.T) {
+	wantSingle := i18n.T(domain.LanguageChinese, "mobile.file.attachedToDictation")
+
+	t.Run("single_attached", func(t *testing.T) {
+		v, sink, uiCh := newTestTransferHarness(t)
+		a := v.remote
+		a.uiLang = domain.LanguageChinese
+		one := writeSizedFile(t, t.TempDir(), "snap.jpg", 1024)
+		st := a.transferState()
+		st.mu.Lock()
+		st.pickFn = func(context.Context, bool) ([]string, error) { return []string{one}, nil }
+		st.mu.Unlock()
+
+		a.transfer(true)
+		drainUI(t, v, uiCh, 1)
+		id := waitID(t, sink.ended, "single visual end")
+		v.message(fmt.Sprintf(`{"type":"file-result","id":%q,"ok":true,"attachedVisual":true}`, id))
+		if a.status != wantSingle {
+			t.Fatalf("expected single visual status %q, got %q", wantSingle, a.status)
+		}
+	})
+
+	t.Run("batch_partial_attached", func(t *testing.T) {
+		v, sink, uiCh := newTestTransferHarness(t)
+		a := v.remote
+		a.uiLang = domain.LanguageChinese
+		dir := t.TempDir()
+		two := []string{
+			writeSizedFile(t, dir, "p1.jpg", 1024),
+			writeSizedFile(t, dir, "p2.jpg", 1024),
+		}
+		st := a.transferState()
+		st.mu.Lock()
+		st.pickFn = func(context.Context, bool) ([]string, error) { return two, nil }
+		st.mu.Unlock()
+
+		a.transfer(true)
+		drainUI(t, v, uiCh, 1)
+		id1 := waitID(t, sink.ended, "batch 1 end")
+		v.message(fmt.Sprintf(`{"type":"file-result","id":%q,"ok":true,"attachedVisual":true}`, id1))
+		id2 := waitID(t, sink.ended, "batch 2 end")
+		v.message(fmt.Sprintf(`{"type":"file-result","id":%q,"ok":true,"attachedVisual":false}`, id2))
+		if !strings.Contains(a.status, "已发送 2 个文件到电脑") || !strings.Contains(a.status, "1 个"+wantSingle) {
+			t.Fatalf("unexpected partial visual batch status: %q", a.status)
+		}
+	})
+
+	t.Run("batch_all_attached", func(t *testing.T) {
+		v, sink, uiCh := newTestTransferHarness(t)
+		a := v.remote
+		a.uiLang = domain.LanguageChinese
+		dir := t.TempDir()
+		all := []string{
+			writeSizedFile(t, dir, "q1.jpg", 1024),
+			writeSizedFile(t, dir, "q2.jpg", 1024),
+		}
+		st := a.transferState()
+		st.mu.Lock()
+		st.pickFn = func(context.Context, bool) ([]string, error) { return all, nil }
+		st.mu.Unlock()
+
+		a.transfer(true)
+		drainUI(t, v, uiCh, 1)
+		id1 := waitID(t, sink.ended, "full batch 1 end")
+		v.message(fmt.Sprintf(`{"type":"file-result","id":%q,"ok":true,"attachedVisual":true}`, id1))
+		id2 := waitID(t, sink.ended, "full batch 2 end")
+		v.message(fmt.Sprintf(`{"type":"file-result","id":%q,"ok":true,"attachedVisual":true}`, id2))
+		if !strings.Contains(a.status, "已发送 2 个文件到电脑") || !strings.Contains(a.status, wantSingle) {
+			t.Fatalf("unexpected full visual batch status: %q", a.status)
+		}
+	})
+}
+
+func TestPickingAttachmentProtectsHideFromClosingScreen(t *testing.T) {
+	v := render(t, nil)
+	a := v.remote
+	a.desktop.open = true
+	a.desktop.state.Active = true
+	a.desktop.state.Available = true
+	a.desktop.state.Permission = true
+
+	// While camera/picker is active, handleHide must NOT collapse the desktop screen.
+	a.setPickingAttachment(true)
+	a.handleHide()
+	if !a.desktop.open {
+		t.Fatal("handleHide closed remote desktop screen while pickingAttachment=true")
+	}
+
+	// Once picking completes, handleHide behaves normally and hides the screen.
+	a.setPickingAttachment(false)
+	a.handleHide()
+	if a.desktop.open {
+		t.Fatal("handleHide should close remote desktop screen when pickingAttachment=false")
 	}
 }

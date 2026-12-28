@@ -89,6 +89,7 @@ type Service struct {
 	screenWidth        int
 	screenHeight       int
 	onSwitchHost       func(ctx context.Context, hostID, reason string) error
+	onIncomingImage    func(ctx context.Context, path, mime string) (attached bool, err error)
 	clusterSnapshot    func() *domain.ClusterStateSnapshot
 }
 

@@ -731,7 +731,7 @@ func TestSingleUnifiedAttachEntryVoiceAndKeyboard(t *testing.T) {
 	if a.tools != "传图/文件" {
 		t.Fatalf("expected attach chooser open, tools=%q", a.tools)
 	}
-	v.bounds("相册")
+	v.bounds("照片")
 	v.bounds("文件")
 	v.click("关闭")
 	if a.tools != "" {
@@ -751,7 +751,7 @@ func TestSingleUnifiedAttachEntryVoiceAndKeyboard(t *testing.T) {
 	if a.tools != "传图/文件" {
 		t.Fatalf("expected keyboard attach chooser open, tools=%q", a.tools)
 	}
-	v.bounds("相册")
+	v.bounds("照片")
 	v.bounds("文件")
 }
 
