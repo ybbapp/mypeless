@@ -34,6 +34,7 @@ func (a *app) fullscreenDesktop() {
 	}
 	exitFullscreen := func() {
 		a.lastActivity = ctx.Now()
+		a.closeQualityMenu()
 		a.exitScreenToHome(size.Get().Width > size.Get().Height)
 	}
 
@@ -72,6 +73,7 @@ func (a *app) fullscreenDesktop() {
 	}
 
 	ui.OnCleanup(func() {
+		a.closeQualityMenu()
 		a.setFullscreenSystemBars(false)
 	})
 
@@ -155,6 +157,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 				a.drawLocalCursor(p, img)
 			}
 			a.drawVirtualTrackpadOverlay(p, ctx, r)
+			a.drawFullscreenEdgeScrollIndicator(p, ctx, r)
 			a.drawPadAppSwitcherOverlay(p, ctx, r)
 		})
 		area.OnPinch(func(p ui.Pinch) {
@@ -167,10 +170,83 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		a.fullscreenPad(area)
 		a.renderScreenNotice()
 		a.renderScreenToast()
+		a.screenMetricsHUDOverlay()
 		a.fullscreenFocusBanner()
 		a.renderFullscreenCmdSubbar()
 		a.captionSlot(nil)
 	})
+}
+
+func (a *app) fullscreenBackLabel(ctx *ui.Context) string {
+	return i18n.T(a.resolveLocale(ctx), "desktop.backToTrackpad")
+}
+
+func (a *app) isPortraitDesktopEdgeScrollEnabled(stage ui.Rect) bool {
+	if !a.desktop.open || stage.W < fullscreenEdgeScrollMinW || stage.H < 80 {
+		return false
+	}
+	if a.desktop.viewportW > 0 && a.desktop.viewportH > 0 {
+		return a.desktop.viewportH >= a.desktop.viewportW
+	}
+	return stage.H >= stage.W
+}
+
+func (a *app) drawFullscreenEdgeScrollIndicator(p *ui.Painter, ctx *ui.Context, r ui.Rect) {
+	if !a.isPortraitDesktopEdgeScrollEnabled(r) {
+		return
+	}
+	pad := &a.pad
+	if pad.switching || pad.SwitchCancelActive {
+		return
+	}
+	edgeLeft := a.prefs.FullscreenMirrorHand
+	edgeW := float32(pad.visualEdgeWidth())
+	active := pad.edgeScrolling() || edgeW > padEdgeWidth+0.8
+	if !active {
+		// Ultra-quiet resting scroll rail indicator along the safe scroll edge.
+		barH := min(float32(56), max(float32(16), r.H*0.14))
+		barX := r.X + r.W - 6.5
+		if edgeLeft {
+			barX = r.X + 4
+		}
+		p.Fill(ui.Rect{X: barX, Y: r.Y + (r.H-barH)/2, W: 2.5, H: barH}, s.Hex("#F8FAFC").Alpha(0.22), 1.25)
+		return
+	}
+
+	t := min(float32(1), max(float32(0), (edgeW-padEdgeWidth)/float32(padEdgeExpandedWidth-padEdgeWidth)))
+	trackW := 5 + 3*t
+	trackH := min(r.H-24, 96+44*t)
+	trackX := r.X + r.W - trackW - 4
+	if edgeLeft {
+		trackX = r.X + 4
+	}
+	trackY := r.Y + (r.H-trackH)/2
+	p.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW, H: trackH}, s.Hex("#60A5FA").Alpha(0.16+0.12*t), trackW/2)
+
+	thumbH := max(float32(28), trackH*0.42)
+	thumbCenterY := r.Y + r.H/2
+	if pad.down && pad.edge && r.H > 0 {
+		thumbCenterY = r.Y + float32(pad.last.y)
+	}
+	thumbY := min(trackY+trackH-thumbH, max(trackY, thumbCenterY-thumbH/2))
+	thumbW := float32(3)
+	thumbX := trackX + (trackW-thumbW)/2
+	p.Fill(ui.Rect{X: thumbX, Y: thumbY, W: thumbW, H: thumbH}, s.Hex("#60A5FA").Alpha(0.75+0.25*t), 1.5)
+
+	if pad.edgeScrolling() {
+		lang := a.resolveLocale(ctx)
+		key := "screen.edgeScroll.hud"
+		if edgeLeft {
+			key = "screen.edgeScroll.hudLeft"
+		}
+		hud := i18n.T(lang, key)
+		layout := ctx.ShapeText(hud, s.Of(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), max(float32(96), r.W-48))
+		pillW := layout.Width + 20
+		pill := ui.Rect{X: r.X + (r.W-pillW)/2, Y: r.Y + 10, W: pillW, H: 24}
+		p.Fill(pill, s.Hex("#0F172A").Alpha(0.88), 12)
+		p.Border(pill, s.Hex("#60A5FA").Alpha(0.42), 1, 12)
+		p.Text(layout, pill.X+(pill.W-layout.Width)/2, pill.Y+(pill.H-layout.Height)/2, s.Hex("#BFDBFE"))
+	}
 }
 
 func (a *app) renderFullscreenCmdSubbar() {
@@ -310,9 +386,13 @@ func (a *app) renderFullscreenTopStage(
 	padLandscapeKbd bool,
 	toggleZoom, cycleZoomLevel, exitFullscreen func(),
 ) {
+	ctx := ui.Current()
+	size := ctx.Size()
+	safeArea := ctx.SafeArea()
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#050810"))).Children(func() {
-		// 1. Ultra-clean 4-key top bar: [<] [缩放] [2.2×] ... [剪贴板]
+		// 1. Clean top bar: [<] [缩放] [2.2×] ... [画质] [指标*] [剪贴板]
 		// Preserves both independent "缩放" toggle and ratio ("2.2×") dual buttons.
+		// Metrics button is strictly gated (zero footprint on Release Stable).
 		// Hides top-bar clipboard when keyboard bar is open to avoid duplicate clipboard icons.
 		ui.Row().KeepFocus().Label("全屏顶栏").Style(
 			s.Width(s.Fill), s.Height(fullscreenTopBarH), s.NoShrink(true),
@@ -320,10 +400,12 @@ func (a *app) renderFullscreenTopStage(
 			s.Background(s.Hex("#080C16")),
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.06)),
 		).Children(func() {
-			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 36, 32)
+			a.fullscreenDarkIconBtn(a.fullscreenBackLabel(ctx), "back", exitFullscreen, 36, 32)
 			a.fullscreenZoomToggleBtn(toggleZoom, 46, 32)
 			a.fullscreenZoomLevelBtn(cycleZoomLevel, 46, 32)
 			ui.Box().Style(s.Grow(1))
+			a.fullscreenQualityMenuBtn(48, 32)
+			a.fullscreenMetricsToggleBtn(34, 32)
 			ui.Show(func() bool {
 				return !padLandscapeKbd && !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard"
 			}, func() {
@@ -381,7 +463,18 @@ func (a *app) renderFullscreenTopStage(
 				return !a.keyboardOpen.Get() && a.composerModeValue() != "keyboard" && computeLayout().BottomDeckH >= 136
 			}, func() {
 				ui.Box().Label("全屏底栏").Style(s.Width(s.Fill), s.NoShrink(true)).Children(func() {
-					a.fullscreenSingleRowOLEDDeck()
+					ui.DynamicOn(func() bool {
+						sz := size.Get()
+						in := safeArea.Get()
+						top, _, bottom, _ := fullscreenOuterInsets(sz.Width, sz.Height, in.Top, in.Right, in.Bottom, in.Left)
+						return sz.Height-top-bottom >= 560
+					}, func(useDualDeck bool) {
+						if useDualDeck {
+							a.renderTouchBarDeck(true)
+						} else {
+							a.fullscreenSingleRowOLEDDeck()
+						}
+					})
 				})
 			})
 			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(a.remoteActions)
@@ -898,13 +991,16 @@ func (a *app) fullscreenSendKey(name string, fixedMods ...string) {
 }
 
 func (a *app) renderFullscreenUtilityWingItems(tight bool, toggleZoom, cycleZoomLevel, exitFullscreen func()) {
-	btnH, leadH := float32(38), float32(40)
+	ctx := ui.Current()
+	btnH, leadH := float32(36), float32(38)
 	if tight {
-		btnH, leadH = 34, 36
+		btnH, leadH = 32, 34
 	}
-	a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, leadH)
+	a.fullscreenDarkIconBtn(a.fullscreenBackLabel(ctx), "back", exitFullscreen, 0, leadH)
 	a.fullscreenZoomToggleBtn(toggleZoom, 0, btnH)
 	a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, btnH)
+	a.fullscreenQualityMenuBtn(0, btnH)
+	a.fullscreenMetricsToggleBtn(0, btnH)
 	a.fullscreenClipboardBtn(0, btnH)
 	a.fullscreenCmdKeyPill(btnH)
 }
@@ -956,15 +1052,29 @@ func (a *app) renderFullscreenPrimaryWingItems(tallVoice, tight bool) {
 }
 
 func (a *app) renderFullscreenUtilityWingTwoCol(toggleZoom, cycleZoomLevel, exitFullscreen func()) {
+	ctx := ui.Current()
 	const rowH float32 = 38
 	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, rowH).Style(s.Grow(1), s.Basis(0))
+			a.fullscreenDarkIconBtn(a.fullscreenBackLabel(ctx), "back", exitFullscreen, 0, rowH).Style(s.Grow(1), s.Basis(0))
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, rowH) })
 		})
 		ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, rowH) })
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, rowH) })
+		})
+		ui.DynamicOn(func() bool {
+			a.revision.Get()
+			return a.screenDiagnosticsAllowed()
+		}, func(showMetrics bool) {
+			if showMetrics {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+					ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenQualityMenuBtn(0, rowH) })
+					ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenMetricsToggleBtn(0, rowH) })
+				})
+				return
+			}
+			a.fullscreenQualityMenuBtn(0, rowH)
 		})
 	})
 	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
@@ -1017,15 +1127,28 @@ func (a *app) renderFullscreenPrimaryWingTwoCol() {
 func (a *app) renderFullscreenSideRailItems(toggleZoom, cycleZoomLevel, exitFullscreen func()) {
 	ctx := ui.Current()
 
-	// Top cluster (4 keys): Back + Clipboard, independent Zoom toggle + Zoom ratio.
+	// Top cluster: Back + Clipboard, independent Zoom toggle + Zoom ratio, Quality (+ gated Metrics).
 	ui.Column().Style(s.Width(s.Fill), s.Gap(7), s.NoShrink(true)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			a.fullscreenDarkIconBtn("退出全屏", "back", exitFullscreen, 0, 44).Style(s.Grow(1), s.Basis(0))
+			a.fullscreenDarkIconBtn(a.fullscreenBackLabel(ctx), "back", exitFullscreen, 0, 44).Style(s.Grow(1), s.Basis(0))
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenClipboardBtn(0, 44) })
 		})
 		ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomToggleBtn(toggleZoom, 0, 42) })
 			ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenZoomLevelBtn(cycleZoomLevel, 0, 42) })
+		})
+		ui.DynamicOn(func() bool {
+			a.revision.Get()
+			return a.screenDiagnosticsAllowed()
+		}, func(showMetrics bool) {
+			if showMetrics {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenQualityMenuBtn(0, 40) })
+					ui.Box().Style(s.Grow(1), s.Basis(0)).Children(func() { a.fullscreenMetricsToggleBtn(0, 40) })
+				})
+				return
+			}
+			a.fullscreenQualityMenuBtn(0, 40)
 		})
 	})
 

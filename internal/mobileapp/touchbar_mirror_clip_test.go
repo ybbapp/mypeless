@@ -754,3 +754,58 @@ func TestSingleUnifiedAttachEntryVoiceAndKeyboard(t *testing.T) {
 	v.bounds("相册")
 	v.bounds("文件")
 }
+
+func TestPortraitDesktopRestoresDualTouchBarAndKeepsBottomFiveKeys(t *testing.T) {
+	v := render(t, func(a *app) {
+		a.pad.apps = []application{
+			{PID: 10, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
+			{PID: 11, BundleID: "com.microsoft.VSCode", Name: "Code"},
+		}
+	})
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
+	v.Frame()
+
+	// 1. Bottom 5-key row + voice bar remain 100% intact.
+	for _, want := range []string{"展开键盘", "导航", "⌫", "Esc", "⌘", "传图或文件", "轻点说话", "回车"} {
+		v.bounds(want)
+	}
+	// 2. Full 2-tier Touch Bar Deck is explicitly visible above the 5-key row (apps + Touch Bar + Control Strip).
+	v.bounds("Safari")
+	v.bounds("Code")
+	v.bounds("聚焦")
+	v.bounds("查找")
+	v.bounds("展开控制条")
+	v.bounds("截屏")
+
+	// Expanding System Control Strip works in place.
+	v.click("展开控制条")
+	v.Frame()
+	v.bounds("亮度加")
+	v.bounds("锁屏")
+	v.click("收起控制条")
+	v.Frame()
+
+	// 3. Collapsing Touch Bar reclaims ~40pt directly back into the flexible desktop stage!
+	stageBefore := v.bounds("桌面画面")
+	barBefore := v.bounds("全屏底栏")
+	v.click("收起快捷栏")
+	v.Frame()
+	stageAfter := v.bounds("桌面画面")
+	barAfter := v.bounds("全屏底栏")
+	if barAfter.H >= barBefore.H-28 {
+		t.Fatalf("expected portrait Touch Bar collapse to shrink deck >=28pt: before=%.1f after=%.1f", barBefore.H, barAfter.H)
+	}
+	if stageAfter.H <= stageBefore.H+28 {
+		t.Fatalf("expected collapsing Touch Bar to return height to flexible stage: before=%.1f after=%.1f", stageBefore.H, stageAfter.H)
+	}
+
+	// Expanding restores the full 2-tier Touch Bar Deck.
+	v.click("展开快捷栏")
+	v.Frame()
+	v.bounds("查找")
+	v.bounds("展开控制条")
+}

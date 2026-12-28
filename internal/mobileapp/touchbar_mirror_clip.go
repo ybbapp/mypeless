@@ -36,14 +36,15 @@ type touchBarPrefs struct {
 }
 
 type touchBarState struct {
-	hasRemote     bool
-	stripExpanded bool
-	collapsed     bool
-	prefsLoaded   bool
-	singleRowMode string // "apps" or "bar" in single-row fullscreen bar
-	state         domain.TouchBarState
-	loadPrefsFn   func() ([]byte, error)
-	savePrefsFn   func([]byte) error
+	hasRemote          bool
+	stripExpanded      bool
+	collapsed          bool
+	singleRowCollapsed bool
+	prefsLoaded        bool
+	singleRowMode      string // "apps" or "bar" in single-row fullscreen bar
+	state              domain.TouchBarState
+	loadPrefsFn        func() ([]byte, error)
+	savePrefsFn        func([]byte) error
 }
 
 type inputMirrorState struct {
@@ -1219,6 +1220,7 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 		volMuted      bool
 		stripExpanded bool
 		rowMode       string
+		rowCollapsed  bool
 	}
 	ui.DynamicOn(func() deckStateKey {
 		a.revision.Get()
@@ -1240,6 +1242,7 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 			volMuted:      a.volumeHUD.hasLevel && a.volumeHUD.muted,
 			stripExpanded: a.touchBar.stripExpanded,
 			rowMode:       a.touchBar.singleRowMode,
+			rowCollapsed:  a.touchBar.singleRowCollapsed,
 		}
 	}, func(st deckStateKey) {
 		showApps := len(a.pad.apps) > 0
@@ -1248,12 +1251,48 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 			return
 		}
 
+		lang := mobileLocale(ctx)
+		pal := makeTouchBarPalette(true)
+
+		// Collapsed state: ultra-slim centered pull-tab [⌃ 快捷] that returns vertical space to the desktop stage.
+		if st.rowCollapsed {
+			ui.Row().KeepFocus().Style(
+				s.Width(s.Fill), s.Height(20), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Box().KeepFocus().Role(ui.RoleButton).Label(i18n.T(lang, "touchbar.expand")).OnClick(func() {
+					a.lastActivity = ctx.Now()
+					a.touchBar.singleRowCollapsed = false
+					if a.pad.haptic != nil {
+						a.pad.haptic.Selection()
+					}
+					a.bumpTouchBar()
+				}).Style(
+					s.Height(18), s.Padding(0, 10), s.NoShrink(true),
+					s.Radius(radiusPill), s.Background(pal.deckBg),
+					s.BorderWidth(1), s.BorderColor(pal.accentBorder),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.Pressed(s.Scale(.94)),
+				).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						ui.Box().Style(s.Width(10), s.Height(10), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "chevron-up", pal.accentFg)
+						})
+						ui.Text(i18n.T(lang, "touchbar.modeBar")).Style(
+							s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(pal.accentFg), s.MaxLines(1),
+						)
+					})
+				})
+			})
+			return
+		}
+
+		// Default to "bar" so Touch Bar actions + system Control Strip show immediately.
 		activeMode := st.rowMode
 		if activeMode != "apps" && activeMode != "bar" {
-			if showApps {
-				activeMode = "apps"
-			} else {
+			if showTouchBar {
 				activeMode = "bar"
+			} else {
+				activeMode = "apps"
 			}
 		}
 		if activeMode == "apps" && !showApps {
@@ -1263,8 +1302,25 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 			activeMode = "apps"
 		}
 
-		lang := mobileLocale(ctx)
-		pal := makeTouchBarPalette(true)
+		renderSingleRowCollapseBtn := func() {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(i18n.T(lang, "touchbar.collapse")).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				a.touchBar.singleRowCollapsed = true
+				a.touchBar.stripExpanded = false
+				if a.pad.haptic != nil {
+					a.pad.haptic.Selection()
+				}
+				a.bumpTouchBar()
+			}).Style(
+				s.Width(24), s.Basis(24), s.Height(28), s.Grow(0), s.NoShrink(true),
+				s.Radius(radiusPill), s.Background(pal.recessedBg),
+				s.BorderWidth(1), s.BorderColor(pal.keyBorder),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Pressed(s.Scale(.94)),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawIcon(p, r, "chevron-down", pal.recessedFg)
+			})
+		}
 
 		ui.Row().KeepFocus().Style(
 			s.Width(s.Fill), s.Height(34), s.Padding(3, 5), s.Gap(5),
@@ -1344,6 +1400,7 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 						})
 					}
 				})
+				renderSingleRowCollapseBtn()
 				return
 			}
 
@@ -1391,6 +1448,7 @@ func (a *app) fullscreenSingleRowOLEDDeck() {
 				}
 			})
 			a.renderControlStripCompact(ctx, pal, true, st.volMuted)
+			renderSingleRowCollapseBtn()
 		})
 	})
 }

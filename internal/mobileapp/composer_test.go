@@ -362,10 +362,10 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 			t.Fatal("lost focus at", p)
 		}
 	}
-	// Tapping 看桌面 enters pure screen mode directly and dismisses the previous keyboard cleanly.
-	tap("看桌面")
+	// Tapping 进入桌面模式 enters pure screen mode directly and dismisses the previous keyboard cleanly.
+	tap("进入桌面模式")
 	if !v.remote.desktop.open || v.remote.keyboardOpen.Peek() {
-		t.Fatal("看桌面 did not enter pure screen mode cleanly")
+		t.Fatal("进入桌面模式 did not enter pure screen mode cleanly")
 	}
 	tap("展开键盘")
 	editor = v.remote.editor
@@ -383,7 +383,7 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 		t.Fatal("fullscreen keyboard stayed open")
 	}
 	// Single-step exit returns straight back to pure trackpad home.
-	tap("退出全屏")
+	tap("返回触控板")
 	if v.remote.desktop.open {
 		t.Fatal("expected single-step exit to pure trackpad home")
 	}

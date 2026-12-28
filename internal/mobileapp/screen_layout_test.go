@@ -71,9 +71,9 @@ func TestResolveFullscreenLayoutAcrossFormFactors(t *testing.T) {
 			w, h      float32
 			minStageH float32
 		}{
-			{"iPad mini portrait", 744, 1133, 900},
-			{"iPhone 17 portrait", 402, 874, 650},
-			{"iPhone SE portrait", 375, 667, 450},
+			{"iPad mini portrait", 744, 1133, 880},
+			{"iPhone 17 portrait", 402, 874, 620},
+			{"iPhone SE portrait", 375, 667, 420},
 		} {
 			l := resolveFullscreenLayout(fullscreenLayoutInput{
 				ViewportW: tc.w, ViewportH: tc.h, StreamW: 1280, StreamH: 800,
@@ -291,7 +291,7 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	}
 
 	// Single click on `<` (退出全屏) goes straight to pure trackpad home (NO intermediate preview)!
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
 		t.Fatalf("expected single click exit to close desktop directly: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
 	}
@@ -306,7 +306,7 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	}
 
 	// Manually reopening desktop uses the remembered 4x zoom!
-	v.click("看桌面")
+	v.click("进入桌面模式")
 	reopenMsg := v.last()
 	if reopenMsg.Action != "start" || reopenMsg.Zoom != 4 || reopenMsg.MaxEdge != 2560 {
 		t.Fatalf("expected reopened desktop to restore remembered zoom=4, got %+v", reopenMsg)
@@ -332,7 +332,7 @@ func TestProximitySuppressedWhileDesktopOpenOrLandscape(t *testing.T) {
 	}
 
 	// 2. Single-click exit back to pure trackpad home restores proximity in portrait.
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.remote.desktop.open || v.remote.suppressProximitySensor() {
 		t.Fatal("expected proximity re-enabled after exiting desktop in portrait")
 	}
@@ -369,7 +369,7 @@ func TestLandscapeAutoOpensFullscreenDesktop(t *testing.T) {
 	v.bounds("右侧控栏")
 
 	// Single-click exit closes desktop immediately without intermediate half-screen preview.
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.remote.desktop.open {
 		t.Fatal("expected desktop closed in one step")
 	}
@@ -443,20 +443,33 @@ func TestFullscreenBottomOLEDAppSwitcherAndTouchBar(t *testing.T) {
 	if pBar.Y < pStage.Y+pStage.H-1 {
 		t.Fatalf("phone bottom single-row OLED bar overlapped stage: stage=%+v bar=%+v", pStage, pBar)
 	}
-	v.click("Safari")
-	if msg := v.last(); msg.Type != "activate-app" || msg.PID != 10 {
-		t.Fatalf("expected activate-app PID 10 from single-row fullscreen bar, got %+v", msg)
-	}
-	// Single-row OLED bar uses a dedicated mode toggle so app switcher and Touch Bar never compete for horizontal scroll.
-	v.click("切快捷栏")
-	v.Frame()
+	// Single-row OLED bar defaults directly to "bar" (Touch Bar + Control Strip),
+	// with [应用] toggling to the app list and [⌄] collapsing to a slim pull-tab.
 	v.click("查找")
 	if msg := v.last(); msg.Type != "key" || msg.Key != "f" {
-		t.Fatalf("expected Touch Bar shortcut after switching single-row OLED bar mode, got %+v", msg)
+		t.Fatalf("expected Touch Bar shortcut immediately visible in default single-row bar mode, got %+v", msg)
 	}
 	v.click("切应用栏")
 	v.Frame()
-	v.bounds("Safari")
+	v.click("Safari")
+	if msg := v.last(); msg.Type != "activate-app" || msg.PID != 10 {
+		t.Fatalf("expected activate-app PID 10 after switching single-row bar to apps, got %+v", msg)
+	}
+	v.click("切快捷栏")
+	v.Frame()
+	v.bounds("展开控制条")
+
+	// Collapsing single-row bar shrinks it into a slim pull-tab and returns height to the stage.
+	barExpanded := v.bounds("全屏底栏")
+	v.click("收起快捷栏")
+	v.Frame()
+	barCollapsed := v.bounds("全屏底栏")
+	if barCollapsed.H >= barExpanded.H-8 {
+		t.Fatalf("expected single-row collapse to reclaim vertical space: expanded=%.1f collapsed=%.1f", barExpanded.H, barCollapsed.H)
+	}
+	v.click("展开快捷栏")
+	v.Frame()
+	v.bounds("查找")
 }
 
 func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
@@ -473,12 +486,12 @@ func TestTouchBarMultiDisplayControlsAndAutoRotate(t *testing.T) {
 	if len(orientations) != 1 || orientations[0] != "auto" {
 		t.Fatalf("expected upright pure screen mode to allow auto orientation, got %v", orientations)
 	}
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.remote.desktop.open || len(orientations) != 2 || orientations[1] != "portrait" {
 		t.Fatalf("expected single-step exit to close desktop and restore portrait orientation, open=%v orientations=%v", v.remote.desktop.open, orientations)
 	}
 	// Re-opening via 看桌面 allows free orientation again.
-	v.click("看桌面")
+	v.click("进入桌面模式")
 	if !v.remote.desktop.open || orientations[len(orientations)-1] != "auto" {
 		t.Fatalf("expected 看桌面 to open pure screen mode: open=%v orientations=%v", v.remote.desktop.open, orientations)
 	}
@@ -799,7 +812,7 @@ func TestPhonePortraitLockAndPhysicalTiltAutoOpen(t *testing.T) {
 	// immediately restores portrait, and blocks bounce-back even after viewport resizes back to portrait or sensor repeats landscape.
 	v.Resize(874, 402)
 	v.Frame()
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.remote.desktop.open {
 		t.Fatal("expected 退出全屏 to close desktop immediately in one step")
 	}
@@ -1321,7 +1334,7 @@ func TestPureTwoStateAutoOpenAndManualExitGuards(t *testing.T) {
 		}
 
 		// Click `<` -> one-step return to pure trackpad home (no 40%/60% hybrid!).
-		v.click("退出全屏")
+		v.click("返回触控板")
 		v.Frame()
 		if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
 			t.Fatalf("expected one-step exit to home: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
@@ -1344,14 +1357,14 @@ func TestPureTwoStateAutoOpenAndManualExitGuards(t *testing.T) {
 		}
 
 		// Explicit 看桌面 reopens pure screen mode cleanly.
-		v.click("看桌面")
+		v.click("进入桌面模式")
 		v.Frame()
 		if !v.remote.desktop.open || v.remote.desktop.userExitedToHome {
 			t.Fatalf("expected explicit 看桌面 to reopen pure screen mode: open=%v exited=%v", v.remote.desktop.open, v.remote.desktop.userExitedToHome)
 		}
 
 		// Exit again, then host switch (cluster-switch) resets session so next host auto-opens!
-		v.click("退出全屏")
+		v.click("返回触控板")
 		v.Frame()
 		if v.remote.desktop.open || !v.remote.desktop.userExitedToHome {
 			t.Fatal("expected exited to home before host switch")
@@ -1381,7 +1394,7 @@ func TestPureTwoStateAutoOpenAndManualExitGuards(t *testing.T) {
 		v.bounds("侧边控轨")
 
 		// Click `<` -> direct exit to clean pure trackpad home in natural landscape grip (NO half-screen preview, NO forced portrait!).
-		v.click("退出全屏")
+		v.click("返回触控板")
 		v.Frame()
 		if v.remote.desktop.open {
 			t.Fatal("expected iPad single-step exit to close desktop stream")
@@ -1422,7 +1435,7 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 		v.Frame()
 
 		// Top bar has exact 4 keys: [<] [缩放] [2.2×] [跨端剪贴板].
-		for _, want := range []string{"退出全屏", "缩放", "2.2×", "跨端剪贴板"} {
+		for _, want := range []string{"返回触控板", "缩放", "2.2×", "跨端剪贴板"} {
 			v.bounds(want)
 		}
 		for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "取消静音", "触控板"} {
@@ -1442,13 +1455,13 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 		if _, ok := v.Find("跨端剪贴板"); ok {
 			t.Fatal("top bar clipboard button must hide when keyboard control bar is open")
 		}
-		v.bounds("退出全屏")
+		v.bounds("返回触控板")
 		v.bounds("缩放")
 		v.bounds("2.2×")
 		v.click("收起键盘")
 
 		// Exiting to pure trackpad home restores TouchBarActionScreen in the Touch Bar.
-		v.click("退出全屏")
+		v.click("返回触控板")
 		v.Frame()
 		v.bounds("切回桌面")
 	})
@@ -1461,8 +1474,8 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 			mirrorOff    string
 			mirrorOn     string
 		}{
-			{"zh-Hans", "画面画质 · 自动", "画面画质 · 超清", "全屏左手模式 · 关", "全屏左手模式 · 开"},
-			{"en-US", "Video quality · Auto", "Video quality · HD", "Left-handed fullscreen · Off", "Left-handed fullscreen · On"},
+			{"zh-Hans", "桌面画质 · 自动", "桌面画质 · 超清", "桌面左手模式 · 关", "桌面左手模式 · 开"},
+			{"en-US", "Desktop Quality · Auto", "Desktop Quality · HD", "Left-handed Desktop Controls · Off", "Left-handed Desktop Controls · On"},
 		} {
 			t.Run(tc.locale, func(t *testing.T) {
 				v := render(t, nil)

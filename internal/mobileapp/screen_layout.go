@@ -165,9 +165,10 @@ func resolveFullscreenLayout(in fullscreenLayoutInput) fullscreenLayout {
 		}
 
 		// Pure screen portrait mode uses the in-canvas virtual trackpad directly,
-		// so no dedicated bottom trackpad is mounted; maximize remote screen height
-		// above the single-row OLED Touch Bar + 5-key row + voice bar (~154pt).
-		minDeck := float32(154)
+		// so no dedicated bottom trackpad is mounted; reserve 196pt for the
+		// 2-tier Touch Bar deck (~76pt) + 5-key row (36pt) + voice bar (~76pt)
+		// (collapsing Touch Bar automatically returns ~40pt to the flexible stage).
+		minDeck := float32(196)
 		if vh < 560 {
 			minDeck = 140
 		}

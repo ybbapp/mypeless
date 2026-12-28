@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -87,6 +88,38 @@ type preferences struct {
 	HapticsEnabled            bool    `json:"hapticsEnabled"`
 	OLEDAutoBlackout          bool    `json:"oledAutoBlackout"`
 	NaturalScroll             bool    `json:"naturalScroll"`
+	DebugModeUnlocked         bool    `json:"debugModeUnlocked,omitempty"`
+}
+
+// screenQualityUIState holds ephemeral quality-menu, technical-metrics HUD,
+// and Settings version-tap unlock state per *app without modifying app.go.
+type screenQualityUIState struct {
+	qualityMenuOpen bool
+	metricsHUDOpen  bool
+	metricsTick     *ui.Signal[int]
+	menuTick        *ui.Signal[int]
+	versionTapCount int
+	versionTapAt    time.Time
+	metricsOverride *screenHUDMetrics
+}
+
+var (
+	screenQualityUIMu    sync.Mutex
+	screenQualityUIStore = map[*app]*screenQualityUIState{}
+)
+
+func screenQualityUIFor(a *app) *screenQualityUIState {
+	screenQualityUIMu.Lock()
+	defer screenQualityUIMu.Unlock()
+	if st, ok := screenQualityUIStore[a]; ok {
+		return st
+	}
+	st := &screenQualityUIState{
+		metricsTick: ui.NewSignal(0),
+		menuTick:    ui.NewSignal(0),
+	}
+	screenQualityUIStore[a] = st
+	return st
 }
 
 func decodePreferences(data []byte) preferences {
@@ -218,6 +251,7 @@ func (remote *app) managePower(states <-chan powerState) {
 
 func (remote *app) hide() {
 	remote.hostMenuOpen = false
+	remote.closeQualityMenu()
 	remote.closeClipboardSheet()
 	remote.dismissKeyboard()
 	remote.releaseModifiersOnBackground()
