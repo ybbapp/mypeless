@@ -157,7 +157,7 @@ config['out'] = str(pathlib.Path('build').resolve())
 config['icon'] = str((root / config['icon']).resolve())
 (work / 'mygo.json').write_text(json.dumps(config, ensure_ascii=False))
 PY
-    export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com -X github.com/ybbapp/mypeless/internal/mobileapp.mobileChannel=beta"
+    export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com -X github.com/ybbapp/mypeless/internal/mobileapp.mobileChannel=beta -X github.com/ybbapp/mypeless/internal/buildinfo.Channel=beta"
     build_target="$work"
 fi
 

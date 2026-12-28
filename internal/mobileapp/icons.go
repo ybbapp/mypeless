@@ -402,6 +402,17 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 			LineTo(cx+2.8, cy-0.8)
 		painter.StrokePath(shackle, 1.65, color)
 		painter.FillPath(new(ui.Path).Circle(cx, cy+2.5, 1.1), color)
+	case "activity":
+		// Crisp diagnostic pulse / telemetry waveform glyph.
+		p := new(ui.Path).
+			MoveTo(cx-7.5, cy+0.5).
+			LineTo(cx-4.2, cy+0.5).
+			LineTo(cx-2.2, cy-5.2).
+			LineTo(cx+1.2, cy+5.4).
+			LineTo(cx+3.6, cy-1.8).
+			LineTo(cx+5.0, cy+0.5).
+			LineTo(cx+7.5, cy+0.5)
+		painter.StrokePath(p, 1.75, color)
 	}
 }
 

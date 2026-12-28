@@ -536,7 +536,7 @@ if not {'watch', 'marketing'}.issubset(multisized_idioms):
 PY
 fi
 if [[ "$channel" == "beta" ]]; then
-    export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com"
+    export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com -X github.com/ybbapp/mypeless/internal/mobileapp.mobileChannel=beta -X github.com/ybbapp/mypeless/internal/buildinfo.Channel=beta"
 fi
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 go tool mygo build -platform ios "$work"

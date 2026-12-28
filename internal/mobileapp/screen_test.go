@@ -55,7 +55,7 @@ const availableScreen = `{"type":"screen-state","active":false,"available":true,
 
 func TestScreenSplit(t *testing.T) {
 	v := render(t, nil)
-	if _, ok := v.Find("看桌面"); ok {
+	if _, ok := v.Find("进入桌面模式"); ok {
 		t.Fatal("unsupported host")
 	}
 	v.bounds("触控板")
@@ -104,7 +104,7 @@ func TestScreenSplit(t *testing.T) {
 	v.click("展开键盘")
 	v.bounds("文字")
 	// Single-click `<` exits straight back to pure trackpad home (stopping video stream).
-	v.click("退出全屏")
+	v.click("返回触控板")
 	if v.last().Action != "stop" || v.remote.desktop.open {
 		t.Fatal(v.last(), v.remote.desktop.open)
 	}
@@ -203,37 +203,37 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 
 	// 2. Single-click exit returns straight to pure trackpad home; open Settings ->
 	// verify 画面画质, 画面传输, and 全屏左手模式 are all configurable in Settings!
-	v.click("退出全屏")
+	v.click("返回触控板")
 	v.Resize(390, 1500)
 	v.Frame()
 	v.click("设置")
-	if !v.HasText("画面画质 · 自动") {
-		t.Fatalf("expected settings to show 画面画质 · 自动, got %v", v.Texts())
+	if !v.HasText("桌面画质 · 自动") {
+		t.Fatalf("expected settings to show 桌面画质 · 自动, got %v", v.Texts())
 	}
-	v.click("画面画质")
-	if v.remote.prefs.ScreenQuality != screenQualityHD || !v.HasText("画面画质 · 超清") {
+	v.click("桌面画质")
+	if v.remote.prefs.ScreenQuality != screenQualityHD || !v.HasText("桌面画质 · 超清") {
 		t.Fatalf("expected ScreenQuality=hd after click, got pref=%q texts=%v", v.remote.prefs.ScreenQuality, v.Texts())
 	}
-	if !v.HasText("画面传输 · 标准模式") {
-		t.Fatalf("expected settings to show 画面传输 · 标准模式, got %v", v.Texts())
+	if !v.HasText("桌面传输 · 标准模式") {
+		t.Fatalf("expected settings to show 桌面传输 · 标准模式, got %v", v.Texts())
 	}
-	v.click("画面传输")
+	v.click("桌面传输")
 	if v.remote.prefs.ScreenTransport != screenTransportUDPFEC {
 		t.Fatalf("expected ScreenTransport=udp_fec after toggle, got %q", v.remote.prefs.ScreenTransport)
 	}
-	if !v.HasText("画面传输 · 极速直连") {
-		t.Fatalf("expected settings to show 画面传输 · 极速直连, got %v", v.Texts())
+	if !v.HasText("桌面传输 · 极速直连") {
+		t.Fatalf("expected settings to show 桌面传输 · 极速直连, got %v", v.Texts())
 	}
-	v.bounds("全屏左手模式 · 关")
-	v.click("全屏左手模式 · 关")
+	v.bounds("桌面左手模式 · 关")
+	v.click("桌面左手模式 · 关")
 	if !v.remote.prefs.FullscreenMirrorHand {
 		t.Fatal("expected FullscreenMirrorHand toggled true in Settings")
 	}
-	v.bounds("全屏左手模式 · 开")
+	v.bounds("桌面左手模式 · 开")
 
 	// 3. Reopen desktop and simulate 300ms UDP timeout fallback -> state syncs to webrtc + toast shown.
 	v.click("返回")
-	v.click("看桌面")
+	v.click("进入桌面模式")
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true,"transport":"udp_fec"}`)
 	v.remote.handleUDPTransportFallback(nil)
 	v.Frame()

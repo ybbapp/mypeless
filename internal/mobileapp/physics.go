@@ -27,8 +27,11 @@ const (
 	doubleTapWindow      = 350 * time.Millisecond
 	doubleTapRadius      = 36.0
 	arrowBurst            = 1200 * time.Millisecond
-	padEdgeWidth          = 28
-	padEdgeExpandedWidth  = 72
+	padEdgeWidth              = 28
+	padEdgeExpandedWidth      = 72
+	fullscreenEdgeScrollWidth = 32
+	fullscreenEdgeScrollMinW  = 180
+	fullscreenEdgeScrollPadY  = 8
 	appSwitchHoldDelay    = 360 * time.Millisecond
 	appSwitchStepPx       = 46.0
 	appSwitchCancelUpPx   = 56.0
@@ -612,6 +615,7 @@ type pad struct {
 	edgeWidth                                               float64
 	directions, invertScroll                                bool
 	fullscreenCanvas, disallowHoldSwitcher                  bool
+	fullscreenEdgeScroll, fullscreenEdgeLeft                bool
 	zoomScale                                               float64
 	threeFingerDragDisabled, doubleTapDragDisabled          bool
 	threeFingerDragging, threeFingerMoved                   bool
@@ -809,7 +813,22 @@ func (pad *pad) press(pos point, now time.Time) {
 		}
 		pad.released = time.Time{}
 	}
-	pad.down, pad.moved, pad.edge = true, false, !pad.fullscreenCanvas && pos.x > pad.size.x-padEdgeWidth
+	inEdgeZone := false
+	if !pad.second {
+		if !pad.fullscreenCanvas {
+			inEdgeZone = pos.x > pad.size.x-padEdgeWidth
+		} else if pad.fullscreenEdgeScroll && pad.size.x >= fullscreenEdgeScrollMinW {
+			yOK := pad.size.y < 80 || (pos.y >= fullscreenEdgeScrollPadY && pos.y <= pad.size.y-fullscreenEdgeScrollPadY)
+			if yOK {
+				if pad.fullscreenEdgeLeft {
+					inEdgeZone = pos.x < fullscreenEdgeScrollWidth
+				} else {
+					inEdgeZone = pos.x > pad.size.x-fullscreenEdgeScrollWidth
+				}
+			}
+		}
+	}
+	pad.down, pad.moved, pad.edge = true, false, inEdgeZone
 	pad.switchCanceled = false
 	pad.SwitchCancelActive = false
 	pad.SwitchCancelProgress = 0

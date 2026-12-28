@@ -1206,3 +1206,128 @@ func TestThreeFingerDragAndDragOptions(t *testing.T) {
 		}
 	})
 }
+
+func TestFullscreenPortraitEdgeScrollMomentumEscapeAndMirror(t *testing.T) {
+	newFullscreenPad := func(edgeScroll, edgeLeft bool) (*pad, *recorder) {
+		record := new(recorder)
+		p := &pad{
+			size:                 point{390, 520},
+			screen:               point{1920, 1200},
+			fullscreenCanvas:     true,
+			fullscreenEdgeScroll: edgeScroll,
+			fullscreenEdgeLeft:   edgeLeft,
+			disallowHoldSwitcher: true,
+			zoomScale:            1,
+			edgeWidth:            padEdgeWidth,
+			send:                 record.send,
+			haptic:               record,
+		}
+		return p, record
+	}
+
+	t.Run("portrait right-edge vertical drag emits scroll with inertia and zero cursor move", func(t *testing.T) {
+		p, rec := newFullscreenPad(true, false)
+		now := time.Unix(90_000, 0)
+		// Press inside right-edge 32pt strip (x = 374 > 390-32=358).
+		p.press(point{374, 200}, now)
+		if !p.edge {
+			t.Fatal("expected press in portrait desktop right-edge zone to arm edge scroll")
+		}
+		y := 200.0
+		for range 10 {
+			now = now.Add(16 * time.Millisecond)
+			y += 14
+			p.move(point{374, y}, now)
+			p.frame(now)
+		}
+		if !p.edgeScrolling() {
+			t.Fatal("expected edgeScrolling() true during vertical drag")
+		}
+		for _, m := range rec.snapshot() {
+			if m.Type != "s" || m.DY <= 0 {
+				t.Fatalf("expected only positive scroll commands, got %+v", m)
+			}
+		}
+		// Fast release produces decaying scroll momentum.
+		before := len(rec.snapshot())
+		p.release(now, false)
+		for range 25 {
+			now = now.Add(16 * time.Millisecond)
+			p.frame(now)
+		}
+		if len(rec.snapshot()) <= before {
+			t.Fatalf("expected scroll inertia after fast portrait edge flick: before=%d total=%d", before, len(rec.snapshot()))
+		}
+	})
+
+	t.Run("horizontal swipe inward from right edge escapes into normal cursor move", func(t *testing.T) {
+		p, rec := newFullscreenPad(true, false)
+		now := time.Unix(91_000, 0)
+		p.press(point{376, 200}, now)
+		p.move(point{344, 202}, now.Add(16*time.Millisecond))
+		p.release(now.Add(32*time.Millisecond), false)
+		if p.edge {
+			t.Fatal("horizontal swipe out of right edge must exit edge scroll")
+		}
+		if last := rec.last(); last.Type != "m" || last.DX >= 0 {
+			t.Fatalf("expected leftward cursor move after escaping right edge, got %+v", last)
+		}
+	})
+
+	t.Run("center drag moves cursor and double-tap near right edge still drags instead of edge scrolling", func(t *testing.T) {
+		p, rec := newFullscreenPad(true, false)
+		now := time.Unix(92_000, 0)
+		// Center touch -> normal cursor move.
+		p.press(point{180, 260}, now)
+		if p.edge {
+			t.Fatal("center touch must not arm edge scroll")
+		}
+		p.move(point{210, 260}, now.Add(16*time.Millisecond))
+		p.release(now.Add(32*time.Millisecond), false)
+		if rec.last().Type != "m" {
+			t.Fatalf("expected cursor move in center, got %+v", rec.last())
+		}
+
+		// Double-tap-drag near right edge -> left-button drag, NOT edge scroll.
+		rec.messages = nil
+		t1 := now.Add(500 * time.Millisecond)
+		p.press(point{372, 240}, t1)
+		p.release(t1.Add(60*time.Millisecond), false)
+		t2 := t1.Add(120 * time.Millisecond)
+		p.press(point{372, 240}, t2)
+		if p.edge {
+			t.Fatal("second tap of double-tap near right edge must not arm edge scroll")
+		}
+		p.move(point{372, 264}, t2.Add(20*time.Millisecond))
+		if !p.dragging {
+			t.Fatal("expected double-tap-drag to engage dragging near right edge")
+		}
+		p.release(t2.Add(40*time.Millisecond), false)
+	})
+
+	t.Run("left-handed mirror moves edge scroll strip to left edge and landscape disables it", func(t *testing.T) {
+		p, rec := newFullscreenPad(true, true)
+		now := time.Unix(93_000, 0)
+		p.press(point{16, 220}, now)
+		if !p.edge {
+			t.Fatal("left-handed mirror must arm edge scroll on left edge")
+		}
+		p.move(point{16, 248}, now.Add(16*time.Millisecond))
+		p.release(now.Add(32*time.Millisecond), false)
+		if rec.last().Type != "s" || rec.last().DY <= 0 {
+			t.Fatalf("expected scroll from left edge in mirror mode, got %+v", rec.last())
+		}
+
+		// Landscape (fullscreenEdgeScroll=false) does not capture right edge as scroll.
+		land, landRec := newFullscreenPad(false, false)
+		land.press(point{378, 220}, now)
+		if land.edge {
+			t.Fatal("landscape desktop must not arm portrait edge scroll")
+		}
+		land.move(point{378, 248}, now.Add(16*time.Millisecond))
+		land.release(now.Add(32*time.Millisecond), false)
+		if landRec.last().Type != "m" {
+			t.Fatalf("expected normal cursor move in landscape, got %+v", landRec.last())
+		}
+	})
+}

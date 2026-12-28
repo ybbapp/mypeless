@@ -145,6 +145,7 @@ func (remote *app) view() {
 			remote.volumeHUDOverlay()
 			remote.clipboardBannerOverlay()
 			remote.clipboardSheetOverlay()
+			remote.screenQualityMenuOverlay()
 			return
 		}
 		safe := context.SafeArea()
@@ -387,13 +388,28 @@ func (remote *app) content() {
 					if remote.desktop.open {
 						fg, bg, border = th.AccentText, th.AccentSoft, th.Accent.Alpha(0.38)
 					}
-					topIconBtn("看桌面", "photo", fg, bg, border, func() {
+					lang := remote.resolveLocale(context)
+					ui.Row().KeepFocus().Role(ui.RoleButton).Label(i18n.T(lang, "desktop.openMode")).OnClick(func() {
 						remote.lastActivity = context.Now()
 						if remote.desktop.open {
 							remote.closeScreen()
 						} else {
 							remote.openScreen()
 						}
+					}).Style(
+						s.Height(36), s.Padding(0, 9), s.Gap(4), s.NoShrink(true),
+						s.Radius(radiusControl), s.Background(bg),
+						s.BorderWidth(1), s.BorderColor(border),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Pressed(s.Scale(.95)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "monitor", fg)
+						})
+						ui.Text(i18n.T(lang, "desktop.short")).Style(
+							s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1),
+						)
 					})
 				} else if remote.connected {
 					topIconBtn("省电黑屏", "oled", th.Text, th.ControlBg, th.BorderSubtle, func() {
@@ -1260,6 +1276,7 @@ func (remote *app) preferences() {
 		s.Radius(radiusCard), s.NoShrink(true),
 	).Children(func() {
 		lang := mobileLocale(ui.Current())
+		ui.Text(i18n.T(lang, "desktop.settings.section")).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
 		preset := remote.screenQualityPreset()
 		qualityTitle := i18n.T(lang, "screen.quality") + " · " + remote.screenQualityLabel(lang)
 		isDirectFast := normalizeScreenTransport(remote.prefs.ScreenTransport) == screenTransportUDPFEC
@@ -1304,29 +1321,47 @@ func (remote *app) preferences() {
 		})
 		ui.Text(i18n.T(lang, "screen.mirrorHand.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 	})
-	if buildinfo.IsDebug() {
+	if remote.screenDiagnosticsAllowed() {
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
 			s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
 			s.Radius(radiusCard), s.NoShrink(true),
 		).Children(func() {
-			telemetryOn := remote.captionTelemetryEnabled()
-			state := "关"
+			lang := mobileLocale(ui.Current())
+			ui.Text(i18n.T(lang, "mobile.debug.section")).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
+			telemetryOn := !remote.captionTelemetryDisabled
+			state := i18n.T(lang, "screen.toggle.off")
 			if telemetryOn {
-				state = "开"
+				state = i18n.T(lang, "screen.toggle.on")
+			}
+			hudOn := remote.metricsHUDOpen()
+			hudState := i18n.T(lang, "screen.toggle.off")
+			if hudOn {
+				hudState = i18n.T(lang, "screen.toggle.on")
 			}
 			row(func() {
-				btn := button("字幕性能观测 · "+state, func() {
-					remote.setCaptionTelemetryEnabled(!remote.captionTelemetryEnabled())
-				}).Label("字幕性能观测").Style(
+				capLabel := i18n.T(lang, "caption.telemetry.toggle")
+				btn := button(capLabel+" · "+state, func() {
+					remote.setCaptionTelemetryEnabled(!telemetryOn)
+				}).Label(capLabel).Style(
 					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
 					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
 				)
 				if telemetryOn {
 					btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
 				}
+				mBtn := button(i18n.T(lang, "screen.metrics.title")+" · "+hudState, func() {
+					remote.toggleMetricsHUD()
+					remote.refresh()
+				}).Label(i18n.T(lang, "screen.metrics.title")).Style(
+					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+				)
+				if hudOn {
+					mBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+				}
 			})
-			ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+			ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。"+i18n.T(lang, "mobile.debug.screenMetricsHint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 		})
 	}
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
@@ -1356,7 +1391,12 @@ func (remote *app) preferences() {
 		})
 	}
 	remote.androidUpdateSettings()
-	ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
+	ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
+		remote.handleVersionTap(mobileLocale(context))
+	}).Style(s.Width(s.Fill), s.Padding(6, 0, 2, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Text(versionLabel).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+	})
 }
 
 func (remote *app) black() {
@@ -2848,7 +2888,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		more := pad.frame(frame.Now)
 		vpadRepaint, vpadMore := a.stepVirtualTrackpad(frame.Now)
-		nowVisible := pad.switching || pad.SwitchCancelActive
+		nowVisible := pad.switching || pad.SwitchCancelActive || pad.edgeScrolling() || pad.visualEdgeWidth() > padEdgeWidth+0.5
 		if nowVisible || hudVisible || vpadRepaint {
 			hudVisible = nowVisible
 			area.Repaint()
@@ -2863,6 +2903,8 @@ func (a *app) fullscreenPad(area ui.Element) {
 		a.desktop.vpad.reset()
 		pad.release(ctx.Now(), true)
 		pad.fullscreenCanvas = false
+		pad.fullscreenEdgeScroll = false
+		pad.fullscreenEdgeLeft = false
 		pad.disallowHoldSwitcher = false
 		pad.released = time.Time{}
 		pad.velocity = point{}
@@ -2902,12 +2944,13 @@ func (a *app) fullscreenPad(area ui.Element) {
 			bounds := area.Bounds()
 			pad.size = point{float64(bounds.W), float64(bounds.H)}
 			pad.fullscreenCanvas = true
+			pad.fullscreenEdgeScroll = a.isPortraitDesktopEdgeScrollEnabled(bounds)
+			pad.fullscreenEdgeLeft = a.prefs.FullscreenMirrorHand
 			pad.disallowHoldSwitcher = true
 			pad.zoomScale = max(1, a.desktop.zoom)
 			pad.press(pos, now)
 			pad.activeDir = ""
-			pad.edge = false
-			if !a.shouldHideVirtualTrackpad() {
+			if !pad.edge && !a.shouldHideVirtualTrackpad() {
 				a.desktop.vpad.onPointerPress(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
 				if a.desktop.vpad.alpha > 0 {
 					area.Repaint()
@@ -2929,7 +2972,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 				bounds := area.Bounds()
 				pad.zoomScale = max(1, a.desktop.zoom)
 				pad.move(pos, now)
-				if !a.shouldHideVirtualTrackpad() {
+				if !pad.edge && !a.shouldHideVirtualTrackpad() {
 					a.desktop.vpad.onPointerMove(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
 					if a.desktop.vpad.phase == vpadVisible || a.desktop.vpad.alpha > 0 {
 						area.Repaint()
@@ -2949,8 +2992,8 @@ func (a *app) fullscreenPad(area ui.Element) {
 				}
 			}
 		}
-		if pad.switching || pad.SwitchCancelActive || hudVisible {
-			hudVisible = pad.switching || pad.SwitchCancelActive
+		if pad.switching || pad.SwitchCancelActive || pad.edgeScrolling() || pad.visualEdgeWidth() > padEdgeWidth+0.5 || hudVisible {
+			hudVisible = pad.switching || pad.SwitchCancelActive || pad.edgeScrolling() || pad.visualEdgeWidth() > padEdgeWidth+0.5
 			area.Repaint()
 		}
 		loop.Start()

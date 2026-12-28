@@ -328,7 +328,7 @@ func TestHandsetSheet(t *testing.T) {
 	r.handset = h
 	r.desktop.state.Available = true
 	view := ui.NewTester(r.view, 390, 844)
-	if _, ok := view.Find("看桌面"); !ok {
+	if _, ok := view.Find("进入桌面模式"); !ok {
 		t.Fatal(view.Texts())
 	}
 	for _, label := range []string{"抬手即说", "试一下", "结束演练", "暂不开启"} {
@@ -399,7 +399,7 @@ func TestHandsetToolbarAboveDesktop(t *testing.T) {
 		h := view.remote.handset
 		// Pure screen mode shows full desktop stage without home toolbar or handset hint banner.
 		view.bounds("桌面画面")
-		if _, ok := view.Find("看桌面"); ok {
+		if _, ok := view.Find("进入桌面模式"); ok {
 			t.Fatal("pure screen mode should not render home 看桌面 button")
 		}
 		if view.HasText(h.hint()) || view.HasText("通话保活") {
@@ -409,7 +409,7 @@ func TestHandsetToolbarAboveDesktop(t *testing.T) {
 		view.remote.desktop.open = false
 		view.remote.revision.Set(view.remote.revision.Peek() + 1)
 		view.Frame()
-		button, watch, pad := view.bounds(h.buttonLabel()), view.bounds("看桌面"), view.bounds("触控板")
+		button, watch, pad := view.bounds(h.buttonLabel()), view.bounds("进入桌面模式"), view.bounds("触控板")
 		if button.Y != watch.Y || button.Y+button.H > pad.Y || view.HasText("通话保活") {
 			t.Fatal(button, watch, pad, view.Texts())
 		}

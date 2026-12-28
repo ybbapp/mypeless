@@ -309,13 +309,13 @@ func TestVirtualTrackpadPreferencesAndSettingsToggle(t *testing.T) {
 	// Settings UI toggle switches FullscreenVirtualTrackpad off and back on.
 	view := render(t, nil)
 	view.click("设置")
-	view.bounds("全屏虚拟触控板 · 开")
-	view.click("全屏虚拟触控板 · 开")
+	view.bounds("桌面虚拟触控板 · 开")
+	view.click("桌面虚拟触控板 · 开")
 	if view.remote.prefs.FullscreenVirtualTrackpad {
 		t.Fatal("expected FullscreenVirtualTrackpad toggled false")
 	}
-	view.bounds("全屏虚拟触控板 · 关")
-	view.click("全屏虚拟触控板 · 关")
+	view.bounds("桌面虚拟触控板 · 关")
+	view.click("桌面虚拟触控板 · 关")
 	if !view.remote.prefs.FullscreenVirtualTrackpad {
 		t.Fatal("expected FullscreenVirtualTrackpad toggled back to true")
 	}
@@ -768,8 +768,8 @@ func TestVirtualTrackpadQuietAfterIntroAndSessionReset(t *testing.T) {
 		v.remote.threeFingers(v.remote.now(), "end", point{})
 
 		// Exit pure screen and reopen via 看桌面 -> resets intro state cleanly!
-		v.click("退出全屏")
-		v.click("看桌面")
+		v.click("返回触控板")
+		v.click("进入桌面模式")
 		v.Frame()
 		if v.remote.desktop.vpad.introMoves != 0 || v.remote.desktop.vpad.introCompleted {
 			t.Fatalf("reopening screen must reset intro: moves=%d done=%v", v.remote.desktop.vpad.introMoves, v.remote.desktop.vpad.introCompleted)

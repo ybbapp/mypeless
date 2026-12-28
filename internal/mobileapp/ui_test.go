@@ -1606,11 +1606,11 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 	v.message(availableScreen)
 	v.Frame()
 	// Fresh connect auto-opens pure screen mode; exit once to verify pure trackpad home safe areas.
-	v.click("退出全屏")
+	v.click("返回触控板")
 	v.Frame()
 
 	// Top header controls must clear 59pt Dynamic Island with comfortable breathing room.
-	for _, label := range []string{"已连接 · Studio Mac", "看桌面", "跨端剪贴板", "静音", "设置"} {
+	for _, label := range []string{"已连接 · Studio Mac", "进入桌面模式", "跨端剪贴板", "静音", "设置"} {
 		r := v.bounds(label)
 		if r.Y < 59 {
 			t.Fatalf("iPhone 17 portrait top control %q collided with 59pt Dynamic Island: %+v", label, r)
@@ -1665,7 +1665,7 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 	}
 
 	// Tapping 看桌面 enters portrait pure screen mode directly, clearing Dynamic Island + Home Indicator.
-	v.click("看桌面")
+	v.click("进入桌面模式")
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 	v.Frame()
 	fsTop := v.bounds("全屏顶栏")
@@ -1676,7 +1676,7 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 	if fsTop.Y < 59 || fsZoom.Y < 59 || fsRatio.Y < 59 || fsStage.Y < fsTop.Y+fsTop.H-0.5 || fsDeck.Y+fsDeck.H > 874-34+0.5 {
 		t.Fatalf("iPhone 17 portrait pure screen violated safe area: top=%+v stage=%+v deck=%+v", fsTop, fsStage, fsDeck)
 	}
-	v.click("退出全屏")
+	v.click("返回触控板")
 
 	// Settings page & IME section clear Dynamic Island.
 	v.click("设置")
@@ -1716,4 +1716,71 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 		t.Fatalf("iPad portrait clipboard sheet layout wrong: %+v", ipadSheet)
 	}
 	v.click("关闭剪贴板面板")
+}
+
+func TestPortraitDesktopRightEdgeScrollUI(t *testing.T) {
+	v := render(t, nil)
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	stage := v.bounds("桌面画面")
+
+	// 1. Vertical drag along right edge of portrait desktop emits scroll ("s") without moving cursor ("m").
+	v.messages = nil
+	rightX := stage.X + stage.W - 14
+	startY := stage.Y + stage.H*0.35
+	v.FingerDown(ui.Point{X: rightX, Y: startY})
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 24})
+	v.Advance(16 * time.Millisecond)
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 56})
+	v.Advance(16 * time.Millisecond)
+	if !v.remote.pad.edgeScrolling() {
+		t.Fatal("expected portrait desktop right-edge drag to engage edgeScrolling")
+	}
+	v.FingerUp(ui.Point{X: rightX, Y: startY + 56})
+	v.Frame()
+
+	var scrollCount, moveCount int
+	for _, msg := range v.messages {
+		switch msg.Type {
+		case "s":
+			scrollCount++
+		case "m":
+			moveCount++
+		}
+	}
+	if scrollCount == 0 || moveCount != 0 {
+		t.Fatalf("portrait right-edge scroll expected only 's' commands, got scroll=%d move=%d msgs=%+v", scrollCount, moveCount, v.messages)
+	}
+
+	// 2. Center single-finger drag still moves cursor normally ("m").
+	v.messages = nil
+	cx, cy := stage.X+stage.W*0.5, stage.Y+stage.H*0.5
+	v.FingerDown(ui.Point{X: cx, Y: cy})
+	v.FingerMove(ui.Point{X: cx + 24, Y: cy})
+	v.Advance(16 * time.Millisecond)
+	v.FingerUp(ui.Point{X: cx + 24, Y: cy})
+	v.Frame()
+	if v.last().Type != "m" || v.last().DX <= 0 {
+		t.Fatalf("center single-finger drag must still move cursor, got %+v", v.messages)
+	}
+
+	// 3. Left-handed mode mirrors edge scroll to the left edge of the portrait desktop stage.
+	v.remote.prefs.FullscreenMirrorHand = true
+	v.remote.refresh()
+	v.Frame()
+	v.messages = nil
+	leftX := stage.X + 14
+	v.FingerDown(ui.Point{X: leftX, Y: startY})
+	v.FingerMove(ui.Point{X: leftX, Y: startY + 32})
+	v.Advance(16 * time.Millisecond)
+	v.FingerUp(ui.Point{X: leftX, Y: startY + 32})
+	v.Frame()
+	if v.last().Type != "s" {
+		t.Fatalf("left-handed mirror expected scroll from left edge, got %+v", v.messages)
+	}
 }
