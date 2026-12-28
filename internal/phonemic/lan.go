@@ -17,6 +17,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
+	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/mdns/v2"
 	"github.com/pion/sdp/v3"
@@ -492,6 +493,21 @@ func sharedDefaultTCPMux() ice.TCPMux {
 	return defaultTCPMuxVal
 }
 
+const (
+	lanBWEInitialBitrate = 6_000_000
+	lanBWEMinBitrate     = 1_500_000
+	lanBWEMaxBitrate     = 40_000_000
+)
+
+func newLANBandwidthEstimator() (cc.BandwidthEstimator, error) {
+	return gcc.NewSendSideBWE(
+		gcc.SendSideBWEInitialBitrate(lanBWEInitialBitrate),
+		gcc.SendSideBWEMinBitrate(lanBWEMinBitrate),
+		gcc.SendSideBWEMaxBitrate(lanBWEMaxBitrate),
+		gcc.SendSideBWEPacer(gcc.NewNoOpPacer()),
+	)
+}
+
 func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	return lanPeerConnectionWithTCPMux(sharedDefaultTCPMux())
 }
@@ -546,7 +562,7 @@ func lanPeerConnectionWithTCPMux(tcpMux ice.TCPMux) (*webrtc.PeerConnection, err
 	if err != nil {
 		return nil, err
 	}
-	ccFactory, err := cc.NewInterceptor(nil)
+	ccFactory, err := cc.NewInterceptor(newLANBandwidthEstimator)
 	if err != nil {
 		return nil, err
 	}

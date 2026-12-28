@@ -17,8 +17,11 @@ var tiers = [...]struct{ edge, fps, hevc, h264 int }{
 }
 
 const (
-	adaptiveGraceWindow = 1800 * time.Millisecond
-	adaptiveStaticFPS   = 4.0
+	adaptiveGraceWindow       = 1800 * time.Millisecond
+	adaptiveStaticFPS         = 4.0
+	adaptiveTierRetryCooldown = 10 * time.Second
+	adaptiveMinBWE            = 800_000
+	adaptiveMaxBWE            = 40_000_000
 )
 
 type adaptive struct {
@@ -30,6 +33,8 @@ type adaptive struct {
 	sent                               *frameWindow
 	changed, stable, lastReport, burst time.Time
 	graceUntil                         time.Time
+	lastLoweredTier                    int
+	lastLoweredAt                      time.Time
 	losses                             int
 	bweBitrate                         int
 	bweReference                       int
@@ -45,6 +50,8 @@ func (policy *adaptive) resetGrace(now time.Time) {
 	policy.stable = time.Time{}
 	policy.lastReport = now
 	policy.severeStreak = 0
+	policy.lastLoweredTier = 0
+	policy.lastLoweredAt = time.Time{}
 }
 
 func (policy *adaptive) inGrace(now time.Time) bool {
@@ -65,21 +72,30 @@ func (policy *adaptive) applyBWE(now time.Time, estimate int, sentFPS float64) b
 	if sentFPS < adaptiveStaticFPS {
 		return false
 	}
-	const minBWE = 800_000
-	estimate = max(minBWE, estimate)
+	raw := min(adaptiveMaxBWE, max(adaptiveMinBWE, estimate))
+	refFloor := tiers[policy.tier].hevc
 	if policy.bweBitrate == 0 {
-		policy.bweBitrate, policy.bweReference, policy.bweAt = estimate, estimate, now
+		policy.bweBitrate = raw
+		policy.bweReference = max(refFloor, raw)
+		policy.bweAt = now
 		return false
 	}
 	previous := policy.bweBitrate
-	if estimate < previous {
-		estimate = max(estimate, previous*80/100)
+	if raw < previous {
+		estimate = max(raw, previous*80/100)
 	} else {
-		estimate = min(estimate, previous+max(200_000, previous/5))
+		estimate = min(raw, previous+max(200_000, previous/5))
+		if policy.bitrateScale >= 0.99 && raw >= max(policy.bweReference, refFloor) {
+			estimate = max(estimate, min(raw, max(policy.bweReference, refFloor)))
+		}
 	}
 	policy.bweBitrate, policy.bweAt = estimate, now
+	policy.bweReference = max(policy.bweReference, refFloor, estimate)
 	base := max(1, policy.bweReference)
 	scale := float64(estimate) / float64(base)
+	if scale < policy.bitrateScale && raw >= base {
+		scale = policy.bitrateScale
+	}
 	minScale := 0.55
 	if policy.isManual() {
 		minScale = 0.70
@@ -176,6 +192,8 @@ func (policy *adaptive) applyMaxEdgeWithMode(maxEdge int, manual bool) bool {
 		policy.manualMaxEdge = 0
 	}
 	policy.severeStreak = 0
+	policy.lastLoweredTier = 0
+	policy.lastLoweredAt = time.Time{}
 	wantCeiling := 3
 	wantFloor := 2
 	switch {
@@ -288,6 +306,8 @@ func (policy *adaptive) lower(now time.Time) bool {
 	if policy.tier == 0 || policy.inGrace(now) || now.Sub(policy.changed) < adaptiveGraceWindow {
 		return false
 	}
+	policy.lastLoweredTier = policy.tier
+	policy.lastLoweredAt = now
 	policy.tier--
 	policy.bitrateScale = 0.90
 	policy.changed = now
@@ -419,9 +439,16 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 	if now.Sub(policy.stable) < requiredStable {
 		return adaptiveNone
 	}
+	if !policy.isManual() && policy.lastLoweredTier == policy.tier+1 && !policy.lastLoweredAt.IsZero() && now.Sub(policy.lastLoweredAt) < adaptiveTierRetryCooldown {
+		return adaptiveNone
+	}
 	policy.tier++
 	policy.bitrateScale = 1.0
 	policy.changed, policy.stable = now, time.Time{}
+	if policy.tier >= policy.lastLoweredTier {
+		policy.lastLoweredTier = 0
+		policy.lastLoweredAt = time.Time{}
+	}
 	return adaptiveTierChanged
 }
 
