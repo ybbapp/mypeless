@@ -405,11 +405,13 @@ class RemoteInput : MyGoPlugin {
     @Suppress("DEPRECATION")
     private fun screenPixelLongEdge(): Int {
         val activity = PluginHost.activity
-        val fromMode = runCatching {
+        val windowManager = activity?.windowManager
+            ?: (PluginHost.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+        val fromMode: Int = runCatching<Int> {
             val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                activity?.display
+                activity?.display ?: windowManager?.defaultDisplay
             } else {
-                activity?.windowManager?.defaultDisplay
+                windowManager?.defaultDisplay
             }
             val mode = display?.mode
             if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
@@ -421,13 +423,13 @@ class RemoteInput : MyGoPlugin {
         if (fromMode > 0) {
             return fromMode
         }
-        val fromBounds = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity != null) {
-                val bounds = activity.windowManager.maximumWindowMetrics.bounds
+        val fromBounds: Int = runCatching<Int> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
+                val bounds = windowManager.maximumWindowMetrics.bounds
                 maxOf(bounds.width(), bounds.height())
-            } else if (activity != null) {
+            } else if (windowManager != null) {
                 val dm = android.util.DisplayMetrics()
-                activity.windowManager.defaultDisplay?.getRealMetrics(dm)
+                windowManager.defaultDisplay?.getRealMetrics(dm)
                 maxOf(dm.widthPixels, dm.heightPixels)
             } else {
                 0
@@ -436,8 +438,8 @@ class RemoteInput : MyGoPlugin {
         if (fromBounds > 0) {
             return fromBounds
         }
-        return runCatching {
-            val dm = PluginHost.appContext.resources.displayMetrics
+        return runCatching<Int> {
+            val dm = PluginHost.context.resources.displayMetrics
             maxOf(dm.widthPixels, dm.heightPixels)
         }.getOrDefault(0)
     }
