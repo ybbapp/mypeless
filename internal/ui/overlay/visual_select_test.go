@@ -3,11 +3,14 @@ package overlay
 import (
 	"context"
 	"encoding/json"
+	"image"
 	"image/color"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -430,5 +433,335 @@ func TestCapsuleVisualThumbStripAndInlineMarkerBadge(t *testing.T) {
 	_ = context.Background()
 	if len(ctrl.removedSeqs) != 1 || ctrl.removedSeqs[0] != 1 {
 		t.Fatalf("expected RemoveVisualCapture(1), got %v", ctrl.removedSeqs)
+	}
+}
+
+func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
+	t0 := time.Unix(2000, 0)
+	var posMu sync.Mutex
+	// Non-zero display origin verifies global -> window-local conversion.
+	curPos := screen.Point{X: 1560, Y: 220} // local (120, 120)
+	setPos := func(x, y float64) {
+		posMu.Lock()
+		curPos = screen.Point{X: x, Y: y}
+		posMu.Unlock()
+	}
+	getPos := func() (screen.Point, bool) {
+		posMu.Lock()
+		defer posMu.Unlock()
+		return curPos, true
+	}
+
+	display1 := screen.Rect{X: 1440, Y: 100, Width: 600, Height: 400}
+	display2 := screen.Rect{X: 2040, Y: 100, Width: 600, Height: 400}
+	allowSwitch := false
+	state := NewVisualSelectState(VisualSelectConfig{
+		Bounds:      display1,
+		Cursor:      curPos,
+		HasCursor:   true,
+		CursorPosFn: getPos,
+		OnCursorOutside: func(pt screen.Point) (screen.Rect, bool) {
+			posMu.Lock()
+			sw := allowSwitch
+			posMu.Unlock()
+			if sw && rectContainsPoint(display2, pt) {
+				return display2, true
+			}
+			return screen.Rect{}, false
+		},
+		NextSeq:  1,
+		HintSeen: true,
+		ArmedAt:  t0,
+	})
+
+	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+	zero := color.RGBA{0, 0, 0, 0}
+	checkCornersTransparent := func(label string, img *image.RGBA) {
+		t.Helper()
+		for _, pt := range [][2]int{{4, 4}, {595, 4}, {4, 395}, {595, 395}} {
+			if got := img.RGBAAt(pt[0], pt[1]); got != zero {
+				t.Fatalf("%s corner (%d,%d) = %+v, want strictly transparent %+v", label, pt[0], pt[1], got, zero)
+			}
+		}
+	}
+
+	// 1. Initial armed frame: glow centered at local (120, 120).
+	tester.Advance(240 * time.Millisecond)
+	img1 := tester.Image()
+	checkCornersTransparent("initial", img1)
+	if core := img1.RGBAAt(120, 120); core.A == 0 {
+		t.Fatalf("expected initial cursor core at local (120,120), got %+v", core)
+	}
+
+	// 2. Move hardware cursor WITHOUT sending any ui.PointerMove; advancing
+	// OnFrame must pull the live coordinate and relocate the glow immediately.
+	setPos(1440+450, 100+280) // local (450, 280)
+	tester.Advance(32 * time.Millisecond)
+	img2 := tester.Image()
+	checkCornersTransparent("after-move", img2)
+	if core := img2.RGBAAt(450, 280); core.A == 0 {
+		t.Fatalf("expected live cursor core to follow to local (450,280), got %+v", core)
+	}
+	haloCount := 0
+	for dx := 12; dx <= 52; dx++ {
+		if img2.RGBAAt(450+dx, 280).A > 0 {
+			haloCount++
+		}
+	}
+	if haloCount == 0 {
+		t.Fatal("expected expanding halo ripples around moved cursor (450,280)")
+	}
+	if old := img2.RGBAAt(120, 120); old != zero {
+		t.Fatalf("old shake origin (120,120) must be clear after cursor moved away, got %+v", old)
+	}
+
+	// 3. Moving outside current display without switching clamps gracefully inside window.
+	setPos(2200, 100+200) // x past right edge of display1
+	tester.Advance(32 * time.Millisecond)
+	imgClamped := tester.Image()
+	for _, pt := range [][2]int{{4, 4}, {4, 395}} {
+		if got := imgClamped.RGBAAt(pt[0], pt[1]); got != zero {
+			t.Fatalf("clamped opposite corner (%d,%d) = %+v, want strictly transparent", pt[0], pt[1], got)
+		}
+	}
+	if edge := imgClamped.RGBAAt(599, 200); edge.A == 0 {
+		t.Fatalf("expected glow clamped gracefully at right edge (599,200), got %+v", edge)
+	}
+
+	// 4. Enabling cross-display switch moves origin to display2 and centers halo at local (300, 200).
+	posMu.Lock()
+	allowSwitch = true
+	posMu.Unlock()
+	setPos(2040+300, 100+200)
+	tester.Advance(32 * time.Millisecond)
+	imgSwitched := tester.Image()
+	checkCornersTransparent("switched-display", imgSwitched)
+	if core := imgSwitched.RGBAAt(300, 200); core.A == 0 {
+		t.Fatalf("expected glow centered at (300,200) after switching to display2, got %+v", core)
+	}
+}
+
+type fakeOverlayWindow struct {
+	mu           sync.Mutex
+	opts         mygo.WindowOptions
+	bounds       []mygo.Rectangle
+	ignoreMouse  bool
+	allSpaces    bool
+	shown        int
+	destroyed    bool
+}
+
+func (w *fakeOverlayWindow) SetBounds(r mygo.Rectangle) {
+	w.mu.Lock()
+	w.bounds = append(w.bounds, r)
+	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) SetIgnoreMouseEvents(v bool) {
+	w.mu.Lock()
+	w.ignoreMouse = v
+	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) SetVisibleOnAllWorkspaces(v bool) {
+	w.mu.Lock()
+	w.allSpaces = v
+	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) ShowInactive() {
+	w.mu.Lock()
+	w.shown++
+	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) Destroy() {
+	w.mu.Lock()
+	w.destroyed = true
+	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) IsDestroyed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.destroyed
+}
+
+func TestVisualSelectAntiDisturbanceAfterThreeUnconsumedShakes(t *testing.T) {
+	var mu sync.Mutex
+	curPos := screen.Point{X: 300, Y: 250}
+	display1 := screen.Rect{X: 0, Y: 0, Width: 1440, Height: 900}
+	display2 := screen.Rect{X: 1440, Y: 0, Width: 1920, Height: 1080}
+
+	var selectWins []*fakeOverlayWindow
+	var shimmerWins []*fakeOverlayWindow
+
+	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }, nil)
+	ov.cursorPosFn = func() (screen.Point, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return curPos, true
+	}
+	ov.displayBoundsFn = func(p screen.Point) screen.Rect {
+		if rectContainsPoint(display2, p) {
+			return display2
+		}
+		return display1
+	}
+	ov.newWindowFn = func(opts mygo.WindowOptions) overlayWindow {
+		w := &fakeOverlayWindow{opts: opts}
+		mu.Lock()
+		if opts.Title == "Mypeless Visual Select" {
+			selectWins = append(selectWins, w)
+		} else {
+			shimmerWins = append(shimmerWins, w)
+		}
+		mu.Unlock()
+		return w
+	}
+	ov.runOnMainFn = func(fn func()) { fn() }
+	ov.armTimeout = time.Hour // drive expiration deterministically in test
+	ov.captureSettle = 0
+	defer ov.Close()
+
+	selectWinCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(selectWins)
+	}
+	shimmerWinCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(shimmerWins)
+	}
+	activeState := func() *VisualSelectState {
+		ov.mu.Lock()
+		defer ov.mu.Unlock()
+		return ov.selectState
+	}
+
+	// Shake 1: arm timeout (4.5s equivalent) -> unconsumedShakes = 1.
+	ov.BeginSelect(1, nil, nil)
+	if !ov.IsOpen() || selectWinCount() != 1 {
+		t.Fatalf("shake 1 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
+	}
+	st := activeState()
+	// Also verify cross-display SetBounds follow on the real overlay callback.
+	mu.Lock()
+	curPos = screen.Point{X: 1700, Y: 320}
+	mu.Unlock()
+	st.PollCursor()
+	mu.Lock()
+	gotBounds := slices.Clone(selectWins[0].bounds)
+	mu.Unlock()
+	wantDisplay2 := mygo.Rectangle{X: 1440, Y: 0, Width: 1920, Height: 1080}
+	if len(gotBounds) != 1 || gotBounds[0] != wantDisplay2 {
+		t.Fatalf("expected overlay window to follow cursor to display2 %+v, got %+v", wantDisplay2, gotBounds)
+	}
+	mu.Lock()
+	curPos = screen.Point{X: 300, Y: 250}
+	mu.Unlock()
+
+	if !st.Expire(time.Now().Add(2 * time.Hour)) {
+		t.Fatal("expected shake 1 to expire")
+	}
+	if ov.IsOpen() || ov.UnconsumedShakes() != 1 || ov.IsShakeSuppressed() {
+		t.Fatalf("after shake 1 timeout: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+
+	// Shake 2: single click cancel -> unconsumedShakes = 2.
+	ov.BeginSelect(1, nil, nil)
+	if !ov.IsOpen() || selectWinCount() != 2 {
+		t.Fatalf("shake 2 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
+	}
+	st = activeState()
+	st.PointerDown(120, 120)
+	st.PointerUp(120, 120)
+	if ov.IsOpen() || ov.UnconsumedShakes() != 2 || ov.IsShakeSuppressed() {
+		t.Fatalf("after shake 2 click-cancel: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+
+	// Shake 3: Esc cancel -> unconsumedShakes = 3 -> muted for rest of recording.
+	ov.BeginSelect(1, nil, nil)
+	if !ov.IsOpen() || selectWinCount() != 3 {
+		t.Fatalf("shake 3 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
+	}
+	if !ov.HandleEsc() {
+		t.Fatal("expected HandleEsc to cancel shake 3")
+	}
+	if ov.IsOpen() || ov.UnconsumedShakes() != 3 || !ov.IsShakeSuppressed() {
+		t.Fatalf("after shake 3 Esc: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+
+	// Shake 4 in the same recording: silently ignored!
+	ov.BeginSelect(1, nil, nil)
+	if ov.IsOpen() || selectWinCount() != 3 {
+		t.Fatalf("shake 4 must be silently suppressed: open=%v wins=%d", ov.IsOpen(), selectWinCount())
+	}
+
+	// Option+double-tap quick capture confirmation pulse (Show) must stay unaffected!
+	ov.Show()
+	if shimmerWinCount() != 1 {
+		t.Fatalf("quick capture Show() must not be blocked by shake suppression, shimmerWins=%d", shimmerWinCount())
+	}
+
+	// Recording ends via Close(): counter resets and next recording wakes normally.
+	ov.Close()
+	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
+		t.Fatalf("Close() must reset unconsumedShakes: count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+	ov.BeginSelect(1, nil, nil)
+	if !ov.IsOpen() || selectWinCount() != 4 {
+		t.Fatalf("shake after Close() should open normally: open=%v wins=%d", ov.IsOpen(), selectWinCount())
+	}
+
+	// Accumulate 2 unconsumed shakes, then succeed on a valid drag capture -> counter resets to 0!
+	ov.HandleEsc() // count = 1
+	ov.BeginSelect(1, nil, nil)
+	ov.HandleEsc() // count = 2
+	if ov.UnconsumedShakes() != 2 {
+		t.Fatalf("expected unconsumedShakes=2 before capture, got %d", ov.UnconsumedShakes())
+	}
+
+	captured := make(chan screen.Rect, 1)
+	ov.BeginSelect(1, nil, func(r screen.Rect) {
+		captured <- r
+	})
+	st = activeState()
+	st.PointerDown(100, 100)
+	st.PointerMove(260, 220)
+	st.PointerUp(260, 220)
+	select {
+	case got := <-captured:
+		want := screen.Rect{X: 100, Y: 100, Width: 160, Height: 120}
+		if got != want {
+			t.Fatalf("captured rect = %+v, want %+v", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for capture callback")
+	}
+	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
+		t.Fatalf("successful capture must reset unconsumedShakes to 0, got count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+
+	// Trigger 3 more unconsumed shakes -> suppressed again -> ResetSession() restores immediately.
+	for i := range 3 {
+		ov.BeginSelect(2, nil, nil)
+		if !ov.IsOpen() {
+			t.Fatalf("shake %d after capture reset should open", i+1)
+		}
+		ov.HandleEsc()
+	}
+	if !ov.IsShakeSuppressed() {
+		t.Fatal("expected suppression after 3 new consecutive unconsumed shakes")
+	}
+	ov.ResetSession()
+	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
+		t.Fatalf("ResetSession() must clear unconsumedShakes: count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	}
+	before := selectWinCount()
+	ov.BeginSelect(2, nil, nil)
+	if !ov.IsOpen() || selectWinCount() != before+1 {
+		t.Fatalf("shake after ResetSession() should open: open=%v wins=%d (before=%d)", ov.IsOpen(), selectWinCount(), before)
 	}
 }
