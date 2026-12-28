@@ -357,3 +357,37 @@ func TestContinuousBitrateAdjustment(t *testing.T) {
 		t.Fatalf("expected auto in-place bitrate trim, got act=%v tier=%d scale=%.2f", act, auto.tier, auto.bitrateScale)
 	}
 }
+
+func TestAdaptiveTierRetryCooldown(t *testing.T) {
+	policy := newAdaptive()
+	policy.tier = 3
+	now := time.Now()
+	recordActive := func(at time.Time) {
+		for frame := range 40 {
+			policy.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
+		}
+	}
+	// Drop 3 -> 2 under severe congestion at t=0.
+	recordActive(now)
+	if act := policy.step(now, domain.ScreenClientStats{FPS: 45, Dropped: 4, RTTMs: 120}); act != adaptiveTierChanged || policy.tier != 2 {
+		t.Fatalf("expected downgrade 3->2, got act=%v tier=%d", act, policy.tier)
+	}
+	// Clean reports at t=1..9 recover bitrateScale to 1.0 but must not bounce back to tier 3 early.
+	for sec := 1; sec <= 9; sec++ {
+		at := now.Add(time.Duration(sec) * time.Second)
+		recordActive(at)
+		policy.step(at, domain.ScreenClientStats{FPS: 45, Dropped: 0, RTTMs: 8})
+		if policy.tier != 2 {
+			t.Fatalf("tier bounced back to %d too early at t=%ds (cooldown=%s)", policy.tier, sec, adaptiveTierRetryCooldown)
+		}
+	}
+	if policy.bitrateScale < 0.99 {
+		t.Fatalf("expected bitrateScale recovered to 1.0 during cooldown, got %.2f", policy.bitrateScale)
+	}
+	// Once cooldown expires at t=10, clean LAN upgrades cleanly back to tier 3.
+	at10 := now.Add(adaptiveTierRetryCooldown)
+	recordActive(at10)
+	if act := policy.step(at10, domain.ScreenClientStats{FPS: 45, Dropped: 0, RTTMs: 8}); act != adaptiveTierChanged || policy.tier != 3 {
+		t.Fatalf("expected upgrade 2->3 after cooldown, got act=%v tier=%d", act, policy.tier)
+	}
+}
