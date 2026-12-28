@@ -1108,10 +1108,10 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 				elapsed := now.Sub(animOrigin)
 				cx, cy := float32(cur.X), float32(cur.Y)
 				if !hasCur {
-					cx, cy = r.W/2, r.H/2
+					cx, cy = r.X+r.W/2, r.Y+r.H/2
 				} else {
-					cx = clampFloat32(cx, 0, r.W)
-					cy = clampFloat32(cy, 0, r.H)
+					cx = r.X + clampFloat32(cx, 0, r.W)
+					cy = r.Y + clampFloat32(cy, 0, r.H)
 				}
 				state.mu.Lock()
 				maskFn := state.cursorMaskFn
@@ -1480,11 +1480,39 @@ func VisualRectShimmerView(state *VisualPulseState, seq int) func() {
 
 type overlayWindow interface {
 	SetBounds(mygo.Rectangle)
+	ContentBounds() mygo.Rectangle
+	NativeHandle() uintptr
+	OnMove(func()) func()
+	OnResize(func()) func()
 	SetIgnoreMouseEvents(bool)
 	SetVisibleOnAllWorkspaces(bool)
 	ShowInactive()
 	Destroy()
 	IsDestroyed() bool
+}
+
+func mygoRectFromScreen(r screen.Rect) mygo.Rectangle {
+	return mygo.Rectangle{
+		X:      int(math.Round(r.X)),
+		Y:      int(math.Round(r.Y)),
+		Width:  max(1, int(math.Round(r.Width))),
+		Height: max(1, int(math.Round(r.Height))),
+	}
+}
+
+// resolveActualWindowBounds returns the OS-assigned content rectangle when
+// available so local cursor glow and drag-selection coordinates always match
+// the true window origin even if the window manager clamps or shifts it.
+func resolveActualWindowBounds(requested screen.Rect, contentBounds mygo.Rectangle) screen.Rect {
+	if contentBounds.Width > 0 && contentBounds.Height > 0 {
+		return screen.Rect{
+			X:      float64(contentBounds.X),
+			Y:      float64(contentBounds.Y),
+			Width:  float64(contentBounds.Width),
+			Height: float64(contentBounds.Height),
+		}
+	}
+	return requested
 }
 
 // VisualSelectOverlay manages both the zero-dim interactive box-selection
@@ -1755,6 +1783,12 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 	}
 
 	targetBounds := bounds
+	syncWindowBounds := func(w overlayWindow, fallback screen.Rect, st *VisualSelectState) {
+		if w == nil || st == nil || w.IsDestroyed() {
+			return
+		}
+		st.SetBounds(resolveActualWindowBounds(fallback, w.ContentBounds()))
+	}
 	state := NewVisualSelectState(VisualSelectConfig{
 		Bounds:      bounds,
 		Cursor:      cur,
@@ -1782,15 +1816,8 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 				if !active || w.IsDestroyed() {
 					return
 				}
-				w.SetBounds(mygo.Rectangle{
-					X:      int(math.Round(nextBounds.X)),
-					Y:      int(math.Round(nextBounds.Y)),
-					Width:  max(1, int(math.Round(nextBounds.Width))),
-					Height: max(1, int(math.Round(nextBounds.Height))),
-				})
-				if st != nil {
-					st.SetBounds(nextBounds)
-				}
+				w.SetBounds(mygoRectFromScreen(nextBounds))
+				syncWindowBounds(w, nextBounds, st)
 			})
 			return screen.Rect{}, false
 		},
@@ -1836,8 +1863,23 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		o.mu.Unlock()
 
 		win := o.createWindow(VisualSelectWindowOptions(bounds, state, o.tr, o.lang))
+		prepareVisualSelectWindow(win.NativeHandle())
 		win.SetVisibleOnAllWorkspaces(true)
+		win.SetBounds(mygoRectFromScreen(bounds))
+		resync := func() {
+			o.mu.Lock()
+			active := o.selectOpen && o.selectGen == gen && o.selectWin == win
+			curTarget := targetBounds
+			o.mu.Unlock()
+			if !active {
+				return
+			}
+			syncWindowBounds(win, curTarget, state)
+		}
+		win.OnMove(resync)
+		win.OnResize(resync)
 		win.ShowInactive()
+		syncWindowBounds(win, bounds, state)
 
 		armTimer := time.AfterFunc(armTimeout, func() {
 			state.Expire(time.Now())
@@ -1930,8 +1972,17 @@ func (o *VisualSelectOverlay) showShimmerWindow(opts mygo.WindowOptions, duratio
 		o.mu.Unlock()
 
 		win := o.createWindow(opts)
+		prepareVisualSelectWindow(win.NativeHandle())
 		win.SetIgnoreMouseEvents(true)
 		win.SetVisibleOnAllWorkspaces(true)
+		if opts.Width > 0 && opts.Height > 0 {
+			win.SetBounds(mygo.Rectangle{
+				X:      opts.X,
+				Y:      opts.Y,
+				Width:  opts.Width,
+				Height: opts.Height,
+			})
+		}
 		win.ShowInactive()
 
 		timer := time.AfterFunc(duration+20*time.Millisecond, func() {

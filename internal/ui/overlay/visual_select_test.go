@@ -552,19 +552,69 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 }
 
 type fakeOverlayWindow struct {
-	mu           sync.Mutex
-	opts         mygo.WindowOptions
-	bounds       []mygo.Rectangle
-	ignoreMouse  bool
-	allSpaces    bool
-	shown        int
-	destroyed    bool
+	mu            sync.Mutex
+	opts          mygo.WindowOptions
+	bounds        []mygo.Rectangle
+	contentBounds mygo.Rectangle
+	clampFn       func(mygo.Rectangle) mygo.Rectangle
+	onMove        []func()
+	onResize      []func()
+	ignoreMouse   bool
+	allSpaces     bool
+	shown         int
+	destroyed     bool
 }
 
 func (w *fakeOverlayWindow) SetBounds(r mygo.Rectangle) {
 	w.mu.Lock()
 	w.bounds = append(w.bounds, r)
+	if w.clampFn != nil {
+		w.contentBounds = w.clampFn(r)
+	} else {
+		w.contentBounds = r
+	}
 	w.mu.Unlock()
+}
+
+func (w *fakeOverlayWindow) ContentBounds() mygo.Rectangle {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.contentBounds.Width > 0 && w.contentBounds.Height > 0 {
+		return w.contentBounds
+	}
+	r := mygo.Rectangle{X: w.opts.X, Y: w.opts.Y, Width: w.opts.Width, Height: w.opts.Height}
+	if w.clampFn != nil {
+		return w.clampFn(r)
+	}
+	return r
+}
+
+func (w *fakeOverlayWindow) NativeHandle() uintptr { return 0 }
+
+func (w *fakeOverlayWindow) OnMove(fn func()) func() {
+	w.mu.Lock()
+	w.onMove = append(w.onMove, fn)
+	w.mu.Unlock()
+	return func() {}
+}
+
+func (w *fakeOverlayWindow) OnResize(fn func()) func() {
+	w.mu.Lock()
+	w.onResize = append(w.onResize, fn)
+	w.mu.Unlock()
+	return func() {}
+}
+
+func (w *fakeOverlayWindow) triggerMove(newContentBounds mygo.Rectangle) {
+	w.mu.Lock()
+	w.contentBounds = newContentBounds
+	cbs := slices.Clone(w.onMove)
+	w.mu.Unlock()
+	for _, cb := range cbs {
+		if cb != nil {
+			cb()
+		}
+	}
 }
 
 func (w *fakeOverlayWindow) SetIgnoreMouseEvents(v bool) {
@@ -665,7 +715,7 @@ func TestVisualSelectAntiDisturbanceAfterThreeUnconsumedShakes(t *testing.T) {
 	gotBounds := slices.Clone(selectWins[0].bounds)
 	mu.Unlock()
 	wantDisplay2 := mygo.Rectangle{X: 1440, Y: 0, Width: 1920, Height: 1080}
-	if len(gotBounds) != 1 || gotBounds[0] != wantDisplay2 {
+	if len(gotBounds) == 0 || gotBounds[len(gotBounds)-1] != wantDisplay2 {
 		t.Fatalf("expected overlay window to follow cursor to display2 %+v, got %+v", wantDisplay2, gotBounds)
 	}
 	mu.Lock()
@@ -980,16 +1030,20 @@ func TestCursorContourDarwinRealSystemCursor(t *testing.T) {
 			sel, mask.WidthPt, mask.HeightPt, mask.Width, mask.Height, mask.HotSpotX, mask.HotSpotY, mask.Scale)
 
 		if sel == "arrowCursor" {
-			// Verify arrow is upright (top-left origin, NOT flipped upside-down):
-			// centroid of solid arrow pixels must lie BELOW hotSpotY (larger Y) and
-			// to the RIGHT of hotSpotX (larger X).
+			// Verify arrow is upright (top-left origin, NOT flipped upside-down) AND
+			// its top-left opaque tip pixel aligns with NSCursor.hotSpot within <= 1.5pt
+			// (macOS adds a ~1.5pt white stroke around the sharp black tip at hotSpot).
 			var sumX, sumY, count float64
+			tipPxX, tipPxY := mask.Width, mask.Height
 			for y := 0; y < mask.Height; y++ {
 				for x := 0; x < mask.Width; x++ {
 					if mask.Alpha[y*mask.Width+x] >= 200 {
 						sumX += float64(x) / mask.Scale
 						sumY += float64(y) / mask.Scale
 						count++
+						if y < tipPxY || (y == tipPxY && x < tipPxX) {
+							tipPxX, tipPxY = x, y
+						}
 					}
 				}
 			}
@@ -997,12 +1051,52 @@ func TestCursorContourDarwinRealSystemCursor(t *testing.T) {
 				t.Fatal("arrowCursor had zero opaque pixels")
 			}
 			cx, cy := sumX/count, sumY/count
-			t.Logf("macOS arrowCursor opaque centroid=(%.2f, %.2f) vs hotSpot=(%.2f, %.2f)", cx, cy, mask.HotSpotX, mask.HotSpotY)
+			tipPtX, tipPtY := float64(tipPxX)/mask.Scale, float64(tipPxY)/mask.Scale
+			t.Logf("macOS arrowCursor tip=(%.2f, %.2f) centroid=(%.2f, %.2f) vs hotSpot=(%.2f, %.2f)",
+				tipPtX, tipPtY, cx, cy, mask.HotSpotX, mask.HotSpotY)
 			if cy <= mask.HotSpotY {
 				t.Fatalf("arrowCursor appears vertically flipped! opaque centroid Y=%.2f <= hotSpotY=%.2f", cy, mask.HotSpotY)
 			}
 			if cx <= mask.HotSpotX {
 				t.Fatalf("arrowCursor appears horizontally flipped! opaque centroid X=%.2f <= hotSpotX=%.2f", cx, mask.HotSpotX)
+			}
+			if math.Abs(tipPtX-mask.HotSpotX) > 1.5 || math.Abs(tipPtY-mask.HotSpotY) > 1.5 {
+				t.Fatalf("arrowCursor tip (%.2f,%.2f) misaligned with hotSpot (%.2f,%.2f) by >1.5pt",
+					tipPtX, tipPtY, mask.HotSpotX, mask.HotSpotY)
+			}
+		}
+
+		if sel == "IBeamCursor" {
+			// Verify I-beam vertical stem center aligns with hotSpot within <= 1.5pt.
+			minX, minY, maxX, maxY := mask.Width, mask.Height, -1, -1
+			for y := 0; y < mask.Height; y++ {
+				for x := 0; x < mask.Width; x++ {
+					if mask.Alpha[y*mask.Width+x] >= 200 {
+						if x < minX {
+							minX = x
+						}
+						if y < minY {
+							minY = y
+						}
+						if x > maxX {
+							maxX = x
+						}
+						if y > maxY {
+							maxY = y
+						}
+					}
+				}
+			}
+			if maxX < minX || maxY < minY {
+				t.Fatal("IBeamCursor had zero opaque pixels")
+			}
+			centerPtX := (float64(minX+maxX) / 2.0) / mask.Scale
+			centerPtY := (float64(minY+maxY) / 2.0) / mask.Scale
+			t.Logf("macOS IBeamCursor stem center=(%.2f, %.2f) vs hotSpot=(%.2f, %.2f)",
+				centerPtX, centerPtY, mask.HotSpotX, mask.HotSpotY)
+			if math.Abs(centerPtX-mask.HotSpotX) > 1.5 || math.Abs(centerPtY-mask.HotSpotY) > 1.5 {
+				t.Fatalf("IBeamCursor center (%.2f,%.2f) misaligned with hotSpot (%.2f,%.2f) by >1.5pt",
+					centerPtX, centerPtY, mask.HotSpotX, mask.HotSpotY)
 			}
 		}
 	}
@@ -1033,4 +1127,128 @@ func TestCursorContourDarwinRealSystemCursor(t *testing.T) {
 		}
 	}
 	t.Logf("live currentSystemCursor available in test process: %v", capturedLive)
+}
+
+func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
+	// Regression test for u76: when macOS (or any WM) constrains an overlay
+	// window below the menu bar (e.g. +38pt on notched MacBook primary display,
+	// +31pt on negative-origin secondary display), VisualSelectOverlay must sync
+	// state.bounds to win.ContentBounds() so the cursor glow AND drag CaptureRect
+	// stay pixel-accurate (0pt offset) relative to the real screen coordinates.
+	var mu sync.Mutex
+	primaryDisplay := screen.Rect{X: 0, Y: 0, Width: 600, Height: 400}
+	secondaryDisplay := screen.Rect{X: -1080, Y: -334, Width: 600, Height: 400}
+	const primaryMenuBarH = 38
+	const secondaryMenuBarH = 31
+
+	curPos := screen.Point{X: 300, Y: 200}
+	var lastWin *fakeOverlayWindow
+
+	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }, nil)
+	ov.cursorPosFn = func() (screen.Point, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return curPos, true
+	}
+	ov.displayBoundsFn = func(p screen.Point) screen.Rect {
+		if rectContainsPoint(secondaryDisplay, p) {
+			return secondaryDisplay
+		}
+		return primaryDisplay
+	}
+	ov.newWindowFn = func(opts mygo.WindowOptions) overlayWindow {
+		w := &fakeOverlayWindow{
+			opts: opts,
+			clampFn: func(r mygo.Rectangle) mygo.Rectangle {
+				// Simulate macOS AppKit pushing full-display windows below menu bar.
+				if r.X == int(primaryDisplay.X) && r.Y == int(primaryDisplay.Y) {
+					r.Y += primaryMenuBarH
+				} else if r.X == int(secondaryDisplay.X) && r.Y == int(secondaryDisplay.Y) {
+					r.Y += secondaryMenuBarH
+				}
+				return r
+			},
+		}
+		mu.Lock()
+		lastWin = w
+		mu.Unlock()
+		return w
+	}
+	ov.runOnMainFn = func(fn func()) { fn() }
+	ov.armTimeout = time.Hour
+	ov.captureSettle = 0
+	defer ov.Close()
+
+	captured := make(chan screen.Rect, 2)
+	ov.BeginSelect(1, nil, func(r screen.Rect) {
+		captured <- r
+	})
+
+	ov.mu.Lock()
+	st := ov.selectState
+	ov.mu.Unlock()
+	if st == nil {
+		t.Fatal("expected active VisualSelectState")
+	}
+
+	// 1. Primary display: requested Y=0, OS clamped window top to Y=38.
+	// Local cursor must be (300, 200-38) = (300, 162) so screenY = 38 + 162 = 200 (0pt error).
+	_, localCur, hasCur, _, _, _, _, _ := st.renderSnapshot()
+	if !hasCur || localCur.X != 300 || localCur.Y != 200-primaryMenuBarH {
+		t.Fatalf("primary clamped localCur = (%.1f,%.1f) hasCur=%v, want (300, %d)",
+			localCur.X, localCur.Y, hasCur, 200-primaryMenuBarH)
+	}
+
+	// Verify rendered contour glow pixels actually sit at local (300, 162), NOT at stale (300, 200).
+	arrowMask := fallbackArrowCursorMask()
+	st.mu.Lock()
+	st.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
+	st.mu.Unlock()
+	tester := ui.NewTester(NewVisualSelectView(st, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+	tester.Advance(300 * time.Millisecond)
+	img := tester.Image()
+	if edge := img.RGBAAt(298, 200-primaryMenuBarH+6); edge.A == 0 {
+		t.Fatalf("expected contour glow hugging real clamped cursor local Y=%d, got %+v", 200-primaryMenuBarH+6, edge)
+	}
+	if stale := img.RGBAAt(298, 200+6); stale.A != 0 {
+		t.Fatalf("stale unclamped Y=%d must be transparent (no +38pt downward ghost), got %+v", 200+6, stale)
+	}
+
+	// 2. Cross-display switch to negative-origin secondary display (-1080, -334),
+	// clamped by OS to (-1080, -303): verify local cursor AND drag globalRect stay exact.
+	mu.Lock()
+	curPos = screen.Point{X: -800, Y: -100}
+	mu.Unlock()
+	st.PollCursor()
+	_, localSec, _, _, _, _, _, _ := st.renderSnapshot()
+	wantSecX := -800.0 - secondaryDisplay.X
+	wantSecY := -100.0 - (secondaryDisplay.Y + secondaryMenuBarH)
+	if localSec.X != wantSecX || localSec.Y != wantSecY {
+		t.Fatalf("secondary clamped localCur = (%.1f,%.1f), want (%.1f,%.1f)",
+			localSec.X, localSec.Y, wantSecX, wantSecY)
+	}
+
+	// 3. Asynchronous OS reposition (OnMove): state.bounds must follow immediately.
+	mu.Lock()
+	win := lastWin
+	mu.Unlock()
+	win.triggerMove(mygo.Rectangle{X: -1080, Y: -290, Width: 600, Height: 400})
+	_, localMoved, _, _, _, _, _, _ := st.renderSnapshot()
+	if localMoved.X != 280 || localMoved.Y != 190 {
+		t.Fatalf("after OnMove localCur = (%.1f,%.1f), want (280, 190)", localMoved.X, localMoved.Y)
+	}
+
+	// 4. Drag selection in window-local coordinates must translate back to exact global screen rect.
+	st.PointerDown(100, 120)
+	st.PointerMove(260, 240)
+	st.PointerUp(260, 240)
+	select {
+	case got := <-captured:
+		want := screen.Rect{X: -1080 + 100, Y: -290 + 120, Width: 160, Height: 120}
+		if got != want {
+			t.Fatalf("clamped drag globalRect = %+v, want %+v", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for clamped drag capture callback")
+	}
 }
