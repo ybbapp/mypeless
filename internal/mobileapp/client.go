@@ -145,9 +145,10 @@ func (room pairing) endpoint() string {
 type command struct {
 	Zoom      float64 `json:"zoom,omitempty"`
 	Follow    *bool   `json:"follow,omitempty"`
-	CursorSep *bool   `json:"cursorSep,omitempty"`
-	MaxEdge   int     `json:"maxEdge,omitempty"`
-	DisplayID uint32  `json:"displayId,omitempty"`
+	CursorSep     *bool `json:"cursorSep,omitempty"`
+	MaxEdge       int   `json:"maxEdge,omitempty"`
+	ManualQuality *bool `json:"manualQuality,omitempty"`
+	DisplayID     uint32 `json:"displayId,omitempty"`
 	*screenStats
 	Muted          *bool    `json:"muted,omitempty"`
 	Type           string   `json:"type"`
@@ -986,12 +987,19 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		}
 	})
 	var once sync.Once
+	var capsOnce sync.Once
 	watchdog := newConnectionWatchdog(peerDisconnectedGrace, peerFailedDebounce, cancel)
 	defer watchdog.stop()
 	for _, channel := range []*webrtc.DataChannel{peer.control, peer.input, peer.audio} {
 		ch := channel
 		ch.OnClose(func() { watchdog.triggerFailed("datachannel-closed:" + ch.Label()) })
 		ch.OnOpen(func() {
+			if peer.control.ReadyState() == webrtc.DataChannelStateOpen {
+				capsOnce.Do(func() {
+					caps := mobileVideoCapabilities()
+					_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
+				})
+			}
 			if peer.control.ReadyState() == webrtc.DataChannelStateOpen && peer.input.ReadyState() == webrtc.DataChannelStateOpen && peer.audio.ReadyState() == webrtc.DataChannelStateOpen {
 				once.Do(func() {
 					timeout.Stop()

@@ -148,7 +148,7 @@ func isAnyDisplayAsleep() bool {
 		return true
 	}
 	for _, d := range activeDisplays() {
-		if d.ID != 0 && powerAPI.displayIsAsleep(d.ID) != 0 {
+		if d.ID != 0 && d.ID != mainID && powerAPI.displayIsAsleep(d.ID) != 0 {
 			return true
 		}
 	}

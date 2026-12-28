@@ -142,29 +142,75 @@ func TestAdaptiveGraceWindow(t *testing.T) {
 	policy.tier = 3
 	now := time.Now()
 	policy.resetGrace(now)
-	for sec := 0; sec <= 3; sec++ {
-		at := now.Add(time.Duration(sec) * time.Second)
+	recordActive := func(at time.Time) {
 		for frame := range 40 {
 			policy.sent.record(at.Add(-time.Duration(frame) * time.Second / 20))
 		}
-		if act := policy.step(at, domain.ScreenClientStats{FPS: 5, Dropped: 5, RTTMs: 150}); act != adaptiveNone {
-			t.Fatalf("grace window sec=%d must hold steady, got %v", sec, act)
-		}
-		for range 5 {
-			if policy.loss(at) {
-				t.Fatalf("grace window sec=%d must ignore PLI loss downgrade", sec)
-			}
+	}
+	// Mild/moderate drops and jitter inside the 1.8s grace window hold steady.
+	at0 := now
+	recordActive(at0)
+	if act := policy.step(at0, domain.ScreenClientStats{FPS: 20, Dropped: 2, RTTMs: 90}); act != adaptiveNone {
+		t.Fatalf("grace window mild jitter must hold steady, got %v", act)
+	}
+	for range 5 {
+		if policy.loss(at0) {
+			t.Fatal("grace window must ignore PLI tier downgrade")
 		}
 	}
 	if policy.tier != 3 || policy.bitrateScale != 1.0 {
-		t.Fatalf("expected tier=3 scale=1.0 during grace, got tier=%d scale=%.2f", policy.tier, policy.bitrateScale)
+		t.Fatalf("expected tier=3 scale=1.0 during mild grace jitter, got tier=%d scale=%.2f", policy.tier, policy.bitrateScale)
 	}
-	after := now.Add(4100 * time.Millisecond)
-	for frame := range 40 {
-		policy.sent.record(after.Add(-time.Duration(frame) * time.Second / 20))
+	// Extreme congestion inside grace trims bitrate smoothly in-place without changing tier.
+	at1 := now.Add(time.Second)
+	recordActive(at1)
+	if act := policy.step(at1, domain.ScreenClientStats{FPS: 5, Dropped: 5, RTTMs: 180}); act != adaptiveBitrateOnly {
+		t.Fatalf("grace window extreme congestion should trim bitrate only, got %v", act)
 	}
+	if policy.tier != 3 || policy.bitrateScale >= 1.0 || policy.bitrateScale < 0.75 {
+		t.Fatalf("expected tier preserved at 3 with bounded bitrate trim, got tier=%d scale=%.2f", policy.tier, policy.bitrateScale)
+	}
+	// Static cadence (<4 fps) during grace ignores even extreme RTT/drop.
+	staticP := newAdaptive()
+	staticP.tier = 3
+	staticP.resetGrace(now)
+	staticP.sent.record(now.Add(-500 * time.Millisecond))
+	if act := staticP.step(now.Add(500*time.Millisecond), domain.ScreenClientStats{FPS: 0.5, Dropped: 8, RTTMs: 250}); act != adaptiveNone {
+		t.Fatalf("static cadence during grace must hold steady, got %v", act)
+	}
+	// After 1.8s grace expires, severe congestion downgrades tier immediately.
+	after := now.Add(1900 * time.Millisecond)
+	recordActive(after)
 	if act := policy.step(after, domain.ScreenClientStats{FPS: 5, Dropped: 5, RTTMs: 150}); act != adaptiveTierChanged || policy.tier != 2 {
-		t.Fatalf("expected downgrade after grace window, got act=%v tier=%d", act, policy.tier)
+		t.Fatalf("expected downgrade after 1.8s grace window, got act=%v tier=%d", act, policy.tier)
+	}
+}
+
+func TestAdaptiveAutoVsManualMaxEdge(t *testing.T) {
+	// Auto mode with screen-derived 2560px cap keeps isManual()==false so
+	// congestion responds promptly and can lower bitrate down to 0.55.
+	auto := newAdaptive()
+	if !auto.applyMaxEdgeWithMode(2560, false) {
+		t.Fatal("expected auto applyMaxEdgeWithMode(2560, false) to raise tier/ceiling")
+	}
+	if auto.isManual() {
+		t.Fatal("auto mode must not set isManual()==true")
+	}
+	if auto.tier != 3 || auto.ceiling != 4 {
+		t.Fatalf("expected auto iPad init tier=3 ceiling=4, got tier=%d ceiling=%d", auto.tier, auto.ceiling)
+	}
+	now := time.Now()
+	for frame := range 40 {
+		auto.sent.record(now.Add(-time.Duration(frame) * time.Second / 20))
+	}
+	if act := auto.step(now, domain.ScreenClientStats{FPS: 45, Dropped: 1, RTTMs: 70}); act != adaptiveBitrateOnly {
+		t.Fatalf("expected auto mode to trim bitrate on mild drop/RTT, got %v", act)
+	}
+
+	// Explicit manual preset preserves isManual()==true anti-downgrade resilience.
+	manual := newAdaptive()
+	if !manual.applyMaxEdgeWithMode(2560, true) || !manual.isManual() {
+		t.Fatalf("expected manual mode to set isManual()==true, got %+v", manual)
 	}
 }
 

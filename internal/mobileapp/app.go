@@ -511,7 +511,7 @@ func Open() {
 			remote.pendingLiveOpenDesktop = false
 			remote.openDesktopFromLiveActivity()
 		} else {
-			remote.maybeAutoOpenScreen()
+			remote.resetAutoOpenOnForeground()
 		}
 		remote.handleForegroundHostsAndReconnect(remote.dial)
 		remote.refresh()
@@ -1290,6 +1290,9 @@ func (remote *app) dial() {
 					remote.remember(link)
 				}
 				remote.peer, remote.connected, remote.connecting = peer, true, false
+				if remote.control.Type == "" {
+					remote.desktop.awaitingControlState = true
+				}
 				remote.syncIME()
 				remote.syncHostState()
 				remote.packRefresh(false)
@@ -1318,12 +1321,19 @@ func (remote *app) receive(message event) {
 	case "screen-state":
 		remote.updateScreen(message.screenState)
 	case "control-state":
+		remote.desktop.awaitingControlState = false
 		if !message.IsController {
+			prevState := remote.desktop.state
+			prevState.Active = false
 			remote.dismissKeyboard()
 			remote.closeScreen()
 			remote.desktop.resetSession()
+			remote.desktop.state = prevState
 		}
 		remote.updateControl(message, remote.now())
+		if message.IsController {
+			remote.maybeAutoOpenScreen()
+		}
 	case "caption":
 		if !remote.hasControl() {
 			return
@@ -1507,9 +1517,15 @@ func (remote *app) receive(message event) {
 	case "clipboard-history":
 		remote.receiveClipboardHistory(message.ClipboardHistory)
 	case "remote-error":
-		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
+		if message.Code == "screen_permission_required" {
 			if remote.desktop.open {
 				remote.screenFailure(message.Code)
+			}
+			return
+		}
+		if message.Code == "screen_unavailable" || message.Code == "screen_not_ready" {
+			if remote.desktop.open {
+				remote.handleRecoverableScreenError(message.Code)
 			}
 			return
 		}

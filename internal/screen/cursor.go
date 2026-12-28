@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	defaultCursorEmitInterval       = 8 * time.Millisecond // ~120 Hz max
+	defaultCursorEmitInterval       = 16 * time.Millisecond // ~60 Hz max (matches video/UI cadence)
 	defaultCursorShapeDebounce      = 25 * time.Millisecond
 	defaultCursorShapeStableSamples = 2
 	cursorPosEpsilon                = 0.0004

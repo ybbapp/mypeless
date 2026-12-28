@@ -66,8 +66,6 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 	}
 	var preferred []webrtc.RTPCodecParameters
 	hevcSupported := canReceiveHEVC()
-	caps := mobileVideoCapabilities()
-	_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
 	for _, mime := range []string{webrtc.MimeTypeH265, webrtc.MimeTypeH264} {
 		if mime == webrtc.MimeTypeH265 && !hevcSupported {
 			continue
@@ -115,9 +113,9 @@ func screenBuilder(hevc bool) *samplebuilder.SampleBuilder {
 		unpack = &codecs.H265Depacketizer{}
 	}
 	// 1024-packet jitter/reassembly window (~1.2 MB) so high-bitrate 1920/3200
-	// Retina keyframes never overflow; 80ms delay gives Wi-Fi NACK retransmissions
-	// comfortable headroom during rapid 60fps scroll bursts without false drops.
-	return samplebuilder.New(1024, unpack, 90000, samplebuilder.WithMaxTimeDelay(80*time.Millisecond))
+	// Retina keyframes never overflow; 35ms delay keeps LAN tail latency tight
+	// while still absorbing minor Wi-Fi packet reordering.
+	return samplebuilder.New(1024, unpack, 90000, samplebuilder.WithMaxTimeDelay(35*time.Millisecond))
 }
 
 type accessUnit struct {
@@ -146,6 +144,8 @@ type screenFeed struct {
 	caps               mobileVideoCaps
 	udpStarted         atomic.Bool
 	udpActive          atomic.Bool
+	hasDecodedFrame    atomic.Bool
+	telemetry          screenTelemetry
 	tickInterval       time.Duration
 }
 
@@ -313,12 +313,44 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				// arrived without producing a decoded frame.
 				stalls++
 			}
-			stats.FPS = min(240, stats.FPS/now.Sub(last).Seconds())
+			elapsedSec := now.Sub(last).Seconds()
+			if elapsedSec <= 0 {
+				elapsedSec = 1
+			}
+			stats.FPS = min(240, stats.FPS/elapsedSec)
 			stats.RTT = min(60000, max(0, rtt()))
+			rxBytes := f.telemetry.swapRxBytes()
+			rxMbps := float64(rxBytes*8) / (elapsedSec * 1_000_000)
 			last = now
 			report := stats
 			send(command{Type: "screen-stats", screenStats: &report})
-			if stalls >= 6 {
+			var targetFPS, tier int
+			var codec, transport string
+			if dim := f.dimensions.Load(); dim != nil {
+				targetFPS, tier, codec, transport = dim.FPS, dim.Tier, dim.Codec, dim.Transport
+			}
+			f.telemetry.publish(screenLiveMetrics{
+				RTTMs:          stats.RTT,
+				RenderFPS:      stats.FPS,
+				TargetFPS:      targetFPS,
+				StaticScreen:   staticScreen,
+				RxBitrateMbps:  rxMbps,
+				Width:          stats.Width,
+				Height:         stats.Height,
+				Tier:           tier,
+				Codec:          codec,
+				Transport:      transport,
+				UDPActive:      f.udpActive.Load(),
+				ZeroCopyActive: !f.textureDisabled && f.textureDecoder != nil,
+				Dropped:        stats.Dropped,
+			})
+			maxStalls := 6
+			if !hasDecodedFrame {
+				// First-frame startup covers Mac WakeDisplay + waitForDisplay +
+				// VideoToolbox init + SCStream startCapture.
+				maxStalls = 9
+			}
+			if stalls >= maxStalls {
 				log.Printf("screen: decode stalled after %ds (firstFrame=%v unitsThisTick=%d zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d last=%dx%d hevc=%v len=%d)", stalls, hasDecodedFrame, unitsThisTick, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures, unitsReceived, keyframesReceived, lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen)
 				failed()
 				return
@@ -329,16 +361,21 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			stats = screenStats{Width: stats.Width, Height: stats.Height, ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}
 		case unit := <-f.frames:
 			unitsReceived++
+			f.telemetry.recordRxBytes(len(unit.data))
 			if isKeyframeAccessUnit(unit.data, unit.hevc) {
 				keyframesReceived++
 			}
 			lastUnitW, lastUnitH, lastUnitLen, lastUnitHEVC = unit.width, unit.height, len(unit.data), unit.hevc
 			if !f.textureDisabled && f.textureDecoder != nil {
+				t0 := time.Now()
 				w, h, ok, hardErr := f.pushTexture(unit)
 				if ok {
+					f.telemetry.recordDecodeDuration(time.Since(t0))
+					f.telemetry.recordFirstFrame(time.Now())
 					failures = 0
 					f.textureFailures = 0
 					hasDecodedFrame = true
+					f.hasDecodedFrame.Store(true)
 					if f.setTextureVisible != nil {
 						f.setTextureVisible(true)
 					}
@@ -375,6 +412,7 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 					continue
 				}
 			}
+			t0 := time.Now()
 			frame, err := decoder.decode(unit)
 			if err != nil {
 				failures++
@@ -401,11 +439,14 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 			if frame == nil {
 				continue
 			}
+			f.telemetry.recordDecodeDuration(time.Since(t0))
+			f.telemetry.recordFirstFrame(time.Now())
 			if f.textureDisabled && f.setTextureVisible != nil {
 				f.setTextureVisible(false)
 			}
 			failures = 0
 			hasDecodedFrame = true
+			f.hasDecodedFrame.Store(true)
 			stats.Width, stats.Height = frame.Width, frame.Height
 			stats.FPS++
 			if prev := f.latest.Swap(frame); prev == nil {
@@ -421,8 +462,11 @@ type desktopView struct {
 	state                     screenState
 	open, exitLandscape       bool
 	autoOpened                bool
+	awaitingControlState      bool
 	userExitedToHome          bool
 	forcedLandscape           bool
+	startRetries              int
+	retryCancel               func()
 	tabletKnown               bool
 	tablet                    bool
 	physicalOrientation       string
@@ -581,7 +625,7 @@ func (a *app) openScreen() {
 func (a *app) canAutoOpenScreen() bool {
 	v := &a.desktop
 	return !v.open && !a.settings && v.state.Available && v.state.Permission &&
-		a.connected && !a.reconnecting && a.hasControl() && !a.backgrounded
+		a.connected && !a.reconnecting && !v.awaitingControlState && a.hasControl() && !a.backgrounded
 }
 
 func (a *app) autoOpenScreen(forceLandscape bool) {
@@ -609,6 +653,25 @@ func (a *app) maybeAutoOpenScreen() {
 	if !v.autoOpened {
 		forceLandscape := !v.isTablet() && (v.physicalOrientation == "landscape" || v.isLandscape())
 		a.autoOpenScreen(forceLandscape)
+	}
+}
+
+// resetAutoOpenOnForeground clears stale failed/autoOpened state when the app
+// returns to the foreground so a transient startup error never leaves the user
+// stuck on a dead screen. Explicit exits to home are always preserved.
+func (a *app) resetAutoOpenOnForeground() {
+	v := &a.desktop
+	if v.userExitedToHome || v.exitLandscape || a.settings || !a.connected || a.reconnecting || v.awaitingControlState || !a.hasControl() || !v.state.Available || !v.state.Permission {
+		return
+	}
+	if !v.open {
+		v.autoOpened = false
+		a.maybeAutoOpenScreen()
+		return
+	}
+	if v.notice != "" && v.noticeCode != "screen_permission_required" {
+		v.autoOpened = false
+		a.startScreen()
 	}
 }
 
@@ -750,6 +813,9 @@ func (v *desktopView) resetSession() {
 	if v.pinchIdleCancel != nil {
 		v.pinchIdleCancel()
 	}
+	if v.retryCancel != nil {
+		v.retryCancel()
+	}
 	*v = desktopView{
 		tabletKnown:         v.tabletKnown,
 		tablet:              v.tablet,
@@ -763,6 +829,10 @@ func (v *desktopView) resetSession() {
 
 func (a *app) screenQualityPreset() string {
 	return normalizeScreenQuality(a.prefs.ScreenQuality)
+}
+
+func (a *app) isManualScreenQuality() bool {
+	return a.screenQualityPreset() != screenQualityAuto
 }
 
 func (a *app) preferredMaxEdge() int {
@@ -838,12 +908,14 @@ func (a *app) cycleScreenQuality() {
 			zoom = 1
 		}
 		follow := zoom > 1
+		manual := a.isManualScreenQuality()
 		a.pad.send(command{
-			Type:    "screen",
-			Action:  "zoom",
-			Zoom:    zoom,
-			Follow:  &follow,
-			MaxEdge: a.preferredMaxEdge(),
+			Type:          "screen",
+			Action:        "zoom",
+			Zoom:          zoom,
+			Follow:        &follow,
+			MaxEdge:       a.preferredMaxEdge(),
+			ManualQuality: &manual,
 		})
 	}
 	a.refresh()
@@ -968,6 +1040,10 @@ func (a *app) closeScreen() {
 		a.desktop.pinchIdleCancel()
 		a.desktop.pinchIdleCancel = nil
 	}
+	if a.desktop.retryCancel != nil {
+		a.desktop.retryCancel()
+		a.desktop.retryCancel = nil
+	}
 	keepExitLandscape := a.shouldKeepExitLandscape(a.desktop.isLandscape())
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
@@ -998,12 +1074,52 @@ func (a *app) retryScreenSmooth() {
 	a.startScreen()
 }
 
+const (
+	screenStartMaxAutoRetries = 1
+	screenStartRetryBackoff   = 1200 * time.Millisecond
+)
+
+func (a *app) cancelScreenStartRetry() {
+	if a.desktop.retryCancel != nil {
+		a.desktop.retryCancel()
+		a.desktop.retryCancel = nil
+	}
+}
+
+func (a *app) handleRecoverableScreenError(code string) {
+	v := &a.desktop
+	hasFrame := v.feed != nil && v.feed.hasDecodedFrame.Load()
+	if !hasFrame && v.startRetries < screenStartMaxAutoRetries && !a.backgrounded && v.open && a.connected && !a.reconnecting && a.hasControl() {
+		if schedule := a.blurAfterFn(nil); schedule != nil {
+			a.cancelScreenStartRetry()
+			v.startRetries++
+			log.Printf("mobileapp: screen start %s; scheduling auto retry %d/%d in %s", code, v.startRetries, screenStartMaxAutoRetries, screenStartRetryBackoff)
+			v.retryCancel = schedule(screenStartRetryBackoff, func() {
+				v.retryCancel = nil
+				if !v.open || a.backgrounded || !a.connected || a.reconnecting || !a.hasControl() || !v.state.Available {
+					return
+				}
+				if v.feed != nil && v.feed.hasDecodedFrame.Load() {
+					return
+				}
+				a.startScreenAttempt(true)
+			})
+			return
+		}
+	}
+	a.screenFailure(code)
+}
+
 func (a *app) screenFailure(code string) {
 	log.Printf("mobileapp: screen failure code=%s", code)
+	a.cancelScreenStartRetry()
 	a.desktop.vpad.reset()
 	a.stopFeed()
 	if a.desktop.surface != nil {
 		a.desktop.surface.Repaint()
+	}
+	if code != "screen_permission_required" {
+		a.desktop.autoOpened = false
 	}
 	a.desktop.noticeCode = code
 	a.desktop.notice = i18n.T(domain.LanguageChinese, "screen.unavailable")
@@ -1223,12 +1339,18 @@ func (a *app) screenZoom(action string, zoom float64) {
 	cmd := command{Type: "screen", Action: action, Zoom: v.zoom, Follow: &follow}
 	if action == "start" {
 		cursorSep := true
+		manual := a.isManualScreenQuality()
 		cmd.CursorSep = &cursorSep
 		cmd.MaxEdge = a.preferredMaxEdge()
+		cmd.ManualQuality = &manual
 		cmd.Transport = normalizeScreenTransport(a.prefs.ScreenTransport)
 	}
 	if !a.pad.send(cmd) {
-		a.screenFailure("screen_unavailable")
+		if action == "start" {
+			a.handleRecoverableScreenError("screen_not_ready")
+		} else {
+			a.screenFailure("screen_unavailable")
+		}
 	}
 	a.refresh()
 }
@@ -1241,9 +1363,17 @@ func (f *screenFeed) seedDimensions(state screenState) {
 }
 
 func (a *app) startScreen() {
+	a.startScreenAttempt(false)
+}
+
+func (a *app) startScreenAttempt(isRetry bool) {
 	v := &a.desktop
 	if a.backgrounded || !a.hasControl() || !v.state.Available {
 		return
+	}
+	a.cancelScreenStartRetry()
+	if !isRetry {
+		v.startRetries = 0
 	}
 	a.stopFeed()
 	v.vpad.beginSession(a.currentTime())
@@ -1254,6 +1384,7 @@ func (a *app) startScreen() {
 	peer := a.peer
 	if peer != nil && a.window != nil {
 		f := newScreenFeed()
+		f.telemetry.markStart(a.currentTime())
 		f.seedDimensions(v.state)
 		v.feed = f
 		peer.video.Store(f)
@@ -1296,6 +1427,7 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 	if recycler, ok := decoder.(interface{ recycle(*ui.YUVImage) }); ok {
 		f.release = recycler.recycle
 	}
+	f.caps = mobileVideoCapabilities()
 	if runtime.GOOS == "ios" {
 		if td, e := NewScreenTexture(); e == nil {
 			f.textureDecoder = td
@@ -1332,14 +1464,12 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 			for range 4 {
 				f.texturePool <- native.NewBuffer(1 << 20)
 			}
-			caps := mobileVideoCapabilities()
-			caps.ZeroCopy = true
-			f.caps = caps
-			_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: caps.ZeroCopy, MaxRefreshHz: caps.MaxRefreshHz, HEVCMain10: caps.HEVCMain10, HEVCMain444: caps.HEVCMain444}})
+			f.caps.ZeroCopy = true
 		} else {
 			log.Printf("screen: zero-copy texture unavailable, using NV12 decoder: %v", e)
 		}
 	}
+	_ = peer.send(command{Type: "screen-stats", screenStats: &screenStats{ZeroCopy: f.caps.ZeroCopy, MaxRefreshHz: f.caps.MaxRefreshHz, HEVCMain10: f.caps.HEVCMain10, HEVCMain444: f.caps.HEVCMain444}})
 	send := func(c command) bool { return peer.video.Load() == f && peer.send(c) }
 	rtt := func() int {
 		stats, _ := peer.control.Transport().Transport().ICETransport().GetSelectedCandidatePairStats()
@@ -1349,7 +1479,9 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		post(func() {
 			frame := f.latest.Swap(nil)
 			if frame != nil {
+				t0 := time.Now()
 				a.desktop.present(frame)
+				f.telemetry.recordPresentDuration(time.Since(t0))
 				f.recycle(frame)
 			}
 		})
