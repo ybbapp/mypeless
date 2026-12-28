@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1184,6 +1185,7 @@ func TestComputePingTelemetry(t *testing.T) {
 		"hostName":             "desk",
 		"os":                   runtime.GOOS,
 		"version":              "1.2",
+		"protocolVersion":      1.0,
 		"sttEngine":            string(domain.STTAppleSpeech),
 		"aiEnabled":            false,
 		"aiConfigured":         true,
@@ -1206,6 +1208,58 @@ func TestComputePingTelemetry(t *testing.T) {
 		if got[key] != want {
 			t.Errorf("%s = %v, want %v", key, got[key], want)
 		}
+	}
+}
+
+type capsTestCompute struct{ testCompute }
+
+func (*capsTestCompute) ComputeInfo() (domain.STTProvider, bool, bool) {
+	return domain.STTAppleSpeech, true, true
+}
+
+func TestComputePingCapsAndVersions(t *testing.T) {
+	s := NewService()
+	room := &pairing{ctx: t.Context()}
+	s.room = room
+	s.state.DeviceID, s.state.HostName, s.state.Connected = testCode, "studio", true
+	s.SetHostVersion("0.3.202", 2)
+	s.SetUpdateReadyVersion("0.3.203")
+	s.SetMinMobileVersion("0.3.150")
+	s.SetRemoteState(true, true)
+	fs := &fakeScreen{}
+	fs.permission.Store(true)
+	s.SetScreenStreamer(fs)
+	s.SetScreenPermission(true)
+	s.SetIncomingImageHandler(func(context.Context, string, string) (bool, error) { return true, nil })
+	handler := s.computeHandler(room, &capsTestCompute{})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/compute/ping", nil)
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode))))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	var got struct {
+		OK                 bool     `json:"ok"`
+		Version            string   `json:"version"`
+		ProtocolVersion    int      `json:"protocolVersion"`
+		UpdateReadyVersion string   `json:"updateReadyVersion"`
+		MinMobileVersion   string   `json:"minMobileVersion"`
+		RemoteEnabled      bool     `json:"remoteEnabled"`
+		ScreenAvailable    bool     `json:"screenAvailable"`
+		Caps               []string `json:"caps"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !got.OK || got.Version != "0.3.202" || got.ProtocolVersion != 2 || got.UpdateReadyVersion != "0.3.203" || got.MinMobileVersion != "0.3.150" {
+		t.Fatalf("unexpected version fields: %+v", got)
+	}
+	if !got.RemoteEnabled || !got.ScreenAvailable {
+		t.Fatalf("expected remoteEnabled and screenAvailable true: %+v", got)
+	}
+	wantCaps := []string{"screen", "remote_input", "voice_compute", "ai_polish", "diag_speedtest", "camera_dictation"}
+	if !slices.Equal(got.Caps, wantCaps) {
+		t.Fatalf("caps = %v, want %v", got.Caps, wantCaps)
 	}
 }
 

@@ -43,8 +43,10 @@ type lanDevice struct {
 	Port     int      `json:"port"`
 	OS       string   `json:"os"`
 	Channel  string   `json:"channel"`
-	RID      string   `json:"rid"`
-	Announce bool     `json:"announce"`
+	RID             string   `json:"rid"`
+	Announce        bool     `json:"announce"`
+	Version         string   `json:"ver,omitempty"`
+	ProtocolVersion int      `json:"proto,omitempty"`
 }
 
 type lanAnnouncePayload struct {
@@ -788,7 +790,7 @@ func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP 
 		}
 	}
 	metaUnchanged := recentHostEqual(remote.hostsMeta[link], meta)
-	if metaUnchanged && (!promotePrimary || (hadOld && oldRoute == candidateRoute)) {
+	if metaUnchanged && (!promotePrimary || (hadOld && hostRouteEqual(oldRoute, candidateRoute))) {
 		return
 	}
 	remote.hostsMeta[link] = meta

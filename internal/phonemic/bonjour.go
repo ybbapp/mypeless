@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -37,8 +38,10 @@ func bonjourChannel(channel string) string {
 }
 
 type bonjourMeta struct {
-	channel string
-	rid     string
+	channel  string
+	rid      string
+	version  string
+	protocol int
 }
 
 var (
@@ -48,9 +51,13 @@ var (
 )
 
 func advertiseWithMeta(advertise func(string, int) func(), host string, port int, channel, rid string) func() {
+	return advertiseWithMetaAndVersion(advertise, host, port, channel, rid, "", 0)
+}
+
+func advertiseWithMetaAndVersion(advertise func(string, int) func(), host string, port int, channel, rid, version string, protocol int) func() {
 	bonjourMetaMu.Lock()
 	prevMeta, prevSet := activeBonjourMeta, hasBonjourMetaOnce
-	activeBonjourMeta = bonjourMeta{channel: channel, rid: rid}
+	activeBonjourMeta = bonjourMeta{channel: channel, rid: rid, version: strings.TrimSpace(version), protocol: protocol}
 	hasBonjourMetaOnce = true
 	defer func() {
 		activeBonjourMeta, hasBonjourMetaOnce = prevMeta, prevSet
@@ -61,6 +68,10 @@ func advertiseWithMeta(advertise func(string, int) func(), host string, port int
 
 func currentBonjourMeta() (channel, rid string, ok bool) {
 	return activeBonjourMeta.channel, activeBonjourMeta.rid, hasBonjourMetaOnce
+}
+
+func currentBonjourVersion() (version string, protocol int) {
+	return activeBonjourMeta.version, activeBonjourMeta.protocol
 }
 
 // encodeTXTRecord formats RFC 6763 DNS-SD TXT entries as length-prefixed strings.
@@ -78,10 +89,18 @@ func encodeTXTRecord(entries []string) []byte {
 }
 
 func bonjourTXTEntries(hostName, channel, rid string) []string {
-	return bonjourTXTEntriesForOS(hostName, channel, rid, runtime.GOOS)
+	return bonjourTXTEntriesForOSWithVersion(hostName, channel, rid, runtime.GOOS, "", 0)
+}
+
+func bonjourTXTEntriesWithVersion(hostName, channel, rid, version string, protocol int) []string {
+	return bonjourTXTEntriesForOSWithVersion(hostName, channel, rid, runtime.GOOS, version, protocol)
 }
 
 func bonjourTXTEntriesForOS(hostName, channel, rid, goos string) []string {
+	return bonjourTXTEntriesForOSWithVersion(hostName, channel, rid, goos, "", 0)
+}
+
+func bonjourTXTEntriesForOSWithVersion(hostName, channel, rid, goos, version string, protocol int) []string {
 	entries := []string{"v=1"}
 	appendEntry := func(key, value string) {
 		if value == "" {
@@ -99,6 +118,10 @@ func bonjourTXTEntriesForOS(hostName, channel, rid, goos string) []string {
 	appendEntry("os", strings.ToLower(strings.TrimSpace(goos)))
 	appendEntry("role", "desktop")
 	appendEntry("announce", "1")
+	appendEntry("ver", strings.TrimSpace(version))
+	if protocol > 0 {
+		appendEntry("proto", strconv.Itoa(protocol))
+	}
 	return entries
 }
 

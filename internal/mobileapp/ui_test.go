@@ -1886,3 +1886,80 @@ func TestPortraitDesktopEdgeScrollParityAndVpadIsolationUI(t *testing.T) {
 	dpView.FingerUp(dpStart)
 	dpView.Frame()
 }
+
+func TestHostListMinimalVersionAndCompatBadges(t *testing.T) {
+	linkOK := "https://example.org/m#" + strings.Repeat("a", 32)
+	linkOff := "https://example.org/m#" + strings.Repeat("b", 32)
+	linkOld := "https://example.org/m#" + strings.Repeat("c", 32)
+	linkReady := "https://example.org/m#" + strings.Repeat("d", 32)
+	linkMob := "https://example.org/m#" + strings.Repeat("e", 32)
+	tr, fa := true, false
+
+	// 1. Compatible host card stays clean: shows "在线 · 2 ms · v0.3.202" with zero extra badges.
+	cleanView := render(t, func(remote *app) {
+		remote.connected = false
+		remote.recent = []string{linkOK}
+		remote.hostsMeta = map[string]recentHost{
+			linkOK: {HostName: "CleanMac", OS: "macos", ConnectedIP: "10.0.1.2"},
+		}
+		remote.found = map[string]hostRoute{
+			linkOK: {
+				online:  true,
+				latency: 2 * time.Millisecond,
+				hasInfo: true,
+				info:    pingInfo{OK: true, Version: "0.3.202", ProtocolVersion: 2, RemoteEnabled: &tr},
+			},
+		}
+	})
+	if !cleanView.HasText("在线 · 2 ms · v0.3.202") {
+		t.Fatalf("expected clean version status line, got %v", cleanView.Texts())
+	}
+	for _, badge := range []string{"远控未开", "需更新手机", "需更新电脑", "待重启更新"} {
+		if cleanView.HasText(badge) {
+			t.Fatalf("compatible host card must not show badge %q: %v", badge, cleanView.Texts())
+		}
+	}
+
+	// 2. Non-OK hosts show the exact restrained micro-badge on home cards.
+	badgeView := render(t, func(remote *app) {
+		remote.connected = false
+		remote.recent = []string{linkOff, linkOld, linkReady, linkMob}
+		remote.hostsMeta = map[string]recentHost{
+			linkOff:   {HostName: "NoRemoteMac", OS: "macos", ConnectedIP: "10.0.1.3"},
+			linkOld:   {HostName: "OldProtoMac", OS: "macos", ConnectedIP: "10.0.1.4"},
+			linkReady: {HostName: "ReadyMac", OS: "macos", ConnectedIP: "10.0.1.5"},
+			linkMob:   {HostName: "NewHostMac", OS: "macos", ConnectedIP: "10.0.1.6"},
+		}
+		remote.found = map[string]hostRoute{
+			linkOff:   {online: true, latency: 3 * time.Millisecond, hasInfo: true, info: pingInfo{OK: true, Version: "0.3.202", ProtocolVersion: 2, RemoteEnabled: &fa}},
+			linkOld:   {online: true, latency: 4 * time.Millisecond, hasInfo: true, info: pingInfo{OK: true, Version: "0.3.100", ProtocolVersion: 1, RemoteEnabled: &tr}},
+			linkReady: {online: true, latency: 5 * time.Millisecond, hasInfo: true, info: pingInfo{OK: true, Version: "0.3.202", ProtocolVersion: 2, RemoteEnabled: &tr, UpdateReadyVersion: "0.3.203"}},
+			linkMob:   {online: true, latency: 6 * time.Millisecond, hasInfo: true, info: pingInfo{OK: true, Version: "9.0.0", ProtocolVersion: 2, RemoteEnabled: &tr, MinMobileVersion: "9.0.0"}},
+		}
+	})
+	for _, want := range []string{"在线 · 3 ms · v0.3.202", "远控未开", "需更新电脑", "待重启更新", "需更新手机"} {
+		if !badgeView.HasText(want) {
+			t.Fatalf("expected home device list to contain %q, got %v", want, badgeView.Texts())
+		}
+	}
+
+	// 3. Connected host switcher dropdown shows version status + compat badge.
+	menuView := render(t, func(remote *app) {
+		remote.connected = true
+		remote.room = pairing{origin: "https://example.org", code: strings.Repeat("d", 32)}
+		remote.info = event{Type: "host-info", HostName: "ReadyMac", AppVersion: "0.3.202", ProtocolVersion: "2", UpdateReadyVersion: "0.3.203"}
+		remote.recent = []string{linkReady}
+		remote.hostsMeta = map[string]recentHost{
+			linkReady: {HostName: "ReadyMac", OS: "macos", ConnectedIP: "10.0.1.5", AppVersion: "0.3.202", ProtocolVersion: 2, UpdateReadyVersion: "0.3.203"},
+		}
+		remote.found = map[string]hostRoute{
+			linkReady: {online: true, latency: 2 * time.Millisecond, hasInfo: true, info: pingInfo{OK: true, Version: "0.3.202", ProtocolVersion: 2, RemoteEnabled: &tr, UpdateReadyVersion: "0.3.203"}},
+		}
+	})
+	menuView.click("已连接 · ReadyMac")
+	menuView.Advance(200 * time.Millisecond)
+	menuView.Frame()
+	if !menuView.HasText("在线 · 2 ms · v0.3.202") || !menuView.HasText("待重启更新") {
+		t.Fatalf("expected host dropdown to show version and update-ready badge, got %v", menuView.Texts())
+	}
+}

@@ -5,15 +5,19 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
-const mobileVersion = "0.3.201"
+const (
+	mobileVersion            = "0.3.201"
+	minExpectedHostProtocol  = 2
+	minCompatibleHostVersion = "0.2.0"
+)
 
 func currentMobileVersion() string {
 	var appVer string
@@ -47,31 +51,53 @@ func checkVersions(ctx context.Context, client *http.Client, origin string) requ
 	return result
 }
 
-func older(current, required string) bool {
-	parse := func(raw string) ([3]int, bool, bool) {
-		var numbers [3]int
-		core, _, _ := strings.Cut(strings.TrimPrefix(raw, "v"), "+")
-		core, _, pre := strings.Cut(core, "-")
-		for index, part := range strings.Split(core, ".") {
-			value, err := strconv.Atoi(part)
-			if err != nil || value < 0 || index >= len(numbers) {
-				return numbers, false, false
-			}
-			numbers[index] = value
-		}
-		return numbers, pre, true
-	}
-	left, pre, valid := parse(current)
-	right, otherPre, ok := parse(required)
-	if !valid || !ok {
+func isSemverLike(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return false
 	}
-	for index := range left {
-		if left[index] != right[index] {
-			return left[index] < right[index]
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	core, _, _ := strings.Cut(s, "+")
+	core, _, _ = strings.Cut(core, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) == 0 || len(parts) > 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i := range len(p) {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
 		}
 	}
-	return pre && !otherPre
+	return true
+}
+
+func compareVersions(left, right string) (int, bool) {
+	if !isSemverLike(left) || !isSemverLike(right) {
+		return 0, false
+	}
+	return updater.CompareSemver(left, right), true
+}
+
+func older(current, required string) bool {
+	order, ok := compareVersions(current, required)
+	return ok && order < 0
+}
+
+func formatDisplayVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(strings.TrimPrefix(trimmed, "v"), "V")
+	if trimmed == "" {
+		return ""
+	}
+	return "v" + trimmed
 }
 
 func (versions requirements) banners(info event) []string {

@@ -753,12 +753,26 @@ func (remote *app) refresh() {
 }
 
 type recentHost struct {
-	HostName        string   `json:"hostName,omitempty"`
-	OS              string   `json:"os,omitempty"`
-	ConnectedIP     string   `json:"connectedIP,omitempty"`
-	LocalIPs        []string `json:"localIPs,omitempty"`
-	ComputePort     int      `json:"computePort,omitempty"`
-	LastConnectedAt int64    `json:"lastConnectedAt,omitempty"`
+	HostName           string   `json:"hostName,omitempty"`
+	OS                 string   `json:"os,omitempty"`
+	ConnectedIP        string   `json:"connectedIP,omitempty"`
+	LocalIPs           []string `json:"localIPs,omitempty"`
+	ComputePort        int      `json:"computePort,omitempty"`
+	LastConnectedAt    int64    `json:"lastConnectedAt,omitempty"`
+	AppVersion         string   `json:"appVersion,omitempty"`
+	ProtocolVersion    int      `json:"protocolVersion,omitempty"`
+	UpdateReadyVersion string   `json:"updateReadyVersion,omitempty"`
+	MinMobileVersion   string   `json:"minMobileVersion,omitempty"`
+	RemoteEnabled      *bool    `json:"remoteEnabled,omitempty"`
+	ScreenAvailable    *bool    `json:"screenAvailable,omitempty"`
+	Caps               []string `json:"caps,omitempty"`
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func recentHostEqual(a, b recentHost) bool {
@@ -767,7 +781,14 @@ func recentHostEqual(a, b recentHost) bool {
 		a.ConnectedIP == b.ConnectedIP &&
 		a.ComputePort == b.ComputePort &&
 		a.LastConnectedAt == b.LastConnectedAt &&
-		slices.Equal(a.LocalIPs, b.LocalIPs)
+		a.AppVersion == b.AppVersion &&
+		a.ProtocolVersion == b.ProtocolVersion &&
+		a.UpdateReadyVersion == b.UpdateReadyVersion &&
+		a.MinMobileVersion == b.MinMobileVersion &&
+		boolPtrEqual(a.RemoteEnabled, b.RemoteEnabled) &&
+		boolPtrEqual(a.ScreenAvailable, b.ScreenAvailable) &&
+		slices.Equal(a.LocalIPs, b.LocalIPs) &&
+		slices.Equal(a.Caps, b.Caps)
 }
 
 const (
@@ -1453,6 +1474,11 @@ func (remote *app) receive(message event) {
 			ip = message.LocalIPs[0]
 		}
 		remote.rememberHostMeta(message.HostName, message.HostOS, ip, message.LocalIPs)
+		proto := 0
+		if n, err := message.ProtocolVersion.Int64(); err == nil && n > 0 {
+			proto = int(n)
+		}
+		remote.syncHostVersionMeta(remote.currentRoomLink(), message.AppVersion, proto, message.UpdateReadyVersion)
 		if shouldSyncPowerOnHostInfo(runtime.GOOS, remote.prefs) {
 			remote.syncPower()
 		}

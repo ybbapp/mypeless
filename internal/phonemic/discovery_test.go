@@ -35,6 +35,7 @@ func TestDiscoveryAnnounceEndpoint(t *testing.T) {
 	svc.state.DeviceID = testCode
 	svc.state.HostName = "MacBook-Pro.local"
 	svc.state.Invite = "https://example.com/m#" + testCode
+	svc.SetHostVersion("0.3.202", 2)
 	handler := svc.computeHandler(room, &testCompute{})
 
 	post := func(remoteAddr string, body string) *httptest.ResponseRecorder {
@@ -102,6 +103,14 @@ func TestDiscoveryAnnounceEndpoint(t *testing.T) {
 	if iosResp["ok"] != true || iosResp["accepted"] != true || iosResp["hostName"] != "MacBook-Pro.local" ||
 		iosResp["os"] != runtime.GOOS || iosResp["rid"] != bonjourRID(testCode) {
 		t.Fatalf("ios resp = %+v", iosResp)
+	}
+	if iosResp["ver"] != "0.3.202" || iosResp["version"] != "0.3.202" || iosResp["proto"] != 2.0 || iosResp["protocolVersion"] != 2.0 {
+		t.Fatalf("ios announce missing ver/proto: %+v", iosResp)
+	}
+	for _, sensitive := range []string{"sttEngine", "aiEnabled", "caps", "injectEnabled"} {
+		if _, leaked := iosResp[sensitive]; leaked {
+			t.Fatalf("unauthenticated announce leaked %q: %+v", sensitive, iosResp)
+		}
 	}
 
 	// Long name gets truncated to <= 48 runes; IPv6 ULA & link-local accepted.

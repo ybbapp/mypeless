@@ -86,6 +86,7 @@ type Service struct {
 	appVersion         string
 	protocolVersion    int
 	updateReadyVersion string
+	minMobileVersion   string
 	screenWidth        int
 	screenHeight       int
 	onSwitchHost       func(ctx context.Context, hostID, reason string) error

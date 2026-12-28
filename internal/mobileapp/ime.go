@@ -393,7 +393,30 @@ func pingCompute(config imeConfig, transport http.RoundTripper) string {
 	return status
 }
 
+type pingInfo struct {
+	OK                 bool     `json:"ok"`
+	HostName           string   `json:"hostName,omitempty"`
+	OS                 string   `json:"os,omitempty"`
+	Version            string   `json:"version,omitempty"`
+	ProtocolVersion    int      `json:"protocolVersion,omitempty"`
+	UpdateReadyVersion string   `json:"updateReadyVersion,omitempty"`
+	MinMobileVersion   string   `json:"minMobileVersion,omitempty"`
+	STTEngine          string   `json:"sttEngine,omitempty"`
+	AIEnabled          bool     `json:"aiEnabled,omitempty"`
+	AIConfigured       bool     `json:"aiConfigured,omitempty"`
+	RemoteEnabled      *bool    `json:"remoteEnabled,omitempty"`
+	InjectEnabled      *bool    `json:"injectEnabled,omitempty"`
+	ScreenAvailable    *bool    `json:"screenAvailable,omitempty"`
+	SharedMicActive    bool     `json:"sharedMicActive,omitempty"`
+	Caps               []string `json:"caps,omitempty"`
+}
+
 func pingOne(ctx context.Context, config imeConfig, transport http.RoundTripper) (string, bool) {
+	_, status, ok := pingOneDetail(ctx, config, transport)
+	return status, ok
+}
+
+func pingOneDetail(ctx context.Context, config imeConfig, transport http.RoundTripper) (pingInfo, string, bool) {
 	if transport == nil {
 		tr := &http.Transport{DisableKeepAlives: true}
 		defer tr.CloseIdleConnections()
@@ -403,28 +426,25 @@ func pingOne(ctx context.Context, config imeConfig, transport http.RoundTripper)
 	addr := net.JoinHostPort(config.IP, strconv.Itoa(config.ComputePort))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/compute/ping", nil)
 	if err != nil {
-		return "主机地址无效", false
+		return pingInfo{}, "主机地址无效", false
 	}
 	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+config.ComputeToken)
 	req.Header.Set("X-Mypeless-Device-ID", config.DeviceID)
 	response, err := client.Do(req)
 	if err != nil {
-		return "连接失败，请检查局域网和算力服务", false
+		return pingInfo{}, "连接失败，请检查局域网和算力服务", false
 	}
 	defer response.Body.Close()
-	var result struct {
-		OK, AIEnabled bool
-		STTEngine     string
-	}
-	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&result) != nil || !result.OK {
-		return "算力服务未就绪，请检查配对", false
+	var result pingInfo
+	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&result) != nil || !result.OK {
+		return pingInfo{}, "算力服务未就绪，请检查配对", false
 	}
 	ai := "关"
 	if result.AIEnabled {
 		ai = "开"
 	}
-	return "已连通 · STT " + result.STTEngine + " · AI " + ai, true
+	return result, "已连通 · STT " + result.STTEngine + " · AI " + ai, true
 }
 
 func (remote *app) testIME(config imeConfig) {
