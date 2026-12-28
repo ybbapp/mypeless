@@ -402,10 +402,57 @@ class RemoteInput : MyGoPlugin {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun screenPixelLongEdge(): Int {
+        val activity = PluginHost.activity
+        val fromMode = runCatching {
+            val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity?.display
+            } else {
+                activity?.windowManager?.defaultDisplay
+            }
+            val mode = display?.mode
+            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                maxOf(mode.physicalWidth, mode.physicalHeight)
+            } else {
+                0
+            }
+        }.getOrDefault(0)
+        if (fromMode > 0) {
+            return fromMode
+        }
+        val fromBounds = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity != null) {
+                val bounds = activity.windowManager.maximumWindowMetrics.bounds
+                maxOf(bounds.width(), bounds.height())
+            } else if (activity != null) {
+                val dm = android.util.DisplayMetrics()
+                activity.windowManager.defaultDisplay?.getRealMetrics(dm)
+                maxOf(dm.widthPixels, dm.heightPixels)
+            } else {
+                0
+            }
+        }.getOrDefault(0)
+        if (fromBounds > 0) {
+            return fromBounds
+        }
+        return runCatching {
+            val dm = PluginHost.appContext.resources.displayMetrics
+            maxOf(dm.widthPixels, dm.heightPixels)
+        }.getOrDefault(0)
+    }
+
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
-                "screenVideoCapabilities" -> reply.success(ScreenStream.capabilities())
+                "screenVideoCapabilities" -> {
+                    val caps = ScreenStream.capabilities()
+                    val longEdge = screenPixelLongEdge()
+                    if (longEdge > 0) {
+                        caps.put("pixelLongEdge", longEdge)
+                    }
+                    reply.success(caps)
+                }
                 "applyIMEPack", "imePackState" -> return packQueue.execute {
                     try {
                         if (method == "applyIMEPack") applyIMEPack(args)

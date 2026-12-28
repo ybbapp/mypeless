@@ -233,13 +233,13 @@ func (remote *app) content() {
 		return s.Of(s.Background(th.Canvas), s.Gap(gap), s.Padding(pad, 12))
 	})).Children(func() {
 		type header struct {
-			connected, reconnecting, settings, recent, dark, hover, control, menuOpen bool
-			desktopAvail, desktopOpen, hasHandset                                     bool
-			host, status, banners, activeHost, ip                                     string
+			connected, reconnecting, settings, debugDiagOpen, recent, dark, hover, control, menuOpen bool
+			desktopAvail, desktopOpen, hasHandset                                                    bool
+			host, status, banners, activeHost, ip                                                    string
 		}
 		watch(remote, func() header {
 			return header{
-				remote.connected, remote.reconnecting, remote.settings, len(remote.recent) > 0,
+				remote.connected, remote.reconnecting, remote.settings, remote.desktop.debugDiagOpen && remote.screenDiagnosticsAllowed(), len(remote.recent) > 0,
 				context.Theme().Dark, remote.dropHover, remote.hasControl(), remote.hostMenuOpen,
 				remote.desktop.state.Available && remote.hasControl(), remote.desktop.open, remote.handset != nil,
 				remote.info.HostName, remote.status, strings.Join(remote.versions.banners(remote.info), "\x00"),
@@ -263,8 +263,20 @@ func (remote *app) content() {
 
 			ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Align(s.Center), s.Gap(6)).Children(func() {
 				if remote.settings {
+					if remote.desktop.debugDiagOpen && remote.screenDiagnosticsAllowed() {
+						lang := remote.resolveLocale(context)
+						topIconBtn("返回", "back", th.Text, th.ControlBg, th.BorderSubtle, func() {
+							remote.closeDebugDiagPage()
+						})
+						ui.Box().Style(s.Grow(1), s.Basis(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text(i18n.T(lang, "mobile.diag.title")).Style(s.TextAlign(s.Center), s.MaxLines(1), s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(th.Text))
+						})
+						ui.Box().Style(s.Width(36), s.Basis(36), s.Height(36), s.Grow(0), s.NoShrink(true))
+						return
+					}
 					topIconBtn("返回", "back", th.Text, th.ControlBg, th.BorderSubtle, func() {
 						remote.closeHostMenu()
+						remote.closeDebugDiagPage()
 						remote.closeScreen()
 						remote.dismissKeyboard()
 						remote.settings = false
@@ -545,7 +557,13 @@ func (remote *app) content() {
 			case "settings":
 				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 20, 0)).Children(func() {
-						remote.dynamic(remote.preferences)
+						remote.dynamic(func() {
+							if remote.desktop.debugDiagOpen && remote.screenDiagnosticsAllowed() {
+								remote.debugDiagPage()
+								return
+							}
+							remote.preferences()
+						})
 					})
 				})
 			case "pad":
@@ -1129,14 +1147,91 @@ func (remote *app) themePicker() {
 	})
 }
 
+func (remote *app) debugDiagnosticsSettingsCard(th remoteTheme, lang domain.Language) {
+	if !remote.screenDiagnosticsAllowed() {
+		return
+	}
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(func() {
+		ui.Text(i18n.T(lang, "mobile.debug.section")).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
+		telemetryOn := !remote.captionTelemetryDisabled
+		state := i18n.T(lang, "screen.toggle.off")
+		if telemetryOn {
+			state = i18n.T(lang, "screen.toggle.on")
+		}
+		hudOn := remote.metricsHUDOpen()
+		hudState := i18n.T(lang, "screen.toggle.off")
+		if hudOn {
+			hudState = i18n.T(lang, "screen.toggle.on")
+		}
+		row(func() {
+			capLabel := i18n.T(lang, "caption.telemetry.toggle")
+			btn := button(capLabel+" · "+state, func() {
+				remote.setCaptionTelemetryEnabled(!telemetryOn)
+			}).Label(capLabel).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if telemetryOn {
+				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+			mBtn := button(i18n.T(lang, "screen.metrics.title")+" · "+hudState, func() {
+				remote.toggleMetricsHUD()
+				remote.refresh()
+			}).Label(i18n.T(lang, "screen.metrics.title")).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			if hudOn {
+				mBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+			}
+		})
+		// Entry card button for Connection Diagnostics & Dual-Channel Speed Test
+		entryTitle := i18n.T(lang, "mobile.diag.entry")
+		ui.Row().Role(ui.RoleButton).Label(entryTitle).OnClick(func() {
+			if remote.pad.haptic != nil {
+				remote.pad.haptic.Selection()
+			}
+			remote.openDebugDiagPage()
+		}).Style(
+			s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
+			s.Radius(radiusControl), s.Background(th.AccentSoft),
+			s.BorderWidth(1), s.BorderColor(th.Accent.Alpha(0.32)),
+			s.Align(s.Center), s.NoShrink(true),
+			s.Pressed(s.Scale(.98)),
+		).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text(entryTitle).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1), s.Ellipsis("…"))
+				ui.Text(i18n.T(lang, "mobile.diag.entrySub")).Style(s.FontSize(11), s.TextColor(th.TextMuted), s.MaxLines(1), s.Ellipsis("…"))
+			})
+			ui.Text("›").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.NoShrink(true))
+		})
+		ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。"+i18n.T(lang, "mobile.debug.screenMetricsHint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+	})
+}
+
+func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
+	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
+	ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
+		remote.handleVersionTap(lang)
+	}).Style(s.Width(s.Fill), s.Padding(6, 0, 2, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Text(versionLabel).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+	})
+}
+
 func (remote *app) preferences() {
 	context := ui.Current()
 	th := remotePalette(context.Theme().Dark)
+	lang := mobileLocale(context)
 	remote.themePicker()
 	if !remote.connected {
 		remote.imeSettings()
 		remote.androidUpdateSettings()
-		ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+		remote.debugDiagnosticsSettingsCard(th, lang)
+		remote.versionTapFooter(th, lang)
 		return
 	}
 	ui.Row().Style(
@@ -1305,49 +1400,7 @@ func (remote *app) preferences() {
 		})
 		ui.Text(i18n.T(lang, "screen.mirrorHand.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 	})
-	if remote.screenDiagnosticsAllowed() {
-		ui.Column().Style(
-			s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
-			s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
-			s.Radius(radiusCard), s.NoShrink(true),
-		).Children(func() {
-			lang := mobileLocale(ui.Current())
-			ui.Text(i18n.T(lang, "mobile.debug.section")).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
-			telemetryOn := !remote.captionTelemetryDisabled
-			state := i18n.T(lang, "screen.toggle.off")
-			if telemetryOn {
-				state = i18n.T(lang, "screen.toggle.on")
-			}
-			hudOn := remote.metricsHUDOpen()
-			hudState := i18n.T(lang, "screen.toggle.off")
-			if hudOn {
-				hudState = i18n.T(lang, "screen.toggle.on")
-			}
-			row(func() {
-				capLabel := i18n.T(lang, "caption.telemetry.toggle")
-				btn := button(capLabel+" · "+state, func() {
-					remote.setCaptionTelemetryEnabled(!telemetryOn)
-				}).Label(capLabel).Style(
-					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
-					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
-				)
-				if telemetryOn {
-					btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
-				}
-				mBtn := button(i18n.T(lang, "screen.metrics.title")+" · "+hudState, func() {
-					remote.toggleMetricsHUD()
-					remote.refresh()
-				}).Label(i18n.T(lang, "screen.metrics.title")).Style(
-					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
-					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
-				)
-				if hudOn {
-					mBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
-				}
-			})
-			ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。"+i18n.T(lang, "mobile.debug.screenMetricsHint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
-		})
-	}
+	remote.debugDiagnosticsSettingsCard(th, lang)
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 
 	if len(remote.control.Devices) > 0 {
@@ -1375,12 +1428,7 @@ func (remote *app) preferences() {
 		})
 	}
 	remote.androidUpdateSettings()
-	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
-	ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
-		remote.handleVersionTap(mobileLocale(context))
-	}).Style(s.Width(s.Fill), s.Padding(6, 0, 2, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(versionLabel).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
-	})
+	remote.versionTapFooter(th, lang)
 }
 
 func (remote *app) black() {
