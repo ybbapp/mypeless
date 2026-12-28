@@ -728,8 +728,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func keyboardStatus() -> [String: Any] {
         let list = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") ?? []
-        let hostID = Bundle.main.bundleIdentifier ?? "com.ybbapp.mypeless.remote"
-        let keyboardID = hostID.hasSuffix(".keyboard") ? hostID : hostID + ".keyboard"
+        let keyboardID = MypelessBundleIdentity.keyboardBundleID()
         let enabled = list.contains { $0.contains(keyboardID) }
         return ["enabled": enabled, "platform": "ios"]
     }
@@ -2183,8 +2182,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 // for up to 15 minutes of inactivity so the iOS keyboard extension can start/stop/cancel
 // native microphone dictation via Darwin notifications with zero app switching and zero WKWebView.
 private final class HostVoiceBridge {
-    private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
-    private static let channelSuffix = isBeta ? ".beta" : ""
+    private static let channelSuffix = MypelessBundleIdentity.notificationSuffix()
     private static let pingNotification = ("mypeless.ime.voice.ping" + channelSuffix) as CFString
     private static let startNotification = ("mypeless.ime.voice.start" + channelSuffix) as CFString
     private static let stopNotification = ("mypeless.ime.voice.stop" + channelSuffix) as CFString

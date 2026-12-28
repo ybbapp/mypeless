@@ -502,6 +502,62 @@ struct TopStripStateMachine: Equatable, Sendable {
 
 // MARK: - Host Background Voice Bridge Protocol Spec (Shared Constants & Validation)
 
+/// Single source of truth for deriving host bundle identity, shared Keychain
+/// service/access group, and Darwin notification names across the host app and
+/// extensions (.keyboard / .liveactivity / .watchkitapp).
+enum MypelessBundleIdentity {
+    static let officialStableHostID = "com.ybbapp.mypeless.remote"
+    static let officialBetaHostID = "com.ybbapp.mypeless.remote.beta"
+    private static let extensionSuffixes = [".keyboard", ".liveactivity", ".watchkitapp"]
+
+    static func hostBaseID(from bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        let trimmed = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return officialStableHostID }
+        for suffix in extensionSuffixes where trimmed.hasSuffix(suffix) {
+            let base = String(trimmed.dropLast(suffix.count))
+            if !base.isEmpty { return base }
+        }
+        return trimmed
+    }
+
+    static func isBeta(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> Bool {
+        hostBaseID(from: bundleIdentifier).hasSuffix(".beta")
+    }
+
+    /// Suffix for Darwin notifications so official builds keep their exact legacy
+    /// names while team-scoped or custom bundle IDs stay isolated on the same device.
+    static func notificationSuffix(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        let host = hostBaseID(from: bundleIdentifier)
+        if host == officialStableHostID { return "" }
+        if host == officialBetaHostID { return ".beta" }
+        return "." + host
+    }
+
+    static func notificationName(_ base: String, bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        base + notificationSuffix(bundleIdentifier: bundleIdentifier)
+    }
+
+    /// Shared Keychain service and access group suffix (prefixed by AppIdentifierPrefix at runtime).
+    /// Official stable/beta keep the exact legacy identifiers to avoid orphaning existing Keychain data.
+    static func sharedKeychainService(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        let host = hostBaseID(from: bundleIdentifier)
+        if host == officialStableHostID { return "com.ybbapp.mypeless.ime.config" }
+        if host == officialBetaHostID { return "com.ybbapp.mypeless.ime.config.beta" }
+        return host + ".ime.config"
+    }
+
+    static func watchSyncService(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        let host = hostBaseID(from: bundleIdentifier)
+        if host == officialStableHostID { return "com.ybbapp.mypeless.watch.sync" }
+        if host == officialBetaHostID { return "com.ybbapp.mypeless.watch.sync.beta" }
+        return host + ".watch.sync"
+    }
+
+    static func keyboardBundleID(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
+        hostBaseID(from: bundleIdentifier) + ".keyboard"
+    }
+}
+
 enum HostVoiceBridgeSpec {
     static let idleArmTimeoutSeconds: TimeInterval = 15 * 60
     static let heartbeatIntervalSeconds: TimeInterval = 15
@@ -525,24 +581,48 @@ enum HostVoiceBridgeSpec {
         notificationName("mypeless.ime.voice.ping", isBeta: isBeta)
     }
 
+    static func pingNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.ping", bundleIdentifier: bundleID)
+    }
+
     static func startNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.start", isBeta: isBeta)
+    }
+
+    static func startNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.start", bundleIdentifier: bundleID)
     }
 
     static func stopNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.stop", isBeta: isBeta)
     }
 
+    static func stopNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.stop", bundleIdentifier: bundleID)
+    }
+
     static func cancelNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.cancel", isBeta: isBeta)
+    }
+
+    static func cancelNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.cancel", bundleIdentifier: bundleID)
     }
 
     static func skipPolishNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.skipPolish", isBeta: isBeta)
     }
 
+    static func skipPolishNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.skipPolish", bundleIdentifier: bundleID)
+    }
+
     static func stateNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.state", isBeta: isBeta)
+    }
+
+    static func stateNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.voice.state", bundleIdentifier: bundleID)
     }
 
     static let proxyRequestAccount = "proxyReq"
@@ -554,12 +634,24 @@ enum HostVoiceBridgeSpec {
         notificationName("mypeless.ime.proxy.request", isBeta: isBeta)
     }
 
+    static func proxyRequestNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.proxy.request", bundleIdentifier: bundleID)
+    }
+
     static func proxyResponseNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.proxy.response", isBeta: isBeta)
     }
 
+    static func proxyResponseNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.proxy.response", bundleIdentifier: bundleID)
+    }
+
     static func proxyStateUpdatedNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.proxy.state.updated", isBeta: isBeta)
+    }
+
+    static func proxyStateUpdatedNotification(bundleID: String?) -> String {
+        MypelessBundleIdentity.notificationName("mypeless.ime.proxy.state.updated", bundleIdentifier: bundleID)
     }
 
     struct HostProxyStateSnapshot: Equatable, Sendable {

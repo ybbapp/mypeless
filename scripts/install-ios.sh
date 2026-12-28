@@ -66,6 +66,9 @@ Environment variables:
   BUILD_TIME_FORMAT         Optional date(1) format (default: %y%m%d-%H%M)
   INCLUDE_WATCH             1 (default) or 0
   ALLOW_PROVISIONING_UPDATES 0 (default) or 1
+  IOS_BUNDLE_ID             Optional explicit host Bundle ID (locks ID; disables auto-scoping)
+  IOS_TEAM_SCOPED_BUNDLE_ID 1 to force com.ybbapp.mypeless.<team>.remote; 0 to disable free-team auto-scoping
+  IOS_SIGNING_ENV           Optional local signing config path (default: ~/.config/mypeless/ios-signing.env)
   WATCH_DEVICE_UDID         Explicit Apple Watch UDID for profile lookup and direct watchOS install
   IOS_OUTPUT_DIR            Output directory for built IPA (default: build/ios-arm64)
 EOF
@@ -121,18 +124,22 @@ done
 
 version=$(awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' mygo.json)
 build_number=$(awk -F'"' '/"buildNumber"[[:space:]]*:/ { print $4; exit }' cmd/mobile/mygo.json)
-bundle_id=$(awk -F'"' '/"identifier"[[:space:]]*:/ { print $4; exit }' cmd/mobile/mygo.json)
-if [[ -z "$version" || -z "$build_number" || -z "$bundle_id" ]]; then
+base_bundle_id=$(awk -F'"' '/"identifier"[[:space:]]*:/ { print $4; exit }' cmd/mobile/mygo.json)
+if [[ -z "$version" || -z "$build_number" || -z "$base_bundle_id" ]]; then
     echo "Error: failed to read version/buildNumber/identifier from mygo.json" >&2
     exit 1
 fi
 # shellcheck source=scripts/build-env.sh
 source scripts/build-env.sh "$version"
+# shellcheck source=scripts/ios-bundle-id.sh
+source scripts/ios-bundle-id.sh
 slug="mypeless-remote"
 if [[ "$channel" == "beta" ]]; then
-    bundle_id="${bundle_id%.beta}.beta"
     slug="mypeless-remote-beta"
 fi
+ios_bundle_resolve "$channel" "$base_bundle_id"
+bundle_id="$IOS_RESOLVED_BUNDLE_ID"
+echo "Using iOS host Bundle ID: $bundle_id ($IOS_RESOLVED_BUNDLE_ID_REASON)"
 
 # Resolve device metadata (deviceType, platform, hardware UDID, name) from devicectl.
 # Matches strictly against the exact query provided (never picks arbitrary devices).
@@ -478,7 +485,7 @@ for d in dirs:
         if "." not in app_id:
             continue
         _, suffix = app_id.split(".", 1)
-        matched = (suffix == want_id) or (not want_id.endswith((".keyboard", ".watchkitapp")) and suffix.endswith("*") and want_id.startswith(suffix[:-1]))
+        matched = (suffix == want_id) or (not want_id.endswith((".keyboard", ".liveactivity", ".watchkitapp")) and suffix.endswith("*") and want_id.startswith(suffix[:-1]))
         if not matched:
             continue
         if not ent.get("get-task-allow", False):
@@ -496,27 +503,7 @@ PY
 }
 
 resolve_team_id() {
-    if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
-        printf '%s' "$APPLE_TEAM_ID"
-        return 0
-    fi
-    python3 - <<'PY'
-import plistlib, subprocess, sys
-try:
-    raw = subprocess.check_output(["defaults", "export", "com.apple.dt.Xcode", "-"], stderr=subprocess.DEVNULL)
-    data = plistlib.loads(raw)
-    teams = data.get("IDEProvisioningTeamByIdentifier", {})
-    for _, entries in teams.items():
-        if isinstance(entries, list):
-            for e in entries:
-                tid = e.get("teamID")
-                if tid:
-                    print(tid)
-                    sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-PY
+    ios_bundle_resolve_team_id
 }
 
 refresh_provisioning_profile() {
@@ -713,10 +700,10 @@ else
             fi
         fi
         echo "Embedding MypelessWatch.app ($watch_bundle_id) using $watch_profile"
-        cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$watch_profile" "$ipa"
+        IOS_BUNDLE_ID="$bundle_id" cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$watch_profile" "$ipa"
     else
         echo "Skipping MypelessWatch.app (INCLUDE_WATCH=0)"
-        cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
+        IOS_BUNDLE_ID="$bundle_id" cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
     fi
     if [[ -z "$ipa" || ! -f "$ipa" ]]; then
         echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
@@ -737,6 +724,13 @@ app_bundle=$(find "$stage/Payload" -maxdepth 1 -name '*.app' | head -n 1)
 if [[ -z "$app_bundle" ]]; then
     echo "Error: Payload/*.app not found inside $ipa" >&2
     exit 1
+fi
+if [[ -n "$ipa_arg" && -f "$app_bundle/Info.plist" ]]; then
+    ipa_bundle_id=$(python3 -c 'import pathlib, plistlib, sys; print(str(plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()).get("CFBundleIdentifier") or "").strip())' "$app_bundle/Info.plist")
+    if [[ -n "$ipa_bundle_id" ]]; then
+        bundle_id="$ipa_bundle_id"
+        echo "Detected IPA host Bundle ID: $bundle_id"
+    fi
 fi
 
 echo "Installing $(basename "$app_bundle") onto device $device_udid..."

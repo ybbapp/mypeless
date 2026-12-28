@@ -7,8 +7,7 @@ final class SyncedClipboardStore {
     static let ttlMs: Int64 = 300_000
     static let fileName = "synced_clipboard.json"
 
-    private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
-    static let updatedNotificationName = "mypeless.ime.clipboard.updated" + (isBeta ? ".beta" : "")
+    static let updatedNotificationName = MypelessBundleIdentity.notificationName("mypeless.ime.clipboard.updated")
     static let updatedNotification = updatedNotificationName as CFString
 
     struct Item: Codable, Equatable, Sendable {

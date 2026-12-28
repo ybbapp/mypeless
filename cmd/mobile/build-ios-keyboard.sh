@@ -27,6 +27,8 @@ case "$allow_prov_updates" in
     0|1) ;;
     *) echo "Error: invalid ALLOW_PROVISIONING_UPDATES=$allow_prov_updates (expected 0 or 1)" >&2; exit 2 ;;
 esac
+# shellcheck source=scripts/ios-bundle-id.sh
+source scripts/ios-bundle-id.sh
 require_unlocked_console() {
     if ! python3 - <<'PY'
 import plistlib, subprocess, sys
@@ -103,27 +105,7 @@ print(candidates[0][2])
 PY
 }
 resolve_team_id() {
-    if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
-        printf '%s' "$APPLE_TEAM_ID"
-        return 0
-    fi
-    python3 - <<'PY'
-import plistlib, subprocess, sys
-try:
-    raw = subprocess.check_output(["defaults", "export", "com.apple.dt.Xcode", "-"], stderr=subprocess.DEVNULL)
-    data = plistlib.loads(raw)
-    teams = data.get("IDEProvisioningTeamByIdentifier", {})
-    for _, entries in teams.items():
-        if isinstance(entries, list):
-            for e in entries:
-                tid = e.get("teamID")
-                if tid:
-                    print(tid)
-                    sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-PY
+    ios_bundle_resolve_team_id
 }
 refresh_live_activity_profile() {
     local want_id="$1"
@@ -274,12 +256,9 @@ appex="$work/MypelessKeyboard.appex"
 mkdir -p "$appex"
 ln -s "$PWD/cmd/mobile/main.go" "$work/entry.go"
 live_activity_profile="${LIVE_ACTIVITY_PROFILE:-}"
-host_id_preview=$(python3 - "$channel" <<'PY'
-import json, pathlib, sys
-cfg = json.loads(pathlib.Path('cmd/mobile/mygo.json').read_text())
-print('com.ybbapp.mypeless.remote.beta' if sys.argv[1] == 'beta' else cfg['identifier'])
-PY
-)
+ios_bundle_resolve "$channel"
+host_id_preview="$IOS_RESOLVED_BUNDLE_ID"
+echo "Using iOS host Bundle ID: $host_id_preview ($IOS_RESOLVED_BUNDLE_ID_REASON)"
 live_activity_bundle_id="${host_id_preview}.liveactivity"
 if [[ "$include_live_activity" == "1" ]]; then
     if [[ -n "$live_activity_profile" ]]; then
@@ -300,21 +279,22 @@ if [[ "$include_live_activity" == "1" ]]; then
 fi
 # shellcheck source=scripts/build-env.sh
 source scripts/build-env.sh
-meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" <<'PY'
+meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" "$host_id_preview" <<'PY'
 import json, os, pathlib, plistlib, sys
 work = pathlib.Path(sys.argv[1])
 channel = sys.argv[4]
 include_live = sys.argv[5] == '1'
 live_profile = sys.argv[6]
+host_bundle_id = sys.argv[7]
 root = work.parent
 config = json.loads((root / 'mygo.json').read_text())
 config['version'] = json.loads(pathlib.Path('mygo.json').read_text())['version']
 config['out'] = 'out'
 config['icon'] = str((root / config['icon']).resolve())
+config['identifier'] = host_bundle_id
 if channel == 'beta':
     config['name'] = 'Mypeless Remote Beta'
     config['slug'] = 'mypeless-remote-beta'
-    config['identifier'] = 'com.ybbapp.mypeless.remote.beta'
     config['urlSchemes'] = ['mypeless-remote-beta']
 info_plist = dict(config['ios'].get('infoPlist') or {})
 info_plist['NSSupportsLiveActivities'] = True
@@ -652,14 +632,19 @@ channel = sys.argv[3]
 ent = plistlib.loads(path.read_bytes())
 app = ent['application-identifier']
 prefix = app.split('.')[0]
-is_beta = 'beta' in app.split('.')[1:]
 group_id, info_path, host = sys.argv[4:7]
 info_path = pathlib.Path(info_path)
 info = plistlib.loads(info_path.read_bytes())
 expected = host + ('.keyboard' if info_path.parent.suffix == '.appex' else '')
+is_beta = host.endswith('.beta')
 if is_beta != (channel == 'beta') or app != prefix + '.' + expected or info['CFBundleIdentifier'] != expected:
     sys.exit('Host/keyboard channel or bundle ID mismatch: ' + app)
-shared = prefix + ('.com.ybbapp.mypeless.ime.config.beta' if is_beta else '.com.ybbapp.mypeless.ime.config')
+if host == 'com.ybbapp.mypeless.remote':
+    shared = prefix + '.com.ybbapp.mypeless.ime.config'
+elif host == 'com.ybbapp.mypeless.remote.beta':
+    shared = prefix + '.com.ybbapp.mypeless.ime.config.beta'
+else:
+    shared = prefix + '.' + host + '.ime.config'
 profile = plistlib.loads(pathlib.Path(sys.argv[2]).read_bytes())['Entitlements']
 identifier = profile['application-identifier']
 if identifier != app and not (identifier.endswith('*') and app.startswith(identifier[:-1])):
