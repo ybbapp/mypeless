@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/fnv"
+	"strings"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -52,12 +53,101 @@ const (
 
 type pasteTarget struct {
 	pid            int
+	bundleID       string
 	element        uintptr
+	hasElement     bool
 	role           string
 	subrole        string
 	secureField    bool
 	editableRegion bool
+	editableKnown  bool
+	editableInput  bool
 	before         fieldReading
+}
+
+func isTerminalAllowlistBundle(bundleID string) bool {
+	switch strings.ToLower(strings.TrimSpace(bundleID)) {
+	case "com.apple.terminal",
+		"com.googlecode.iterm2",
+		"com.mitchellh.ghostty",
+		"org.alacritty",
+		"io.alacritty",
+		"net.kovidgoyal.kitty",
+		"com.github.wez.wezterm",
+		"dev.warp.warp-stable",
+		"dev.warp.warp-preview",
+		"dev.warp.warp",
+		"co.zeit.hyper",
+		"dev.herdr.app",
+		"com.herdr.app":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonEditableControlRole(role string) bool {
+	switch role {
+	case "AXButton", "AXMenu", "AXMenuItem", "AXMenuBar", "AXMenuBarItem",
+		"AXToolbar", "AXPopUpButton", "AXCheckBox", "AXRadioButton",
+		"AXDisclosureTriangle", "AXTabGroup", "AXSplitter", "AXSplitGroup":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonEditableContainerOrStaticRole(role string) bool {
+	switch role {
+	case "AXApplication", "AXWindow", "AXGroup", "AXScrollArea",
+		"AXOutline", "AXTable", "AXList", "AXImage", "AXStaticText",
+		"AXSheet", "AXDialog", "AXRow", "AXCell", "AXColumn",
+		"AXBrowser", "AXLink", "AXHeading":
+		return true
+	default:
+		return false
+	}
+}
+
+// isEditablePasteTarget reports whether the captured AX focus target can accept
+// typed or pasted text. Non-editable windows (Finder, desktop, dialogs, static
+// pages, buttons, missing AX focus outside terminal emulators) return false so
+// OutputKeyboard and unverifiable pastes never report a false success.
+func isEditablePasteTarget(t pasteTarget) bool {
+	if t.editableKnown {
+		return t.editableInput
+	}
+	if t.secureField || t.subrole == "AXSecureTextField" {
+		return false
+	}
+	hasSelectedRange := t.before.SelLocation != nil && t.before.SelLength != nil
+	hasMarkerRange := t.before.MarkerHash != nil
+
+	// No focused AX element exposed.
+	if !t.hasElement && t.element == 0 && t.role == "" {
+		return isTerminalAllowlistBundle(t.bundleID)
+	}
+
+	switch t.role {
+	case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField":
+		return true
+	case "AXWebArea":
+		return t.editableRegion || hasSelectedRange || hasMarkerRange
+	}
+
+	if t.editableRegion || hasSelectedRange {
+		return true
+	}
+
+	if isNonEditableControlRole(t.role) {
+		return false
+	}
+	if isNonEditableContainerOrStaticRole(t.role) {
+		return isTerminalAllowlistBundle(t.bundleID)
+	}
+
+	// Unknown or custom element role: require an editable indicator or terminal allowlist.
+	return hasMarkerRange || isTerminalAllowlistBundle(t.bundleID)
 }
 
 type pasteVerifier interface {

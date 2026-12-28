@@ -54,10 +54,10 @@ func TestMatcherModesAndReleaseOrder(t *testing.T) {
 		{"modifier released first", keyEvent{action: flagsChanged, mods: command}, domain.HotkeyRelease, domain.HotkeyTranslate, false},
 		{"swallowed key released", keyEvent{action: keyUp, key: 0, mods: command}, "", "", true},
 		{"Fn another session", keyEvent{action: flagsChanged, key: functionKey, mods: fn}, domain.HotkeyPress, domain.HotkeyPTT, true},
-		{"Escape", keyEvent{action: keyDown, key: escape, mods: fn}, domain.HotkeyCancel, domain.HotkeyPTT, true},
-		{"Escape auto-repeat", keyEvent{action: keyDown, key: escape, mods: fn, repeat: true}, "", "", true},
-		{"Escape up", keyEvent{action: keyUp, key: escape, mods: fn}, "", "", true},
-		{"Fn up after cancel", keyEvent{action: flagsChanged, key: functionKey}, "", "", true},
+		{"Escape passes through while recording", keyEvent{action: keyDown, key: escape, mods: fn}, "", "", false},
+		{"Escape auto-repeat passes through", keyEvent{action: keyDown, key: escape, mods: fn, repeat: true}, "", "", false},
+		{"Escape up passes through", keyEvent{action: keyUp, key: escape, mods: fn}, "", "", false},
+		{"Fn up releases normally after Escape", keyEvent{action: flagsChanged, key: functionKey}, domain.HotkeyRelease, domain.HotkeyPTT, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -276,8 +276,8 @@ func TestDoubleTapOrdinaryKeys(t *testing.T) {
 	}
 }
 
-func TestDoubleTapCancelClearsPendingPress(t *testing.T) {
-	for _, phase := range []string{"starting", "listening", "stopping", "reset while stopping"} {
+func TestDoubleTapEscapePassesThroughWithoutCancelling(t *testing.T) {
+	for _, phase := range []string{"starting", "listening", "stopping"} {
 		t.Run(phase, func(t *testing.T) {
 			bindings, err := compile(domain.DefaultSettings().Hotkeys)
 			if err != nil {
@@ -292,29 +292,22 @@ func TestDoubleTapCancelClearsPendingPress(t *testing.T) {
 			if phase != "starting" {
 				runKeySteps(t, &m, []timedKeyStep{{150, globe.up, "", "", true}})
 			}
-			if phase == "stopping" || phase == "reset while stopping" {
+			if phase == "stopping" {
 				runKeySteps(t, &m, []timedKeyStep{{200, globe.down, "", "", true}})
 			}
-			if phase == "reset while stopping" {
-				if got := m.cancel(time.UnixMilli(250)); got.Type != domain.HotkeyCancel || got.Mode != domain.HotkeyPTT {
-					t.Fatalf("cancel = %+v", got)
-				}
-			} else {
-				runKeySteps(t, &m, []timedKeyStep{
-					{250, keyEvent{action: keyDown, key: escape, mods: m.mods}, domain.HotkeyCancel, domain.HotkeyPTT, true},
-					{260, keyEvent{action: keyUp, key: escape, mods: m.mods}, "", "", true},
-				})
-			}
-			if m.active != nil || m.tap != nil || m.stopTap || m.doubleTapStarting {
-				t.Fatal("cancellation left a pending DoubleTap state")
+			runKeySteps(t, &m, []timedKeyStep{
+				{250, keyEvent{action: keyDown, key: escape, mods: m.mods}, "", "", false},
+				{260, keyEvent{action: keyUp, key: escape, mods: m.mods}, "", "", false},
+			})
+			if m.active == nil {
+				t.Fatal("Escape unexpectedly cancelled active DoubleTap recording")
 			}
 			if phase != "listening" {
 				runKeySteps(t, &m, []timedKeyStep{{300, globe.up, "", "", true}})
 			}
+			// Single tap Fn finishes recording normally.
 			runKeySteps(t, &m, []timedKeyStep{
-				{350, globe.down, "", "", false}, {400, globe.up, "", "", false},
-				{450, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true}, {500, globe.up, "", "", true},
-				{550, globe.down, "", "", true}, {600, globe.up, domain.HotkeyRelease, domain.HotkeyPTT, true},
+				{350, globe.down, "", "", true}, {400, globe.up, domain.HotkeyRelease, domain.HotkeyPTT, true},
 			})
 		})
 	}
@@ -511,7 +504,7 @@ func TestManagerArmsAndDisarmsPolishSkip(t *testing.T) {
 	}
 }
 
-func TestManagerRecordingCancelDoesNotInterceptSpace(t *testing.T) {
+func TestManagerExternalRecordingDoesNotInterceptSpace(t *testing.T) {
 	tap := &fakeTap{}
 	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
 		tap.handle = handle
@@ -523,9 +516,9 @@ func TestManagerRecordingCancelDoesNotInterceptSpace(t *testing.T) {
 	t.Cleanup(func() { _ = m.Stop(context.Background()) })
 
 	now := time.Now()
-	m.SetRecordingCancelEnabled(true)
+	m.SetExternalRecordingActive(true)
 	if tap.handle(keyEvent{action: keyDown, key: space, at: now}) || tap.handle(keyEvent{action: keyUp, key: space, at: now.Add(40 * time.Millisecond)}) {
-		t.Fatal("recording cancel intercepted plain Space")
+		t.Fatal("external recording intercepted plain Space")
 	}
 	if tap.handle(keyEvent{action: keyDown, key: space, at: now.Add(120 * time.Millisecond)}) {
 		t.Fatal("double-tap Space is no longer a commit shortcut")
@@ -585,7 +578,12 @@ func TestManagerRollsBackInvalidOrUnavailableUpdate(t *testing.T) {
 	if err := m.UpdateConfig(ctx, testConfig(translate)); err != nil {
 		t.Fatal(err)
 	}
-	expect(domain.HotkeyCancel, domain.HotkeyTranslate)
+	// Updating bindings mid-recording must not emit HotkeyCancel.
+	select {
+	case ev := <-events:
+		t.Fatalf("UpdateConfig unexpectedly emitted %+v", ev)
+	case <-time.After(25 * time.Millisecond):
+	}
 	if err := m.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +655,7 @@ func TestManagerResetActiveReArmsDoubleTap(t *testing.T) {
 	}
 }
 
-func TestManagerEscapeCancelsPhoneStartedRecordingAndPolish(t *testing.T) {
+func TestManagerEscapePassesThroughDuringRecordingAndPolish(t *testing.T) {
 	tap := &fakeTap{}
 	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
 		tap.handle = handle
@@ -669,35 +667,40 @@ func TestManagerEscapeCancelsPhoneStartedRecordingAndPolish(t *testing.T) {
 	t.Cleanup(func() { _ = m.Stop(context.Background()) })
 
 	now := time.Now()
-	// Phone starts recording without Mac hotkey active: Esc cancel is armed.
-	m.SetRecordingCancelEnabled(true)
-	if !tap.handle(keyEvent{action: keyDown, key: escape, at: now}) {
-		t.Fatal("Escape should be swallowed when external recording is active")
+	// External recording active: Esc must pass through untouched and not emit cancel.
+	m.SetExternalRecordingActive(true)
+	if tap.handle(keyEvent{action: keyDown, key: escape, at: now}) {
+		t.Fatal("Escape must not be swallowed when external recording is active")
 	}
-	if !tap.handle(keyEvent{action: keyUp, key: escape, at: now.Add(20 * time.Millisecond)}) {
-		t.Fatal("Escape keyUp should be swallowed")
+	if tap.handle(keyEvent{action: keyUp, key: escape, at: now.Add(20 * time.Millisecond)}) {
+		t.Fatal("Escape keyUp must not be swallowed")
 	}
 	select {
 	case ev := <-m.Events():
-		if ev.Type != domain.HotkeyCancel {
-			t.Fatalf("expected HotkeyCancel, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing HotkeyCancel event for phone-started recording")
+		t.Fatalf("unexpected event for Escape during external recording: %+v", ev)
+	case <-time.After(25 * time.Millisecond):
 	}
 
-	// Escape also cancels during AI polishing when polishSkipEnabled is armed.
+	// AI polishing active: Esc must pass through untouched while plain Space still skips polish.
 	m.SetPolishSkipEnabled(true)
-	if !tap.handle(keyEvent{action: keyDown, key: escape, at: now.Add(time.Second)}) {
-		t.Fatal("Escape should cancel during AI polish")
+	if tap.handle(keyEvent{action: keyDown, key: escape, at: now.Add(time.Second)}) {
+		t.Fatal("Escape must not be swallowed during AI polish")
 	}
 	select {
 	case ev := <-m.Events():
-		if ev.Type != domain.HotkeyCancel {
-			t.Fatalf("expected HotkeyCancel during polish, got %+v", ev)
+		t.Fatalf("unexpected event for Escape during polish: %+v", ev)
+	case <-time.After(25 * time.Millisecond):
+	}
+	if !tap.handle(keyEvent{action: keyDown, key: space, at: now.Add(2 * time.Second)}) {
+		t.Fatal("plain Space should still skip AI polish")
+	}
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeySkipPolish {
+			t.Fatalf("expected HotkeySkipPolish, got %+v", ev)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("missing HotkeyCancel event during polish")
+		t.Fatal("missing HotkeySkipPolish event")
 	}
 }
 
@@ -849,8 +852,8 @@ func TestPhoneRecordingSingleTapStopsDoubleTapAndDoubleTapHold(t *testing.T) {
 				}
 			}
 
-			// Phone starts recording: recordingCancelEnabled=true, active=nil.
-			m.SetRecordingCancelEnabled(true)
+			// Phone starts recording: externalRecordingActive=true, active=nil.
+			m.SetExternalRecordingActive(true)
 
 			// Shortcut combo (e.g. Ctrl+C / Option+Tab) must NOT stop recording.
 			for _, step := range tt.interrupt(0) {
@@ -870,7 +873,7 @@ func TestPhoneRecordingSingleTapStopsDoubleTapAndDoubleTapHold(t *testing.T) {
 			expectNoEvent()
 
 			// Controller finishes StopRecording and disarms + resets active state.
-			m.SetRecordingCancelEnabled(false)
+			m.SetExternalRecordingActive(false)
 			m.ResetActive()
 
 			// Next normal double-tap cleanly starts a brand-new recording.
@@ -969,11 +972,11 @@ func TestPhoneRecordingNonDoubleTapHotkeysStopWithoutLatching(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := newMatcher(bindings)
-			m.recordingCancelEnabled = true
+			m.externalRecordingActive = true
 
 			runKeySteps(t, &m, tt.press(0))
-			if m.active != nil || m.recordingCancelEnabled || m.stopTap || m.stopBinding != nil {
-				t.Fatalf("unexpected residual state after stopping phone recording: active=%v cancel=%v stopTap=%v", m.active, m.recordingCancelEnabled, m.stopTap)
+			if m.active != nil || m.externalRecordingActive || m.stopTap || m.stopBinding != nil {
+				t.Fatalf("unexpected residual state after stopping phone recording: active=%v external=%v stopTap=%v", m.active, m.externalRecordingActive, m.stopTap)
 			}
 
 			runKeySteps(t, &m, tt.newRec(500))
@@ -984,7 +987,7 @@ func TestPhoneRecordingNonDoubleTapHotkeysStopWithoutLatching(t *testing.T) {
 	}
 }
 
-func TestPhoneRecordingEscapeWhileHoldingDoubleTapModifierCancels(t *testing.T) {
+func TestPhoneRecordingEscapePassesThroughAndKeepsExternalRecordingActive(t *testing.T) {
 	ctrlDouble := domain.HotkeyBinding{
 		Mode:      domain.HotkeyPTT,
 		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
@@ -995,16 +998,19 @@ func TestPhoneRecordingEscapeWhileHoldingDoubleTapModifierCancels(t *testing.T) 
 		t.Fatal(err)
 	}
 	m := newMatcher(bindings)
-	m.recordingCancelEnabled = true
+	m.externalRecordingActive = true
 	ctrlLeft := modifierTapKeys(59, control, leftControl)
 
 	runKeySteps(t, &m, []timedKeyStep{
 		{0, ctrlLeft.down, "", "", false},
-		{40, keyEvent{action: keyDown, key: escape, mods: control, sides: leftControl}, domain.HotkeyCancel, "", true},
-		{60, keyEvent{action: keyUp, key: escape, mods: control, sides: leftControl}, "", "", true},
+		{40, keyEvent{action: keyDown, key: escape, mods: control, sides: leftControl}, "", "", false},
+		{60, keyEvent{action: keyUp, key: escape, mods: control, sides: leftControl}, "", "", false},
 		{80, ctrlLeft.up, "", "", false},
+		// Subsequent clean single tap still stops the phone recording cleanly.
+		{150, ctrlLeft.down, "", "", false},
+		{200, ctrlLeft.up, domain.HotkeyRelease, domain.HotkeyPTT, false},
 	})
-	if m.active != nil || m.stopTap || m.stopBinding != nil || m.recordingCancelEnabled {
-		t.Fatal("Escape did not clear external stopTap state")
+	if m.active != nil || m.stopTap || m.stopBinding != nil || m.externalRecordingActive {
+		t.Fatal("unexpected residual external recording state")
 	}
 }

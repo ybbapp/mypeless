@@ -198,6 +198,9 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 		if target.secureField {
 			return failedOutput(domain.ErrSecureField, false)
 		}
+		if !isEditablePasteTarget(target) {
+			return failedOutput(domain.ErrNoEditableField, false)
+		}
 	}
 
 	imgDesk, hasImgClip := d.(imageClipboardDesktop)

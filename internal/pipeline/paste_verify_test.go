@@ -28,43 +28,43 @@ func (f *pasteDiagnosticNative) ClipboardWrite(ctx context.Context, text string)
 	return f.fakeNative.ClipboardWrite(ctx, text)
 }
 
-func TestDictationPasteDiagnosticsPreserveReasonAndSkipRedundantCopy(t *testing.T) {
+func TestDictationPasteDiagnosticsPreserveReasonAndSkipClipboardPollution(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		result         domain.InjectionResult
 		err            error
 		wantStatus     domain.OutputStatus
 		wantHistoryKey string
-		wantCapsuleKey string
+		wantReason     domain.RecoveryReason
 		wantClips      int
 	}{
 		{
-			name: "secure input keeps copied status and message",
+			name: "secure input enters recovery dock without polluting clipboard",
 			result: domain.InjectionResult{
-				Status:      domain.OutputCopied,
+				Status:      domain.OutputFailed,
 				Message:     domain.Message{Key: "errors.secure_input"},
 				SecureInput: true,
 			},
 			err:            domain.ErrSecureInput,
-			wantStatus:     domain.OutputCopied,
+			wantStatus:     domain.OutputFailed,
 			wantHistoryKey: "errors.secure_input",
-			wantCapsuleKey: "capsule.errors.secure_input",
+			wantReason:     domain.RecoveryReasonSecureInput,
 			wantClips:      0,
 		},
 		{
-			name: "paste unconfirmed keeps copied status and message",
+			name: "paste unconfirmed enters recovery dock without polluting clipboard",
 			result: domain.InjectionResult{
-				Status:  domain.OutputCopied,
+				Status:  domain.OutputFailed,
 				Message: domain.Message{Key: "errors.paste_unconfirmed"},
 			},
 			err:            domain.ErrPasteUnconfirmed,
-			wantStatus:     domain.OutputCopied,
+			wantStatus:     domain.OutputFailed,
 			wantHistoryKey: "errors.paste_unconfirmed",
-			wantCapsuleKey: "capsule.errors.paste_unconfirmed",
+			wantReason:     domain.RecoveryReasonUnconfirmed,
 			wantClips:      0,
 		},
 		{
-			name: "secure field skips auto clipboard copy",
+			name: "secure field skips clipboard and enters recovery dock",
 			result: domain.InjectionResult{
 				Status:  domain.OutputFailed,
 				Message: domain.Message{Key: "errors.secure_field"},
@@ -72,7 +72,19 @@ func TestDictationPasteDiagnosticsPreserveReasonAndSkipRedundantCopy(t *testing.
 			err:            domain.ErrSecureField,
 			wantStatus:     domain.OutputFailed,
 			wantHistoryKey: "errors.secure_field",
-			wantCapsuleKey: "capsule.errors.secure_field",
+			wantReason:     domain.RecoveryReasonSecureField,
+			wantClips:      0,
+		},
+		{
+			name: "no editable field enters recovery dock without clipboard write",
+			result: domain.InjectionResult{
+				Status:  domain.OutputFailed,
+				Message: domain.Message{Key: "errors.no_editable_field"},
+			},
+			err:            domain.ErrNoEditableField,
+			wantStatus:     domain.OutputFailed,
+			wantHistoryKey: "errors.no_editable_field",
+			wantReason:     domain.RecoveryReasonNoEditable,
 			wantClips:      0,
 		},
 	} {
@@ -105,9 +117,11 @@ func TestDictationPasteDiagnosticsPreserveReasonAndSkipRedundantCopy(t *testing.
 			if err := ctrl.StopRecording(ctx); err != nil {
 				t.Fatal(err)
 			}
-			capsule := awaitPhase(t, sub, domain.CapsuleError)
-			if capsule.Message.Key != tc.wantCapsuleKey || !capsule.NeedsManualCopy || capsule.ResultText != "hello world" {
-				t.Fatalf("capsule = %+v, want key %q with manual copy", capsule, tc.wantCapsuleKey)
+			snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+				return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+			})
+			if snap.Recovery.Reason != tc.wantReason || snap.Recovery.Text != "hello world" {
+				t.Fatalf("recovery = %+v, want reason %q with text %q", snap.Recovery, tc.wantReason, "hello world")
 			}
 			if native.clips != tc.wantClips {
 				t.Fatalf("unexpected ClipboardWrite count = %d, want %d", native.clips, tc.wantClips)

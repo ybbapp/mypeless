@@ -121,7 +121,7 @@ func TestConcurrentManagerLifecycle(t *testing.T) {
 	}
 }
 
-func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T) {
+func TestManagerPreservesExternalRecordingAcrossUpdateEnsureAndReset(t *testing.T) {
 	type tapHook struct {
 		tap   *fakeTap
 		reset func()
@@ -151,8 +151,8 @@ func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T)
 	}
 
 	// 1. Hot-updating config mid-recording (even while holding the old stopTap key)
-	// must keep recordingCancelEnabled intact so the new binding single-taps to stop.
-	m.SetRecordingCancelEnabled(true)
+	// must keep externalRecordingActive intact so the new binding single-taps to stop.
+	m.SetExternalRecordingActive(true)
 	hooks[0].tap.handle(at(globe.down, 0))
 	if err := m.UpdateConfig(ctx, testConfig(ctrlDouble)); err != nil {
 		t.Fatal(err)
@@ -174,8 +174,8 @@ func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T)
 		t.Fatal("missing HotkeyRelease after UpdateConfig")
 	}
 
-	// 2. Ensure with Retry=true on a healthy tap preserves recordingCancelEnabled.
-	m.SetRecordingCancelEnabled(true)
+	// 2. Ensure with Retry=true on a healthy tap preserves externalRecordingActive.
+	m.SetExternalRecordingActive(true)
 	retryOpts := opts
 	retryOpts.Retry = true
 	if err := m.Ensure(ctx, testConfig(ctrlDouble), retryOpts); err != nil {
@@ -192,9 +192,15 @@ func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T)
 		t.Fatal("missing HotkeyRelease after Ensure(Retry)")
 	}
 
-	// 3. session.reset() (e.g. macOS CGEventTap timeout) preserves recordingCancelEnabled.
-	m.SetRecordingCancelEnabled(true)
+	// 3. session.reset() (e.g. macOS CGEventTap timeout) preserves active recording
+	// without EVER emitting HotkeyCancel — both for external and keyboard-started sessions.
+	m.SetExternalRecordingActive(true)
 	hooks[0].reset()
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("reset() unexpectedly emitted %+v", ev)
+	case <-time.After(20 * time.Millisecond):
+	}
 	hooks[0].tap.handle(at(ctrlLeft.down, 500))
 	hooks[0].tap.handle(at(ctrlLeft.up, 550))
 	select {
@@ -206,8 +212,38 @@ func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T)
 		t.Fatal("missing HotkeyRelease after reset()")
 	}
 
-	// 4. Tap rebuild via Ensure after TapDisabled preserves recordingCancelEnabled.
-	m.SetRecordingCancelEnabled(true)
+	// 3b. Keyboard-started double-tap recording survives CGEventTap timeout reset without cancel.
+	hooks[0].tap.handle(at(ctrlLeft.down, 600))
+	hooks[0].tap.handle(at(ctrlLeft.up, 640))
+	hooks[0].tap.handle(at(ctrlLeft.down, 700))
+	hooks[0].tap.handle(at(ctrlLeft.up, 740))
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyPress || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("expected press/ptt, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing double-tap press")
+	}
+	hooks[0].reset()
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("CGEventTap reset killed keyboard recording with %+v", ev)
+	case <-time.After(25 * time.Millisecond):
+	}
+	hooks[0].tap.handle(at(ctrlLeft.down, 820))
+	hooks[0].tap.handle(at(ctrlLeft.up, 860))
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("after keyboard reset(): got %+v, want release/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyRelease after keyboard reset()")
+	}
+
+	// 4. Tap rebuild via Ensure after TapDisabled preserves externalRecordingActive.
+	m.SetExternalRecordingActive(true)
 	hooks[0].tap.err = domain.TapDisabled
 	if err := m.Ensure(ctx, testConfig(ctrlDouble), opts); err != nil {
 		t.Fatal(err)
@@ -216,8 +252,8 @@ func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T)
 		t.Fatalf("expected tap rebuild, got %d taps", len(hooks))
 	}
 	events := m.Events()
-	hooks[1].tap.handle(at(ctrlLeft.down, 700))
-	hooks[1].tap.handle(at(ctrlLeft.up, 750))
+	hooks[1].tap.handle(at(ctrlLeft.down, 1000))
+	hooks[1].tap.handle(at(ctrlLeft.up, 1050))
 	select {
 	case ev := <-events:
 		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {

@@ -76,10 +76,10 @@ func TestEventTapSwallowsOnlyArmedPlainSpace(t *testing.T) {
 	state.active = &binding{mode: domain.HotkeyPTT}
 	state.polishSkipEnabled = true
 	code = escape
-	step(cgKeyDown, 0)
-	step(cgKeyUp, 0)
-	if len(seen) != 2 || seen[1].Type != domain.HotkeyCancel {
-		t.Fatalf("Escape did not cancel: %+v", seen)
+	step(cgKeyDown, event)
+	step(cgKeyUp, event)
+	if len(seen) != 1 {
+		t.Fatalf("Escape must pass through without emitting cancel: %+v", seen)
 	}
 }
 
@@ -134,16 +134,16 @@ func TestEventTapPassesSelfInjectedMarker(t *testing.T) {
 		t.Fatalf("self-injected events triggered hotkeys: %+v", seen)
 	}
 
-	// Unmarked (or foreign magic) from another PID: still matched and swallowed.
+	// Unmarked (or foreign magic) from another PID: Space still matched and swallowed while armed.
 	userData = 0x564F5854 // Voxt's marker, not ours
-	code = escape
+	code = space
 	if got := onCGEvent(0, cgKeyDown, event, id); got != 0 {
-		t.Fatalf("foreign marker escape down returned %d, want swallowed 0", got)
+		t.Fatalf("foreign marker space down returned %d, want swallowed 0", got)
 	}
 	if got := onCGEvent(0, cgKeyUp, event, id); got != 0 {
-		t.Fatalf("foreign marker escape up returned %d, want swallowed 0", got)
+		t.Fatalf("foreign marker space up returned %d, want swallowed 0", got)
 	}
-	if len(seen) != 1 || seen[0].Type != domain.HotkeyCancel {
-		t.Fatalf("foreign event = %+v, want cancel", seen)
+	if len(seen) != 1 || seen[0].Type != domain.HotkeySkipPolish {
+		t.Fatalf("foreign event = %+v, want skip_polish", seen)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -19,13 +18,13 @@ type eventTap interface {
 type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
 
 type manager struct {
-	failure                domain.ListenerFailure
-	failedOptions          domain.ListenerOptions
-	mu                     sync.Mutex
-	open                   openTap
-	session                *session
-	polishSkipEnabled      bool
-	recordingCancelEnabled bool
+	failure                 domain.ListenerFailure
+	failedOptions           domain.ListenerOptions
+	mu                      sync.Mutex
+	open                    openTap
+	session                 *session
+	polishSkipEnabled       bool
+	externalRecordingActive bool
 }
 
 type session struct {
@@ -113,10 +112,10 @@ func (m *manager) Ensure(ctx context.Context, config domain.HotkeyConfig, opts d
 			s.updateBindings(bindings)
 			if opts.Retry || opts.Verify {
 				polishSkip := s.state.polishSkipEnabled
-				recordingCancel := s.state.recordingCancelEnabled
+				externalActive := s.state.externalRecordingActive || s.state.active != nil
 				s.state = newMatcher(bindings)
 				s.state.polishSkipEnabled = polishSkip
-				s.state.recordingCancelEnabled = recordingCancel
+				s.state.externalRecordingActive = externalActive
 				s.verifying = opts.Verify
 				s.verified = false
 			}
@@ -130,7 +129,7 @@ func (m *manager) Ensure(ctx context.Context, config domain.HotkeyConfig, opts d
 		m.stopLocked()
 		s.mu.Lock()
 		m.polishSkipEnabled = s.state.polishSkipEnabled
-		m.recordingCancelEnabled = s.state.recordingCancelEnabled
+		m.externalRecordingActive = s.state.externalRecordingActive || s.state.active != nil
 		s.mu.Unlock()
 	}
 	if opts.Accessibility != domain.PermissionGranted && opts.InputMonitoring != domain.PermissionGranted {
@@ -154,7 +153,7 @@ func (m *manager) startLocked(ctx context.Context, bindings []binding, verify bo
 		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
 	}
 	s.state.polishSkipEnabled = m.polishSkipEnabled
-	s.state.recordingCancelEnabled = m.recordingCancelEnabled
+	s.state.externalRecordingActive = m.externalRecordingActive
 	s.tap, err = m.open(ctx, s.handle, s.reset)
 	if err != nil {
 		return err
@@ -170,7 +169,7 @@ func (m *manager) startLocked(ctx context.Context, bindings []binding, verify bo
 	m.failure = ""
 	m.session = s
 	m.polishSkipEnabled = false
-	m.recordingCancelEnabled = false
+	m.externalRecordingActive = false
 	go s.deliver()
 	return nil
 }
@@ -227,7 +226,11 @@ func (s *session) updateBindings(bindings []binding) {
 		s.verified = false
 	}
 	if s.state.active != nil && !slices.Contains(bindings, *s.state.active) {
-		s.enqueue(s.state.cancel(time.Now()))
+		// Hand off active recording tracking instead of emitting a cancel event
+		// so the user can still finish with the new primary shortcut or Capsule UI.
+		s.state.active = nil
+		s.state.doubleTapStarting = false
+		s.state.externalRecordingActive = true
 	}
 	if s.state.tap != nil && !slices.Contains(bindings, s.state.tap.binding) {
 		s.state.tap = nil
@@ -259,10 +262,10 @@ func (s *session) handle(input keyEvent) bool {
 	if s.verifying {
 		if event.Type == domain.HotkeyPress {
 			polishSkip := s.state.polishSkipEnabled
-			recordingCancel := s.state.recordingCancelEnabled
+			externalActive := s.state.externalRecordingActive
 			s.state = newMatcher(s.state.bindings)
 			s.state.polishSkipEnabled = polishSkip
-			s.state.recordingCancelEnabled = recordingCancel
+			s.state.externalRecordingActive = externalActive
 			s.verifying = false
 			s.verified = true
 			return true
@@ -276,10 +279,13 @@ func (s *session) handle(input keyEvent) bool {
 func (s *session) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.enqueue(s.state.cancel(time.Now()))
+	// Never emit HotkeyCancel on CGEventTap timeout/reset; preserve active
+	// recording state so a system dialog or brief stall cannot silently kill speech.
+	externalActive := s.state.externalRecordingActive || s.state.active != nil
+	polishSkip := s.state.polishSkipEnabled
 	state := newMatcher(s.state.bindings)
-	state.polishSkipEnabled = s.state.polishSkipEnabled
-	state.recordingCancelEnabled = s.state.recordingCancelEnabled
+	state.polishSkipEnabled = polishSkip
+	state.externalRecordingActive = externalActive
 	s.state = state
 }
 
@@ -339,14 +345,15 @@ func (m *manager) SetPolishSkipEnabled(enabled bool) {
 	}
 }
 
-// SetRecordingCancelEnabled lets Esc cancel a recording that was not started
-// by a Mac hotkey (phone remote or an in-app button). It does not intercept Space.
-func (m *manager) SetRecordingCancelEnabled(enabled bool) {
+// SetExternalRecordingActive enables single-tap stopping via the primary
+// dictation hotkey for recordings started outside the keyboard (phone remote or
+// in-app button). It never intercepts Esc or Space.
+func (m *manager) SetExternalRecordingActive(enabled bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.session; s != nil {
 		s.mu.Lock()
-		s.state.recordingCancelEnabled = enabled
+		s.state.externalRecordingActive = enabled
 		if enabled && s.state.active == nil {
 			s.state.tap = nil
 		}
@@ -356,7 +363,7 @@ func (m *manager) SetRecordingCancelEnabled(enabled bool) {
 		}
 		s.mu.Unlock()
 	} else {
-		m.recordingCancelEnabled = enabled
+		m.externalRecordingActive = enabled
 	}
 }
 

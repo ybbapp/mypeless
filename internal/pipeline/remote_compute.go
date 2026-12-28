@@ -288,12 +288,6 @@ func remoteAudioSource(deviceName string, watchDefault bool) string {
 	return "lan"
 }
 
-func isRemoteInjectBlockedErr(err error) bool {
-	return errors.Is(err, domain.ErrPermissionRequired) ||
-		errors.Is(err, domain.ErrRemoteDisabled) ||
-		errors.Is(err, domain.ErrInvalidConfig)
-}
-
 // BeginRemoteDictationCapsule illuminates the desktop capsule in a passive
 // listening state when a remote companion (e.g. Apple Watch) begins recording.
 // If the desktop already owns an active local recording/processing turn, this
@@ -837,7 +831,7 @@ func (c *Controller) runRemoteCompute(
 		var injectRes domain.InjectionResult
 		var injectErr error
 		if frontmostSelf {
-			injectErr = domain.ErrPasteUnconfirmed
+			injectErr = domain.ErrNoEditableField
 		} else if inject != nil {
 			injectRes, injectErr = inject(ctx, result.FinalText)
 			if injectErr == nil && (injectRes.Status == domain.OutputFailed || injectRes.Status == domain.OutputPartial) {
@@ -863,25 +857,11 @@ func (c *Controller) runRemoteCompute(
 			outcome.Copied = false
 			entry.OutputStatus = domain.OutputInserted
 			entry.OutputMessage = domain.Message{}
-		case isRemoteInjectBlockedErr(injectErr):
-			outcome.Injected = false
-			outcome.Copied = false
-			outcome.Err = injectErr
-			entry.OutputStatus = domain.OutputFailed
-			entry.OutputMessage = domain.Message{Key: mapOutputErrorKey(injectErr)}
 		default:
-			copied := false
-			if injectRes.Status == domain.OutputCopied {
-				copied = true
-			} else if !errors.Is(injectErr, domain.ErrSecureField) && c.deps.Native != nil {
-				if clipErr := c.deps.Native.ClipboardWrite(ctx, result.FinalText); clipErr == nil {
-					copied = true
-				}
-			}
 			outcome.Injected = false
-			outcome.Copied = copied
+			outcome.Copied = injectRes.Status == domain.OutputCopied
 			outcome.Err = injectErr
-			if copied {
+			if outcome.Copied {
 				entry.OutputStatus = domain.OutputCopied
 				entry.OutputMessage = domain.Message{Key: "history.outputStatus.copied"}
 			} else {
@@ -936,19 +916,13 @@ func (c *Controller) runRemoteCompute(
 				c.snapshot.Capsule.Message = domain.Message{Key: "capsule.success"}
 				c.publishLocked()
 				scheduleReset, resetPhase, resetDelay = true, domain.CapsuleSuccess, c.successResetDelay
-			case isRemoteInjectBlockedErr(outcome.Err):
+			case strings.TrimSpace(result.FinalText) != "":
+				reason := mapRecoveryReason(outcome.Err, target, frontmost, hasFrontmost)
+				c.setRecoveryAndIdleCapsuleLocked(reason, result.FinalText, targetAppDisplayName(target), 0)
+			default:
 				resetGen = c.setCapsuleErrorLocked(domain.HotkeyPTT, entry.Duration, mapOutputErrorKey(outcome.Err))
 				c.publishLocked()
 				scheduleReset, resetPhase, resetDelay = true, domain.CapsuleError, c.errorResetDelay
-			default:
-				c.setCapsuleErrorLocked(domain.HotkeyPTT, entry.Duration, mapOutputErrorKey(outcome.Err))
-				c.snapshot.Capsule.ResultText = result.FinalText
-				c.snapshot.Capsule.NeedsManualCopy = true
-				c.snapshot.Capsule.CopiedToClipboard = outcome.Copied
-				c.snapshot.Capsule.FocusDrifted = false
-				c.snapshot.Capsule.ReturnAppName = ""
-				c.capsuleTarget = domain.ActiveAppContext{}
-				c.publishLocked()
 			}
 		} else if savedHistory {
 			c.publishLocked()
@@ -1255,7 +1229,7 @@ func (c *Controller) RunRemoteStream(
 				samplesCh,
 			)
 		}
-		c.setRecordingCancelEnabled(true)
+		c.setExternalRecordingActive(true)
 		c.publishLocked()
 		c.mu.Unlock()
 
@@ -1301,7 +1275,7 @@ func (c *Controller) RunRemoteStream(
 		c.mu.Unlock()
 
 		if activeRec && !wasDesktopCancelled {
-			c.setRecordingCancelEnabled(false)
+			c.setExternalRecordingActive(false)
 			c.resetHotkeyActive()
 			rec.stream.cancel()
 			rec.canvas.cancelAndReset()
@@ -1394,7 +1368,7 @@ readLoop:
 	c.publishLocked()
 	c.mu.Unlock()
 
-	c.setRecordingCancelEnabled(false)
+	c.setExternalRecordingActive(false)
 	c.resetHotkeyActive()
 	<-rec.levelsDone
 	closeSamples()
@@ -2035,7 +2009,8 @@ func (c *Controller) finishRemoteStreamPipeline(
 		c.mu.Unlock()
 	}
 
-	// 3. Text injection with focus re-check, clipboard fallback, and recovery bar.
+	// 3. Text injection (1A: never blindly inject into a newly switched window
+	// and never silently overwrite the user's clipboard on failure).
 	stopFocusWatch()
 	if isCancelled() {
 		return result, outcome, context.Canceled
@@ -2050,22 +2025,28 @@ func (c *Controller) finishRemoteStreamPipeline(
 	if app, ok := c.currentActiveApp(procCtx); ok {
 		observedFrontmost = app
 		hasObservedFrontmost = true
-		if isValidExternalApp(app, c.bufferSelfPID()) {
-			injectTarget = app
-		}
 	}
 	frontmostSelf := hasObservedFrontmost && isSelfApp(observedFrontmost, c.bufferSelfPID())
+	targetCaptured := isValidExternalApp(target, c.bufferSelfPID())
+	focusDrifted := targetCaptured && hasObservedFrontmost &&
+		(observedFrontmost.ProcessID > 0 || strings.TrimSpace(observedFrontmost.BundleID) != "") &&
+		!sameAppContext(observedFrontmost, target)
 
 	var outputRes domain.InjectionResult
 	var outputErr error
-	if frontmostSelf {
-		outputErr = domain.ErrPasteUnconfirmed
+	if focusDrifted {
+		outputErr = domain.ErrTargetChanged
+	} else if frontmostSelf {
+		outputErr = domain.ErrNoEditableField
 	} else if inject != nil {
 		outputRes, outputErr = inject(procCtx, processedText)
 		if outputErr == nil && (outputRes.Status == domain.OutputFailed || outputRes.Status == domain.OutputPartial) {
 			outputErr = errors.New("text output failed")
 		}
 	} else {
+		if !targetCaptured && hasObservedFrontmost && isValidExternalApp(observedFrontmost, c.bufferSelfPID()) {
+			injectTarget = observedFrontmost
+		}
 		injectionMode := domain.InjectAtCursor
 		if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" && sceneID != "" && revision.MatchString(rawText) {
 			injectionMode = domain.InjectReplaceSelection
@@ -2077,56 +2058,19 @@ func (c *Controller) finishRemoteStreamPipeline(
 			Method:           settings.OutputMethod,
 			ProtectClipboard: settings.ProtectClipboard,
 		})
-		if injectionMode == domain.InjectAtCursor &&
-			errors.Is(outputErr, domain.ErrTargetChanged) &&
-			outputRes.Status != domain.OutputPartial &&
-			c.deps.Native != nil &&
-			!isCancelled() &&
-			procCtx.Err() == nil {
-			if actual, appErr := c.deps.Native.ActiveApp(procCtx); appErr == nil {
-				observedFrontmost = actual
-				hasObservedFrontmost = true
-				if isValidExternalApp(actual, c.bufferSelfPID()) {
-					outputRes, outputErr = c.injectCapsuleText(procCtx, domain.InjectionRequest{
-						Target:           actual,
-						Text:             processedText,
-						Mode:             domain.InjectAtCursor,
-						Method:           settings.OutputMethod,
-						ProtectClipboard: settings.ProtectClipboard,
-					})
-					if outputErr == nil {
-						injectTarget = actual
-					}
-				}
-			}
-		}
 	}
 
 	outputStatus := domain.OutputInserted
 	outputMessage := domain.Message{}
-	copiedToClipboard := false
 	switch {
 	case outputErr == nil:
 		outcome.Injected = true
 		outcome.Copied = false
-	case isRemoteInjectBlockedErr(outputErr):
-		outcome.Injected = false
-		outcome.Copied = false
-		outcome.Err = outputErr
-		outputStatus = domain.OutputFailed
-		outputMessage = domain.Message{Key: mapOutputErrorKey(outputErr)}
 	default:
-		if outputRes.Status == domain.OutputCopied {
-			copiedToClipboard = true
-		} else if !errors.Is(outputErr, domain.ErrSecureField) && c.deps.Native != nil {
-			if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
-				copiedToClipboard = true
-			}
-		}
 		outcome.Injected = false
-		outcome.Copied = copiedToClipboard
+		outcome.Copied = outputRes.Status == domain.OutputCopied
 		outcome.Err = outputErr
-		if copiedToClipboard {
+		if outcome.Copied {
 			outputStatus = domain.OutputCopied
 			outputMessage = domain.Message{Key: "history.outputStatus.copied"}
 		} else {
@@ -2135,21 +2079,9 @@ func (c *Controller) finishRemoteStreamPipeline(
 		}
 	}
 
-	var recoveryTarget domain.ActiveAppContext
-	var recoveryReturnApp string
-	recoveryDrifted := false
-	if outputErr != nil && !isRemoteInjectBlockedErr(outputErr) && strings.TrimSpace(processedText) != "" && isValidExternalApp(target, c.bufferSelfPID()) {
-		drifted := false
-		if hasObservedFrontmost && (observedFrontmost.ProcessID > 0 || strings.TrimSpace(observedFrontmost.BundleID) != "") {
-			drifted = !sameAppContext(observedFrontmost, target)
-		} else if errors.Is(outputErr, domain.ErrTargetChanged) {
-			drifted = true
-		}
-		if drifted && (target.ProcessID > 0 || strings.TrimSpace(target.BundleID) != "") {
-			recoveryTarget = target
-			recoveryReturnApp = targetAppDisplayName(target)
-			recoveryDrifted = true
-		}
+	var recoveryReason domain.RecoveryReason
+	if outputErr != nil && strings.TrimSpace(processedText) != "" {
+		recoveryReason = mapRecoveryReason(outputErr, target, observedFrontmost, hasObservedFrontmost)
 	}
 
 	// 4. Vocabulary learning & single-write history persistence.
@@ -2246,23 +2178,12 @@ func (c *Controller) finishRemoteStreamPipeline(
 		}
 		c.publishLocked()
 		scheduleReset, resetPhase, resetDelay = true, domain.CapsuleSuccess, c.successResetDelay
-	case isRemoteInjectBlockedErr(outcome.Err):
+	case strings.TrimSpace(processedText) != "":
+		c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, targetAppDisplayName(target), 0)
+	default:
 		resetGen = c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outcome.Err))
 		c.publishLocked()
 		scheduleReset, resetPhase, resetDelay = true, domain.CapsuleError, c.errorResetDelay
-	default:
-		resetGen = c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outcome.Err))
-		c.snapshot.Capsule.ResultText = processedText
-		c.snapshot.Capsule.NeedsManualCopy = strings.TrimSpace(processedText) != ""
-		c.snapshot.Capsule.CopiedToClipboard = copiedToClipboard
-		c.snapshot.Capsule.FocusDrifted = recoveryDrifted
-		c.snapshot.Capsule.ReturnAppName = recoveryReturnApp
-		c.capsuleTarget = recoveryTarget
-		needsManualCopy := c.snapshot.Capsule.NeedsManualCopy
-		c.publishLocked()
-		if !needsManualCopy {
-			scheduleReset, resetPhase, resetDelay = true, domain.CapsuleError, c.errorResetDelay
-		}
 	}
 	c.mu.Unlock()
 

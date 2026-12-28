@@ -28,6 +28,9 @@ type fakeController struct {
 	insertHereCall       int
 	returnTargetCall     int
 	insertOriginalCall   int
+	copyRecoveryCalls    int
+	dismissRecoveryCalls int
+	copiedRecoveryText   string
 }
 
 func newFakeController(initial domain.AppSnapshot) *fakeController {
@@ -170,6 +173,24 @@ func (f *fakeController) InsertCapsuleResultIntoOriginal(context.Context) error 
 	f.mu.Lock()
 	f.insertOriginalCall++
 	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) CopyRecoveryResult(context.Context) error {
+	f.mu.Lock()
+	f.copyRecoveryCalls++
+	f.copiedRecoveryText = f.snap.Recovery.Text
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) DismissRecovery(context.Context) error {
+	f.mu.Lock()
+	f.dismissRecoveryCalls++
+	f.mu.Unlock()
+	f.Publish(func(s *domain.AppSnapshot) {
+		s.Recovery = domain.RecoveryState{}
+	})
 	return nil
 }
 

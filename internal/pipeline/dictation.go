@@ -211,8 +211,8 @@ type hotkeyActiveResetter interface {
 	ResetActive()
 }
 
-type hotkeyRecordingCanceller interface {
-	SetRecordingCancelEnabled(bool)
+type hotkeyExternalRecordingTracker interface {
+	SetExternalRecordingActive(bool)
 }
 
 type sttModelWarmer interface {
@@ -248,9 +248,9 @@ func (c *Controller) resetHotkeyActive() {
 	}
 }
 
-func (c *Controller) setRecordingCancelEnabled(enabled bool) {
-	if rc, ok := c.deps.Hotkeys.(hotkeyRecordingCanceller); ok {
-		rc.SetRecordingCancelEnabled(enabled)
+func (c *Controller) setExternalRecordingActive(enabled bool) {
+	if tracker, ok := c.deps.Hotkeys.(hotkeyExternalRecordingTracker); ok {
+		tracker.SetExternalRecordingActive(enabled)
 	}
 	if c.deps.OnRecordingActive != nil {
 		c.deps.OnRecordingActive(enabled)
@@ -429,7 +429,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		c.buf.BeginRecording(target)
 		c.snapshot.Buffer = c.buf.Snapshot()
 	}
-	// Esc wins over a queued release. Never send cancelled audio to a stream.
+	// Manual cancel wins over a queued release. Never send cancelled audio to a stream.
 	if start.cancel {
 		close(rec.levelsDone)
 		err := c.cancelRecordingLocked()
@@ -467,7 +467,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		}
 		rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
 	}
-	c.setRecordingCancelEnabled(true)
+	c.setExternalRecordingActive(true)
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -538,7 +538,7 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 	defer c.workersWg.Done()
 	c.mu.Unlock()
 
-	c.setRecordingCancelEnabled(false)
+	c.setExternalRecordingActive(false)
 	c.resetHotkeyActive()
 	if delay := c.deps.TailDrainDelay; delay > 0 {
 		select {
@@ -706,7 +706,7 @@ func (c *Controller) cancelRecordingLocked() error {
 		procCancel()
 	}
 	if rec != nil {
-		c.setRecordingCancelEnabled(false)
+		c.setExternalRecordingActive(false)
 		c.resetHotkeyActive()
 		rec.stream.cancel()
 		rec.canvas.cancelAndReset()
@@ -1589,13 +1589,14 @@ func (c *Controller) runDictationPipeline(
 		c.deps.OnVisualCaptureResult(cloneImageAttachments(retainedVisual))
 	}
 
-	// 3. Text injection.
+	// 3. Text injection (1A: never blindly inject into a newly switched window
+	// and never silently overwrite the user's clipboard on failure).
 	stopFocusWatch()
 	outputStatus := domain.OutputSkipped
 	outputMessage := domain.Message{Key: "history.outputStatus.skipped"}
 	var outputErr error
-	copiedToClipboard := false
 	injectTarget := target
+	visualCount := len(retainedVisual)
 	var observedFrontmost domain.ActiveAppContext
 	hasObservedFrontmost := false
 	if isCancelled() {
@@ -1605,109 +1606,55 @@ func (c *Controller) runDictationPipeline(
 		if !setPhase(domain.CapsuleInjecting, "capsule.injecting") {
 			return
 		}
-		injectionMode := domain.InjectAtCursor
-		if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" && sceneID != "" && mode != domain.HotkeyTranslate && revision.MatchString(rawText) {
-			injectionMode = domain.InjectReplaceSelection
-		}
-		req := domain.InjectionRequest{
-			Target:           target,
-			Text:             processedText,
-			Mode:             injectionMode,
-			Method:           settings.OutputMethod,
-			ProtectClipboard: settings.ProtectClipboard,
-		}
-		var result domain.InjectionResult
-		var err error
-		if len(retainedVisual) > 0 {
-			if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
-				result, err = mm.InjectMultimodal(procCtx, req, retainedVisual)
+		if selfPID := c.bufferSelfPID(); selfPID > 0 && target.ProcessID == selfPID {
+			outputErr = domain.ErrNoEditableField
+			outputStatus = domain.OutputFailed
+			outputMessage = domain.Message{Key: mapOutputErrorKey(outputErr)}
+		} else {
+			injectionMode := domain.InjectAtCursor
+			if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" && sceneID != "" && mode != domain.HotkeyTranslate && revision.MatchString(rawText) {
+				injectionMode = domain.InjectReplaceSelection
+			}
+			req := domain.InjectionRequest{
+				Target:           target,
+				Text:             processedText,
+				Mode:             injectionMode,
+				Method:           settings.OutputMethod,
+				ProtectClipboard: settings.ProtectClipboard,
+			}
+			var result domain.InjectionResult
+			var err error
+			if len(retainedVisual) > 0 {
+				if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
+					result, err = mm.InjectMultimodal(procCtx, req, retainedVisual)
+				} else {
+					result, err = c.injectCapsuleText(procCtx, req)
+				}
 			} else {
 				result, err = c.injectCapsuleText(procCtx, req)
 			}
-		} else {
-			result, err = c.injectCapsuleText(procCtx, req)
-		}
-		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
-		if len(retainedVisual) > 0 && errors.Is(outputErr, domain.ErrSecureField) {
-			// Restricted password field: strip [img_N] placeholders and skip image paste.
-			processedText = StripVisualMarkerTokens(processedText)
-		}
-
-		// For normal dictation (InjectAtCursor), follow a newly focused external
-		// window instead of giving up into a clipboard-only dead end.
-		if injectionMode == domain.InjectAtCursor &&
-			errors.Is(outputErr, domain.ErrTargetChanged) &&
-			outputStatus != domain.OutputPartial &&
-			c.deps.Native != nil &&
-			!isCancelled() &&
-			procCtx.Err() == nil {
-			if actual, appErr := c.deps.Native.ActiveApp(procCtx); appErr == nil {
-				observedFrontmost = actual
-				hasObservedFrontmost = true
-				if isValidExternalApp(actual, c.bufferSelfPID()) {
-					retryReq := domain.InjectionRequest{
-						Target:           actual,
-						Text:             processedText,
-						Mode:             domain.InjectAtCursor,
-						Method:           settings.OutputMethod,
-						ProtectClipboard: settings.ProtectClipboard,
-					}
-					var retryResult domain.InjectionResult
-					var retryErr error
-					if len(retainedVisual) > 0 {
-						if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
-							retryResult, retryErr = mm.InjectMultimodal(procCtx, retryReq, retainedVisual)
-						} else {
-							retryResult, retryErr = c.injectCapsuleText(procCtx, retryReq)
-						}
-					} else {
-						retryResult, retryErr = c.injectCapsuleText(procCtx, retryReq)
-					}
-					outputStatus, outputMessage, outputErr = retryResult.Status, retryResult.Message, retryErr
-					if outputErr == nil {
-						injectTarget = actual
-					}
-				}
-			}
-		}
-
-		if outputErr != nil && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" {
-			if outputStatus == domain.OutputCopied {
-				copiedToClipboard = true
-			} else if !errors.Is(outputErr, domain.ErrSecureField) && c.deps.Native != nil {
-				if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
-					outputStatus = domain.OutputCopied
-					outputMessage = domain.Message{Key: "history.outputStatus.clipboardFallback"}
-					copiedToClipboard = true
-				}
+			outputStatus, outputMessage, outputErr = result.Status, result.Message, err
+			if len(retainedVisual) > 0 && errors.Is(outputErr, domain.ErrSecureField) {
+				// Restricted password field: strip [img_N] placeholders and skip image paste.
+				processedText = StripVisualMarkerTokens(processedText)
+				visualCount = 0
 			}
 		}
 	}
 
-	var recoveryTarget domain.ActiveAppContext
-	var recoveryReturnApp string
-	recoveryDrifted := false
-	if outputErr != nil && strings.TrimSpace(processedText) != "" && isValidExternalApp(target, c.bufferSelfPID()) {
-		if !hasObservedFrontmost {
+	var recoveryReason domain.RecoveryReason
+	if outputErr != nil && strings.TrimSpace(processedText) != "" {
+		if !errors.Is(outputErr, domain.ErrTargetChanged) {
 			if front, ok := c.tryPeekActiveApp(procCtx); ok {
 				observedFrontmost = front
 				hasObservedFrontmost = true
 			}
 		}
-		drifted := false
-		if hasObservedFrontmost && (observedFrontmost.ProcessID > 0 || strings.TrimSpace(observedFrontmost.BundleID) != "") {
-			drifted = !sameAppContext(observedFrontmost, target)
-		} else if errors.Is(outputErr, domain.ErrTargetChanged) {
-			drifted = true
-		}
-		if drifted && (target.ProcessID > 0 || strings.TrimSpace(target.BundleID) != "") {
-			recoveryTarget = target
-			recoveryReturnApp = targetAppDisplayName(target)
-			recoveryDrifted = true
-		}
+		recoveryReason = mapRecoveryReason(outputErr, target, observedFrontmost, hasObservedFrontmost)
 	}
 
-	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
+	// 4. Persist history (explicitly omitting target.SelectedText) and prune
+	// BEFORE presenting the independent bottom-left recovery dock.
 	if c.deps.Vocabulary != nil && !isCancelled() {
 		learnText := processedText
 		if mode == domain.HotkeyTranslate || sceneID == string(domain.SceneTranslation) || target.SelectedText != "" {
@@ -1749,19 +1696,15 @@ func (c *Controller) runDictationPipeline(
 	c.canvasSkip = nil
 	c.procCancel = nil
 	if outputErr != nil {
+		if strings.TrimSpace(processedText) != "" {
+			c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, targetAppDisplayName(target), visualCount)
+			c.mu.Unlock()
+			return
+		}
 		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outputErr))
-		c.snapshot.Capsule.ResultText = processedText
-		c.snapshot.Capsule.NeedsManualCopy = strings.TrimSpace(processedText) != ""
-		c.snapshot.Capsule.CopiedToClipboard = copiedToClipboard
-		c.snapshot.Capsule.FocusDrifted = recoveryDrifted
-		c.snapshot.Capsule.ReturnAppName = recoveryReturnApp
-		c.capsuleTarget = recoveryTarget
-		needsManualCopy := c.snapshot.Capsule.NeedsManualCopy
 		c.publishLocked()
 		c.mu.Unlock()
-		if !needsManualCopy {
-			c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
-		}
+		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 		return
 	}
 	c.resetGen++
@@ -2035,6 +1978,8 @@ func mapOutputErrorKey(err error) string {
 		return "capsule.errors.accessibility_required"
 	case errors.Is(err, domain.ErrTargetChanged):
 		return "errors.target_changed"
+	case errors.Is(err, domain.ErrNoEditableField):
+		return "capsule.errors.no_editable_field"
 	case errors.Is(err, domain.ErrSecureField):
 		return "capsule.errors.secure_field"
 	case errors.Is(err, domain.ErrSecureInput):
@@ -2043,6 +1988,26 @@ func mapOutputErrorKey(err error) string {
 		return "capsule.errors.paste_unconfirmed"
 	default:
 		return "capsule.errors.output_failed"
+	}
+}
+
+func mapRecoveryReason(err error, target, frontmost domain.ActiveAppContext, hasFrontmost bool) domain.RecoveryReason {
+	switch {
+	case errors.Is(err, domain.ErrTargetChanged):
+		return domain.RecoveryReasonFocusChanged
+	case errors.Is(err, domain.ErrNoEditableField):
+		return domain.RecoveryReasonNoEditable
+	case errors.Is(err, domain.ErrSecureField):
+		return domain.RecoveryReasonSecureField
+	case errors.Is(err, domain.ErrSecureInput):
+		return domain.RecoveryReasonSecureInput
+	case errors.Is(err, domain.ErrPasteUnconfirmed):
+		return domain.RecoveryReasonUnconfirmed
+	default:
+		if hasFrontmost && (target.ProcessID > 0 || strings.TrimSpace(target.BundleID) != "") && !sameAppContext(frontmost, target) {
+			return domain.RecoveryReasonFocusChanged
+		}
+		return domain.RecoveryReasonInjectFailed
 	}
 }
 

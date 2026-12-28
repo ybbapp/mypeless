@@ -2476,7 +2476,7 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		})
 		renderDictationHotkeyControls(s, lang)
 
-		// Built-in controls: Esc cancels, Space skips polish. No live quick-commit shortcut.
+		// Built-in controls: Space skips polish. No global cancel shortcut (use Capsule × button).
 		mygoui.Row().Style(
 			subtleCardStyle,
 			style.Direction(style.Horizontal),
@@ -2485,10 +2485,6 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 			style.Wrap(true),
 			style.Padding(8, 12),
 		).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-				settingsKeycapBadge("Esc")
-				mygoui.Text(t(s.tr, lang, "settings.hotkeyEscShort")).Style(mutedTextStyle)
-			})
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
 				settingsKeycapBadge("Space")
 				mygoui.Text(t(s.tr, lang, "settings.hotkeySpaceShort")).Style(mutedTextStyle)
