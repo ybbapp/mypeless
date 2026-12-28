@@ -141,6 +141,9 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
+			if a.pad.size == (point{}) && r.W > 0 && r.H > 0 {
+				a.pad.size = point{float64(r.W), float64(r.H)}
+			}
 			z := v.pinchVisualScale()
 			img := r
 			if z != 1 {
@@ -203,25 +206,37 @@ func (a *app) drawFullscreenEdgeScrollIndicator(p *ui.Painter, ctx *ui.Context, 
 	edgeW := float32(pad.visualEdgeWidth())
 	active := pad.edgeScrolling() || edgeW > padEdgeWidth+0.8
 	if !active {
-		// Ultra-quiet resting scroll rail indicator along the safe scroll edge.
-		barH := min(float32(56), max(float32(16), r.H*0.14))
-		barX := r.X + r.W - 6.5
+		// Ultra-quiet resting scroll rail indicator along the safe scroll edge:
+		// subtle dark halo + crisp hairline pill so it remains legible over both
+		// light and dark Mac desktops without obstructing content.
+		barH := min(float32(68), max(float32(24), r.H*0.16))
+		barY := r.Y + (r.H-barH)/2
+		barX := r.X + r.W - 9
 		if edgeLeft {
-			barX = r.X + 4
+			barX = r.X + 6.5
 		}
-		p.Fill(ui.Rect{X: barX, Y: r.Y + (r.H-barH)/2, W: 2.5, H: barH}, s.Hex("#F8FAFC").Alpha(0.22), 1.25)
+		p.Fill(ui.Rect{X: barX - 1.25, Y: barY - 2, W: 5, H: barH + 4}, s.Hex("#050810").Alpha(0.36), 2.5)
+		p.Fill(ui.Rect{X: barX, Y: barY, W: 2.5, H: barH}, s.Hex("#F8FAFC").Alpha(0.30), 1.25)
 		return
 	}
 
 	t := min(float32(1), max(float32(0), (edgeW-padEdgeWidth)/float32(padEdgeExpandedWidth-padEdgeWidth)))
-	trackW := 5 + 3*t
-	trackH := min(r.H-24, 96+44*t)
-	trackX := r.X + r.W - trackW - 4
+	// Subtle translucent edge aura confirming active edge-scroll lock without obscuring the desktop.
+	bandW := 14 + 14*t
+	bandX := r.X + r.W - bandW - 2
 	if edgeLeft {
-		trackX = r.X + 4
+		bandX = r.X + 2
+	}
+	p.Fill(ui.Rect{X: bandX, Y: r.Y + 8, W: bandW, H: max(float32(16), r.H-16)}, s.Hex("#60A5FA").Alpha(0.08+0.08*t), 10)
+
+	trackW := 5 + 3*t
+	trackH := min(r.H-24, 108+48*t)
+	trackX := r.X + r.W - trackW - 5
+	if edgeLeft {
+		trackX = r.X + 5
 	}
 	trackY := r.Y + (r.H-trackH)/2
-	p.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW, H: trackH}, s.Hex("#60A5FA").Alpha(0.16+0.12*t), trackW/2)
+	p.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW, H: trackH}, s.Hex("#60A5FA").Alpha(0.18+0.14*t), trackW/2)
 
 	thumbH := max(float32(28), trackH*0.42)
 	thumbCenterY := r.Y + r.H/2
@@ -231,7 +246,7 @@ func (a *app) drawFullscreenEdgeScrollIndicator(p *ui.Painter, ctx *ui.Context, 
 	thumbY := min(trackY+trackH-thumbH, max(trackY, thumbCenterY-thumbH/2))
 	thumbW := float32(3)
 	thumbX := trackX + (trackW-thumbW)/2
-	p.Fill(ui.Rect{X: thumbX, Y: thumbY, W: thumbW, H: thumbH}, s.Hex("#60A5FA").Alpha(0.75+0.25*t), 1.5)
+	p.Fill(ui.Rect{X: thumbX, Y: thumbY, W: thumbW, H: thumbH}, s.Hex("#93C5FD").Alpha(0.80+0.20*t), 1.5)
 
 	if pad.edgeScrolling() {
 		lang := a.resolveLocale(ctx)

@@ -1784,3 +1784,105 @@ func TestPortraitDesktopRightEdgeScrollUI(t *testing.T) {
 		t.Fatalf("left-handed mirror expected scroll from left edge, got %+v", v.messages)
 	}
 }
+
+func TestPortraitDesktopEdgeScrollParityAndVpadIsolationUI(t *testing.T) {
+	sumScroll := func(msgs []command) (total float64, moveCount int) {
+		for _, m := range msgs {
+			switch m.Type {
+			case "s":
+				total += m.DY
+			case "m":
+				moveCount++
+			}
+		}
+		return total, moveCount
+	}
+
+	runEdgeFlick := func(v *harness, start ui.Point) (dragTotal, finalTotal float64, moves int) {
+		v.messages = nil
+		v.FingerDown(start)
+		// Include realistic one-handed thumb-arc initial roll (-2.4, +1.4) + sweep.
+		offsets := []ui.Point{
+			{X: -2.4, Y: 1.4},
+			{X: -5.2, Y: 4.6},
+			{X: -7.5, Y: 18},
+			{X: -9.5, Y: 32},
+			{X: -11.0, Y: 46},
+			{X: -12.5, Y: 60},
+			{X: -13.5, Y: 74},
+			{X: -14.5, Y: 88},
+			{X: -15.0, Y: 100},
+		}
+		lastPt := start
+		for _, off := range offsets {
+			v.Advance(16 * time.Millisecond)
+			lastPt = ui.Point{X: start.X + off.X, Y: start.Y + off.Y}
+			v.FingerMove(lastPt)
+		}
+		dragTotal, moves = sumScroll(v.messages)
+		v.FingerUp(lastPt)
+		// Advance OnFrame loop so scroll inertia runs to completion.
+		for range 30 {
+			v.Advance(16 * time.Millisecond)
+		}
+		finalTotal, movesAfter := sumScroll(v.messages)
+		return dragTotal, finalTotal, moves + movesAfter
+	}
+
+	// 1. Measure traditional trackpad baseline in portrait viewport.
+	tpView := render(t, nil)
+	tpView.Resize(402, 874)
+	tpView.SetInsets(59, 0, 34, 0)
+	tpView.Frame()
+	tpArea := tpView.bounds("触控板")
+	tpStart := ui.Point{X: tpArea.X + tpArea.W - 14, Y: tpArea.Y + tpArea.H*0.25}
+	tpDrag, tpFinal, tpMoves := runEdgeFlick(tpView, tpStart)
+	if tpMoves != 0 || tpDrag != 100 || tpFinal <= tpDrag {
+		t.Fatalf("trackpad baseline unexpected: drag=%v final=%v moves=%d", tpDrag, tpFinal, tpMoves)
+	}
+
+	// 2. Measure portrait desktop mode in the same viewport, starting 38pt inside
+	// right edge (verifying comfortable 44pt hit zone + vpad isolation).
+	dpView := render(t, nil)
+	dpView.Resize(402, 874)
+	dpView.SetInsets(59, 0, 34, 0)
+	dpView.Frame()
+	dpView.message(availableScreen)
+	dpView.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":1,"follow":false}`)
+	dpView.Frame()
+
+	stage := dpView.bounds("桌面画面")
+	dpStart := ui.Point{X: stage.X + stage.W - 38, Y: stage.Y + stage.H*0.25}
+	dpDrag, dpFinal, dpMoves := runEdgeFlick(dpView, dpStart)
+	if dpMoves != 0 {
+		t.Fatalf("portrait desktop right-edge thumb arc emitted %d mouse moves (want 0)", dpMoves)
+	}
+	if dpDrag != tpDrag || dpFinal != tpFinal {
+		t.Fatalf("portrait desktop scroll parity mismatch vs trackpad: desktop=(drag=%v, final=%v) trackpad=(drag=%v, final=%v)", dpDrag, dpFinal, tpDrag, tpFinal)
+	}
+	if dpView.remote.desktop.vpad.phase != vpadIdle || dpView.remote.desktop.vpad.alpha != 0 || dpView.remote.desktop.vpad.introMoves != 0 {
+		t.Fatalf("right-edge scroll must not activate virtual trackpad: phase=%v alpha=%v introMoves=%d",
+			dpView.remote.desktop.vpad.phase, dpView.remote.desktop.vpad.alpha, dpView.remote.desktop.vpad.introMoves)
+	}
+
+	// 3. Center swipe activates virtual trackpad intro & moves cursor; then an
+	// immediate right-edge press while vpad is lingering dismisses vpad cleanly.
+	dpView.messages = nil
+	cx, cy := stage.X+stage.W*0.5, stage.Y+stage.H*0.5
+	dpView.FingerDown(ui.Point{X: cx, Y: cy})
+	dpView.Advance(16 * time.Millisecond)
+	dpView.FingerMove(ui.Point{X: cx + 28, Y: cy})
+	dpView.Advance(40 * time.Millisecond)
+	dpView.FingerUp(ui.Point{X: cx + 28, Y: cy})
+	dpView.Frame()
+	if dpView.last().Type != "m" || dpView.remote.desktop.vpad.phase != vpadLinger {
+		t.Fatalf("expected center move + lingering vpad before edge press, last=%+v phase=%v", dpView.last(), dpView.remote.desktop.vpad.phase)
+	}
+	dpView.FingerDown(dpStart)
+	if dpView.remote.desktop.vpad.phase != vpadIdle || dpView.remote.desktop.vpad.alpha != 0 {
+		t.Fatalf("right-edge press must immediately dismiss lingering vpad, got phase=%v alpha=%v",
+			dpView.remote.desktop.vpad.phase, dpView.remote.desktop.vpad.alpha)
+	}
+	dpView.FingerUp(dpStart)
+	dpView.Frame()
+}

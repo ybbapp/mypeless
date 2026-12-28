@@ -1331,3 +1331,218 @@ func TestFullscreenPortraitEdgeScrollMomentumEscapeAndMirror(t *testing.T) {
 		}
 	})
 }
+
+func TestPortraitDesktopRightEdgeScrollParityWithTrackpad(t *testing.T) {
+	newTrackpad := func(invert bool) (*pad, *recorder) {
+		rec := new(recorder)
+		return &pad{
+			size:         point{390, 520},
+			screen:       point{1920, 1200},
+			invertScroll: invert,
+			edgeWidth:    padEdgeWidth,
+			send:         rec.send,
+			haptic:       rec,
+		}, rec
+	}
+	newDesktop := func(invert, left bool) (*pad, *recorder) {
+		rec := new(recorder)
+		return &pad{
+			size:                 point{390, 520},
+			screen:               point{1920, 1200},
+			invertScroll:         invert,
+			fullscreenCanvas:     true,
+			fullscreenEdgeScroll: true,
+			fullscreenEdgeLeft:   left,
+			disallowHoldSwitcher: true,
+			zoomScale:            1,
+			edgeWidth:            padEdgeWidth,
+			send:                 rec.send,
+			haptic:               rec,
+		}, rec
+	}
+
+	sumScroll := func(msgs []command) (total float64, moveCount int) {
+		for _, m := range msgs {
+			switch m.Type {
+			case "s":
+				total += m.DY
+			case "m":
+				moveCount++
+			}
+		}
+		return total, moveCount
+	}
+
+	t.Run("1:1 parity on straight downward flick and 120Hz inertia", func(t *testing.T) {
+		for _, dt := range []time.Duration{16 * time.Millisecond, 8 * time.Millisecond} {
+			tp, tpRec := newTrackpad(false)
+			dp, dpRec := newDesktop(false, false)
+			now := time.Unix(95_000, 0)
+
+			// Identical 100pt downward flick near the right edge.
+			tp.press(point{378, 120}, now)
+			dp.press(point{378, 120}, now)
+			y := 120.0
+			for range 10 {
+				now = now.Add(dt)
+				y += 10
+				tp.move(point{378, y}, now)
+				dp.move(point{378, y}, now)
+				tp.frame(now)
+				dp.frame(now)
+			}
+			tpDrag, tpMoves := sumScroll(tpRec.snapshot())
+			dpDrag, dpMoves := sumScroll(dpRec.snapshot())
+			if tpMoves != 0 || dpMoves != 0 {
+				t.Fatalf("dt=%v expected zero cursor moves: tp=%d dp=%d", dt, tpMoves, dpMoves)
+			}
+			if tpDrag != 100 || dpDrag != tpDrag {
+				t.Fatalf("dt=%v drag scroll mismatch: trackpad=%v desktop=%v want=100", dt, tpDrag, dpDrag)
+			}
+
+			tp.release(now, false)
+			dp.release(now, false)
+			for range 60 {
+				now = now.Add(dt)
+				tpMore := tp.frame(now)
+				dpMore := dp.frame(now)
+				if tpMore != dpMore {
+					t.Fatalf("dt=%v frame continuation diverged: tp=%v dp=%v", dt, tpMore, dpMore)
+				}
+			}
+			tpTotal, _ := sumScroll(tpRec.snapshot())
+			dpTotal, _ := sumScroll(dpRec.snapshot())
+			if tpTotal <= tpDrag {
+				t.Fatalf("dt=%v expected scroll inertia after fast flick: drag=%v total=%v", dt, tpDrag, tpTotal)
+			}
+			if dpTotal != tpTotal {
+				t.Fatalf("dt=%v inertia parity mismatch: trackpad=%v desktop=%v", dt, tpTotal, dpTotal)
+			}
+		}
+	})
+
+	t.Run("one-handed thumb arc and liftoff wobble stay locked with 1:1 parity", func(t *testing.T) {
+		tp, tpRec := newTrackpad(false)
+		dp, dpRec := newDesktop(false, false)
+		now := time.Unix(96_000, 0)
+
+		// Realistic right-thumb arc: initial inward contact roll (-2.5, +1.5)
+		// that previously triggered fullscreenDeadzonePt=2.5 + |dx|>|dy| escape!
+		steps := []point{
+			{-2.5, 1.5},
+			{-3.0, 3.0},
+			{-2.5, 12.0},
+			{-2.5, 14.0},
+			{-2.0, 14.0},
+			{-2.0, 14.0},
+			{-1.5, 14.0},
+			{-1.5, 14.0},
+			{-1.0, 13.5},
+			{-0.6, 0.0}, // 1-frame horizontal liftoff wobble right before finger up
+		}
+
+		pos := point{378, 140}
+		tp.press(pos, now)
+		dp.press(pos, now)
+		for _, d := range steps {
+			now = now.Add(8 * time.Millisecond)
+			pos = point{pos.x + d.x, pos.y + d.y}
+			tp.move(pos, now)
+			dp.move(pos, now)
+			tp.frame(now)
+			dp.frame(now)
+		}
+		if !tp.edgeScrolling() || !dp.edgeScrolling() {
+			t.Fatalf("expected both pads locked in edgeScrolling after thumb arc: tp=%v dp=%v", tp.edgeScrolling(), dp.edgeScrolling())
+		}
+		tpDrag, tpMoves := sumScroll(tpRec.snapshot())
+		dpDrag, dpMoves := sumScroll(dpRec.snapshot())
+		if tpMoves != 0 || dpMoves != 0 {
+			t.Fatalf("thumb arc must never hijack into cursor move: tpMoves=%d dpMoves=%d", tpMoves, dpMoves)
+		}
+		if tpDrag != 100 || dpDrag != tpDrag {
+			t.Fatalf("thumb arc drag scroll mismatch: trackpad=%v desktop=%v want=100", tpDrag, dpDrag)
+		}
+
+		tp.release(now, false)
+		dp.release(now, false)
+		for range 50 {
+			now = now.Add(16 * time.Millisecond)
+			tp.frame(now)
+			dp.frame(now)
+		}
+		tpTotal, _ := sumScroll(tpRec.snapshot())
+		dpTotal, _ := sumScroll(dpRec.snapshot())
+		if dpTotal <= dpDrag {
+			t.Fatalf("expected liftoff wobble not to kill inertia: drag=%v total=%v", dpDrag, dpTotal)
+		}
+		if dpTotal != tpTotal {
+			t.Fatalf("thumb arc inertia mismatch: trackpad=%v desktop=%v", tpTotal, dpTotal)
+		}
+	})
+
+	t.Run("comfortable 44pt hit zone, top-edge start, and outward bezel roll", func(t *testing.T) {
+		dp, dpRec := newDesktop(false, false)
+		now := time.Unix(97_000, 0)
+
+		// Touch 40pt inside right edge (390-40=350, previously missed 32pt strip)
+		// and near top edge (y=2, previously excluded by 8pt PadY).
+		dp.press(point{350, 2}, now)
+		if !dp.edge {
+			t.Fatal("expected press at x=350 (40pt from right edge) and y=2 to arm portrait edge scroll")
+		}
+		// Thumb rolls outward (+5pt toward right bezel) before sliding down.
+		now = now.Add(16 * time.Millisecond)
+		dp.move(point{355, 3}, now)
+		if !dp.edge {
+			t.Fatal("outward bezel roll must not escape edge scroll")
+		}
+		now = now.Add(16 * time.Millisecond)
+		dp.move(point{354, 18}, now)
+		if !dp.edgeScrolling() {
+			t.Fatal("expected edgeScrolling after downward movement following outward roll")
+		}
+		dp.release(now, false)
+		total, moves := sumScroll(dpRec.snapshot())
+		if moves != 0 || total != 16 {
+			t.Fatalf("expected pure scroll total=16 with 0 moves, got total=%v moves=%d", total, moves)
+		}
+	})
+
+	t.Run("slow 120Hz sub-pixel accumulation and inverted scroll parity", func(t *testing.T) {
+		for _, invert := range []bool{false, true} {
+			tp, tpRec := newTrackpad(invert)
+			dp, dpRec := newDesktop(invert, false)
+			now := time.Unix(98_000, 0)
+			tp.press(point{378, 100}, now)
+			dp.press(point{378, 100}, now)
+			y := 100.0
+			for range 25 {
+				now = now.Add(8 * time.Millisecond)
+				y += 0.4 // 25 * 0.4 = 10.0pt total; macOS rounds <0.5 to 0 without residual accumulation
+				tp.move(point{378, y}, now)
+				dp.move(point{378, y}, now)
+			}
+			tp.release(now, false)
+			dp.release(now, false)
+
+			want := 10.0
+			if invert {
+				want = -10.0
+			}
+			tpTotal, tpMoves := sumScroll(tpRec.snapshot())
+			dpTotal, dpMoves := sumScroll(dpRec.snapshot())
+			if tpMoves != 0 || dpMoves != 0 {
+				t.Fatalf("invert=%v unexpected cursor moves: tp=%d dp=%d", invert, tpMoves, dpMoves)
+			}
+			if tpTotal != want || dpTotal != want {
+				t.Fatalf("invert=%v sub-pixel scroll mismatch: trackpad=%v desktop=%v want=%v", invert, tpTotal, dpTotal, want)
+			}
+			for _, m := range dpRec.snapshot() {
+				if m.Type == "s" && m.DY != math.Trunc(m.DY) {
+					t.Fatalf("expected integer scroll pixels for macOS parity, got %+v", m)
+				}
+			}
+		}
+	})
+}
