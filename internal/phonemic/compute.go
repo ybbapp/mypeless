@@ -360,6 +360,10 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			s.handleDirectLANSignal(room, w, r)
 			return
 		}
+		if r.URL.Path == "/api/compute/speedtest/down" {
+			s.handleSpeedtestDown(w, r)
+			return
+		}
 		if backend == nil {
 			fail(http.StatusServiceUnavailable)
 			return

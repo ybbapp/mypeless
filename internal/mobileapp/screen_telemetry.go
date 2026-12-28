@@ -11,36 +11,48 @@ const screenRenderEWMAAlpha = 0.25
 // screenLiveMetrics is an immutable snapshot of real-time remote screen
 // latency, throughput, and rendering telemetry exposed to the mobile HUD.
 type screenLiveMetrics struct {
-	RTTMs          int
-	RTTPeakMs      int
-	RenderMs       float64
-	RenderFPS      float64
-	TargetFPS      int
-	StaticScreen   bool
-	RxBitrateMbps  float64
-	Width          int
-	Height         int
-	Tier           int
-	Codec          string
-	Transport      string
-	UDPActive      bool
-	ZeroCopyActive bool
-	Dropped        int
-	TotalDropped   int64
-	FirstFrameMs   int64
+	RTTMs            int
+	RTTPeakMs        int
+	RenderMs         float64
+	RenderFPS        float64
+	TargetFPS        int
+	StaticScreen     bool
+	RxBitrateMbps    float64
+	BWEBitrateBps    int
+	TargetBitrateBps int
+	BitrateScale     float64
+	MaxEdge          int
+	Width            int
+	Height           int
+	Tier             int
+	CeilingTier      int
+	Codec            string
+	Transport        string
+	UDPActive        bool
+	ZeroCopyActive   bool
+	Dropped          int
+	TotalDropped     int64
+	FirstFrameMs     int64
 }
 
 type screenTelemetry struct {
-	latest         atomic.Pointer[screenLiveMetrics]
-	startAtUnixNs  atomic.Int64
-	firstFrameMs   atomic.Int64
-	hasFirstFrame  atomic.Bool
-	rxBytes        atomic.Int64
-	totalDropped   atomic.Int64
-	rttPeakMs      atomic.Int64
-	renderMsBits   atomic.Uint64
-	presentMsBits  atomic.Uint64
-	onMetrics      atomic.Pointer[func(screenLiveMetrics)]
+	latest           atomic.Pointer[screenLiveMetrics]
+	startAtUnixNs    atomic.Int64
+	firstFrameMs     atomic.Int64
+	hasFirstFrame    atomic.Bool
+	rxBytes          atomic.Int64
+	totalDropped     atomic.Int64
+	rttPeakMs        atomic.Int64
+	renderMsBits     atomic.Uint64
+	presentMsBits    atomic.Uint64
+	bweBitrateBps    atomic.Int64
+	targetBitrateBps atomic.Int64
+	bitrateScaleBits atomic.Uint64
+	maxEdge          atomic.Int64
+	ceilingTier      atomic.Int64
+	diagTier         atomic.Int64
+	hasDiag          atomic.Bool
+	onMetrics        atomic.Pointer[func(screenLiveMetrics)]
 }
 
 func (t *screenTelemetry) markStart(now time.Time) {
@@ -123,6 +135,60 @@ func (t *screenTelemetry) renderMs() float64 {
 	return dec + pres
 }
 
+func (t *screenTelemetry) applyScreenDiag(diag screenDiagState) {
+	if t == nil {
+		return
+	}
+	t.bweBitrateBps.Store(int64(diag.BWEBitrateBps))
+	t.targetBitrateBps.Store(int64(diag.TargetBitrateBps))
+	t.bitrateScaleBits.Store(math.Float64bits(diag.BitrateScale))
+	t.maxEdge.Store(int64(diag.MaxEdge))
+	t.ceilingTier.Store(int64(diag.CeilingTier))
+	t.diagTier.Store(int64(diag.Tier))
+	t.hasDiag.Store(true)
+	if ptr := t.latest.Load(); ptr != nil {
+		cp := *ptr
+		cp.BWEBitrateBps = diag.BWEBitrateBps
+		cp.TargetBitrateBps = diag.TargetBitrateBps
+		cp.BitrateScale = diag.BitrateScale
+		cp.MaxEdge = diag.MaxEdge
+		cp.CeilingTier = diag.CeilingTier
+		if diag.Tier >= 0 {
+			cp.Tier = diag.Tier
+		}
+		t.latest.Store(&cp)
+		if cbPtr := t.onMetrics.Load(); cbPtr != nil && *cbPtr != nil {
+			(*cbPtr)(cp)
+		}
+	}
+}
+
+func (t *screenTelemetry) fillDiag(snap *screenLiveMetrics) {
+	if t == nil || snap == nil || !t.hasDiag.Load() {
+		return
+	}
+	if snap.BWEBitrateBps <= 0 {
+		snap.BWEBitrateBps = int(t.bweBitrateBps.Load())
+	}
+	if snap.TargetBitrateBps <= 0 {
+		snap.TargetBitrateBps = int(t.targetBitrateBps.Load())
+	}
+	if snap.BitrateScale <= 0 {
+		snap.BitrateScale = math.Float64frombits(t.bitrateScaleBits.Load())
+	}
+	if snap.MaxEdge <= 0 {
+		snap.MaxEdge = int(t.maxEdge.Load())
+	}
+	if snap.CeilingTier <= 0 {
+		snap.CeilingTier = int(t.ceilingTier.Load())
+	}
+	if snap.Tier <= 0 {
+		if dt := int(t.diagTier.Load()); dt > 0 {
+			snap.Tier = dt
+		}
+	}
+}
+
 func (t *screenTelemetry) publish(snap screenLiveMetrics) {
 	if t == nil {
 		return
@@ -147,6 +213,7 @@ func (t *screenTelemetry) publish(snap screenLiveMetrics) {
 		snap.FirstFrameMs = t.firstFrameMs.Load()
 	}
 	snap.RenderMs = t.renderMs()
+	t.fillDiag(&snap)
 	cp := snap
 	t.latest.Store(&cp)
 	if cbPtr := t.onMetrics.Load(); cbPtr != nil && *cbPtr != nil {
@@ -168,14 +235,17 @@ func (t *screenTelemetry) snapshot() screenLiveMetrics {
 		if t.hasFirstFrame.Load() {
 			snap.FirstFrameMs = t.firstFrameMs.Load()
 		}
+		t.fillDiag(&snap)
 		return snap
 	}
-	return screenLiveMetrics{
+	snap := screenLiveMetrics{
 		RTTPeakMs:    int(t.rttPeakMs.Load()),
 		RenderMs:     t.renderMs(),
 		TotalDropped: t.totalDropped.Load(),
 		FirstFrameMs: t.firstFrameMs.Load(),
 	}
+	t.fillDiag(&snap)
+	return snap
 }
 
 func (a *app) currentScreenLiveMetrics() screenLiveMetrics {
@@ -187,6 +257,25 @@ func (a *app) currentScreenLiveMetrics() screenLiveMetrics {
 	if f := a.desktop.feed; f != nil {
 		snap = f.telemetry.snapshot()
 		snap.UDPActive = f.udpActive.Load()
+	}
+	if a.peer != nil {
+		if diag := a.peer.screenDiagSnapshot(); diag.MaxEdge > 0 || diag.BWEBitrateBps > 0 || diag.TargetBitrateBps > 0 || diag.CeilingTier > 0 {
+			if snap.BWEBitrateBps <= 0 {
+				snap.BWEBitrateBps = diag.BWEBitrateBps
+			}
+			if snap.TargetBitrateBps <= 0 {
+				snap.TargetBitrateBps = diag.TargetBitrateBps
+			}
+			if snap.BitrateScale <= 0 {
+				snap.BitrateScale = diag.BitrateScale
+			}
+			if snap.MaxEdge <= 0 {
+				snap.MaxEdge = diag.MaxEdge
+			}
+			if snap.CeilingTier <= 0 {
+				snap.CeilingTier = diag.CeilingTier
+			}
+		}
 	}
 	if snap.Width <= 0 {
 		snap.Width = st.Width
@@ -202,4 +291,15 @@ func (a *app) currentScreenLiveMetrics() screenLiveMetrics {
 		snap.Transport = normalizeScreenTransport(a.prefs.ScreenTransport)
 	}
 	return snap
+}
+
+func (a *app) diagnosticScreenMetrics() screenLiveMetrics {
+	if a == nil {
+		return screenLiveMetrics{}
+	}
+	live := a.currentScreenLiveMetrics()
+	if a.desktop.feed != nil || live.Width > 0 || live.RTTMs > 0 || live.RxBitrateMbps > 0 || live.BWEBitrateBps > 0 {
+		return live
+	}
+	return a.desktop.lastScreenMetrics
 }

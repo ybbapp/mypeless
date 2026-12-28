@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -48,10 +49,49 @@ type screenStats struct {
 }
 
 type mobileVideoCaps struct {
-	ZeroCopy     bool `json:"zeroCopy"`
-	MaxRefreshHz int  `json:"maxRefreshHz"`
-	HEVCMain10   bool `json:"hevcMain10"`
-	HEVCMain444  bool `json:"hevcMain444"`
+	ZeroCopy      bool `json:"zeroCopy"`
+	MaxRefreshHz  int  `json:"maxRefreshHz"`
+	HEVCMain10    bool `json:"hevcMain10"`
+	HEVCMain444   bool `json:"hevcMain444"`
+	PixelLongEdge int  `json:"pixelLongEdge,omitempty"`
+}
+
+const autoHighDPILongEdge = 2400
+
+var cachedMobileVideoCaps atomic.Pointer[mobileVideoCaps]
+
+type screenDiagState struct {
+	BWEBitrateBps    int     `json:"bweBitrateBps"`
+	TargetBitrateBps int     `json:"targetBitrateBps"`
+	BitrateScale     float64 `json:"bitrateScale"`
+	MaxEdge          int     `json:"maxEdge"`
+	Tier             int     `json:"tier"`
+	CeilingTier      int     `json:"ceilingTier"`
+}
+
+func (peer *client) handleScreenDiag(raw []byte) {
+	if peer == nil {
+		return
+	}
+	var diag screenDiagState
+	if json.Unmarshal(raw, &diag) != nil {
+		return
+	}
+	cp := diag
+	peer.lastScreenDiag.Store(&cp)
+	if feed := peer.video.Load(); feed != nil {
+		feed.telemetry.applyScreenDiag(diag)
+	}
+}
+
+func (peer *client) screenDiagSnapshot() screenDiagState {
+	if peer == nil {
+		return screenDiagState{}
+	}
+	if ptr := peer.lastScreenDiag.Load(); ptr != nil {
+		return *ptr
+	}
+	return screenDiagState{}
 }
 
 func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
@@ -472,6 +512,11 @@ type desktopView struct {
 	vpad                      virtualTrackpadState
 	blockUntil                time.Time
 	touching                  bool
+	videoCaps                 mobileVideoCaps
+	videoCapsLoaded           bool
+	lastScreenMetrics         screenLiveMetrics
+	debugDiagOpen             bool
+	debugDiag                 *debugDiagState
 }
 
 func (v *desktopView) pinchVisualScale() float32 {
@@ -803,7 +848,28 @@ func (v *desktopView) resetSession() {
 		foldSplitY:          v.foldSplitY,
 		viewportW:           v.viewportW,
 		viewportH:           v.viewportH,
+		videoCaps:           v.videoCaps,
+		videoCapsLoaded:     v.videoCapsLoaded,
+		lastScreenMetrics:   v.lastScreenMetrics,
+		debugDiagOpen:       v.debugDiagOpen,
+		debugDiag:           v.debugDiag,
 	}
+}
+
+func (a *app) resolvedPixelLongEdge() int {
+	if a == nil {
+		return 0
+	}
+	if a.desktop.videoCaps.PixelLongEdge > 0 {
+		return a.desktop.videoCaps.PixelLongEdge
+	}
+	if a.desktop.videoCapsLoaded {
+		return 0
+	}
+	if cached := cachedMobileVideoCaps.Load(); cached != nil {
+		return cached.PixelLongEdge
+	}
+	return 0
 }
 
 func (a *app) screenQualityPreset() string {
@@ -823,7 +889,14 @@ func (a *app) preferredMaxEdge() int {
 	case screenQualitySmooth:
 		return 1600
 	default:
+		// Auto mode tiered by physical resolution:
+		// - Tablets / iPads (logical short edge >= 560): unlock up to 3200 (Tier 5)
+		// - 2K / Retina phones (physical long edge >= 2400px): unlock up to 2560 (Tier 4)
+		// - Compact phones (e.g. iPhone SE 1334px or unknown low-res): keep 1920 (Tier 3)
 		if a.desktop.isLargeScreen() {
+			return 3200
+		}
+		if a.resolvedPixelLongEdge() >= autoHighDPILongEdge {
 			return 2560
 		}
 		return 1920
@@ -960,6 +1033,7 @@ func (v *desktopView) blockScroll(now time.Time) bool {
 }
 
 func (a *app) hideWithScreen() {
+	a.closeDebugDiagPage()
 	a.closeScreen()
 	a.hide()
 }
@@ -967,6 +1041,9 @@ func (a *app) hideWithScreen() {
 func (a *app) stopFeed() {
 	v := &a.desktop
 	if v.feed != nil {
+		if snap := a.currentScreenLiveMetrics(); snap.Width > 0 || snap.RTTMs > 0 || snap.RxBitrateMbps > 0 || snap.BWEBitrateBps > 0 {
+			v.lastScreenMetrics = snap
+		}
 		if a.peer != nil {
 			a.peer.video.CompareAndSwap(v.feed, nil)
 		}
@@ -1011,6 +1088,11 @@ func (a *app) closeScreen() {
 		foldSplitY:          a.desktop.foldSplitY,
 		viewportW:           a.desktop.viewportW,
 		viewportH:           a.desktop.viewportH,
+		videoCaps:           a.desktop.videoCaps,
+		videoCapsLoaded:     a.desktop.videoCapsLoaded,
+		lastScreenMetrics:   a.desktop.lastScreenMetrics,
+		debugDiagOpen:       a.desktop.debugDiagOpen,
+		debugDiag:           a.desktop.debugDiag,
 	}
 	a.syncOrientation()
 	a.syncPower()
@@ -1330,6 +1412,28 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		f.release = recycler.recycle
 	}
 	f.caps = mobileVideoCapabilities()
+	post(func() {
+		prevEdge := a.preferredMaxEdge()
+		a.desktop.videoCaps = f.caps
+		a.desktop.videoCapsLoaded = true
+		nextEdge := a.preferredMaxEdge()
+		if a.desktop.open && a.desktop.notice == "" && a.screenQualityPreset() == screenQualityAuto && nextEdge != prevEdge {
+			zoom := a.desktop.zoom
+			if zoom < 1 {
+				zoom = 1
+			}
+			follow := zoom > 1
+			manual := false
+			a.pad.send(command{
+				Type:          "screen",
+				Action:        "zoom",
+				Zoom:          zoom,
+				Follow:        &follow,
+				MaxEdge:       nextEdge,
+				ManualQuality: &manual,
+			})
+		}
+	})
 	if runtime.GOOS == "ios" {
 		if td, e := NewScreenTexture(); e == nil {
 			f.textureDecoder = td
@@ -1440,6 +1544,8 @@ func mobileVideoCapabilities() mobileVideoCaps {
 	if err := mygo.Native("remoteinput").Call(context.Background(), "screenVideoCapabilities", nil, &caps); err != nil {
 		return mobileVideoCaps{}
 	}
+	cp := caps
+	cachedMobileVideoCaps.Store(&cp)
 	return caps
 }
 

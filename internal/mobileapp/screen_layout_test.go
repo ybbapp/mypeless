@@ -253,14 +253,14 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	v.Frame()
 
 	// Receiving available screen-state on iPad automatically opens pure screen mode
-	// at 1x with Retina 2560px maxEdge.
+	// at 1x with Retina 3200px (Tier 5) auto ceiling.
 	v.message(availableScreen)
 	if !v.remote.desktop.open {
 		t.Fatalf("expected iPad to auto-open pure screen mode: open=%v", v.remote.desktop.open)
 	}
 	startMsg := v.last()
-	if startMsg.Action != "start" || startMsg.Zoom != 1 || startMsg.MaxEdge != 2560 {
-		t.Fatalf("expected iPad start with zoom=1 maxEdge=2560, got %+v", startMsg)
+	if startMsg.Action != "start" || startMsg.Zoom != 1 || startMsg.MaxEdge != 3200 {
+		t.Fatalf("expected iPad start with zoom=1 maxEdge=3200, got %+v", startMsg)
 	}
 	v.bounds("侧边控轨")
 
@@ -308,8 +308,8 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	// Manually reopening desktop uses the remembered 4x zoom!
 	v.click("进入桌面模式")
 	reopenMsg := v.last()
-	if reopenMsg.Action != "start" || reopenMsg.Zoom != 4 || reopenMsg.MaxEdge != 2560 {
-		t.Fatalf("expected reopened desktop to restore remembered zoom=4, got %+v", reopenMsg)
+	if reopenMsg.Action != "start" || reopenMsg.Zoom != 4 || reopenMsg.MaxEdge != 3200 {
+		t.Fatalf("expected reopened desktop to restore remembered zoom=4 maxEdge=3200, got %+v", reopenMsg)
 	}
 }
 

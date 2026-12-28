@@ -422,12 +422,67 @@ func signedOffer(key ed25519.PrivateKey, challenge, sdp, deviceName string) sign
 	return msg
 }
 
+type icePairInfo struct {
+	Available       bool
+	LocalIP         string
+	LocalPort       uint16
+	LocalType       string
+	RemoteIP        string
+	RemotePort      uint16
+	RemoteType      string
+	Protocol        string
+	Tailscale       bool
+	SignalingDirect bool
+	RTTMs           int
+}
+
 type client struct {
+	pc                          *webrtc.PeerConnection
+	signalingDirect             atomic.Bool
+	lastScreenDiag              atomic.Pointer[screenDiagState]
 	pack                        *packLink
 	proxy                       computeProxyClient
 	sendRawControl              func(string) error
 	video                       atomic.Pointer[screenFeed]
 	control, input, audio, file *webrtc.DataChannel
+}
+
+func (peer *client) iceCandidatePairInfo() icePairInfo {
+	if peer == nil {
+		return icePairInfo{}
+	}
+	info := icePairInfo{SignalingDirect: peer.signalingDirect.Load()}
+	var iceTransport *webrtc.ICETransport
+	if peer.pc != nil && peer.pc.SCTP() != nil && peer.pc.SCTP().Transport() != nil {
+		iceTransport = peer.pc.SCTP().Transport().ICETransport()
+	} else if peer.control != nil && peer.control.Transport() != nil && peer.control.Transport().Transport() != nil {
+		iceTransport = peer.control.Transport().Transport().ICETransport()
+	}
+	if iceTransport == nil {
+		return info
+	}
+	pair, err := iceTransport.GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		return info
+	}
+	info.Available = true
+	info.LocalIP = pair.Local.Address
+	info.LocalPort = pair.Local.Port
+	info.LocalType = pair.Local.Typ.String()
+	info.RemoteIP = pair.Remote.Address
+	info.RemotePort = pair.Remote.Port
+	info.RemoteType = pair.Remote.Typ.String()
+	info.Protocol = strings.ToUpper(pair.Local.Protocol.String())
+	if lip := net.ParseIP(info.LocalIP); lip != nil && isCGNATIP(lip) {
+		info.Tailscale = true
+	}
+	if rip := net.ParseIP(info.RemoteIP); rip != nil && isCGNATIP(rip) {
+		info.Tailscale = true
+	}
+	if stats, ok := iceTransport.GetSelectedCandidatePairStats(); ok && stats.CurrentRoundTripTime > 0 {
+		info.RTTMs = int(stats.CurrentRoundTripTime*1000 + 0.5)
+	}
+	return info
 }
 
 var errPending = errors.New("请在电脑端批准此设备，然后重新连接")
@@ -907,7 +962,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		return err
 	}
 	defer connection.Close()
-	peer := &client{}
+	peer := &client{pc: connection}
 	if err := peer.reserveScreen(connection); err != nil {
 		return err
 	}
@@ -978,6 +1033,7 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	if err != nil {
 		return errors.New("无法连接信令服务")
 	}
+	peer.signalingDirect.Store(isDirect)
 	socket = dialed
 	defer socket.CloseNow()
 	peer.file.OnMessage(func(data webrtc.DataChannelMessage) {
@@ -1037,6 +1093,9 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 					if json.Unmarshal(data.Data, &res) == nil {
 						peer.proxy.handleResult(res)
 					}
+					return
+				case "screen-diag":
+					peer.handleScreenDiag(data.Data)
 					return
 				}
 			}

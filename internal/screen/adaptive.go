@@ -90,7 +90,19 @@ func (policy *adaptive) applyBWE(now time.Time, estimate int, sentFPS float64) b
 		}
 	}
 	policy.bweBitrate, policy.bweAt = estimate, now
-	policy.bweReference = max(policy.bweReference, refFloor, estimate)
+	// Right after a tier upgrade (inside the grace window), refFloor jumps to
+	// the new tier's bitrate before GCC has probed up from the previous tier's
+	// lower sending cadence. Avoid false bitrate braking on steady or climbing
+	// estimates while still protecting against genuine congestion drops.
+	if policy.inGrace(now) && raw < refFloor {
+		anchor := max(previous, policy.bweReference)
+		policy.bweReference = max(policy.bweReference, estimate)
+		if raw >= anchor*75/100 {
+			return false
+		}
+	} else {
+		policy.bweReference = max(policy.bweReference, refFloor, estimate)
+	}
 	base := max(1, policy.bweReference)
 	scale := float64(estimate) / float64(base)
 	if scale < policy.bitrateScale && raw >= base {
@@ -199,7 +211,11 @@ func (policy *adaptive) applyMaxEdgeWithMode(maxEdge int, manual bool) bool {
 	switch {
 	case maxEdge >= 3000:
 		wantCeiling = len(tiers) - 1 // Tier 5: up to 3200px native Retina @ 60fps @ 26 Mbps HEVC
-		wantFloor = len(tiers) - 1   // User-selected Ultra/Native starts straight at top tier
+		if manual {
+			wantFloor = len(tiers) - 1 // User-selected Ultra/Native starts straight at top tier
+		} else {
+			wantFloor = 3 // Auto tablet mode starts cleanly at 1920@60 and climbs to 2560/3200 on good LAN
+		}
 	case maxEdge >= 2400:
 		wantCeiling = 4 // Tier 4: 2560px @ 60fps @ 18 Mbps HEVC
 		wantFloor = 3   // Start straight at 1920px @ 60fps and climb quickly to 2560px
@@ -445,6 +461,7 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 	policy.tier++
 	policy.bitrateScale = 1.0
 	policy.changed, policy.stable = now, time.Time{}
+	policy.graceUntil = now.Add(adaptiveGraceWindow)
 	if policy.tier >= policy.lastLoweredTier {
 		policy.lastLoweredTier = 0
 		policy.lastLoweredAt = time.Time{}

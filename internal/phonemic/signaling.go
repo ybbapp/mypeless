@@ -917,6 +917,9 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			s.receiveFileMessage(room, p, dc, msg)
 		})
+	case "diag":
+		s.attachDiagChannel(room, p, dc)
+		return
 	default:
 		return
 	}

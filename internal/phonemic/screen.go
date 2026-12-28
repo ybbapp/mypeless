@@ -80,6 +80,77 @@ type clientCapsReceiver interface {
 }
 type bweReceiver interface{ ApplyBWE(int) }
 
+type screenDiagProvider interface {
+	ScreenDiagSnapshot() (bweBps, targetBps int, bitrateScale float64, maxEdge, tier, ceilingTier int)
+}
+
+type screenDiagMessage struct {
+	Type             string  `json:"type"`
+	BWEBitrateBps    int     `json:"bweBitrateBps"`
+	TargetBitrateBps int     `json:"targetBitrateBps"`
+	BitrateScale     float64 `json:"bitrateScale"`
+	MaxEdge          int     `json:"maxEdge"`
+	Tier             int     `json:"tier"`
+	CeilingTier      int     `json:"ceilingTier"`
+}
+
+var screenTierSpecs = [...]struct{ edge, hevc, h264 int }{
+	{960, 1500000, 2400000},
+	{1280, 3000000, 4500000},
+	{1600, 5500000, 8000000},
+	{1920, 10000000, 15000000},
+	{2560, 18000000, 26000000},
+	{3200, 26000000, 36000000},
+}
+
+func screenCeilingTier(maxEdge int, codec domain.ScreenCodec, h264Lvl int) int {
+	ceiling := 3
+	switch {
+	case maxEdge >= 3000:
+		ceiling = len(screenTierSpecs) - 1
+	case maxEdge >= 2400:
+		ceiling = 4
+	case maxEdge >= 1800:
+		ceiling = 3
+	case maxEdge >= 1400:
+		ceiling = 2
+	case maxEdge > 0:
+		ceiling = 1
+	}
+	if codec == domain.ScreenCodecH264 && h264Lvl > 0 {
+		h264Cap := 0
+		switch {
+		case h264Lvl >= 52:
+			h264Cap = len(screenTierSpecs) - 1
+		case h264Lvl >= 51:
+			h264Cap = 4
+		case h264Lvl >= 40:
+			h264Cap = 3
+		case h264Lvl >= 32:
+			h264Cap = 2
+		case h264Lvl == 31:
+			h264Cap = 1
+		}
+		if h264Cap < ceiling {
+			ceiling = h264Cap
+		}
+	}
+	return ceiling
+}
+
+func screenTierBaseBitrate(tier int, codec domain.ScreenCodec) int {
+	if tier < 0 {
+		tier = 0
+	}
+	if tier >= len(screenTierSpecs) {
+		tier = len(screenTierSpecs) - 1
+	}
+	if codec == domain.ScreenCodecHEVC {
+		return screenTierSpecs[tier].hevc
+	}
+	return screenTierSpecs[tier].h264
+}
+
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
 	probe, _ := s.remote.screen.streamer.(interface{ SupportsCodec(domain.ScreenCodec) bool })
@@ -162,6 +233,8 @@ type screenSession struct {
 	pendingFollow    bool
 	hasPendingCS     bool
 	pendingCS        bool
+	activeMaxEdge    int
+	activeManual     bool
 }
 
 func (screen *screenSession) clearPending() {
@@ -316,6 +389,8 @@ func (s *Service) syncScreenLocked(current *peer) {
 		screen.peer = current
 		screen.lastCaps = domain.ScreenClientStats{}
 		screen.lastStatsLog = ""
+		screen.activeMaxEdge = 0
+		screen.activeManual = false
 		screen.clearPending()
 		if screen.streamer != nil {
 			if caps, ok := screen.streamer.(clientCapsReceiver); ok {
@@ -361,6 +436,68 @@ func sendScreenCursor(p *peer, state domain.ScreenCursorState) {
 	data, err := json.Marshal(screenCursorMessage{
 		Type:              "screen-cursor",
 		ScreenCursorState: state,
+	})
+	if err == nil {
+		_ = p.control.SendText(string(data))
+	}
+}
+
+func sendScreenDiag(p *peer, screen *screenSession) {
+	if p == nil || p.control == nil || p.control.ReadyState() != webrtc.DataChannelStateOpen || screen == nil || screen.streamer == nil {
+		return
+	}
+	status := screen.streamer.Status()
+	codec := status.Codec
+	if codec == "" {
+		codec = p.video.codec
+	}
+	tier := status.Tier
+	ceiling := screenCeilingTier(screen.activeMaxEdge, p.video.codec, p.video.level)
+	maxEdge := screen.activeMaxEdge
+	if maxEdge <= 0 {
+		maxEdge = screenTierSpecs[ceiling].edge
+	}
+	bwe := int(latestBWEBitrate.Load())
+	base := screenTierBaseBitrate(tier, codec)
+	scale := 1.0
+	target := base
+	if bwe > 0 && base > 0 && bwe < base {
+		minScale := 0.55
+		if screen.activeManual {
+			minScale = 0.70
+		}
+		scale = max(minScale, float64(bwe)/float64(base))
+		target = max(800_000, int(float64(base)*scale))
+	}
+	if dp, ok := screen.streamer.(screenDiagProvider); ok {
+		b, tgt, sc, me, t, ct := dp.ScreenDiagSnapshot()
+		if b > 0 {
+			bwe = b
+		}
+		if tgt > 0 {
+			target = tgt
+		}
+		if sc > 0 {
+			scale = sc
+		}
+		if me > 0 {
+			maxEdge = me
+		}
+		if t >= 0 {
+			tier = t
+		}
+		if ct >= 0 {
+			ceiling = ct
+		}
+	}
+	data, err := json.Marshal(screenDiagMessage{
+		Type:             "screen-diag",
+		BWEBitrateBps:    bwe,
+		TargetBitrateBps: target,
+		BitrateScale:     math.Round(scale*100) / 100,
+		MaxEdge:          maxEdge,
+		Tier:             tier,
+		CeilingTier:      ceiling,
 	})
 	if err == nil {
 		_ = p.control.SendText(string(data))
@@ -417,6 +554,8 @@ func (s *Service) clearScreenLocked() bool {
 		cs.SetCursorSeparation(false)
 	}
 	_ = screen.streamer.Stop()
+	screen.activeMaxEdge = 0
+	screen.activeManual = false
 	screen.clearPending()
 	resetLatestBWEBitrate()
 	return true
@@ -455,6 +594,7 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		screen.cacheClientCaps(msg.Stats)
 		if screen.running() {
 			screen.streamer.UpdateStats(msg.Stats)
+			sendScreenDiag(p, screen)
 		}
 		if screen.lastStatsLog == "" || msg.Stats.ZeroCopy != screen.lastCaps.ZeroCopy || msg.Stats.HEVCMain10 != screen.lastCaps.HEVCMain10 || msg.Stats.HEVCMain444 != screen.lastCaps.HEVCMain444 || msg.Stats.MaxRefreshHz != screen.lastCaps.MaxRefreshHz {
 			screen.lastCaps = msg.Stats
@@ -526,6 +666,10 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 				cs.SetCursorSeparation(msg.CursorSep)
 			}
 		}
+		if msg.MaxEdge > 0 {
+			screen.activeMaxEdge = msg.MaxEdge
+			screen.activeManual = !msg.HasManualQuality || msg.ManualQuality
+		}
 		applyQualityOption(screen.streamer, msg.MaxEdge, msg.HasManualQuality, msg.ManualQuality)
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
 			zoomer.SetZoom(msg.Zoom, msg.Follow)
@@ -553,6 +697,10 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		}
 		if cs, ok := screen.streamer.(cursorStreamer); ok {
 			cs.SetCursorSeparation(cursorSep)
+		}
+		if maxEdge > 0 {
+			screen.activeMaxEdge = maxEdge
+			screen.activeManual = !hasManual || manual
 		}
 		applyQualityOption(screen.streamer, maxEdge, hasManual, manual)
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
@@ -652,6 +800,10 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		s.remote.mu.Lock()
 		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
 			preHasCS, preCS, preQuality, preHasManual, preManual, preHasZoom, preZoom, preFollow = s.remote.screen.takePending()
+			if preQuality > 0 {
+				s.remote.screen.activeMaxEdge = preQuality
+				s.remote.screen.activeManual = !preHasManual || preManual
+			}
 		}
 		s.remote.mu.Unlock()
 		applyPendingScreenOptions(streamer, preHasCS, preCS, preQuality, preHasManual, preManual, preHasZoom, preZoom, preFollow)
@@ -682,6 +834,10 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		s.remote.mu.Lock()
 		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
 			postHasCS, postCS, postQuality, postHasManual, postManual, postHasZoom, postZoom, postFollow = s.remote.screen.takePending()
+			if postQuality > 0 {
+				s.remote.screen.activeMaxEdge = postQuality
+				s.remote.screen.activeManual = !postHasManual || postManual
+			}
 		}
 		s.remote.mu.Unlock()
 		applyPendingScreenOptions(streamer, postHasCS, postCS, postQuality, postHasManual, postManual, postHasZoom, postZoom, postFollow)
