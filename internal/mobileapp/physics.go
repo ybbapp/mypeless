@@ -29,9 +29,15 @@ const (
 	arrowBurst            = 1200 * time.Millisecond
 	padEdgeWidth              = 28
 	padEdgeExpandedWidth      = 72
-	fullscreenEdgeScrollWidth = 32
+	fullscreenEdgeScrollWidth = 44
 	fullscreenEdgeScrollMinW  = 180
-	fullscreenEdgeScrollPadY  = 8
+	edgeScrollDeadzonePt      = 4.0
+	edgeEscapeMinInwardPt     = 10.0
+	edgeEscapeRatio           = 1.6
+	scrollInertiaMinVelPtS    = 260.0
+	scrollInertiaDecayRate    = 9.5
+	scrollInertiaStopVelPtS   = 18.0
+	scrollInertiaMaxGap       = 70 * time.Millisecond
 	appSwitchHoldDelay    = 360 * time.Millisecond
 	appSwitchStepPx       = 46.0
 	appSwitchCancelUpPx   = 56.0
@@ -610,7 +616,7 @@ func (c *appSwitchClient) currentID() uint32 {
 
 type pad struct {
 	size, screen, start, last, residual, velocity           point
-	scrollVelocity, smoothVel                               point
+	scrollVelocity, scrollResidual, smoothVel               point
 	effectiveSpeed, travelDist                              float64
 	edgeWidth                                               float64
 	directions, invertScroll                                bool
@@ -678,11 +684,67 @@ func (pad *pad) notifyClick(button string) {
 
 func (pad *pad) edgeScrolling() bool { return pad.down && pad.edge && pad.moved }
 
+func (pad *pad) edgeHitZoneWidth() float64 {
+	if !pad.fullscreenCanvas {
+		return padEdgeWidth
+	}
+	if !pad.fullscreenEdgeScroll || pad.size.x < fullscreenEdgeScrollMinW {
+		return 0
+	}
+	return min(fullscreenEdgeScrollWidth, pad.size.x*0.20)
+}
+
+func (pad *pad) edgeInwardTravel(travel point) float64 {
+	if pad.fullscreenCanvas && pad.fullscreenEdgeLeft {
+		return travel.x
+	}
+	return -travel.x
+}
+
 func (pad *pad) scrollSign() float64 {
 	if pad.invertScroll {
 		return -1
 	}
 	return 1
+}
+
+func (pad *pad) scrollPixels(dx, dy float64) {
+	if dx != 0 && dx*pad.scrollResidual.x < 0 {
+		pad.scrollResidual.x = 0
+	}
+	if dy != 0 && dy*pad.scrollResidual.y < 0 {
+		pad.scrollResidual.y = 0
+	}
+	dx += pad.scrollResidual.x
+	dy += pad.scrollResidual.y
+	wholeX := math.Trunc(dx)
+	wholeY := math.Trunc(dy)
+	pad.scrollResidual = point{dx - wholeX, dy - wholeY}
+	if wholeX != 0 || wholeY != 0 {
+		if pad.send(command{Type: "s", DX: wholeX, DY: wholeY}) {
+			pad.notifyInputActivity()
+		}
+	}
+}
+
+func (pad *pad) edgeScrollStep(deltaY, seconds float64, firstFrame bool) {
+	sign := pad.scrollSign()
+	dy := deltaY * sign
+	if dy != 0 {
+		pad.scrollPixels(0, dy)
+	}
+	dtVel := seconds
+	if firstFrame {
+		dtVel = max(seconds, firstFrameMinDT)
+	}
+	instVel := dy / dtVel
+	if firstFrame || (dy != 0 && dy*pad.scrollVelocity.y < 0) {
+		pad.scrollVelocity = point{0, instVel}
+		return
+	}
+	alpha := 1 - math.Exp(-seconds/velEMATau)
+	pad.scrollVelocity.x = 0
+	pad.scrollVelocity.y += (instVel - pad.scrollVelocity.y) * alpha
 }
 
 func (pad *pad) visualEdgeWidth() float64 {
@@ -798,6 +860,7 @@ func (pad *pad) press(pos point, now time.Time) {
 	pad.braking = pad.velocity.length() >= brakeMinSpeed || pad.scrollVelocity.length() >= brakeMinSpeed
 	pad.velocity = point{}
 	pad.scrollVelocity = point{}
+	pad.scrollResidual = point{}
 	pad.smoothVel = point{}
 	pad.effectiveSpeed = 0
 	pad.travelDist = 0
@@ -815,16 +878,11 @@ func (pad *pad) press(pos point, now time.Time) {
 	}
 	inEdgeZone := false
 	if !pad.second {
-		if !pad.fullscreenCanvas {
-			inEdgeZone = pos.x > pad.size.x-padEdgeWidth
-		} else if pad.fullscreenEdgeScroll && pad.size.x >= fullscreenEdgeScrollMinW {
-			yOK := pad.size.y < 80 || (pos.y >= fullscreenEdgeScrollPadY && pos.y <= pad.size.y-fullscreenEdgeScrollPadY)
-			if yOK {
-				if pad.fullscreenEdgeLeft {
-					inEdgeZone = pos.x < fullscreenEdgeScrollWidth
-				} else {
-					inEdgeZone = pos.x > pad.size.x-fullscreenEdgeScrollWidth
-				}
+		if edgeW := pad.edgeHitZoneWidth(); edgeW > 0 {
+			if pad.fullscreenCanvas && pad.fullscreenEdgeLeft {
+				inEdgeZone = pos.x < edgeW
+			} else {
+				inEdgeZone = pos.x > pad.size.x-edgeW
 			}
 		}
 	}
@@ -1030,41 +1088,46 @@ func (pad *pad) move(pos point, now time.Time) {
 	if distance >= 8 {
 		pad.burstUntil = time.Time{}
 	}
-	deadzone := 4.0
-	if pad.fullscreenCanvas {
-		deadzone = fullscreenDeadzonePt
-	}
-	if !pad.moved && (distance < deadzone || (pad.activeDir != "" && distance < 6)) {
-		return
+	if !pad.moved {
+		if pad.edge {
+			inwardX := pad.edgeInwardTravel(travel)
+			absY := math.Abs(travel.y)
+			if inwardX >= edgeEscapeMinInwardPt && inwardX > absY*edgeEscapeRatio {
+				// Deliberate horizontal inward swipe escapes edge scroll into cursor move.
+				pad.edge = false
+			} else if absY < edgeScrollDeadzonePt {
+				// Wait for clear vertical travel or deliberate inward escape so
+				// natural one-handed thumb arcs and outward bezel rolls never
+				// hijack edge scrolling into cursor movement.
+				return
+			}
+		} else {
+			deadzone := 4.0
+			if pad.fullscreenCanvas {
+				deadzone = fullscreenDeadzonePt
+			}
+			if distance < deadzone || (pad.activeDir != "" && distance < 6) {
+				return
+			}
+		}
 	}
 	pad.activeDir = ""
-	if !pad.moved && pad.edge && math.Abs(travel.x) > math.Abs(travel.y) {
-		// Swiping horizontally out of the right edge transitions smoothly into cursor move.
-		pad.edge = false
-	}
 	if pad.second && pad.doubleTapDragEnabled() && !pad.dragging && !pad.edge {
 		pad.startDrag()
 	}
 	delta := pos.sub(pad.last)
 	wasMoved := pad.moved
-	if !wasMoved && pad.fullscreenCanvas && distance > 0 {
-		// Subtract the 2.5pt start deadzone itself so crossing the threshold
-		// never injects an artificial first-frame jump spike.
-		excess := max(0, distance-deadzone)
+	if !wasMoved && pad.fullscreenCanvas && !pad.edge && distance > 0 {
+		// Subtract the 2.5pt start deadzone itself for pointer aiming so crossing
+		// the threshold never injects an artificial first-frame jump spike.
+		excess := max(0, distance-fullscreenDeadzonePt)
 		scale := excess / distance
 		delta = point{travel.x * scale, travel.y * scale}
 	}
 	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 	pad.last, pad.movedAt, pad.moved = pos, now, true
 	if pad.edge {
-		sign := pad.scrollSign()
-		dy := delta.y * sign
-		if dy != 0 {
-			if pad.send(command{Type: "s", DY: dy}) {
-				pad.notifyInputActivity()
-			}
-		}
-		pad.scrollVelocity = point{0, dy / seconds}
+		pad.edgeScrollStep(delta.y, seconds, !wasMoved)
 		return
 	}
 	pixels := pad.applyPointerDelta(delta, seconds, !wasMoved)
@@ -1113,6 +1176,7 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		pad.residual = point{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
+		pad.scrollResidual = point{}
 		pad.smoothVel = point{}
 		pad.effectiveSpeed = 0
 		pad.travelDist = 0
@@ -1167,6 +1231,7 @@ func (pad *pad) threeFingerDrag(phase string, delta point, now time.Time) {
 		pad.residual = point{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
+		pad.scrollResidual = point{}
 		pad.smoothVel = point{}
 		pad.effectiveSpeed = 0
 		pad.travelDist = 0
@@ -1267,11 +1332,12 @@ func (pad *pad) release(now time.Time, cancel bool) {
 			pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
 		}
 	case pad.moved && pad.edge:
-		if now.Sub(pad.movedAt) < 70*time.Millisecond && math.Abs(pad.scrollVelocity.y) > 260 {
+		if now.Sub(pad.movedAt) < scrollInertiaMaxGap && math.Abs(pad.scrollVelocity.y) > scrollInertiaMinVelPtS {
 			pad.ticked = now
 			return
 		}
 		pad.scrollVelocity = point{}
+		pad.scrollResidual = point{}
 	case pad.moved:
 		if !now.Before(pad.burstUntil) &&
 			now.Sub(pad.movedAt) < coastLastFrameMaxAge &&
@@ -1329,12 +1395,14 @@ func (pad *pad) release(now time.Time, cancel bool) {
 	pad.smoothVel = point{}
 	pad.travelDist = 0
 	pad.scrollVelocity = point{}
+	pad.scrollResidual = point{}
 	pad.dragging = false
 }
 
 func (pad *pad) twoFingers(delta point, tap bool) {
 	pad.velocity = point{}
 	pad.scrollVelocity = point{}
+	pad.scrollResidual = point{}
 	pad.released = time.Time{}
 	if tap {
 		if pad.send(command{Type: "mouse-click", Button: "right", Count: 1}) {
@@ -1417,19 +1485,19 @@ func (pad *pad) frame(now time.Time) bool {
 	}
 	if pad.scrollVelocity.length() > 0 {
 		seconds := now.Sub(pad.ticked).Seconds()
-		if seconds > .15 || pad.scrollVelocity.length() < 18 {
+		if seconds > .15 || pad.scrollVelocity.length() < scrollInertiaStopVelPtS {
 			pad.scrollVelocity = point{}
+			pad.scrollResidual = point{}
 			pad.coolArrows(now, scrollCooldown)
 			return animatingEdge || hudActive
 		}
-		decay := math.Exp(-seconds * 9.5)
-		dy := pad.scrollVelocity.y * (1 - decay) / 9.5
-		if math.Abs(dy) >= 0.8 {
-			if pad.send(command{Type: "s", DY: math.Round(dy*100) / 100}) {
-				pad.notifyInputActivity()
-			}
+		if seconds > 0 {
+			decay := math.Exp(-seconds * scrollInertiaDecayRate)
+			dx := pad.scrollVelocity.x * (1 - decay) / scrollInertiaDecayRate
+			dy := pad.scrollVelocity.y * (1 - decay) / scrollInertiaDecayRate
+			pad.scrollPixels(dx, dy)
+			pad.scrollVelocity = point{pad.scrollVelocity.x * decay, pad.scrollVelocity.y * decay}
 		}
-		pad.scrollVelocity = point{pad.scrollVelocity.x * decay, pad.scrollVelocity.y * decay}
 		pad.ticked = now
 		return true
 	}

@@ -2893,6 +2893,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 		pad.released = time.Time{}
 		pad.velocity = point{}
 		pad.scrollVelocity = point{}
+		pad.scrollResidual = point{}
 	})
 	area.OnPointer(func(e ui.PointerEvent) {
 		now := ctx.Now()
@@ -2926,7 +2927,9 @@ func (a *app) fullscreenPad(area ui.Element) {
 			pressGestureGen = a.gestureGen
 			a.setTools("")
 			bounds := area.Bounds()
-			pad.size = point{float64(bounds.W), float64(bounds.H)}
+			if bounds.W > 0 && bounds.H > 0 {
+				pad.size = point{float64(bounds.W), float64(bounds.H)}
+			}
 			pad.fullscreenCanvas = true
 			pad.fullscreenEdgeScroll = a.isPortraitDesktopEdgeScrollEnabled(bounds)
 			pad.fullscreenEdgeLeft = a.prefs.FullscreenMirrorHand
@@ -2934,7 +2937,14 @@ func (a *app) fullscreenPad(area ui.Element) {
 			pad.zoomScale = max(1, a.desktop.zoom)
 			pad.press(pos, now)
 			pad.activeDir = ""
-			if !pad.edge && !a.shouldHideVirtualTrackpad() {
+			if pad.edge {
+				// Dismiss any lingering virtual trackpad immediately so it never
+				// competes visually or logically with edge scrolling.
+				if a.desktop.vpad.phase != vpadIdle || a.desktop.vpad.alpha > 0 {
+					a.desktop.vpad.reset()
+					area.Repaint()
+				}
+			} else if !a.shouldHideVirtualTrackpad() {
 				a.desktop.vpad.onPointerPress(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
 				if a.desktop.vpad.alpha > 0 {
 					area.Repaint()
@@ -2955,8 +2965,14 @@ func (a *app) fullscreenPad(area ui.Element) {
 			if pad.down {
 				bounds := area.Bounds()
 				pad.zoomScale = max(1, a.desktop.zoom)
+				wasEdge := pad.edge
 				pad.move(pos, now)
 				if !pad.edge && !a.shouldHideVirtualTrackpad() {
+					if wasEdge {
+						// Clean horizontal escape from edge zone: seed vpad from
+						// the original press anchor before delivering move events.
+						a.desktop.vpad.onPointerPress(ui.Point{X: float32(pad.start.x), Y: float32(pad.start.y)}, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, pad.pressed)
+					}
 					a.desktop.vpad.onPointerMove(localPt, ui.Rect{W: bounds.W, H: bounds.H}, a.desktop.isTablet(), pad.dragging, now)
 					if a.desktop.vpad.phase == vpadVisible || a.desktop.vpad.alpha > 0 {
 						area.Repaint()
@@ -2966,10 +2982,11 @@ func (a *app) fullscreenPad(area ui.Element) {
 		case ui.PointerRelease, ui.PointerCancel:
 			canceled := e.Kind == ui.PointerCancel || !pressAccepted || multiActive || pressGestureGen != a.gestureGen
 			pressAccepted = false
+			wasEdge := pad.edge
 			if pad.down || canceled {
 				pad.release(now, canceled)
 			}
-			if !multiActive || a.desktop.vpad.phase == vpadArmed {
+			if !wasEdge && (!multiActive || a.desktop.vpad.phase == vpadArmed) {
 				a.desktop.vpad.onPointerRelease(canceled, now)
 				if a.desktop.vpad.alpha > 0 || a.desktop.vpad.phase == vpadLinger {
 					area.Repaint()

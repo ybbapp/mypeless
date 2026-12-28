@@ -782,8 +782,9 @@ func (a *app) shouldHideVirtualTrackpad() bool {
 	if a.pad.switching || a.pad.SwitchCancelActive {
 		return true
 	}
-	// Never interfere when the user is operating the dedicated bottom trackpad.
-	if a.pad.down && !a.pad.fullscreenCanvas {
+	// Never interfere when the user is operating the dedicated bottom trackpad
+	// or scrolling along the portrait desktop edge rail.
+	if a.pad.down && (!a.pad.fullscreenCanvas || a.pad.edge) {
 		return true
 	}
 	return false
