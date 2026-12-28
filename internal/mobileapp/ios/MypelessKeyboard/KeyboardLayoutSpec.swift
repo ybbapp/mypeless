@@ -547,6 +547,8 @@ enum HostVoiceBridgeSpec {
 
     static let proxyRequestAccount = "proxyReq"
     static let proxyStateAccount = "proxyState"
+    static let hostProxyAccount = "hostProxyState"
+    static let hostProxyHeartbeatMaxAgeSeconds: TimeInterval = 45
 
     static func proxyRequestNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.proxy.request", isBeta: isBeta)
@@ -554,6 +556,52 @@ enum HostVoiceBridgeSpec {
 
     static func proxyResponseNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.proxy.response", isBeta: isBeta)
+    }
+
+    static func proxyStateUpdatedNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.proxy.state.updated", isBeta: isBeta)
+    }
+
+    struct HostProxyStateSnapshot: Equatable, Sendable {
+        let canProxy: Bool
+        let activeHostID: String
+        let hostName: String
+        let aiConfigured: Bool
+        let aiConfiguredKnown: Bool
+        let sttLabel: String
+        let heartbeatTs: TimeInterval
+
+        static func from(payload: [String: Any]?) -> HostProxyStateSnapshot? {
+            guard let payload else { return nil }
+            let canProxy = payload["canProxy"] as? Bool ?? false
+            let activeHostID = (payload["activeHostID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hostName = (payload["hostName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let aiExplicit = (payload["aiConfigured"] as? Bool) ?? (payload["ai"] as? Bool)
+            let sttLabel = (payload["sttLabel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let heartbeatTs: TimeInterval
+            if let d = payload["heartbeatTs"] as? Double {
+                heartbeatTs = d
+            } else if let n = payload["heartbeatTs"] as? NSNumber, !(payload["heartbeatTs"] is Bool) {
+                heartbeatTs = n.doubleValue
+            } else {
+                heartbeatTs = 0
+            }
+            return HostProxyStateSnapshot(
+                canProxy: canProxy,
+                activeHostID: activeHostID,
+                hostName: hostName,
+                aiConfigured: aiExplicit ?? false,
+                aiConfiguredKnown: aiExplicit != nil,
+                sttLabel: sttLabel,
+                heartbeatTs: heartbeatTs
+            )
+        }
+
+        func isFresh(now: TimeInterval, maxAge: TimeInterval = HostVoiceBridgeSpec.hostProxyHeartbeatMaxAgeSeconds) -> Bool {
+            guard canProxy, heartbeatTs > 0 else { return false }
+            guard heartbeatTs <= now + 5.0 else { return false }
+            return (now - heartbeatTs) <= maxAge
+        }
     }
 
     static func isArmed(payload: [String: Any]?, now: TimeInterval) -> Bool {
@@ -1500,7 +1548,8 @@ enum VoiceDeckTelemetryFormatter {
         isDiscovering: Bool,
         isLocal: Bool,
         latencyMs: Int,
-        maxCols: Int = 28
+        maxCols: Int = 28,
+        isHostProxy: Bool = false
     ) -> String {
         guard hasFullAccess else { return "未开启完全访问" }
         guard hasHosts else { return "未配对电脑" }
@@ -1508,18 +1557,24 @@ enum VoiceDeckTelemetryFormatter {
         guard isConnected else {
             return isDiscovering ? "\(cleanName) · 探测中" : "\(cleanName) · 离线"
         }
-        let routeWide = isLocal ? "局域网直连" : "在线"
-        let routeShort = isLocal ? "局域网" : "在线"
+        let routeWide = isHostProxy ? "宿主通道" : (isLocal ? "局域网直连" : "在线")
+        let routeShort = isHostProxy ? "宿主" : (isLocal ? "局域网" : "在线")
         let lat = latencyMs > 0 ? "\(latencyMs)ms" : ""
 
         var candidates = [String]()
-        if !lat.isEmpty {
-            candidates.append("\(cleanName) · \(routeWide) · \(lat)")
-            candidates.append("\(cleanName) · \(routeShort) · \(lat)")
+        if isHostProxy {
+            candidates.append("\(cleanName) · 宿主通道")
+            candidates.append("\(cleanName) · 宿主")
+            candidates.append(cleanName)
+        } else {
+            if !lat.isEmpty {
+                candidates.append("\(cleanName) · \(routeWide) · \(lat)")
+                candidates.append("\(cleanName) · \(routeShort) · \(lat)")
+            }
+            candidates.append("\(cleanName) · \(routeWide)")
+            candidates.append("\(cleanName) · \(routeShort)")
+            candidates.append(cleanName)
         }
-        candidates.append("\(cleanName) · \(routeWide)")
-        candidates.append("\(cleanName) · \(routeShort)")
-        candidates.append(cleanName)
 
         guard maxCols > 0 else { return candidates[0] }
         for c in candidates where VoicePopQueue.visualColumns(c) <= maxCols {

@@ -429,6 +429,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         checkBridge()
         hostVoiceBridge.handleDidBecomeActive()
+        persistHostProxyState(notify: true)
     }
 
     @objc private func enteredBackground() {
@@ -440,6 +441,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         cancelBridge()
         syncProximityMonitoring()
         hostVoiceBridge.handleDidEnterBackground()
+        // Without background audio/CallKit keep-alive iOS suspends the host process promptly,
+        // so mark compute proxy unavailable immediately to save the keyboard a 300ms dead wait.
+        let keepAliveActive = hasBackgroundKeepAlive || hostVoiceBridge.isArmed
+        persistHostProxyState(notify: true, forceCanProxy: keepAliveActive ? nil : false)
         PluginHost.emit("remoteinput", "background")
     }
 
@@ -939,6 +944,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var liveActiveHostID = ""
     private var liveHostName = ""
     private var liveConnectedIP = ""
+    private var liveHostAIConfigured: Bool?
+    private var liveHostSTTLabel = ""
 
     fileprivate var canProxyCompute: Bool {
         hostStateLock.withLock { liveHostConnected && liveHostCanProxy }
@@ -948,14 +955,71 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         hostStateLock.withLock { liveActiveHostID }
     }
 
+    fileprivate func hostProxyMetadataPayload(forceCanProxy: Bool? = nil) -> [String: Any] {
+        let snap = hostStateLock.withLock {
+            (
+                connected: liveHostConnected,
+                canProxy: liveHostCanProxy,
+                activeHostID: liveActiveHostID,
+                hostName: liveHostName,
+                aiConfigured: liveHostAIConfigured,
+                sttLabel: liveHostSTTLabel
+            )
+        }
+        var aiConfigured = snap.aiConfigured
+        var sttLabel = snap.sttLabel
+        var hostName = snap.hostName
+        if aiConfigured == nil || sttLabel.isEmpty || hostName.isEmpty {
+            if let config = IMEStore.load() {
+                let candidates = (config["hosts"] as? [[String: Any]]) ?? [config]
+                let matched = candidates.first { item in
+                    guard !snap.activeHostID.isEmpty, let token = item["computeToken"] as? String else { return false }
+                    return IMEStore.matchesHostID(token, id: snap.activeHostID)
+                } ?? (snap.activeHostID.isEmpty ? candidates.first : nil)
+                if let matched {
+                    if aiConfigured == nil {
+                        aiConfigured = (matched["aiConfigured"] as? Bool) ?? (matched["ai"] as? Bool)
+                    }
+                    if sttLabel.isEmpty {
+                        sttLabel = ((matched["sttLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if hostName.isEmpty {
+                        hostName = ((matched["hostName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
+        let effectiveCanProxy = forceCanProxy ?? (snap.connected && snap.canProxy)
+        var payload: [String: Any] = [
+            "canProxy": effectiveCanProxy,
+            "activeHostID": snap.activeHostID,
+            "hostName": hostName,
+            "sttLabel": sttLabel,
+            "heartbeatTs": effectiveCanProxy ? Date().timeIntervalSince1970 : 0
+        ]
+        if let aiConfigured {
+            payload["aiConfigured"] = aiConfigured
+        }
+        return payload
+    }
+
+    fileprivate func persistHostProxyState(notify: Bool, forceCanProxy: Bool? = nil) {
+        hostVoiceBridge.persistHostProxyState(notify: notify, forceCanProxy: forceCanProxy)
+    }
+
     private func updateLiveHostState(_ args: [String: Any]) {
+        let aiExplicit = (args["aiConfigured"] as? Bool) ?? (args["ai"] as? Bool)
+        let sttExplicit = ((args["sttLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         hostStateLock.withLock {
             liveHostConnected = args["connected"] as? Bool == true
             liveHostCanProxy = args["canProxy"] as? Bool == true
             liveActiveHostID = (args["activeHostID"] as? String ?? "").lowercased()
             liveHostName = args["hostName"] as? String ?? ""
             liveConnectedIP = args["connectedIP"] as? String ?? ""
+            liveHostAIConfigured = aiExplicit
+            liveHostSTTLabel = sttExplicit
         }
+        persistHostProxyState(notify: true)
     }
 
     private func saveIMEConfig(_ config: [String: Any]) throws {
@@ -971,6 +1035,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         try IMEStore.save((config["ip"] as? String ?? "").isEmpty ? nil : config)
         IMEStore.notifyConfigUpdated()
+        if canProxyCompute {
+            persistHostProxyState(notify: true)
+        }
     }
 
     private func loadIMEConfig() -> [String: Any]? { IMEStore.load() }
@@ -1242,7 +1309,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         do {
             switch method {
             case "screenVideoCapabilities":
-                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), "hevcMain444": false]))
+                // Conservative: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) alone does not verify
+                // 10-bit IOSurface zero-copy compatibility; keep Main10 off to avoid Mac encoder rebuild & NV12 fallback.
+                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": false, "hevcMain444": false]))
             case "applyIMEPack", "imePackState":
                 IMEPackStore.writer.async {
                     do {
@@ -2144,8 +2213,10 @@ private final class HostVoiceBridge {
     private static let stateNotification = ("mypeless.ime.voice.state" + channelSuffix) as CFString
     private static let proxyRequestNotification = ("mypeless.ime.proxy.request" + channelSuffix) as CFString
     private static let proxyResponseNotification = ("mypeless.ime.proxy.response" + channelSuffix) as CFString
+    private static let proxyStateUpdatedNotification = ("mypeless.ime.proxy.state.updated" + channelSuffix) as CFString
     private static let proxyRequestAccount = "proxyReq"
     private static let proxyStateAccount = "proxyState"
+    private static let hostProxyAccount = "hostProxyState"
 
     private static let armedAccount = "voiceArmed"
     private static let commandAccount = "voiceCmd"
@@ -2265,8 +2336,9 @@ private final class HostVoiceBridge {
                 }
             }, event, nil, .deliverImmediately)
         }
-        // Clear any stale armed record left over from a previous terminated process.
+        // Clear any stale armed & proxy records left over from a previous terminated process.
         persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
+        persistHostProxyState(notify: false, forceCanProxy: false)
         preprepareEngine()
     }
 
@@ -2369,6 +2441,9 @@ private final class HostVoiceBridge {
         armedUntil = now + Self.idleTimeoutSeconds
         startHeartbeatTimer()
         persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+        if owner?.canProxyCompute == true {
+            persistHostProxyState(notify: true)
+        }
         syncLiveActivity(phase: .armed)
     }
 
@@ -2402,6 +2477,9 @@ private final class HostVoiceBridge {
         armedUntil = now + Self.idleTimeoutSeconds
         startHeartbeatTimer()
         persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+        if owner?.canProxyCompute == true {
+            persistHostProxyState(notify: true)
+        }
         syncLiveActivity(phase: .armed)
     }
 
@@ -2528,6 +2606,9 @@ private final class HostVoiceBridge {
         syncLiveActivity(phase: nil)
         if wasArmed || notifyKeyboard {
             persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
+            if notifyKeyboard && owner?.hasBackgroundKeepAlive != true && UIApplication.shared.applicationState != .active {
+                persistHostProxyState(notify: true, forceCanProxy: false)
+            }
             if notifyKeyboard {
                 publishVoiceState(sessionID: activeSid ?? "",
                                   phase: "disarmed",
@@ -2754,6 +2835,9 @@ private final class HostVoiceBridge {
                 return
             }
             self.persistArmedState(armed: true, armedAt: self.armedAt, armedUntil: self.armedUntil, notify: false)
+            if self.owner?.canProxyCompute == true {
+                self.persistHostProxyState(notify: false)
+            }
             self.refreshCardUI()
         }
     }
@@ -2779,7 +2863,11 @@ private final class HostVoiceBridge {
                 let raw = (args["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 let model = (args["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 let polished = args["polished"] as? Bool ?? false
-                cb.onDone(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: args, telemetry: IMEStreamTelemetry()), nil)
+                var telemetry = IMEStreamTelemetry.parse(from: args)
+                if let nested = args["telemetry"] as? [String: Any] {
+                    telemetry.merge(IMEStreamTelemetry.parse(from: nested))
+                }
+                cb.onDone(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: args, telemetry: telemetry), nil)
             } else {
                 cb.onDone(nil, args["error"] as? String ?? "compute_failed")
             }
@@ -2874,13 +2962,17 @@ private final class HostVoiceBridge {
                         IMEStore.removeTempProxyAudio(audioPath)
                         guard let self else { return }
                         if let result, !result.text.isEmpty {
-                            self.publishProxyState([
+                            var payload: [String: Any] = [
                                 "id": id, "type": "result", "ok": true,
                                 "text": result.text,
                                 "rawText": result.rawText ?? raw,
                                 "aiModel": result.aiModel ?? model,
                                 "polished": result.polished
-                            ])
+                            ]
+                            if !result.telemetry.isEmpty {
+                                payload["telemetry"] = result.telemetry.toDictionary()
+                            }
+                            self.publishProxyState(payload)
                         } else {
                             self.publishProxyState([
                                 "id": id, "type": "result", "ok": false,
@@ -3322,6 +3414,21 @@ private final class HostVoiceBridge {
     private func stopTelemetryAndLimits() {
         telemetryTimer?.invalidate(); telemetryTimer = nil
         maxDurationTimer?.invalidate(); maxDurationTimer = nil
+    }
+
+    func persistHostProxyState(notify: Bool, forceCanProxy: Bool? = nil) {
+        storeQueue.async { [weak self] in
+            guard let owner = self?.owner else { return }
+            let payload = owner.hostProxyMetadataPayload(forceCanProxy: forceCanProxy)
+            try? IMEStore.save(payload, account: Self.hostProxyAccount)
+            if notify {
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(Self.proxyStateUpdatedNotification),
+                    nil, nil, true
+                )
+            }
+        }
     }
 
     private func persistArmedState(armed: Bool, armedAt: TimeInterval, armedUntil: TimeInterval, notify: Bool) {

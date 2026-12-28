@@ -333,6 +333,7 @@ final class VoiceDeckView: UIView {
         var isConnected: Bool = false
         var isDiscovering: Bool = false
         var isLocalRoute: Bool = false
+        var isHostProxy: Bool = false
         var latencyMs: Int = 0
         var telemetry: VoiceDeckRouteTelemetry = VoiceDeckRouteTelemetry()
         var hostVoiceArmed: Bool = false
@@ -1318,7 +1319,8 @@ final class VoiceDeckView: UIView {
             isDiscovering: state.isDiscovering,
             isLocal: state.isLocalRoute,
             latencyMs: state.latencyMs,
-            maxCols: hostColBudget
+            maxCols: hostColBudget,
+            isHostProxy: state.isHostProxy
         )
         hostTitleLabel.text = hostText
         let hostTextW = ceil((hostText as NSString).size(withAttributes: [.font: hostTitleLabel.font as Any]).width)

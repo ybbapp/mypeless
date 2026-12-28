@@ -79,7 +79,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private static let persistedProcessingMaxAgeSeconds: TimeInterval = 90.0
     private static var warmRouteCache: WarmRouteCache?
     private let persistedProcessingTaskKey = "mypeless.ime.activeProcessingTask"
+    private let persistedRouteSnapshotKey = "mypeless.ime.routeSnapshot.v1"
 
+    private var hostProxyState: HostVoiceBridgeSpec.HostProxyStateSnapshot?
     private var lastConfigRevision = -1
     private var lastVerifiedRoutesAt: TimeInterval = 0
     private var lastVerifiedConfigRevision = -1
@@ -404,11 +406,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyResponse, object: nil) }
         }, HostVoiceBridgeSpec.proxyResponseNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyStateUpdated, object: nil) }
+        }, HostVoiceBridgeSpec.proxyStateUpdatedNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleSyncedClipboardUpdated), name: .imeSyncedClipboardUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleConfigUpdatedNotification), name: .imeConfigUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyResponseNotification), name: .imeProxyResponse, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleProxyStateUpdatedNotification), name: .imeProxyStateUpdated, object: nil)
         loadSupplementaryLexicon()
     }
 
@@ -466,6 +472,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         // Preserve in-process warm route cache across keyboard dismiss/reappear to avoid amnesia re-probes.
         if !hasFullAccess {
             Self.warmRouteCache = nil
+            hostProxyState = nil
+            sharedDefaults.removeObject(forKey: persistedRouteSnapshotKey)
             host = nil
             routes = []
             hosts = []
@@ -627,10 +635,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             var loadedMode = "followHost"
             var loadedRevision = -1
             var armed = false
+            var loadedProxyState: HostVoiceBridgeSpec.HostProxyStateSnapshot?
             if fullAccess {
                 armed = HostVoiceBridgeSpec.isArmed(
                     payload: IMEStore.load(HostVoiceBridgeSpec.armedAccount),
                     now: Date().timeIntervalSince1970
+                )
+                loadedProxyState = HostVoiceBridgeSpec.HostProxyStateSnapshot.from(
+                    payload: IMEStore.load(HostVoiceBridgeSpec.hostProxyAccount)
                 )
             }
             if fullAccess, let config = IMEStore.load() {
@@ -663,6 +675,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 guard let self, self.visible, self.appearGeneration == appearGeneration else { return }
 
                 self.hostVoiceArmed = armed
+                self.hostProxyState = loadedProxyState
                 self.topStrip.setVoiceArmed(armed)
 
                 if let rawHeight = prefs?["keyboardHeight"] as? String {
@@ -704,10 +717,26 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     } else if self.host == nil || prevHostsCount == 0 {
                         self.host = self.route?.config
                     }
+                    // Cold-start recovery: restore non-sensitive verified HTTP route snapshot from App Group
+                    // so the keyboard never flashes offline/amnesia after iOS Jetsam restarts the extension.
+                    var restoredSnapshotAge: TimeInterval?
+                    if self.routes.isEmpty && !loadedHosts.isEmpty {
+                        if let restored = self.restorePersistedRouteSnapshot(hosts: loadedHosts, revision: loadedRevision) {
+                            self.routes = restored.routes
+                            self.host = self.route?.config
+                            restoredSnapshotAge = restored.ageSeconds
+                            if restored.revisionMatches && restored.ageSeconds < Self.routeFreshnessWindowSeconds {
+                                self.lastVerifiedConfigRevision = loadedRevision
+                                self.lastVerifiedRoutesAt = max(0.01, ProcessInfo.processInfo.systemUptime - restored.ageSeconds)
+                            }
+                            self.saveWarmRouteCache()
+                        }
+                    }
                     let configChanged = prevActive != loadedActiveID ||
                         prevHostsCount != loadedHosts.count ||
                         loadedRevision != self.lastVerifiedConfigRevision
-                    if configChanged || !self.isRouteCacheFresh(revision: loadedRevision) {
+                    let snapshotStale = restoredSnapshotAge.map { $0 >= Self.routeFreshnessWindowSeconds } ?? false
+                    if configChanged || snapshotStale || !self.isRouteCacheFresh(revision: loadedRevision) {
                         self.refreshRoutes()
                     }
                     self.triggerDomainSync(hostConfig: self.host)
@@ -2178,10 +2207,32 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         syncTopStripMode()
     }
 
+    private func isHostProxyFresh(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        guard hasFullAccess, !secure, let proxy = hostProxyState else { return false }
+        guard proxy.canProxy else { return false }
+        // If user explicitly pinned a different host, do not proxy through an unrelated host connection.
+        if let pinnedID = pinnedChoiceID, !pinnedID.isEmpty,
+           !proxy.activeHostID.isEmpty,
+           proxy.activeHostID != pinnedID.lowercased() {
+            let matchesPinned = choice.flatMap { idx -> Bool? in
+                guard hosts.indices.contains(idx), let token = hosts[idx]["computeToken"] as? String else { return nil }
+                return IMEStore.matchesHostID(token, id: proxy.activeHostID)
+            } ?? false
+            if !matchesPinned { return false }
+        }
+        if proxy.isFresh(now: now) { return true }
+        return hostVoiceArmed && proxy.heartbeatTs > 0
+    }
+
+    private var canUseAIPolish: Bool {
+        if route?.ai == true { return true }
+        return isHostProxyFresh() && hostProxyState?.aiConfigured == true
+    }
+
     private var currentDotTone: TopStripView.DotTone {
         if !hasFullAccess || hosts.isEmpty {
             return .offline
-        } else if route != nil {
+        } else if route != nil || isHostProxyFresh() {
             return .ready
         } else if discovery != nil {
             return .discovering
@@ -2241,24 +2292,44 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         var rows = [DrawerPanelView.HostRow]()
-        let autoOnline = route != nil
+        let proxyFresh = isHostProxyFresh()
+        let autoOnline = route != nil || proxyFresh
         let autoTitle = choice != nil ? "已固定 · 恢复自动跟随" : "自动（跟随宿主 · 局域网优先）"
+        let autoDetail: String
+        if proxyFresh {
+            autoDetail = canUseAIPolish ? "宿主通道 · AI" : "宿主通道"
+        } else if let r = route {
+            let ai = r.ai == true ? " · AI" : ""
+            autoDetail = "直连 · \(r.milliseconds)ms\(ai)"
+        } else {
+            autoDetail = discovery != nil ? "探测中…" : "离线"
+        }
         rows.append(DrawerPanelView.HostRow(
             index: nil,
             title: autoTitle,
-            detail: autoOnline ? "已就绪" : (discovery != nil ? "探测中…" : "离线"),
+            detail: autoDetail,
             dotColor: autoOnline ? Palette.mint : (discovery != nil ? Palette.amber : Palette.rgb(0x94a3b8)),
             selected: choice == nil
         ))
         for (i, item) in hosts.enumerated() {
             let title = item["hostName"] as? String ?? "电脑"
-            let isHostActive = item["computeToken"].flatMap { $0 as? String }.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false
+            let token = item["computeToken"] as? String
+            let isHostActive = token.map { IMEStore.matchesHostID($0, id: activeHostID) } ?? false
+            let isProxyMatch = proxyFresh && (token.flatMap { t in
+                guard let pid = hostProxyState?.activeHostID, !pid.isEmpty else { return false }
+                return IMEStore.matchesHostID(t, id: pid)
+            } ?? false)
             let detail: String
             let dotColor: UIColor
-            if let r = routes.first(where: { $0.index == i }) {
+            if isProxyMatch {
+                let aiFlag: Bool? = routeForIndex(i)?.ai ?? (hostProxyState?.aiConfiguredKnown == true ? hostProxyState?.aiConfigured : nil)
+                let ai = aiFlag == true ? " · AI" : (aiFlag == false ? " · 无AI" : "")
+                detail = "宿主通道\(ai)"
+                dotColor = Palette.mint
+            } else if let r = routes.first(where: { $0.index == i }) {
                 let net = r.local ? "局域网" : "远程"
                 let ai = r.ai == true ? " · AI" : (r.ai == false ? " · 无AI" : "")
-                let tag = (choice == nil && isHostActive) ? "宿主 · " : ""
+                let tag = (choice == nil && isHostActive) ? "宿主 · " : "直连 · "
                 detail = "\(tag)\(net) \(r.milliseconds)ms\(ai)"
                 dotColor = Palette.mint
             } else if discovery != nil {
@@ -2273,6 +2344,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             ))
         }
         drawerPanel.updateHosts(rows)
+    }
+
+    private func routeForIndex(_ index: Int) -> IMEEndpoint? {
+        routes.first(where: { $0.index == index })
     }
 
     private func selectHost(_ index: Int?) {
@@ -2354,6 +2429,30 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 } else {
                     self.updateStatusDot()
                     self.updatePolish()
+                }
+            }
+        }
+    }
+
+    @objc private func handleProxyStateUpdatedNotification() {
+        guard visible, hasFullAccess else { return }
+        storeQueue.async { [weak self] in
+            let snap = HostVoiceBridgeSpec.HostProxyStateSnapshot.from(
+                payload: IMEStore.load(HostVoiceBridgeSpec.hostProxyAccount)
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.hasFullAccess else { return }
+                let changed = self.hostProxyState != snap
+                self.hostProxyState = snap
+                guard changed else { return }
+                if self.drawerOpen {
+                    self.refreshDrawerHosts()
+                    self.refreshDrawerTopStrip()
+                }
+                self.updateStatusDot()
+                self.updatePolish()
+                if self.showingVoice {
+                    self.render()
                 }
             }
         }
@@ -2449,7 +2548,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         let raw = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                         let model = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                         let polished = state["polished"] as? Bool ?? false
-                        onDone?(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: state, telemetry: IMEStreamTelemetry()))
+                        var telemetry = IMEStreamTelemetry.parse(from: state)
+                        if let nested = state["telemetry"] as? [String: Any] {
+                            telemetry.merge(IMEStreamTelemetry.parse(from: nested))
+                        }
+                        onDone?(IMEStreamResult(text: text, rawText: raw, aiModel: model, polished: polished, rawJSON: state, telemetry: telemetry))
                     } else {
                         let err = state["error"] as? String ?? ""
                         if (!acked || err == "host_offline" || err == "session_closed" || err == "send_failed"), let fallback {
@@ -2468,11 +2571,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             drawerPanel.showBanner("请先开启键盘完全访问权限")
             return
         }
-        if hosts.isEmpty || host == nil {
+        if hosts.isEmpty || (host == nil && !isHostProxyFresh()) {
             drawerPanel.showBanner("当前未连接电脑")
             return
         }
-        if route?.ai != true {
+        if !canUseAIPolish {
             drawerPanel.showBanner("当前电脑未配置 AI 润色")
             return
         }
@@ -2531,6 +2634,30 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             configRevision: lastVerifiedConfigRevision,
             verifiedAt: lastVerifiedRoutesAt
         )
+        let snapshot: [String: Any] = [
+            "configRevision": lastVerifiedConfigRevision,
+            "verifiedAtWallTime": Date().timeIntervalSince1970,
+            "routes": routes.map { $0.snapshotDictionary() }
+        ]
+        sharedDefaults.set(snapshot, forKey: persistedRouteSnapshotKey)
+    }
+
+    private func restorePersistedRouteSnapshot(
+        hosts loadedHosts: [[String: Any]],
+        revision loadedRevision: Int
+    ) -> (routes: [IMEEndpoint], revisionMatches: Bool, ageSeconds: TimeInterval)? {
+        guard let snap = sharedDefaults.object(forKey: persistedRouteSnapshotKey) as? [String: Any],
+              let rawRoutes = snap["routes"] as? [[String: Any]], !rawRoutes.isEmpty else {
+            return nil
+        }
+        let savedRev = snap["configRevision"] as? Int ?? -1
+        let savedWall = snap["verifiedAtWallTime"] as? Double ?? 0
+        let age = savedWall > 0 ? max(0, Date().timeIntervalSince1970 - savedWall) : .greatestFiniteMagnitude
+        // Discard snapshots older than 24h to avoid presenting very stale LAN IPs.
+        guard age < 86400 else { return nil }
+        let restored = rawRoutes.compactMap { IMEEndpoint.fromSnapshot($0, hosts: loadedHosts) }
+        guard !restored.isEmpty else { return nil }
+        return (restored, savedRev == loadedRevision, age)
     }
 
     private func clearMarkedTextBeforeDisappear() {
@@ -2847,7 +2974,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func updatePolish() {
-        let canCheck = !secure && phase == .idle && hasFullAccess && route?.ai == true &&
+        let canCheck = !secure && phase == .idle && hasFullAccess && canUseAIPolish &&
             pending == nil && !session.composing
         guard canCheck else {
             topStrip.setPolishVisible(false, animated: visible)
@@ -2926,6 +3053,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 capsuleStageDetail: r.capsuleStageDetail,
                 sharedMicActive: r.sharedMicActive
             )
+        }
+        if isHostProxyFresh(), let proxy = hostProxyState {
+            if t.sttLabel.isEmpty && !proxy.sttLabel.isEmpty { t.sttLabel = proxy.sttLabel }
+            if t.aiConfigured == nil && proxy.aiConfiguredKnown { t.aiConfigured = proxy.aiConfigured }
         }
         if let v = liveTelemetryPatch.stt { t.stt = v }
         if let v = liveTelemetryPatch.sttModel { t.sttModel = v }
@@ -3113,6 +3244,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             : needsVoiceArm ? "前往 Mypeless 开启麦克风"
             : "打开主 App 录音"
 
+        let proxyFresh = isHostProxyFresh()
         let deckState = VoiceDeckView.State(
             phase: deckPhase,
             stageMode: recoveryInfo.stageMode,
@@ -3120,9 +3252,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             hasHosts: !hosts.isEmpty,
             hostCount: hosts.count,
             hostName: label,
-            isConnected: route != nil,
+            isConnected: route != nil || proxyFresh,
             isDiscovering: discovery != nil,
             isLocalRoute: route?.local ?? false,
+            isHostProxy: proxyFresh,
             latencyMs: route?.milliseconds ?? 0,
             telemetry: telemetry,
             hostVoiceArmed: hostVoiceArmed,
@@ -3167,8 +3300,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
             return "正在处理"
         }
+        let proxyFresh = isHostProxyFresh()
+        if proxyFresh {
+            if canUseAIPolish { return "宿主通道 · AI" }
+            return (hostProxyState?.aiConfiguredKnown == true) ? "宿主通道 · 无AI" : "宿主通道"
+        }
         guard let route else { return discovery != nil ? "探测中…" : "离线" }
-        return route.ai == nil ? "AI 状态未知" : route.ai == true ? "已就绪 · AI" : "就绪 · 未配置 AI"
+        return route.ai == nil ? "直连 · AI未知" : route.ai == true ? "直连 · AI" : "直连 · 无AI"
     }
 
     private struct DeckStageContent {
@@ -3756,7 +3894,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     @objc private func polish() {
         dismissRevertToRaw(syncStrip: false)
-        guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess, prepareVoice() else { return }
+        guard phase == .idle, pending == nil, canUseAIPolish, hasFullAccess, prepareVoice() else { return }
         generation += 1
         guard let text = polishSource, !text.isEmpty, fingerprint != nil else {
             fail("请将光标移到文字末尾")
@@ -3879,8 +4017,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 self.submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
             }
         }
-        if shared == nil {
-            // Try Phase 2 host compute proxy first (300ms ping ack); PCM strictly uses App Group temp file.
+        if shared == nil && isHostProxyFresh() {
+            // Host compute proxy is confirmed fresh online: try it first (300ms ping ack),
+            // falling back to direct HTTP Keep-Alive on timeout/offline.
+            // When host proxy is unavailable/suspended, skip this branch entirely (0ms direct HTTP).
             cancelActiveProxyRequest()
             let pid = "kb-\(UUID().uuidString)"
             var tempURL: URL?
@@ -4737,4 +4877,5 @@ private extension Notification.Name {
     static let imeSyncedClipboardUpdated = Notification.Name("mypeless.ime.clipboard.updated")
     static let imeConfigUpdated = Notification.Name("mypeless.ime.config.updated")
     static let imeProxyResponse = Notification.Name("mypeless.ime.proxy.response")
+    static let imeProxyStateUpdated = Notification.Name("mypeless.ime.proxy.state.updated")
 }

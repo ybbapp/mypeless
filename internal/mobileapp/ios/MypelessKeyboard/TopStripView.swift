@@ -31,6 +31,14 @@ final class TopStripView: UIView {
         var pressedFill: UIColor = Palette.pressed { didSet { updateVisuals() } }
         var defaultBorderColor: UIColor = Palette.border { didSet { updateBorder() } }
         var activeBorderColor: UIColor? { didSet { updateBorder() } }
+        var chromeAlpha: CGFloat = 1.0 {
+            didSet {
+                if oldValue != chromeAlpha {
+                    updateVisuals()
+                    updateBorder()
+                }
+            }
+        }
         var squircleRadius: CGFloat = 10 {
             didSet {
                 if oldValue != squircleRadius { setNeedsLayout() }
@@ -83,14 +91,16 @@ final class TopStripView: UIView {
 
         private func updateVisuals() {
             let dark = traitCollection.userInterfaceStyle == .dark
-            backgroundColor = isHighlighted ? pressedFill : normalFill
+            let base = isHighlighted ? pressedFill : normalFill
+            backgroundColor = chromeAlpha >= 0.999 ? base : base.withAlphaComponent(base.resolvedColor(with: traitCollection).cgColor.alpha * chromeAlpha)
             layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-            layer.shadowOpacity = dark ? 0.14 : 0.07
+            layer.shadowOpacity = Float((dark ? 0.14 : 0.07) * Double(chromeAlpha))
         }
 
         private func updateBorder() {
             let border = activeBorderColor ?? defaultBorderColor
-            layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
+            let resolved = border.resolvedColor(with: traitCollection)
+            layer.borderColor = chromeAlpha >= 0.999 ? resolved.cgColor : resolved.withAlphaComponent(resolved.cgColor.alpha * chromeAlpha).cgColor
         }
     }
 
@@ -376,24 +386,26 @@ final class TopStripView: UIView {
 
     // Idle & Clipboard container
     private let idleContainer = UIView()
+    private let polishButton = ElevatedPillButton(type: .custom)
+    private let polishIconView = UIImageView()
+
+    // Single persistent left brand/status anchor (promoted above mode containers, 0pt jump)
     private let drawerButton = ElevatedPillButton(type: .custom)
     private let drawerIconView = UIImageView()
     private let statusDot = UIView()
-    private let polishButton = ElevatedPillButton(type: .custom)
-    private let polishIconView = UIImageView()
+    private let drawerAnchorDivider = UIView()
+    private var currentDotTone: DotTone = .offline
+
+    // Single persistent morphing right voice/compute pill (promoted above mode containers, 0pt jump)
+    private let voiceLeadingDivider = UIView()
     private let voiceButton = ElevatedPillButton(type: .custom)
     private let voiceIconView = UIImageView()
     private let voiceTitleLabel = UILabel()
     private let voiceArmedDot = UIView()
-
-    // Persistent compact circular voice trigger for .association & .englishSuggestions
-    private let quickVoiceContainer = UIView()
-    private let quickVoiceDivider = UIView()
-    private let quickVoiceButton = ElevatedPillButton(type: .custom)
-    private let quickVoiceIconView = UIImageView()
-    private let quickVoiceArmedDot = UIView()
     private var voiceArmed = false
     private var voiceEnabled = true
+    private var morphAnimator: UIViewPropertyAnimator?
+    private var morphGeneration: Int = 0
 
     // Drawer header container (zero height jump, reuses 44pt/36pt strip)
     private let drawerContainer = UIView()
@@ -416,10 +428,8 @@ final class TopStripView: UIView {
     private var autofillPrompt: InputFieldProfile.AutofillPrompt?
     private var revertToRawVisible = false
 
-    // English suggestions wrapper (adds left [⊞] button)
+    // English suggestions wrapper (left anchor is owned persistently by TopStripView)
     private let englishContainer = UIView()
-    private let englishBackButton = UIButton(type: .system)
-    private let englishBackDivider = UIView()
 
     // Voice mode strip
     private let voiceContainer = UIView()
@@ -446,9 +456,8 @@ final class TopStripView: UIView {
 
         addSubview(candidateBar)
         candidateBar.isHidden = true
-        candidateBar.onBackToToolbar = { [weak self] in self?.onReturnFromSuggestions?() }
 
-        setupQuickVoice()
+        setupPersistentAnchors()
 
         bottomHairline.isUserInteractionEnabled = false
         bottomHairline.backgroundColor = Palette.border
@@ -472,62 +481,19 @@ final class TopStripView: UIView {
     private func setupIdleAndClipboard() {
         addSubview(idleContainer)
 
-        drawerButton.accessibilityLabel = "快捷功能与主机切换"
-        drawerButton.addAction(UIAction { [weak self] _ in self?.onToggleDrawer?() }, for: .touchUpInside)
-        idleContainer.addSubview(drawerButton)
-
-        drawerIconView.contentMode = .center
-        drawerIconView.isUserInteractionEnabled = false
-        drawerButton.addSubview(drawerIconView)
-
-        statusDot.isUserInteractionEnabled = false
-        statusDot.layer.cornerRadius = 3.25
-        statusDot.layer.borderWidth = 0.5
-        statusDot.layer.shadowOffset = .zero
-        statusDot.layer.shadowRadius = 2.5
-        statusDot.backgroundColor = DotTone.offline.color
-        updateStatusDotAppearance()
-        drawerButton.addSubview(statusDot)
-
         polishButton.accessibilityLabel = "AI 润色"
         polishButton.normalFill = Palette.indigoSoft
         polishButton.pressedFill = Palette.indigoSoftPressed
         polishButton.defaultBorderColor = Palette.indigoSoftBorder
         polishButton.isHidden = true
         polishButton.alpha = 0
+        polishButton.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
         polishButton.addAction(UIAction { [weak self] _ in self?.onPolish?() }, for: .touchUpInside)
         idleContainer.addSubview(polishButton)
 
         polishIconView.contentMode = .center
         polishIconView.isUserInteractionEnabled = false
         polishButton.addSubview(polishIconView)
-
-        voiceButton.accessibilityLabel = "开始语音输入"
-        voiceButton.normalFill = Palette.mintSoft
-        voiceButton.pressedFill = Palette.mintSoftPressed
-        voiceButton.defaultBorderColor = Palette.mintSoftBorder
-        voiceButton.addAction(UIAction { [weak self] _ in self?.onStartVoice?() }, for: .touchUpInside)
-        idleContainer.addSubview(voiceButton)
-
-        voiceIconView.contentMode = .center
-        voiceIconView.isUserInteractionEnabled = false
-        voiceButton.addSubview(voiceIconView)
-
-        voiceTitleLabel.text = "语音输入"
-        voiceTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        voiceTitleLabel.textColor = Palette.mintText
-        voiceTitleLabel.isUserInteractionEnabled = false
-        voiceButton.addSubview(voiceTitleLabel)
-
-        voiceArmedDot.isUserInteractionEnabled = false
-        voiceArmedDot.backgroundColor = Palette.mint
-        voiceArmedDot.layer.cornerRadius = 3
-        voiceArmedDot.layer.borderWidth = 0.5
-        voiceArmedDot.layer.shadowColor = Palette.mint.cgColor
-        voiceArmedDot.layer.shadowOffset = .zero
-        voiceArmedDot.layer.shadowRadius = 3.0
-        voiceArmedDot.isHidden = true
-        voiceButton.addSubview(voiceArmedDot)
 
         // Clipboard capsule (pure native UIButton capsule, zero system paste control)
         clipCapsule.onPrimaryTap = { [weak self] in
@@ -613,51 +579,82 @@ final class TopStripView: UIView {
     private func setupEnglishContainer() {
         englishContainer.isHidden = true
         addSubview(englishContainer)
-
-        englishBackButton.accessibilityLabel = "返回工具栏"
-        englishBackButton.addAction(UIAction { [weak self] _ in self?.onReturnFromSuggestions?() }, for: .touchUpInside)
-        englishContainer.addSubview(englishBackButton)
-
-        englishBackDivider.isUserInteractionEnabled = false
-        englishBackDivider.backgroundColor = Palette.divider
-        englishContainer.addSubview(englishBackDivider)
-
         englishContainer.addSubview(englishSuggestions)
     }
 
-    private func setupQuickVoice() {
-        quickVoiceContainer.isHidden = true
-        quickVoiceContainer.backgroundColor = .clear
-        addSubview(quickVoiceContainer)
-
-        quickVoiceDivider.isUserInteractionEnabled = false
-        quickVoiceDivider.backgroundColor = Palette.divider
-        quickVoiceContainer.addSubview(quickVoiceDivider)
-
-        quickVoiceButton.accessibilityLabel = "开始语音输入"
-        quickVoiceButton.normalFill = Palette.mintSoft
-        quickVoiceButton.pressedFill = Palette.mintSoftPressed
-        quickVoiceButton.defaultBorderColor = Palette.mintSoftBorder
-        quickVoiceButton.hitOutset = UIEdgeInsets(top: -6, left: -6, bottom: -6, right: -8)
-        quickVoiceButton.addAction(UIAction { [weak self] _ in
-            UIDevice.current.playInputClick()
-            self?.onStartVoice?()
+    private func setupPersistentAnchors() {
+        // Left persistent brand + compute status dot anchor
+        drawerButton.accessibilityLabel = "快捷功能与主机切换"
+        drawerButton.hitOutset = UIEdgeInsets(top: -4, left: -6, bottom: -4, right: -4)
+        drawerButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            if self.mode == .association || self.mode == .englishSuggestions {
+                self.onReturnFromSuggestions?()
+            } else {
+                self.onToggleDrawer?()
+            }
         }, for: .touchUpInside)
-        quickVoiceContainer.addSubview(quickVoiceButton)
+        addSubview(drawerButton)
 
-        quickVoiceIconView.contentMode = .center
-        quickVoiceIconView.isUserInteractionEnabled = false
-        quickVoiceButton.addSubview(quickVoiceIconView)
+        drawerIconView.contentMode = .center
+        drawerIconView.isUserInteractionEnabled = false
+        drawerButton.addSubview(drawerIconView)
 
-        quickVoiceArmedDot.isUserInteractionEnabled = false
-        quickVoiceArmedDot.backgroundColor = Palette.mint
-        quickVoiceArmedDot.layer.cornerRadius = 2.75
-        quickVoiceArmedDot.layer.borderWidth = 0.5
-        quickVoiceArmedDot.layer.shadowColor = Palette.mint.cgColor
-        quickVoiceArmedDot.layer.shadowOffset = .zero
-        quickVoiceArmedDot.layer.shadowRadius = 2.5
-        quickVoiceArmedDot.isHidden = true
-        quickVoiceButton.addSubview(quickVoiceArmedDot)
+        statusDot.isUserInteractionEnabled = false
+        statusDot.layer.cornerRadius = 3.25
+        statusDot.layer.borderWidth = 0.5
+        statusDot.layer.shadowOffset = .zero
+        statusDot.layer.shadowRadius = 2.5
+        statusDot.backgroundColor = DotTone.offline.color
+        updateStatusDotAppearance()
+        drawerButton.addSubview(statusDot)
+
+        drawerAnchorDivider.isUserInteractionEnabled = false
+        drawerAnchorDivider.backgroundColor = Palette.divider
+        drawerAnchorDivider.alpha = 0
+        drawerAnchorDivider.isHidden = true
+        addSubview(drawerAnchorDivider)
+
+        // Right persistent morphing voice/compute pill
+        voiceLeadingDivider.isUserInteractionEnabled = false
+        voiceLeadingDivider.backgroundColor = Palette.divider
+        voiceLeadingDivider.alpha = 0
+        voiceLeadingDivider.isHidden = true
+        addSubview(voiceLeadingDivider)
+
+        voiceButton.accessibilityLabel = "开始语音输入"
+        voiceButton.normalFill = Palette.mintSoft
+        voiceButton.pressedFill = Palette.mintSoftPressed
+        voiceButton.defaultBorderColor = Palette.mintSoftBorder
+        voiceButton.hitOutset = UIEdgeInsets(top: -6, left: -6, bottom: -6, right: -8)
+        voiceButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            if self.mode == .association || self.mode == .englishSuggestions {
+                UIDevice.current.playInputClick()
+            }
+            self.onStartVoice?()
+        }, for: .touchUpInside)
+        addSubview(voiceButton)
+
+        voiceIconView.contentMode = .center
+        voiceIconView.isUserInteractionEnabled = false
+        voiceButton.addSubview(voiceIconView)
+
+        voiceTitleLabel.text = "语音输入"
+        voiceTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        voiceTitleLabel.textColor = Palette.mintText
+        voiceTitleLabel.isUserInteractionEnabled = false
+        voiceButton.addSubview(voiceTitleLabel)
+
+        voiceArmedDot.isUserInteractionEnabled = false
+        voiceArmedDot.backgroundColor = Palette.mint
+        voiceArmedDot.layer.cornerRadius = 3
+        voiceArmedDot.layer.borderWidth = 0.5
+        voiceArmedDot.layer.shadowColor = Palette.mint.cgColor
+        voiceArmedDot.layer.shadowOffset = .zero
+        voiceArmedDot.layer.shadowRadius = 3.0
+        voiceArmedDot.isHidden = true
+        voiceButton.addSubview(voiceArmedDot)
     }
 
     private func setupVoiceBar() {
@@ -718,10 +715,8 @@ final class TopStripView: UIView {
         statusDot.layer.shadowOpacity = dark ? 0.55 : 0.25
 
         let ringColor = UIColor.white.withAlphaComponent(dark ? 0.36 : 0.90).cgColor
-        for dot in [voiceArmedDot, quickVoiceArmedDot] {
-            dot.layer.borderColor = ringColor
-            dot.layer.shadowOpacity = dark ? 0.65 : 0.35
-        }
+        voiceArmedDot.layer.borderColor = ringColor
+        voiceArmedDot.layer.shadowOpacity = dark ? 0.65 : 0.35
     }
 
     override func didMoveToWindow() {
@@ -741,8 +736,28 @@ final class TopStripView: UIView {
     }
 
     func setStatusDot(_ tone: DotTone) {
-        statusDot.backgroundColor = tone.color
-        updateStatusDotAppearance()
+        let changed = currentDotTone != tone
+        currentDotTone = tone
+        let targetColor = tone.color
+        let canAnimate = changed && window != nil && !UIAccessibility.isReduceMotionEnabled
+        if canAnimate {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
+                self.statusDot.backgroundColor = targetColor
+                self.updateStatusDotAppearance()
+            }
+            let pulseKey = "mypeless.statusDotPulse"
+            statusDot.layer.removeAnimation(forKey: pulseKey)
+            let baseScale = (mode == .association || mode == .englishSuggestions) ? 0.85 : 1.0
+            let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+            pulse.values = [baseScale, baseScale * 1.28, baseScale]
+            pulse.keyTimes = [0, 0.45, 1.0]
+            pulse.duration = 0.32
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            statusDot.layer.add(pulse, forKey: pulseKey)
+        } else {
+            statusDot.backgroundColor = targetColor
+            updateStatusDotAppearance()
+        }
     }
 
     func updateDrawerHost(title: String, dotTone: DotTone, hostsActive: Bool) {
@@ -771,9 +786,10 @@ final class TopStripView: UIView {
     func setVoiceEnabled(_ enabled: Bool) {
         voiceEnabled = enabled
         voiceButton.isEnabled = enabled
-        voiceButton.alpha = enabled ? 1 : 0.38
-        quickVoiceButton.isEnabled = enabled
-        quickVoiceButton.alpha = enabled ? 1 : 0.38
+        let targetAlpha: CGFloat = (mode == .idle || mode == .clipboard || mode == .autofill || mode == .association || mode == .englishSuggestions)
+            ? (enabled ? 1 : 0.38)
+            : 0
+        voiceButton.alpha = targetAlpha
     }
 
     func setVoiceArmed(_ armed: Bool) {
@@ -781,12 +797,9 @@ final class TopStripView: UIView {
         voiceArmed = armed
         let label = armed ? "开始语音输入（后台已就绪，免跳转）" : "开始语音输入"
         voiceButton.accessibilityLabel = label
-        quickVoiceButton.accessibilityLabel = label
         let borderAccent: UIColor? = armed ? Palette.mint.withAlphaComponent(0.68) : nil
         voiceButton.activeBorderColor = borderAccent
-        quickVoiceButton.activeBorderColor = borderAccent
         voiceArmedDot.isHidden = !armed
-        quickVoiceArmedDot.isHidden = !armed
         updateVoiceArmedAnimation()
         if changed {
             setNeedsLayout()
@@ -795,22 +808,20 @@ final class TopStripView: UIView {
 
     private func updateVoiceArmedAnimation() {
         let key = "mypeless.voiceArmedPulse"
-        for dot in [voiceArmedDot, quickVoiceArmedDot] {
-            dot.layer.removeAnimation(forKey: key)
-            guard voiceArmed, window != nil, !UIAccessibility.isReduceMotionEnabled else {
-                dot.layer.opacity = 1
-                continue
-            }
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 1.0
-            pulse.toValue = 0.36
-            pulse.duration = 1.45
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            pulse.isRemovedOnCompletion = false
-            dot.layer.add(pulse, forKey: key)
+        voiceArmedDot.layer.removeAnimation(forKey: key)
+        guard voiceArmed, window != nil, !UIAccessibility.isReduceMotionEnabled else {
+            voiceArmedDot.layer.opacity = 1
+            return
         }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1.0
+        pulse.toValue = 0.36
+        pulse.duration = 1.45
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pulse.isRemovedOnCompletion = false
+        voiceArmedDot.layer.add(pulse, forKey: key)
     }
 
     func setPolishVisible(_ visible: Bool, animated: Bool = true) {
@@ -819,6 +830,7 @@ final class TopStripView: UIView {
                 polishButton.layer.removeAllAnimations()
                 polishButton.isHidden = !visible
                 polishButton.alpha = visible ? 1 : 0
+                polishButton.transform = visible ? .identity : CGAffineTransform(scaleX: 0.84, y: 0.84)
                 setNeedsLayout()
             }
             return
@@ -829,11 +841,21 @@ final class TopStripView: UIView {
         )
         if visible {
             polishButton.isHidden = false
+            if polishButton.alpha < 0.05 {
+                polishButton.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
+            }
         }
         setNeedsLayout()
         if tx.animated {
-            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
                 self.polishButton.alpha = visible ? 1 : 0
+                self.polishButton.transform = visible ? .identity : CGAffineTransform(scaleX: 0.84, y: 0.84)
                 self.layoutIfNeeded()
             } completion: { _ in
                 if self.stateMachine.finishPolishAnimation(generation: tx.generation) {
@@ -843,6 +865,7 @@ final class TopStripView: UIView {
         } else {
             polishButton.layer.removeAllAnimations()
             polishButton.alpha = visible ? 1 : 0
+            polishButton.transform = visible ? .identity : CGAffineTransform(scaleX: 0.84, y: 0.84)
             polishButton.isHidden = !visible
         }
     }
@@ -1014,8 +1037,7 @@ final class TopStripView: UIView {
             (.drawer, drawerContainer),
             (.candidate, candidateBar),
             (.english, englishContainer),
-            (.idle, idleContainer),
-            (.quickVoice, quickVoiceContainer)
+            (.idle, idleContainer)
         ]
     }
 
@@ -1068,24 +1090,80 @@ final class TopStripView: UIView {
         }
     }
 
-    private func applyMode(_ next: Mode, animated: Bool) {
-        let prev = stateMachine.mode
-        // Switching directly into or within candidate bar modes during typing must be crisp
-        // and immediate so keystrokes never trigger a crossfade flicker.
-        let suppressFade = (next == .composing || next == .candidateExpanded) ||
-            (TopStripStateMachine.visibleSlots(for: prev).contains(.candidate) &&
-             TopStripStateMachine.visibleSlots(for: next).contains(.candidate))
-        let tx = stateMachine.transition(
-            to: next,
-            animated: animated && !suppressFade && !UIAccessibility.isReduceMotionEnabled
-        )
-        applyTransition(tx, slots: slotViews())
+    private func anchorState(for m: Mode) -> (showLeft: Bool, leftFlat: Bool, showRight: Bool, rightCircular: Bool, isComposing: Bool) {
+        switch m {
+        case .idle, .clipboard, .autofill:
+            return (true, false, true, false, false)
+        case .association, .englishSuggestions:
+            return (true, true, true, true, false)
+        case .composing, .candidateExpanded:
+            return (false, true, false, true, true)
+        case .hidden, .trackpad, .voice, .drawer:
+            return (false, false, false, false, false)
+        }
     }
 
-    private func applyTransition(_ tx: TopStripModeTransition, slots: [(TopStripSlot, UIView)]) {
+    private func applyMode(_ next: Mode, animated: Bool) {
+        let prev = stateMachine.mode
+        // Switching directly within candidate bar modes (e.g. .composing <-> .candidateExpanded)
+        // stays crisp for chips/preedit, while anchor morphs animate smoothly across all states.
+        let bothCandidate = TopStripStateMachine.visibleSlots(for: prev).contains(.candidate) &&
+            TopStripStateMachine.visibleSlots(for: next).contains(.candidate)
+        let suppressContainerFade = (next == .composing && prev == .candidateExpanded) ||
+            (next == .candidateExpanded && prev == .composing) ||
+            (bothCandidate && prev == .association)
+        let allowMotion = animated && !UIAccessibility.isReduceMotionEnabled
+        let tx = stateMachine.transition(
+            to: next,
+            animated: allowMotion && !suppressContainerFade && next != .composing && next != .candidateExpanded
+        )
+        applyTransition(tx, slots: slotViews(), morphAnimated: allowMotion, previousMode: prev)
+    }
+
+    private func animateButtonChrome(_ button: ElevatedPillButton, to targetAlpha: CGFloat, duration: TimeInterval) {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let targetShadow: Float = Float((dark ? 0.14 : 0.07) * Double(targetAlpha))
+        let baseBorder = (button.activeBorderColor ?? button.defaultBorderColor).resolvedColor(with: traitCollection)
+        let targetBorder = baseBorder.withAlphaComponent(baseBorder.cgColor.alpha * targetAlpha).cgColor
+        let borderAnim = CABasicAnimation(keyPath: "borderColor")
+        borderAnim.fromValue = button.layer.presentation()?.borderColor ?? button.layer.borderColor
+        borderAnim.toValue = targetBorder
+        borderAnim.duration = duration
+        borderAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
+        shadowAnim.fromValue = button.layer.presentation()?.shadowOpacity ?? button.layer.shadowOpacity
+        shadowAnim.toValue = targetShadow
+        shadowAnim.duration = duration
+        shadowAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        button.layer.add(borderAnim, forKey: "mypeless.chromeBorder")
+        button.layer.add(shadowAnim, forKey: "mypeless.chromeShadow")
+    }
+
+    private func applyTransition(
+        _ tx: TopStripModeTransition,
+        slots: [(TopStripSlot, UIView)],
+        morphAnimated: Bool = false,
+        previousMode: Mode? = nil
+    ) {
+        let targetMode = mode
+        let targetAnchor = anchorState(for: targetMode)
+        drawerButton.accessibilityLabel = (targetMode == .association || targetMode == .englishSuggestions)
+            ? "返回工具栏"
+            : "快捷功能与主机切换"
+
+        morphAnimator?.stopAnimation(true)
+        morphAnimator = nil
+        morphGeneration &+= 1
+        let mGen = morphGeneration
+
         if tx.isStripHidden {
             for (_, v) in slots {
                 v.layer.removeAllAnimations()
+                v.isUserInteractionEnabled = false
+            }
+            for v in [drawerButton, drawerAnchorDivider, voiceButton, voiceLeadingDivider] {
+                v.layer.removeAllAnimations()
+                v.isHidden = true
                 v.isUserInteractionEnabled = false
             }
             isHidden = true
@@ -1093,14 +1171,12 @@ final class TopStripView: UIView {
             return
         }
         isHidden = false
-        syncAuxiliaryVisibility(for: mode)
+        syncAuxiliaryVisibility(for: targetMode)
 
         setNeedsLayout()
         if tx.animated {
             for (slot, v) in slots {
                 let visible = tx.visibleSlots.contains(slot)
-                // Immediately disable hit-testing on outgoing slots (especially quickVoiceContainer
-                // which overlaps the right expandButton zone in candidateBar) before fade-out finishes.
                 v.isUserInteractionEnabled = visible
                 if visible && v.isHidden {
                     v.alpha = 0
@@ -1112,7 +1188,6 @@ final class TopStripView: UIView {
                 for (slot, v) in slots {
                     v.alpha = tx.visibleSlots.contains(slot) ? 1 : 0
                 }
-                self.layoutIfNeeded()
             } completion: { _ in
                 guard let toHide = self.stateMachine.finishModeAnimation(generation: gen) else { return }
                 for (slot, v) in slots where toHide.contains(slot) {
@@ -1128,9 +1203,145 @@ final class TopStripView: UIView {
                     v.isHidden = !visible
                     v.alpha = visible ? 1 : 0
                 }
-                self.layoutIfNeeded()
             }
         }
+
+        // Smooth single-anchor morphing for left drawerButton (+ statusDot) and right voiceButton.
+        // Strictly decoupled from CandidateBar chip/preedit updates (which remain performWithoutAnimation).
+        let shouldMorph = morphAnimated && previousMode != nil && previousMode != targetMode &&
+            (anchorState(for: previousMode!).showLeft || targetAnchor.showLeft ||
+             anchorState(for: previousMode!).showRight || targetAnchor.showRight ||
+             targetAnchor.isComposing || anchorState(for: previousMode!).isComposing)
+
+        let applyAnchorVisuals = {
+            let leftVisible = targetAnchor.showLeft
+            self.drawerButton.alpha = leftVisible ? 1.0 : 0.0
+            self.drawerButton.transform = leftVisible ? .identity : CGAffineTransform(scaleX: 0.80, y: 0.80)
+            self.drawerButton.chromeAlpha = targetAnchor.leftFlat ? 0.0 : 1.0
+            self.drawerIconView.transform = targetAnchor.leftFlat ? CGAffineTransform(scaleX: 0.90, y: 0.90) : .identity
+            self.statusDot.transform = targetAnchor.leftFlat ? CGAffineTransform(scaleX: 0.85, y: 0.85) : .identity
+            self.drawerAnchorDivider.alpha = (leftVisible && targetAnchor.leftFlat) ? 1.0 : 0.0
+
+            let rightVisible = targetAnchor.showRight
+            self.voiceButton.alpha = rightVisible ? (self.voiceEnabled ? 1.0 : 0.38) : 0.0
+            self.voiceButton.transform = rightVisible ? .identity : CGAffineTransform(scaleX: 0.78, y: 0.78)
+            self.voiceIconView.transform = targetAnchor.rightCircular ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
+            self.voiceLeadingDivider.alpha = (rightVisible && targetAnchor.rightCircular) ? 1.0 : 0.0
+        }
+
+        let voiceShowTitle = targetAnchor.showRight && !targetAnchor.rightCircular && !self.shouldVoiceBeCompactForIdle()
+        let prevAnchor = previousMode.map { anchorState(for: $0) }
+        let enteringOrLeavingComposing = targetAnchor.isComposing || (prevAnchor?.isComposing == true)
+
+        if shouldMorph {
+            if targetAnchor.showLeft && drawerButton.isHidden {
+                drawerButton.alpha = 0
+                drawerButton.transform = CGAffineTransform(scaleX: 0.80, y: 0.80)
+                drawerButton.isHidden = false
+            }
+            if targetAnchor.showLeft && targetAnchor.leftFlat && drawerAnchorDivider.isHidden {
+                drawerAnchorDivider.alpha = 0
+                drawerAnchorDivider.isHidden = false
+            }
+            if targetAnchor.showRight && voiceButton.isHidden {
+                voiceButton.alpha = 0
+                voiceButton.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+                voiceButton.isHidden = false
+            }
+            if targetAnchor.showRight && targetAnchor.rightCircular && voiceLeadingDivider.isHidden {
+                voiceLeadingDivider.alpha = 0
+                voiceLeadingDivider.isHidden = false
+            }
+            drawerButton.isUserInteractionEnabled = targetAnchor.showLeft
+            voiceButton.isUserInteractionEnabled = targetAnchor.showRight
+
+            // Fade pill text faster than width morph so text never clips/squishes.
+            if !voiceShowTitle && !voiceTitleLabel.isHidden {
+                UIView.animate(withDuration: 0.10, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                    self.voiceTitleLabel.alpha = 0
+                }
+            } else if voiceShowTitle {
+                voiceTitleLabel.isHidden = false
+            }
+
+            let duration: TimeInterval = enteringOrLeavingComposing ? 0.18 : 0.24
+            let damping: CGFloat = targetAnchor.rightCircular ? 0.88 : 0.86
+            let targetChromeAlpha: CGFloat = targetAnchor.leftFlat ? 0.0 : 1.0
+            if targetAnchor.showLeft {
+                animateButtonChrome(drawerButton, to: targetChromeAlpha, duration: duration)
+            }
+            let animator = UIViewPropertyAnimator(duration: duration, dampingRatio: damping) {
+                self.layoutIfNeeded()
+                applyAnchorVisuals()
+                if voiceShowTitle {
+                    self.voiceTitleLabel.alpha = 1
+                }
+            }
+            if targetAnchor.isComposing && prevAnchor?.isComposing != true {
+                candidateBar.setExpandButtonMorphProgress(visible: true, animated: true)
+            } else if !targetAnchor.isComposing && prevAnchor?.isComposing == true {
+                candidateBar.setExpandButtonMorphProgress(visible: false, animated: false)
+            } else if targetAnchor.isComposing {
+                candidateBar.setExpandButtonMorphProgress(visible: true, animated: false)
+            }
+            animator.addCompletion { [weak self] _ in
+                guard let self, self.morphGeneration == mGen else { return }
+                self.morphAnimator = nil
+                let finalAnchor = self.anchorState(for: self.mode)
+                self.drawerButton.isHidden = !finalAnchor.showLeft
+                self.drawerAnchorDivider.isHidden = !(finalAnchor.showLeft && finalAnchor.leftFlat)
+                self.voiceButton.isHidden = !finalAnchor.showRight
+                self.voiceLeadingDivider.isHidden = !(finalAnchor.showRight && finalAnchor.rightCircular)
+                if !voiceShowTitle {
+                    self.voiceTitleLabel.isHidden = true
+                    self.voiceTitleLabel.alpha = 0
+                }
+            }
+            morphAnimator = animator
+            animator.startAnimation()
+        } else {
+            UIView.performWithoutAnimation {
+                self.layoutIfNeeded()
+                self.drawerButton.layer.removeAllAnimations()
+                self.voiceButton.layer.removeAllAnimations()
+                self.drawerAnchorDivider.layer.removeAllAnimations()
+                self.voiceLeadingDivider.layer.removeAllAnimations()
+                self.voiceTitleLabel.layer.removeAllAnimations()
+                self.drawerButton.isHidden = !targetAnchor.showLeft
+                self.drawerButton.isUserInteractionEnabled = targetAnchor.showLeft
+                self.drawerAnchorDivider.isHidden = !(targetAnchor.showLeft && targetAnchor.leftFlat)
+                self.voiceButton.isHidden = !targetAnchor.showRight
+                self.voiceButton.isUserInteractionEnabled = targetAnchor.showRight
+                self.voiceLeadingDivider.isHidden = !(targetAnchor.showRight && targetAnchor.rightCircular)
+                self.voiceTitleLabel.isHidden = !voiceShowTitle
+                self.voiceTitleLabel.alpha = voiceShowTitle ? 1 : 0
+                applyAnchorVisuals()
+                self.candidateBar.setExpandButtonMorphProgress(visible: targetAnchor.isComposing, animated: false)
+            }
+        }
+    }
+
+    private func shouldVoiceBeCompactForIdle() -> Bool {
+        let w = bounds.width
+        let totalH = bounds.height
+        let topY = min(contentTopInset, max(0, totalH - 1))
+        let h = max(0, totalH - topY)
+        guard w > 0, h > 0 else { return false }
+        let compact = h < 40
+        let padX: CGFloat = 10
+        let btnSize: CGFloat = compact ? min(30, h - 4) : min(36, h - 10)
+        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
+        let rightEdge = w - padX
+        let voiceRightEdge = polishVisible ? (rightEdge - btnSize - 8) : rightEdge
+        let maxVoiceSpace = voiceRightEdge - (padX + btnSize + 10)
+        let titleText = voiceTitleLabel.text ?? "语音输入"
+        let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
+        let leadPad: CGFloat = compact ? 10 : 12
+        let iconW: CGFloat = compact ? 16 : 18
+        let iconGap: CGFloat = 5
+        let trailPad: CGFloat = compact ? 11 : 13
+        let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
+        return hasCenterCapsule || maxVoiceSpace < pillNaturalW
     }
 
     private func updateGlyphsIfNeeded(compact: Bool) {
@@ -1146,9 +1357,7 @@ final class TopStripView: UIView {
 
         drawerIconView.image = MypelessGlyphs.brandMark(size: compact ? 18 : 21, dark: dark)
         polishIconView.image = MypelessGlyphs.spark(size: compact ? 15 : 17, color: indigoIcon)
-        let waveImg = MypelessGlyphs.waveform(size: compact ? 15 : 17, color: mintIcon)
-        voiceIconView.image = waveImg
-        quickVoiceIconView.image = MypelessGlyphs.waveform(size: compact ? 14.5 : 16, color: mintIcon)
+        voiceIconView.image = MypelessGlyphs.waveform(size: compact ? 15 : 17, color: mintIcon)
         voiceTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13.5, weight: .semibold)
 
         drawerCollapseIcon.image = MypelessGlyphs.chevronUp(size: compact ? 15 : 17, color: primary)
@@ -1156,8 +1365,6 @@ final class TopStripView: UIView {
         drawerHostLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
         drawerHostChevron.image = MypelessGlyphs.chevronDownSmall(size: compact ? 10 : 11, color: drawerHostsActive ? indigoIcon : secondary)
         drawerSettingsIcon.image = MypelessGlyphs.settings(size: compact ? 15.5 : 17.5, color: primary)
-
-        englishBackButton.setImage(MypelessGlyphs.brandMark(size: compact ? 16 : 18, dark: dark), for: .normal)
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -1177,7 +1384,7 @@ final class TopStripView: UIView {
         // Zero-dead-zone routing: in composing & expanded modes, any touch landing in the
         // top-right expand/collapse zone (including the top inset band above the bar and
         // screen-edge tolerance) routes straight to candidateBar's expand button before
-        // scrollClipView, quickVoiceContainer, or any sibling can intercept it.
+        // scrollClipView or any sibling can intercept it.
         if mode == .composing || mode == .candidateExpanded {
             let ptInBar = convert(point, to: candidateBar)
             if let hit = candidateBar.hitTestExpandButton(at: ptInBar, with: event) {
@@ -1201,57 +1408,57 @@ final class TopStripView: UIView {
         let hairline = 1 / max(traitCollection.displayScale, 2)
         bottomHairline.frame = CGRect(x: 6, y: totalH - hairline, width: max(0, w - 12), height: hairline)
 
-        // Compact circular quick-voice slot (32~34pt circle + right pad + divider) in .association & .englishSuggestions
-        let quickCircleSize: CGFloat = compact ? min(32, h - 4) : min(34, h - 10)
-        let quickRightPad: CGFloat = 8
-        let quickLeftGap: CGFloat = 6
-        let quickSlotW: CGFloat = quickCircleSize + quickRightPad + quickLeftGap + hairline
-        let reserveQuickVoice = mode.showsQuickVoiceButton
-        let contentRightW = reserveQuickVoice ? max(0, w - quickSlotW) : w
-
-        let contentRect = CGRect(x: 0, y: topY, width: w, height: h)
-        trackpadLabel.frame = contentRect
-        candidateBar.frame = CGRect(x: 0, y: topY, width: mode == .association ? contentRightW : w, height: h)
-        idleContainer.frame = contentRect
-        drawerContainer.frame = contentRect
-        englishContainer.frame = CGRect(x: 0, y: topY, width: contentRightW, height: h)
-        voiceContainer.frame = contentRect
-
-        quickVoiceContainer.frame = CGRect(x: max(0, w - quickSlotW), y: topY, width: quickSlotW, height: h)
-        let quickDivH: CGFloat = compact ? 15 : 18
-        quickVoiceDivider.frame = CGRect(x: 0, y: (h - quickDivH) / 2, width: hairline, height: quickDivH)
-        let quickBtnX = hairline + quickLeftGap
-        let quickBtnY = (h - quickCircleSize) / 2
-        quickVoiceButton.squircleRadius = quickCircleSize / 2
-        quickVoiceButton.frame = CGRect(x: quickBtnX, y: quickBtnY, width: quickCircleSize, height: quickCircleSize)
-        quickVoiceIconView.frame = quickVoiceButton.bounds
-        let quickDotSize: CGFloat = 5.5
-        quickVoiceArmedDot.layer.cornerRadius = quickDotSize / 2
-        quickVoiceArmedDot.frame = CGRect(x: quickCircleSize - quickDotSize - 1, y: 1, width: quickDotSize, height: quickDotSize)
-
         // Common Squircle button metrics (34-36pt portrait; 30pt landscape)
         let padX: CGFloat = 10
         let btnSize: CGFloat = compact ? min(30, h - 4) : min(36, h - 10)
         let btnY = (h - btnSize) / 2
         let iconSquircleRadius: CGFloat = compact ? 9 : 10
         let pillSquircleRadius: CGFloat = compact ? 9.5 : 11
+        let divH: CGFloat = compact ? 15 : 18
 
-        // 1. Idle & Clipboard/Autofill strip
+        // Reserve identical left/right anchor slots in .association & .englishSuggestions (0pt jump!)
+        let isSuggestionMode = mode == .association || mode == .englishSuggestions
+        let leftAnchorReservedW: CGFloat = isSuggestionMode ? (padX + btnSize + 6 + hairline + 4) : 0
+        let rightVoiceReservedW: CGFloat = isSuggestionMode ? (padX + btnSize + 6 + hairline) : 0
+
+        let contentRect = CGRect(x: 0, y: topY, width: w, height: h)
+        trackpadLabel.frame = contentRect
+        if isSuggestionMode {
+            let midW = max(0, w - leftAnchorReservedW - rightVoiceReservedW)
+            candidateBar.frame = CGRect(x: leftAnchorReservedW, y: topY, width: midW, height: h)
+            englishContainer.frame = CGRect(x: leftAnchorReservedW, y: topY, width: midW, height: h)
+        } else {
+            candidateBar.frame = contentRect
+            englishContainer.frame = contentRect
+        }
+        idleContainer.frame = contentRect
+        drawerContainer.frame = contentRect
+        voiceContainer.frame = contentRect
+
+        // Persistent Left Anchor (brandMark + statusDot), 0pt center jump across .idle / .association / .englishSuggestions
         drawerButton.squircleRadius = iconSquircleRadius
-        drawerButton.frame = CGRect(x: padX, y: btnY, width: btnSize, height: btnSize)
-        drawerIconView.frame = drawerButton.bounds
+        drawerButton.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
+        drawerButton.center = CGPoint(x: padX + btnSize / 2, y: topY + h / 2)
+        drawerIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
+        drawerIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
         let dotSize: CGFloat = 6.5
         statusDot.layer.cornerRadius = dotSize / 2
-        statusDot.frame = CGRect(x: btnSize - dotSize + 1.0, y: -1.0, width: dotSize, height: dotSize)
+        statusDot.bounds = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
+        statusDot.center = CGPoint(x: btnSize - dotSize / 2 + 1.0, y: dotSize / 2 - 1.0)
+        drawerAnchorDivider.frame = CGRect(x: padX + btnSize + 6, y: topY + (h - divH) / 2, width: hairline, height: divH)
 
         let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
         let rightEdge = w - padX
         polishButton.squircleRadius = iconSquircleRadius
-        polishButton.frame = CGRect(x: rightEdge - btnSize, y: btnY, width: btnSize, height: btnSize)
-        polishIconView.frame = polishButton.bounds
+        polishButton.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
+        polishButton.center = CGPoint(x: rightEdge - btnSize / 2, y: topY + h / 2)
+        polishIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
+        polishIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
 
-        let voiceRightEdge = polishVisible ? (polishButton.frame.minX - 8) : rightEdge
-        let maxVoiceSpace = voiceRightEdge - (drawerButton.frame.maxX + 10)
+        // Persistent Right Morphing Voice Pill: anchored strictly to rightEdge (0pt jump!)
+        let isIdleFamily = mode == .idle || mode == .clipboard || mode == .autofill
+        let voiceRightEdge = (isIdleFamily && polishVisible) ? (rightEdge - btnSize - 8) : rightEdge
+        let maxVoiceSpace = voiceRightEdge - (padX + btnSize + 10)
         let titleText = voiceTitleLabel.text ?? "语音输入"
         let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
         let leadPad: CGFloat = compact ? 10 : 12
@@ -1260,25 +1467,41 @@ final class TopStripView: UIView {
         let trailPad: CGFloat = compact ? 11 : 13
         let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
 
-        let shouldBeCompact = hasCenterCapsule || maxVoiceSpace < pillNaturalW
+        let shouldBeCompact = !isIdleFamily || hasCenterCapsule || maxVoiceSpace < pillNaturalW
         let voiceW = shouldBeCompact ? btnSize : pillNaturalW
-        voiceButton.squircleRadius = shouldBeCompact ? iconSquircleRadius : pillSquircleRadius
-        voiceButton.frame = CGRect(x: voiceRightEdge - voiceW, y: btnY, width: voiceW, height: btnSize)
+        let targetVoiceRadius: CGFloat
+        if isSuggestionMode || mode == .composing || mode == .candidateExpanded {
+            targetVoiceRadius = btnSize / 2
+        } else {
+            targetVoiceRadius = shouldBeCompact ? iconSquircleRadius : pillSquircleRadius
+        }
+        voiceButton.squircleRadius = targetVoiceRadius
+        voiceButton.bounds = CGRect(x: 0, y: 0, width: voiceW, height: btnSize)
+        voiceButton.center = CGPoint(x: voiceRightEdge - voiceW / 2, y: topY + h / 2)
         if shouldBeCompact {
-            voiceTitleLabel.isHidden = true
-            voiceIconView.frame = voiceButton.bounds
+            voiceIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
+            voiceIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
+            voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: btnSize)
         } else {
             voiceTitleLabel.isHidden = false
-            voiceIconView.frame = CGRect(x: leadPad, y: 0, width: iconW, height: btnSize)
+            voiceIconView.bounds = CGRect(x: 0, y: 0, width: iconW, height: btnSize)
+            voiceIconView.center = CGPoint(x: leadPad + iconW / 2, y: btnSize / 2)
             voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: btnSize)
         }
         let armedDotSize: CGFloat = 6.0
         voiceArmedDot.layer.cornerRadius = armedDotSize / 2
         voiceArmedDot.frame = CGRect(x: voiceW - armedDotSize + 0.5, y: -0.5, width: armedDotSize, height: armedDotSize)
+        voiceLeadingDivider.frame = CGRect(x: voiceRightEdge - voiceW - 6 - hairline, y: topY + (h - divH) / 2, width: hairline, height: divH)
+
+        // Ensure persistent anchors stay on top of mode containers
+        bringSubviewToFront(drawerAnchorDivider)
+        bringSubviewToFront(drawerButton)
+        bringSubviewToFront(voiceLeadingDivider)
+        bringSubviewToFront(voiceButton)
 
         // Center capsules (clipboard or autofill) between drawerButton and compact voiceButton
-        let leftBound = drawerButton.frame.maxX + 8
-        let rightBound = voiceButton.frame.minX - 8
+        let leftBound = padX + btnSize + 8
+        let rightBound = (voiceRightEdge - voiceW) - 8
         if !clipCapsule.isHidden {
             clipCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
@@ -1331,13 +1554,8 @@ final class TopStripView: UIView {
             drawerHostPill.isHidden = true
         }
 
-        // 3. English suggestions container layout
-        let engW = englishContainer.bounds.width
-        let backW: CGFloat = 36
-        englishBackButton.frame = CGRect(x: 4, y: 0, width: backW, height: h)
-        let divH: CGFloat = compact ? 15 : 18
-        englishBackDivider.frame = CGRect(x: backW + 4, y: (h - divH) / 2, width: hairline, height: divH)
-        englishSuggestions.frame = CGRect(x: backW + 6, y: 0, width: max(0, engW - backW - 6), height: h)
+        // 3. English suggestions container layout (shares persistent left/right anchors)
+        englishSuggestions.frame = CGRect(x: 0, y: 0, width: englishContainer.bounds.width, height: h)
 
         // 4. Voice bar layout
         let vPad: CGFloat = 6
