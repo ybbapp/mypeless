@@ -46,10 +46,11 @@ func registerBonjour(hostName string, port int) func() {
 	if !ok {
 		channel = bonjourChannel(buildinfo.Channel)
 	}
-	return registerBonjourWithMeta(hostName, port, channel, rid)
+	version, protocol := currentBonjourVersion()
+	return registerBonjourWithMeta(hostName, port, channel, rid, version, protocol)
 }
 
-func registerBonjourWithMeta(hostName string, port int, channel, rid string) func() {
+func registerBonjourWithMeta(hostName string, port int, channel, rid, version string, protocol int) func() {
 	if port < 1 || port > 65535 {
 		return func() {}
 	}
@@ -68,7 +69,7 @@ func registerBonjourWithMeta(hostName string, port int, channel, rid string) fun
 		nameBytes = append([]byte(instance), 0)
 		namePtr = uintptr(unsafe.Pointer(&nameBytes[0]))
 	}
-	txt := encodeTXTRecord(bonjourTXTEntries(hostName, channel, rid))
+	txt := encodeTXTRecord(bonjourTXTEntriesWithVersion(hostName, channel, rid, version, protocol))
 	var txtPtr uintptr
 	if len(txt) > 0 {
 		txtPtr = uintptr(unsafe.Pointer(&txt[0]))

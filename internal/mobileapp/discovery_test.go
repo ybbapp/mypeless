@@ -431,3 +431,133 @@ func TestPingOneDisablesKeepAliveByDefault(t *testing.T) {
 		t.Fatalf("custom transport not honored: called=%v ok=%v status=%q", customCalled, ok, status)
 	}
 }
+
+func TestPingOneDetailAndDiscoverCapsBackwardsCompat(t *testing.T) {
+	newLink := "https://example.org/m#" + strings.Repeat("1", 32)
+	oldLink := "https://example.org/m#" + strings.Repeat("2", 32)
+	remote := newApp(nil, nil)
+	remote.hostsMeta = map[string]recentHost{
+		newLink: {HostName: "Studio", ConnectedIP: "10.0.1.10", ComputePort: 19421},
+		oldLink: {HostName: "LegacyMac", ConnectedIP: "10.0.1.11", ComputePort: 19421},
+	}
+	configs := map[string]imeConfig{
+		newLink: remote.computeHost(newLink),
+		oldLink: remote.computeHost(oldLink),
+	}
+	fake := transport(func(req *http.Request) (*http.Response, error) {
+		ip := req.URL.Hostname()
+		token := configs[newLink].ComputeToken
+		body := `{"ok":true,"version":"0.3.202","protocolVersion":2,"updateReadyVersion":"0.3.203","minMobileVersion":"0.3.104","remoteEnabled":true,"screenAvailable":true,"caps":["screen","remote_input","voice_compute","ai_polish","diag_speedtest"]}`
+		if ip == "10.0.1.11" {
+			token = configs[oldLink].ComputeToken
+			// Legacy Mac without caps, protocolVersion, or remoteEnabled.
+			body = `{"ok":true,"sttEngine":"apple","aiEnabled":false}`
+		}
+		resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+		if req.URL.Path == "/api/compute/route" {
+			mac := hmac.New(sha256.New, []byte(token))
+			mac.Write([]byte("mypeless-route:" + req.Header.Get("X-Mypeless-Nonce")))
+			resp.Header.Set("X-Mypeless-Proof", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			resp.StatusCode = 204
+			return resp, nil
+		}
+		resp.StatusCode = 200
+		return resp, nil
+	})
+	_, network, _ := net.ParseCIDR("10.0.1.20/24")
+	found := discoverHosts(context.Background(), configs, "mobile", []net.Addr{network}, fake)
+	remote.found = found
+	remote.applyDiscoveredHostInfo(found)
+
+	gotNew := found[newLink].info
+	if gotNew.Version != "0.3.202" || gotNew.ProtocolVersion != 2 || gotNew.UpdateReadyVersion != "0.3.203" || gotNew.MinMobileVersion != "0.3.104" {
+		t.Fatalf("unexpected new host pingInfo: %+v", gotNew)
+	}
+	if gotNew.RemoteEnabled == nil || !*gotNew.RemoteEnabled || gotNew.ScreenAvailable == nil || !*gotNew.ScreenAvailable {
+		t.Fatalf("expected remoteEnabled & screenAvailable true: %+v", gotNew)
+	}
+	if !slices.Equal(gotNew.Caps, []string{"screen", "remote_input", "voice_compute", "ai_polish", "diag_speedtest"}) {
+		t.Fatalf("unexpected caps: %v", gotNew.Caps)
+	}
+	if !strings.HasSuffix(remote.hostStatus(newLink), " · v0.3.202") {
+		t.Fatalf("expected online status with version, got %q", remote.hostStatus(newLink))
+	}
+	// Cached metadata should persist version/protocol/caps for offline display/compat.
+	cached := remote.hostsMeta[newLink]
+	if cached.AppVersion != "0.3.202" || cached.ProtocolVersion != 2 || cached.UpdateReadyVersion != "0.3.203" || len(cached.Caps) != 5 {
+		t.Fatalf("cached recentHost missing fields: %+v", cached)
+	}
+
+	// Legacy Mac without version/protocol/caps must not trigger incompatibility or trailing separator.
+	if gotOld := remote.hostCompat(oldLink); gotOld != hostCompatOK {
+		t.Fatalf("legacy host compat = %v, want hostCompatOK", gotOld)
+	}
+	if statusOld := remote.hostStatus(oldLink); strings.HasSuffix(statusOld, "·") || strings.Contains(statusOld, "· v") {
+		t.Fatalf("legacy host status should omit version without trailing dot: %q", statusOld)
+	}
+
+	// Offline host must omit version and trailing separator.
+	remote.found[newLink] = hostRoute{online: false}
+	if gotOffline := remote.hostStatus(newLink); gotOffline != "离线" {
+		t.Fatalf("offline host status = %q, want 离线", gotOffline)
+	}
+}
+
+func TestEvaluateHostCompatAndSemver(t *testing.T) {
+	// Semver ordering via updater.CompareSemver must handle multi-digit patch numbers.
+	if order, ok := compareVersions("0.3.202", "0.3.104"); !ok || order <= 0 {
+		t.Fatalf("expected 0.3.202 > 0.3.104, got (%d, %v)", order, ok)
+	}
+	if order, ok := compareVersions("0.3.104", "0.3.2"); !ok || order <= 0 {
+		t.Fatalf("expected 0.3.104 > 0.3.2, got (%d, %v)", order, ok)
+	}
+	if !older("0.3.2", "0.3.104") || !older("0.3.104", "0.3.202") || older("0.3.202", "0.3.2") {
+		t.Fatal("older() semver ordering regression")
+	}
+
+	f := false
+	tr := true
+	cases := []struct {
+		name      string
+		info      pingInfo
+		mobileVer string
+		want      hostCompatStatus
+	}{
+		{"legacy empty", pingInfo{OK: true}, "0.3.202", hostCompatOK},
+		{"compatible current", pingInfo{OK: true, Version: "0.3.202", ProtocolVersion: 2, RemoteEnabled: &tr}, "0.3.202", hostCompatOK},
+		{"remote disabled takes priority", pingInfo{OK: true, RemoteEnabled: &f, MinMobileVersion: "9.0.0", ProtocolVersion: 1, UpdateReadyVersion: "0.3.203"}, "0.3.202", hostCompatRemoteDisabled},
+		{"mobile outdated", pingInfo{OK: true, RemoteEnabled: &tr, MinMobileVersion: "0.3.202", ProtocolVersion: 1, UpdateReadyVersion: "0.3.203"}, "0.3.104", hostCompatUpdateMobile},
+		{"host protocol outdated", pingInfo{OK: true, RemoteEnabled: &tr, ProtocolVersion: 1, Version: "0.3.202", UpdateReadyVersion: "0.3.203"}, "0.3.202", hostCompatUpdateHost},
+		{"host version below baseline", pingInfo{OK: true, RemoteEnabled: &tr, Version: "0.1.9"}, "0.3.202", hostCompatUpdateHost},
+		{"host update ready", pingInfo{OK: true, RemoteEnabled: &tr, ProtocolVersion: 2, Version: "0.3.202", UpdateReadyVersion: "0.3.203"}, "0.3.202", hostCompatUpdateReady},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evaluateHostCompat(tc.info, 2, "0.2.0", tc.mobileVer); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHostInfoSyncsVersionMetaAndClearsStaleUpdateReady(t *testing.T) {
+	link := "https://example.org/m#" + code
+	remote := newApp(nil, nil)
+	remote.room = pairing{origin: "https://example.org", code: code}
+	stale := "0.3.201"
+	remote.hostsMeta = map[string]recentHost{
+		link: {HostName: "Studio", AppVersion: "0.3.200", ProtocolVersion: 1, UpdateReadyVersion: stale},
+	}
+	remote.receive(event{
+		Type:            "host-info",
+		HostName:        "Studio",
+		HostOS:          "darwin",
+		ConnectedIP:     "10.0.0.9",
+		AppVersion:      "0.3.202",
+		ProtocolVersion: "2",
+	})
+	meta := remote.hostsMeta[link]
+	if meta.AppVersion != "0.3.202" || meta.ProtocolVersion != 2 || meta.UpdateReadyVersion != "" {
+		t.Fatalf("expected host-info to sync version/protocol and clear stale updateReady: %+v", meta)
+	}
+}

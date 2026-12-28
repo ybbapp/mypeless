@@ -626,15 +626,26 @@ func (s *Service) handleDiscoveryAnnounce(w http.ResponseWriter, r *http.Request
 	}
 	hostName := s.state.HostName
 	rid := bonjourRID(s.state.DeviceID)
+	appVersion := strings.TrimSpace(s.appVersion)
+	protoVersion := s.protocolVersion
 	s.mu.Unlock()
 
-	_ = out.Encode(map[string]any{
+	resp := map[string]any{
 		"ok":       true,
 		"accepted": true,
 		"hostName": hostName,
 		"os":       runtime.GOOS,
 		"rid":      rid,
-	})
+	}
+	if appVersion != "" {
+		resp["ver"] = appVersion
+		resp["version"] = appVersion
+	}
+	if protoVersion > 0 {
+		resp["proto"] = protoVersion
+		resp["protocolVersion"] = protoVersion
+	}
+	_ = out.Encode(resp)
 }
 
 func parseLANRemoteIP(remoteAddr string) (netip.Addr, bool) {

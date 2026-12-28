@@ -690,8 +690,24 @@ func (remote *app) devicePicker() {
 	})
 }
 
+func hostCompatBadge(lang domain.Language, status hostCompatStatus, th remoteTheme) {
+	key := status.labelKey()
+	if key == "" {
+		return
+	}
+	bg, fg := th.WarningSoft, th.WarningText
+	if status == hostCompatUpdateReady {
+		bg, fg = th.AccentSoft, th.AccentText
+	}
+	ui.Box().Style(s.Padding(2, 6), s.Radius(radiusPill), s.Background(bg), s.NoShrink(true)).Children(func() {
+		ui.Text(i18n.T(lang, key)).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+	})
+}
+
 func (remote *app) deviceList() {
-	th := remotePalette(ui.Current().Theme().Dark)
+	ctx := ui.Current()
+	th := remotePalette(ctx.Theme().Dark)
+	lang := remote.resolveLocale(ctx)
 	if len(remote.recent) > 0 {
 		ui.Text("可用设备").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.TextMuted))
 		ui.DynamicOn(remote.routes.Get, func(int) {
@@ -714,6 +730,7 @@ func (remote *app) deviceList() {
 					parts = append(parts, "#"+shortCode)
 				}
 				subtitle := strings.Join(parts, " · ")
+				compat := remote.hostCompat(link)
 
 				ui.Row().Style(
 					s.Width(s.Fill), s.Padding(12, 12), s.Gap(10),
@@ -730,8 +747,13 @@ func (remote *app) deviceList() {
 							if remote.found[link].online {
 								statusColor = th.AccentText
 							}
-							ui.Text(remote.hostStatus(link)).Style(s.FontSize(13), s.TextColor(statusColor))
-							ui.Text(subtitle).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+							ui.Text(remote.hostStatus(link)).Style(s.FontSize(13), s.TextColor(statusColor), s.MaxLines(1))
+							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+								ui.Text(subtitle).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1), s.Shrink(1))
+								if compat != hostCompatOK {
+									hostCompatBadge(lang, compat, th)
+								}
+							})
 						})
 						ui.Box().Style(s.Height(30), s.Padding(0, 10), s.Radius(10), s.Background(th.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 							action := "连接 ›"
@@ -2057,7 +2079,9 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 						if title == "" {
 							title = "当前电脑"
 						}
+						lang := remote.resolveLocale(ctx)
 						dotColor := th.LiveHold
+						compat := remote.hostCompat(remote.currentRoomLink())
 						ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
 							remote.closeHostMenu()
 						}).Style(s.Width(s.Fill), s.Height(50), s.Padding(0, 12), s.Gap(10), s.Radius(radiusControl), s.Background(activeBg), s.Align(s.Center)).Children(func() {
@@ -2067,15 +2091,21 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 								statusText := "已连接"
 								if remote.reconnecting {
 									statusText = "重连中…"
+								} else if ver := formatDisplayVersion(remote.info.AppVersion); ver != "" {
+									statusText += " · " + ver
 								}
 								ui.Text(statusText).Style(s.FontSize(12), s.TextColor(dotColor), s.MaxLines(1))
 							})
+							if compat != hostCompatOK {
+								hostCompatBadge(lang, compat, th)
+							}
 							ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 								drawIcon(p, r, "check", th.AccentText)
 							})
 						})
 					} else {
 						ui.DynamicOn(remote.routes.Get, func(int) {
+							lang := remote.resolveLocale(ctx)
 							currentLink := remote.currentRoomLink()
 							for _, link := range remote.sortedHosts() {
 								room, err := parsePairing(link)
@@ -2102,6 +2132,7 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 								if isCurrent {
 									rowBg = activeBg
 								}
+								compat := remote.hostCompat(targetLink)
 								ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
 									remote.lastActivity = ctx.Now()
 									remote.selectHostFromMenu(targetLink)
@@ -2116,12 +2147,14 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 										ui.Text(title).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1), s.Ellipsis("…"))
 										ui.Text(remote.hostStatus(targetLink)).Style(s.FontSize(12), s.TextColor(statusColor), s.MaxLines(1))
 									})
+									if compat != hostCompatOK {
+										hostCompatBadge(lang, compat, th)
+									}
 									if isCurrent {
 										ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 											drawIcon(p, r, "check", th.AccentText)
 										})
 									} else if remote.isManualHost(targetLink) {
-										lang := remote.resolveLocale(ctx)
 										ui.Box().Style(s.Padding(2, 6), s.Radius(radiusPill), s.Background(th.AccentSoft), s.NoShrink(true)).Children(func() {
 											ui.Text(i18n.T(lang, "mobile.host.mode.manualShort")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
 										})

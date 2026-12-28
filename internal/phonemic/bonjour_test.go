@@ -88,6 +88,26 @@ func TestBonjourTXTEntries(t *testing.T) {
 		decoded["rid"] != rid || decoded["role"] != "desktop" || decoded["announce"] != "1" || decoded["os"] == "" {
 		t.Fatalf("round-trip decoded TXT unexpected: %+v", decoded)
 	}
+
+	// Version and protocol fields are appended cleanly and stay well under RFC 6763 limits.
+	withVer := bonjourTXTEntriesForOSWithVersion("studio.local", "stable", rid, "darwin", "0.3.202", 2)
+	wantWithVer := []string{"v=1", "host=studio.local", "ch=stable", "rid=" + rid, "os=darwin", "role=desktop", "announce=1", "ver=0.3.202", "proto=2"}
+	if !slices.Equal(withVer, wantWithVer) {
+		t.Fatalf("bonjourTXTEntriesForOSWithVersion = %v, want %v", withVer, wantWithVer)
+	}
+	encodedVer := encodeTXTRecord(withVer)
+	if len(encodedVer) >= 255 {
+		t.Fatalf("encoded TXT with ver/proto unexpectedly large: %d bytes", len(encodedVer))
+	}
+	decodedVer := decodeTXTRecord(encodedVer)
+	if decodedVer["ver"] != "0.3.202" || decodedVer["proto"] != "2" {
+		t.Fatalf("decoded ver/proto unexpected: %+v", decodedVer)
+	}
+	// Oversized version is skipped and non-positive protocol is omitted.
+	skipped := bonjourTXTEntriesForOSWithVersion("mac.local", "stable", "", "darwin", strings.Repeat("9", 252), 0)
+	if slices.ContainsFunc(skipped, func(e string) bool { return strings.HasPrefix(e, "ver=") || strings.HasPrefix(e, "proto=") }) {
+		t.Fatalf("expected oversized ver and zero proto to be omitted, got %v", skipped)
+	}
 }
 
 func TestDecodeTXTRecordBackwardsCompatibility(t *testing.T) {
@@ -139,16 +159,19 @@ func TestEncodeTXTRecord(t *testing.T) {
 }
 
 func TestStartComputePassesBonjourMeta(t *testing.T) {
-	var gotCh, gotRID string
+	var gotCh, gotRID, gotVer string
+	var gotProto int
 	var gotOK bool
 	svc := NewService(func(s *Service) {
 		s.SetCompute(&testCompute{})
 		s.hostInfo = func() (string, []string) { return "mac.local", []string{"127.0.0.1"} }
 		s.advertiseBonjour = func(string, int) func() {
 			gotCh, gotRID, gotOK = currentBonjourMeta()
+			gotVer, gotProto = currentBonjourVersion()
 			return func() {}
 		}
 	})
+	svc.SetHostVersion("0.3.202", 2)
 	svc.state.DeviceID = "device-token-xyz"
 	room := &pairing{ctx: t.Context()}
 	svc.room = room
@@ -163,6 +186,9 @@ func TestStartComputePassesBonjourMeta(t *testing.T) {
 	}
 	if want := bonjourRID("device-token-xyz"); gotRID != want {
 		t.Fatalf("got rid %q, want %q", gotRID, want)
+	}
+	if gotVer != "0.3.202" || gotProto != 2 {
+		t.Fatalf("got ver=%q proto=%d, want 0.3.202 / 2", gotVer, gotProto)
 	}
 	if _, _, stillSet := currentBonjourMeta(); stillSet {
 		t.Fatal("expected bonjour meta to be cleared after advertise returns")

@@ -786,6 +786,12 @@ func (s *Service) SetUpdateReadyVersion(version string) {
 	s.refreshHostInfo()
 }
 
+func (s *Service) SetMinMobileVersion(version string) {
+	s.mu.Lock()
+	s.minMobileVersion = strings.TrimSpace(version)
+	s.mu.Unlock()
+}
+
 // Refresh addresses even while the same WebRTC candidate remains selected.
 func (s *Service) refreshInterfaces(room *pairing) {
 	name, ips := s.hostInfo()

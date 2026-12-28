@@ -249,11 +249,13 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 	}
 	host := s.state.HostName
 	deviceID := s.state.DeviceID
+	version := s.appVersion
+	protocol := s.protocolVersion
 	advertise := s.advertiseBonjour
 	s.mu.Unlock()
 	stopBonjour := func() {}
 	if advertise != nil {
-		stopBonjour = advertiseWithMeta(advertise, host, port, bonjourChannel(buildinfo.Channel), bonjourRID(deviceID))
+		stopBonjour = advertiseWithMetaAndVersion(advertise, host, port, bonjourChannel(buildinfo.Channel), bonjourRID(deviceID), version, protocol)
 	}
 	server := &http.Server{
 		Handler:           s.computeHandler(room, backend),
@@ -274,6 +276,33 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 			_ = server.Close()
 		}
 	}
+}
+
+func (s *Service) hostScreenAvailable() bool {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	return s.remote.screen.streamer != nil && s.remote.screen.permission
+}
+
+func hostCapabilities(remoteEnabled, screenAvailable, hasVoiceCompute, hasAIPolish, hasIncomingImage bool) []string {
+	caps := make([]string, 0, 6)
+	if screenAvailable && remoteEnabled {
+		caps = append(caps, "screen")
+	}
+	if remoteEnabled {
+		caps = append(caps, "remote_input")
+	}
+	if hasVoiceCompute {
+		caps = append(caps, "voice_compute")
+	}
+	if hasAIPolish {
+		caps = append(caps, "ai_polish")
+	}
+	caps = append(caps, "diag_speedtest")
+	if hasIncomingImage {
+		caps = append(caps, "camera_dictation")
+	}
+	return caps
 }
 
 func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Handler {
@@ -385,8 +414,14 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			telemetry.AIEnabled, telemetry.AIConfigured = enabled, configured
 			s.mu.Lock()
 			sharedMicActive := s.sharedMicActiveLocked(room)
+			protocolVersion := s.protocolVersion
+			updateReadyVersion := s.updateReadyVersion
+			minMobileVersion := s.minMobileVersion
+			hasIncomingImage := s.onIncomingImage != nil
 			s.mu.Unlock()
 			remoteEnabled, injectEnabled := s.remoteInjectInfo()
+			screenAvailable := s.hostScreenAvailable()
+			caps := hostCapabilities(remoteEnabled, screenAvailable, backend != nil, enabled && configured, hasIncomingImage)
 			var pingTel *domain.CaptionTelemetry
 			if ct, ok := backend.(ComputeCaptionTelemetryBackend); ok {
 				if tel := ct.CaptionTelemetrySnapshot(); tel != nil && !tel.IsEmpty() {
@@ -396,20 +431,26 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			}
 			_ = out.Encode(struct {
 				domain.ComputeTelemetry
-				OK              bool                     `json:"ok"`
-				HostName        string                   `json:"hostName"`
-				OS              string                   `json:"os"`
-				Version         string                   `json:"version"`
-				STTEngine       domain.STTProvider       `json:"sttEngine"`
-				RemoteEnabled   bool                     `json:"remoteEnabled"`
-				InjectEnabled   bool                     `json:"injectEnabled"`
-				SharedMicActive bool                     `json:"sharedMicActive"`
-				Telemetry       *domain.CaptionTelemetry `json:"telemetry,omitempty"`
+				OK                 bool                     `json:"ok"`
+				HostName           string                   `json:"hostName"`
+				OS                 string                   `json:"os"`
+				Version            string                   `json:"version"`
+				ProtocolVersion    int                      `json:"protocolVersion,omitempty"`
+				UpdateReadyVersion string                   `json:"updateReadyVersion,omitempty"`
+				MinMobileVersion   string                   `json:"minMobileVersion,omitempty"`
+				STTEngine          domain.STTProvider       `json:"sttEngine"`
+				RemoteEnabled      bool                     `json:"remoteEnabled"`
+				InjectEnabled      bool                     `json:"injectEnabled"`
+				ScreenAvailable    bool                     `json:"screenAvailable,omitempty"`
+				SharedMicActive    bool                     `json:"sharedMicActive"`
+				Caps               []string                 `json:"caps,omitempty"`
+				Telemetry          *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 			}{
 				ComputeTelemetry: telemetry,
 				OK:               true, HostName: host, OS: runtime.GOOS, Version: version,
-				STTEngine: engine, RemoteEnabled: remoteEnabled, InjectEnabled: injectEnabled,
-				SharedMicActive: sharedMicActive, Telemetry: pingTel,
+				ProtocolVersion: protocolVersion, UpdateReadyVersion: updateReadyVersion, MinMobileVersion: minMobileVersion,
+				STTEngine: engine, RemoteEnabled: remoteEnabled, InjectEnabled: injectEnabled, ScreenAvailable: screenAvailable,
+				SharedMicActive: sharedMicActive, Caps: caps, Telemetry: pingTel,
 			})
 			return
 		}
