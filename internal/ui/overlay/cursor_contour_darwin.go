@@ -37,6 +37,15 @@ const (
 	cursorCaptureScale = 2.0
 	// Hard upper bound on rasterized cursor dimension to guard against anomalous cursor images.
 	cursorMaxRasterDim = 256
+
+	// NSWindowStyleMaskTitled causes AppKit's constrainFrameRect:toScreen: to
+	// push full-display windows below the menu bar (~31-38pt) even when
+	// Frameless/FullSizeContentView is set. Clearing it on overlay panels lets
+	// them anchor at true display origin (Y = display.Y).
+	nsWindowStyleMaskTitled = uintptr(1 << 0)
+	// NSStatusWindowLevel sits right above NSMainMenuWindowLevel (24) so the
+	// transparent selection overlay covers the full display including menu bar.
+	nsStatusWindowLevel = uintptr(25)
 )
 
 var cursorDarwinAPI struct {
@@ -54,6 +63,7 @@ var cursorDarwinAPI struct {
 
 	clsNSCursor          objc.ID
 	clsNSGraphicsContext objc.ID
+	clsNSColor           objc.ID
 
 	selCurrentSystemCursor objc.SEL
 	selHotSpot             objc.SEL
@@ -65,6 +75,19 @@ var cursorDarwinAPI struct {
 	selSetCurrentContext   objc.SEL
 	selRestoreGraphics     objc.SEL
 	selDrawInRect          objc.SEL
+
+	selClearColor         objc.SEL
+	selStyleMask          objc.SEL
+	selSetStyleMask       objc.SEL
+	selSetLevel           objc.SEL
+	selSetOpaque          objc.SEL
+	selSetHasShadow       objc.SEL
+	selSetBackgroundColor objc.SEL
+	selContentView        objc.SEL
+	selSubviews           objc.SEL
+	selCount              objc.SEL
+	selObjectAtIndex      objc.SEL
+	selMakeFirstResponder objc.SEL
 }
 
 var loadCursorDarwinAPI = sync.OnceValue(func() error {
@@ -96,6 +119,7 @@ var loadCursorDarwinAPI = sync.OnceValue(func() error {
 
 	cursorDarwinAPI.clsNSCursor = objc.ID(objc.GetClass("NSCursor"))
 	cursorDarwinAPI.clsNSGraphicsContext = objc.ID(objc.GetClass("NSGraphicsContext"))
+	cursorDarwinAPI.clsNSColor = objc.ID(objc.GetClass("NSColor"))
 	if cursorDarwinAPI.clsNSCursor == 0 {
 		return fmt.Errorf("cursor contour: NSCursor class unavailable")
 	}
@@ -111,8 +135,58 @@ var loadCursorDarwinAPI = sync.OnceValue(func() error {
 	cursorDarwinAPI.selRestoreGraphics = objc.RegisterName("restoreGraphicsState")
 	cursorDarwinAPI.selDrawInRect = objc.RegisterName("drawInRect:")
 
+	cursorDarwinAPI.selClearColor = objc.RegisterName("clearColor")
+	cursorDarwinAPI.selStyleMask = objc.RegisterName("styleMask")
+	cursorDarwinAPI.selSetStyleMask = objc.RegisterName("setStyleMask:")
+	cursorDarwinAPI.selSetLevel = objc.RegisterName("setLevel:")
+	cursorDarwinAPI.selSetOpaque = objc.RegisterName("setOpaque:")
+	cursorDarwinAPI.selSetHasShadow = objc.RegisterName("setHasShadow:")
+	cursorDarwinAPI.selSetBackgroundColor = objc.RegisterName("setBackgroundColor:")
+	cursorDarwinAPI.selContentView = objc.RegisterName("contentView")
+	cursorDarwinAPI.selSubviews = objc.RegisterName("subviews")
+	cursorDarwinAPI.selCount = objc.RegisterName("count")
+	cursorDarwinAPI.selObjectAtIndex = objc.RegisterName("objectAtIndex:")
+	cursorDarwinAPI.selMakeFirstResponder = objc.RegisterName("makeFirstResponder:")
+
 	return nil
 })
+
+// prepareVisualSelectWindow configures a MyGo NSPanel on macOS so AppKit's
+// constrainFrameRect:toScreen: does not push it below the menu bar (~31-38pt).
+// Must be called on the main thread before SetBounds/ShowInactive.
+func prepareVisualSelectWindow(handle uintptr) {
+	if handle == 0 {
+		return
+	}
+	if err := loadCursorDarwinAPI(); err != nil {
+		return
+	}
+	withCursorAutoreleasePool(func() {
+		nsWin := objc.ID(handle)
+		oldMask := objc.Send[uintptr](nsWin, cursorDarwinAPI.selStyleMask)
+		if oldMask&nsWindowStyleMaskTitled != 0 {
+			objc.Send[uintptr](nsWin, cursorDarwinAPI.selSetStyleMask, oldMask&^nsWindowStyleMaskTitled)
+		}
+		objc.Send[uintptr](nsWin, cursorDarwinAPI.selSetHasShadow, uintptr(0))
+		objc.Send[uintptr](nsWin, cursorDarwinAPI.selSetOpaque, uintptr(0))
+		if cursorDarwinAPI.clsNSColor != 0 {
+			clearCol := objc.Send[objc.ID](cursorDarwinAPI.clsNSColor, cursorDarwinAPI.selClearColor)
+			if clearCol != 0 {
+				objc.Send[uintptr](nsWin, cursorDarwinAPI.selSetBackgroundColor, uintptr(clearCol))
+			}
+		}
+		objc.Send[uintptr](nsWin, cursorDarwinAPI.selSetLevel, nsStatusWindowLevel)
+		// Restore the surface view as first responder in case setStyleMask: cleared it.
+		if cv := objc.Send[objc.ID](nsWin, cursorDarwinAPI.selContentView); cv != 0 {
+			if subs := objc.Send[objc.ID](cv, cursorDarwinAPI.selSubviews); subs != 0 &&
+				objc.Send[int](subs, cursorDarwinAPI.selCount) > 0 {
+				if sv := objc.Send[objc.ID](subs, cursorDarwinAPI.selObjectAtIndex, uintptr(0)); sv != 0 {
+					objc.Send[uintptr](nsWin, cursorDarwinAPI.selMakeFirstResponder, uintptr(sv))
+				}
+			}
+		}
+	})
+}
 
 func withCursorAutoreleasePool(fn func()) {
 	runtime.LockOSThread()

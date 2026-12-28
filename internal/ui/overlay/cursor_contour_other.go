@@ -15,3 +15,7 @@ func captureNamedSystemCursorMask(selector string) (cursorAlphaMask, bool) {
 	_ = selector
 	return cursorAlphaMask{}, false
 }
+
+func prepareVisualSelectWindow(handle uintptr) {
+	_ = handle
+}
