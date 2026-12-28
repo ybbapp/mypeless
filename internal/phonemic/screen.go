@@ -2,8 +2,6 @@ package phonemic
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"log"
 	"math"
@@ -14,7 +12,6 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
-	"github.com/ybbapp/mypeless/internal/screenudp"
 )
 
 type screenTrack struct {
@@ -153,12 +150,8 @@ type screenSession struct {
 	peer         *peer
 	permission   bool
 	cancel       context.CancelFunc
-	started      chan struct{}
-	transport    string
-	udp          *screenudp.Session
-	udpPtr       *atomic.Pointer[screenudp.Session]
-	udpKey       []byte
-	onSelect       func(x, y, w, h float64)
+	started          chan struct{}
+	onSelect         func(x, y, w, h float64)
 	lastCaps       domain.ScreenClientStats
 	lastStatsLog     string
 	pendingQuality   int
@@ -339,7 +332,7 @@ func (s *Service) syncScreenLocked(current *peer) {
 	}
 }
 
-func sendScreenState(p *peer, available, permission bool, status domain.ScreenStreamStatus, transport string, udpPort int, udpKey string) {
+func sendScreenState(p *peer, available, permission bool, status domain.ScreenStreamStatus) {
 	if status.Zoom <= 0 {
 		status.Zoom = 1
 	}
@@ -348,26 +341,11 @@ func sendScreenState(p *peer, available, permission bool, status domain.ScreenSt
 		"codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier,
 		"zoom": status.Zoom, "follow": status.FollowCursor, "cursorSep": status.CursorSep,
 	}
-	if transport == "udp_fec" {
-		payload["transport"] = transport
-		if udpPort > 0 && udpKey != "" {
-			payload["udpPort"] = udpPort
-			payload["udpKey"] = udpKey
-		}
-	}
 	if len(status.Displays) > 0 {
 		payload["displays"] = status.Displays
 	}
 	data, _ := json.Marshal(payload)
 	_ = p.control.SendText(string(data))
-}
-
-func sendScreenStateUDP(p *peer, available, permission bool, status domain.ScreenStreamStatus, udp *screenudp.Session, key []byte) {
-	if udp == nil || len(key) != 32 {
-		sendScreenState(p, available, permission, status, "", 0, "")
-		return
-	}
-	sendScreenState(p, available, permission, status, "udp_fec", udp.Addr().Port, base64.StdEncoding.EncodeToString(key))
 }
 
 type screenCursorMessage struct {
@@ -397,20 +375,7 @@ func (screen *screenSession) sendState() {
 	if !screen.running() {
 		status.Active = false
 	}
-	if screen.transport == "udp_fec" && screen.udp != nil {
-		payloadTransport := "udp_fec"
-		if screen.udpKey != nil {
-			// The key is only sent over the already authenticated control channel.
-			data, _ := json.Marshal(map[string]any{"type": "screen-state", "active": status.Active, "available": screen.peer.video.track != nil, "permission": screen.permission, "codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier, "zoom": status.Zoom, "follow": status.FollowCursor, "cursorSep": status.CursorSep, "transport": payloadTransport, "udpPort": screen.udp.Addr().Port, "udpKey": base64.StdEncoding.EncodeToString(screen.udpKey)})
-			_ = screen.peer.control.SendText(string(data))
-			return
-		}
-	}
-	if screen.transport == "udp_fec" && screen.udp != nil {
-		sendScreenStateUDP(screen.peer, screen.peer.video.track != nil, screen.permission, status, screen.udp, screen.udpKey)
-		return
-	}
-	sendScreenState(screen.peer, screen.peer.video.track != nil, screen.permission, status, screen.transport, 0, "")
+	sendScreenState(screen.peer, screen.peer.video.track != nil, screen.permission, status)
 }
 
 func (s *Service) updateScreen(ctx context.Context, status domain.ScreenStreamStatus) {
@@ -452,15 +417,6 @@ func (s *Service) clearScreenLocked() bool {
 		cs.SetCursorSeparation(false)
 	}
 	_ = screen.streamer.Stop()
-	if screen.udp != nil {
-		_ = screen.udp.Close()
-		screen.udp = nil
-		if screen.udpPtr != nil {
-			screen.udpPtr.Store(nil)
-		}
-		screen.udpKey = nil
-	}
-	screen.transport = "webrtc"
 	screen.clearPending()
 	resetLatestBWEBitrate()
 	return true
@@ -492,17 +448,6 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 	screen := &s.remote.screen
 	switch {
 	case msg.Action == "transport":
-		if msg.Transport == "webrtc" {
-			if screen.udp != nil {
-				_ = screen.udp.Close()
-				screen.udp = nil
-				if screen.udpPtr != nil {
-					screen.udpPtr.Store(nil)
-				}
-				screen.udpKey = nil
-			}
-			screen.transport = "webrtc"
-		}
 		screen.sendState()
 	case msg.Action == "stop":
 		s.stopScreenLocked()
@@ -593,11 +538,6 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 	case screen.cancel != nil:
 		screen.sendState()
 	default:
-		if msg.Transport == "udp_fec" {
-			screen.transport = "udp_fec"
-		} else if msg.Transport == "webrtc" {
-			screen.transport = "webrtc"
-		}
 		hasCS, pendingCS, pendingQuality, pendingHasManual, pendingManual, hasZoom, pendingZoom, pendingFollow := screen.takePending()
 		cursorSep := msg.CursorSep
 		if hasCS {
@@ -624,35 +564,14 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 
 func (s *Service) startScreenLocked(p *peer) {
 	screen := &s.remote.screen
-	if screen.transport == "udp_fec" && screen.udp == nil {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err == nil {
-			if udp, err := screenudp.Listen(screenudp.Config{Key: key}); err == nil {
-				screen.udp, screen.udpKey = udp, key
-				if screen.udpPtr != nil {
-					screen.udpPtr.Store(udp)
-				}
-				go func() { _ = udp.WaitForPeer(5 * time.Second) }()
-			} else {
-				screen.transport = "webrtc"
-			}
-		} else {
-			screen.transport = "webrtc"
-		}
-	}
-	if screen.udpPtr == nil {
-		screen.udpPtr = &atomic.Pointer[screenudp.Session]{}
-	}
-	screen.udpPtr.Store(screen.udp)
-	udpPtr := screen.udpPtr
 	resetLatestBWEBitrate()
 	ctx, cancel := context.WithCancel(p.ctx)
 	screen.cancel, screen.permission = cancel, true
 	screen.started = make(chan struct{})
-	go s.startScreen(ctx, p, screen.streamer, screen.started, udpPtr)
+	go s.startScreen(ctx, p, screen.streamer, screen.started)
 }
 
-func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}, udpPtr *atomic.Pointer[screenudp.Session]) {
+func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
 	if cs, ok := streamer.(cursorStreamer); ok {
 		cs.SetCursorCallback(func(state domain.ScreenCursorState) {
 			if ctx.Err() == nil {
@@ -661,10 +580,6 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		})
 	}
 	video := p.video
-	udpCodec := uint8(0)
-	if video.codec == domain.ScreenCodecHEVC {
-		udpCodec = 1
-	}
 	pacer := newScreenPacer(ctx, video.track, video.codec, func() {
 		if ctx.Err() == nil {
 			streamer.RequestKeyframe()
@@ -679,15 +594,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 	var lastAppliedBWE atomic.Int64
 	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
-			var udp *screenudp.Session
-			if udpPtr != nil {
-				udp = udpPtr.Load()
-			}
-			if udp != nil && udp.HasPeer() {
-				_ = udp.Send(screenudp.Frame{Codec: udpCodec, Keyframe: sample.Keyframe, Timestamp: time.Now(), Payload: sample.Data})
-			} else {
-				pacer.Send(sample)
-			}
+			pacer.Send(sample)
 			if bps := latestBWEBitrate.Load(); bps > 0 && lastAppliedBWE.Swap(bps) != bps {
 				if bwe, ok := streamer.(bweReceiver); ok {
 					bwe.ApplyBWE(int(bps))
@@ -726,12 +633,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		pacer.SetBitrate(estBps)
 		s.updateScreen(ctx, status)
 		if ctx.Err() == nil {
-			go func() {
-				s.remote.mu.Lock()
-				udp, key := s.remote.screen.udp, s.remote.screen.udpKey
-				s.remote.mu.Unlock()
-				sendScreenStateUDP(p, true, true, status, udp, key)
-			}()
+			go sendScreenState(p, true, true, status)
 		}
 	}
 	// Wake sleeping displays synchronously before starting capture to avoid
