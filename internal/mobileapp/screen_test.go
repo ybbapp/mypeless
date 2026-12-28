@@ -184,8 +184,21 @@ func TestScreenErrorRetry(t *testing.T) {
 	}
 }
 
-func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
+func TestScreenTransportRetiredAndLegacyPrefFallsBackToWebRTC(t *testing.T) {
+	// Persisted "udp_fec" from older installs must silently upgrade to "webrtc".
+	decoded := decodePreferences([]byte(`{"screenTransport":"udp_fec"}`))
+	if decoded.ScreenTransport != screenTransportWebRTC {
+		t.Fatalf("expected legacy udp_fec preference to fall back to webrtc, got %q", decoded.ScreenTransport)
+	}
+	if got := normalizeScreenTransport(screenTransportUDPFEC); got != screenTransportWebRTC {
+		t.Fatalf("normalizeScreenTransport(udp_fec) = %q, want webrtc", got)
+	}
+
 	v := render(t, nil)
+	v.remote.loadPreferences([]byte(`{"screenTransport":"udp_fec"}`))
+	if v.remote.prefs.ScreenTransport != screenTransportWebRTC {
+		t.Fatalf("loadPreferences did not force udp_fec -> webrtc, got %q", v.remote.prefs.ScreenTransport)
+	}
 	v.message(availableScreen)
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 
@@ -193,7 +206,7 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	// while BOTH zoom buttons ("缩放" + "2.2×") remain preserved.
 	v.Resize(667, 375)
 	v.Frame()
-	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输", "画质档位", "切换左右手", "收起或展开浮控"} {
+	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输", "桌面传输", "画质档位", "切换左右手", "收起或展开浮控"} {
 		if _, ok := v.Find(forbidden); ok {
 			t.Fatalf("fullscreen HUD must not expose %q", forbidden)
 		}
@@ -201,8 +214,7 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	v.bounds("缩放")
 	v.bounds("2.2×")
 
-	// 2. Single-click exit returns straight to pure trackpad home; open Settings ->
-	// verify 画面画质, 画面传输, and 全屏左手模式 are all configurable in Settings!
+	// 2. Settings exposes Desktop Quality & Left-handed Desktop Controls, but NOT retired Desktop Transport.
 	v.click("返回触控板")
 	v.Resize(390, 1500)
 	v.Frame()
@@ -214,15 +226,10 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	if v.remote.prefs.ScreenQuality != screenQualityHD || !v.HasText("桌面画质 · 超清") {
 		t.Fatalf("expected ScreenQuality=hd after click, got pref=%q texts=%v", v.remote.prefs.ScreenQuality, v.Texts())
 	}
-	if !v.HasText("桌面传输 · 标准模式") {
-		t.Fatalf("expected settings to show 桌面传输 · 标准模式, got %v", v.Texts())
-	}
-	v.click("桌面传输")
-	if v.remote.prefs.ScreenTransport != screenTransportUDPFEC {
-		t.Fatalf("expected ScreenTransport=udp_fec after toggle, got %q", v.remote.prefs.ScreenTransport)
-	}
-	if !v.HasText("桌面传输 · 极速直连") {
-		t.Fatalf("expected settings to show 桌面传输 · 极速直连, got %v", v.Texts())
+	for _, forbidden := range []string{"桌面传输", "极速直连"} {
+		if v.HasText(forbidden) {
+			t.Fatalf("settings must not expose retired %q", forbidden)
+		}
 	}
 	v.bounds("桌面左手模式 · 关")
 	v.click("桌面左手模式 · 关")
@@ -231,17 +238,18 @@ func TestScreenTransportMovedToSettingsAndFallbackSyncsState(t *testing.T) {
 	}
 	v.bounds("桌面左手模式 · 开")
 
-	// 3. Reopen desktop and simulate 300ms UDP timeout fallback -> state syncs to webrtc + toast shown.
+	// 3. Even if corrupted at runtime or server advertises udp_fec, starting desktop always requests webrtc.
+	v.remote.prefs.ScreenTransport = screenTransportUDPFEC
 	v.click("返回")
+	v.messages = nil
 	v.click("进入桌面模式")
-	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true,"transport":"udp_fec"}`)
-	v.remote.handleUDPTransportFallback(nil)
-	v.Frame()
-	if v.remote.prefs.ScreenTransport != screenTransportWebRTC || v.remote.desktop.state.Transport != screenTransportWebRTC {
-		t.Fatalf("expected fallback to sync pref and active transport to webrtc, got pref=%q state=%q", v.remote.prefs.ScreenTransport, v.remote.desktop.state.Transport)
+	if msg := v.last(); msg.Type != "screen" || msg.Action != "start" || msg.Transport != screenTransportWebRTC {
+		t.Fatalf("expected screen start to force transport=webrtc, got %+v", msg)
 	}
-	if !strings.Contains(v.remote.desktop.toast, "已自动切回标准模式") || !v.HasText("当前网络不支持极速直连，已自动切回标准模式") {
-		t.Fatalf("expected non-technical fallback toast, got toast=%q texts=%v", v.remote.desktop.toast, v.Texts())
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true,"transport":"udp_fec","udpPort":54321,"udpKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)
+	v.Frame()
+	if v.remote.desktop.feed != nil && v.remote.desktop.feed.udpActive.Load() {
+		t.Fatal("udpActive must remain false when legacy udp_fec state is received")
 	}
 }
 
@@ -366,12 +374,12 @@ func TestScreenFeedKeyframeGatingOnDrop(t *testing.T) {
 		t.Fatal("HEVC keyframe detection failed")
 	}
 
-	// Simulate packet gap (seq 1 -> seq 3) with timestamp advancing past
-	// SampleBuilder's 120ms (10800 ticks) NACK wait window: feed must drop the
-	// broken P-frame, set needKey, signal immediate keyframe request, and only
-	// resume pushing once a clean IDR arrives.
+	// Simulate packet gap (seq 1 -> seq 3) with timestamp advancing past the
+	// 35ms (3150 ticks) reorder window: feed must drop the broken P-frame, set
+	// needKey, signal immediate keyframe request, and only resume pushing once
+	// a clean IDR arrives.
 	f := newScreenFeed()
-	f.builder = screenBuilder(false)
+	f.builder = screenBuilder(false, f.onRTPDrop)
 	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 3000, Marker: true}, Payload: []byte{0x65, 1}}, false)
 	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 3, Timestamp: 6000, Marker: true}, Payload: []byte{0x41, 2}}, false)
 	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 4, Timestamp: 20000, Marker: true}, Payload: []byte{0x41, 3}}, false)
@@ -388,12 +396,11 @@ func TestScreenFeedKeyframeGatingOnDrop(t *testing.T) {
 		t.Fatalf("expected only initial IDR queued (broken P-frames dropped), got %d", len(f.frames))
 	}
 	<-f.frames
-	// Push fresh IDR + next packet (SampleBuilder buffers 1 packet ahead to
-	// confirm sample boundaries) -> clears needKey and queues cleanly.
+	// Push fresh IDR alone (zero-wait assembler emits immediately on Marker=1
+	// without waiting for the next frame's first packet!).
 	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 5, Timestamp: 23000, Marker: true}, Payload: []byte{0x65, 4}}, false)
-	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 6, Timestamp: 26000, Marker: true}, Payload: []byte{0x41, 5}}, false)
 	if f.needKey.Load() || len(f.frames) != 1 {
-		t.Fatalf("expected recovery on IDR: needKey=%v queued=%d", f.needKey.Load(), len(f.frames))
+		t.Fatalf("expected immediate zero-wait recovery on IDR: needKey=%v queued=%d", f.needKey.Load(), len(f.frames))
 	}
 }
 

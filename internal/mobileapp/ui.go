@@ -1279,12 +1279,6 @@ func (remote *app) preferences() {
 		ui.Text(i18n.T(lang, "desktop.settings.section")).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
 		preset := remote.screenQualityPreset()
 		qualityTitle := i18n.T(lang, "screen.quality") + " · " + remote.screenQualityLabel(lang)
-		isDirectFast := normalizeScreenTransport(remote.prefs.ScreenTransport) == screenTransportUDPFEC
-		modeKey := "screen.transport.webrtc"
-		if isDirectFast {
-			modeKey = "screen.transport.udpFec"
-		}
-		transportTitle := i18n.T(lang, "screen.transport") + " · " + i18n.T(lang, modeKey)
 		row(func() {
 			qBtn := button(qualityTitle, remote.cycleScreenQuality).Label(i18n.T(lang, "screen.quality")).Style(
 				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
@@ -1293,16 +1287,6 @@ func (remote *app) preferences() {
 			if preset == screenQualityHD || preset == screenQualityUltra {
 				qBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
 			}
-			tBtn := button(transportTitle, remote.cycleScreenTransport).Label(i18n.T(lang, "screen.transport")).Style(
-				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
-				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
-			)
-			if isDirectFast {
-				tBtn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
-			}
-		})
-		ui.Text(i18n.T(lang, "screen.transport.hint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
-		row(func() {
 			mirrorStateKey := "screen.toggle.off"
 			if remote.prefs.FullscreenMirrorHand {
 				mirrorStateKey = "screen.toggle.on"

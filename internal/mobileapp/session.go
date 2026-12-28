@@ -64,10 +64,10 @@ func normalizeScreenQuality(raw string) string {
 	}
 }
 
-func normalizeScreenTransport(raw string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), screenTransportUDPFEC) {
-		return screenTransportUDPFEC
-	}
+func normalizeScreenTransport(_ string) string {
+	// Direct UDP·FEC is retired from the product path pending protocol fixes;
+	// force any persisted "udp_fec" preference back to WebRTC so older devices
+	// never eat the 300ms fallback timeout or drop >64KB keyframes.
 	return screenTransportWebRTC
 }
 
@@ -169,6 +169,7 @@ func (remote *app) loadPreferences(data []byte) {
 func (remote *app) savePreferences() {
 	remote.prefs.KeyboardHeight = normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
 	remote.prefs.ScreenQuality = normalizeScreenQuality(remote.prefs.ScreenQuality)
+	remote.prefs.ScreenTransport = normalizeScreenTransport(remote.prefs.ScreenTransport)
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
