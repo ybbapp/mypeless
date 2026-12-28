@@ -3,13 +3,11 @@ package mobileapp
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
 	"log"
 	"math"
-	"net"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -21,12 +19,9 @@ import (
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
-	"github.com/ybbapp/mypeless/internal/screenudp"
 )
 
 type screenState struct {
@@ -96,10 +91,10 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 			if feed.udpActive.Load() {
 				continue
 			}
-			// Only the track reader touches the builder. Dropping the feed also
+			// Only the track reader touches the assembler. Dropping the feed also
 			// releases any partial access unit while the track is idle.
 			if feed.builder == nil {
-				feed.builder = screenBuilder(hevc)
+				feed.builder = screenBuilder(hevc, feed.onRTPDrop)
 			}
 			feed.push(packet, hevc)
 		}
@@ -107,15 +102,16 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 	return t.SetCodecPreferences(preferred)
 }
 
-func screenBuilder(hevc bool) *samplebuilder.SampleBuilder {
-	var unpack rtp.Depacketizer = &codecs.H264Packet{}
-	if hevc {
-		unpack = &codecs.H265Depacketizer{}
+func screenBuilder(hevc bool, onDrop ...func(uint16)) *rtpAssembler {
+	var dropFn func(uint16)
+	if len(onDrop) > 0 {
+		dropFn = onDrop[0]
 	}
-	// 1024-packet jitter/reassembly window (~1.2 MB) so high-bitrate 1920/3200
-	// Retina keyframes never overflow; 35ms delay keeps LAN tail latency tight
-	// while still absorbing minor Wi-Fi packet reordering.
-	return samplebuilder.New(1024, unpack, 90000, samplebuilder.WithMaxTimeDelay(35*time.Millisecond))
+	// 1024-packet ring buffer (~1.2 MB) so high-bitrate 1920/3200 Retina
+	// keyframes never overflow; 35ms max delay keeps LAN tail latency tight
+	// while still absorbing minor Wi-Fi packet reordering. Unlike Pion's
+	// SampleBuilder, this emits immediately on Marker=1 with zero next-frame wait.
+	return newRTPAssembler(hevc, rtpDefaultMaxDelay, dropFn)
 }
 
 type accessUnit struct {
@@ -125,15 +121,15 @@ type accessUnit struct {
 }
 
 type screenFeed struct {
-	builder        *samplebuilder.SampleBuilder
-	frames         chan accessUnit
-	keyReq         chan struct{}
-	done           chan struct{}
-	needKey        atomic.Bool
-	dropped        atomic.Int64
-	dimensions     atomic.Pointer[screenState]
-	latest         atomic.Pointer[ui.YUVImage]
-	release        func(*ui.YUVImage)
+	builder            *rtpAssembler
+	frames             chan accessUnit
+	keyReq             chan struct{}
+	done               chan struct{}
+	needKey            atomic.Bool
+	dropped            atomic.Int64
+	dimensions         atomic.Pointer[screenState]
+	latest             atomic.Pointer[ui.YUVImage]
+	release            func(*ui.YUVImage)
 	texture            *native.Texture
 	textureDecoder     ScreenTexture
 	texturePool        chan *native.Buffer
@@ -142,35 +138,16 @@ type screenFeed struct {
 	hevcMain10Disabled bool
 	setTextureVisible  func(bool)
 	caps               mobileVideoCaps
-	udpStarted         atomic.Bool
 	udpActive          atomic.Bool
 	hasDecodedFrame    atomic.Bool
 	telemetry          screenTelemetry
 	tickInterval       time.Duration
 }
 
-func (f *screenFeed) pushUDP(frame *screenudp.Frame) {
-	if frame == nil || len(frame.Payload) == 0 {
-		return
-	}
-	hevc := frame.Codec != 0
-	keyframe := frame.Keyframe || isKeyframeAccessUnit(frame.Payload, hevc)
-	if f.needKey.Load() && !keyframe {
-		return
-	}
-	if keyframe {
-		f.needKey.Store(false)
-	}
-	unit := accessUnit{data: append([]byte(nil), frame.Payload...), hevc: hevc}
-	if state := f.dimensions.Load(); state != nil {
-		unit.width, unit.height = state.Width, state.Height
-	}
-	select {
-	case f.frames <- unit:
-	default:
-		f.dropped.Add(1)
-		f.needKey.Store(true)
-	}
+func (f *screenFeed) onRTPDrop(uint16) {
+	f.dropped.Add(1)
+	f.needKey.Store(true)
+	f.signalKeyframe()
 }
 
 func newScreenFeed() *screenFeed {
@@ -232,7 +209,9 @@ func (f *screenFeed) push(packet *rtp.Packet, hevc bool) {
 	for sample := f.builder.Pop(); sample != nil; sample = f.builder.Pop() {
 		keyframe := isKeyframeAccessUnit(sample.Data, hevc)
 		if sample.PrevDroppedPackets != 0 {
-			f.dropped.Add(1)
+			if f.builder.onDrop == nil {
+				f.dropped.Add(1)
+			}
 			f.signalKeyframe()
 			if !keyframe {
 				f.needKey.Store(true)
@@ -921,33 +900,6 @@ func (a *app) cycleScreenQuality() {
 	a.refresh()
 }
 
-func (a *app) cycleScreenTransport() {
-	if normalizeScreenTransport(a.prefs.ScreenTransport) == screenTransportUDPFEC {
-		a.prefs.ScreenTransport = screenTransportWebRTC
-	} else {
-		a.prefs.ScreenTransport = screenTransportUDPFEC
-	}
-	a.savePreferences()
-	if a.pad.haptic != nil {
-		a.pad.haptic.Selection()
-	}
-	if a.desktop.open && a.desktop.state.Active {
-		a.screenZoom("start", max(1, a.desktop.zoom))
-		return
-	}
-	a.refresh()
-}
-
-func (a *app) handleUDPTransportFallback(feed *screenFeed) {
-	if feed != nil && a.desktop.feed != feed {
-		return
-	}
-	a.prefs.ScreenTransport = screenTransportWebRTC
-	a.desktop.state.Transport = screenTransportWebRTC
-	a.savePreferences()
-	a.showScreenToast(i18n.T(domain.LanguageChinese, "screen.transport.fallback"))
-}
-
 var screenZoomPresets = [...]float64{1.6, 2.2, 3, 4}
 
 func (a *app) rememberedZoomLevel() float64 {
@@ -1141,7 +1093,6 @@ func (a *app) updateScreen(state screenState) {
 	a.bumpTouchBar()
 	if v.feed != nil && state.Active {
 		v.feed.dimensions.Store(&state)
-		a.startUDPFeed(state, v.feed)
 	}
 	if !v.open {
 		// Automatically open fullscreen desktop on large screens (iPad/tablets)
@@ -1170,57 +1121,6 @@ func (a *app) updateScreen(state screenState) {
 			a.bumpTouchBar()
 		}
 	}
-}
-
-func (a *app) startUDPFeed(state screenState, feed *screenFeed) {
-	if feed == nil || state.Transport != screenTransportUDPFEC || state.UDPPort <= 0 || state.UDPKey == "" || feed.udpStarted.Swap(true) {
-		return
-	}
-	triggerFallback := func() {
-		select {
-		case <-feed.done:
-			return
-		default:
-		}
-		feed.udpStarted.Store(false)
-		_ = a.pad.send(command{Type: "screen", Action: "transport", Transport: screenTransportWebRTC})
-		if a.window != nil {
-			a.window.Update(func() { a.handleUDPTransportFallback(feed) })
-		} else {
-			a.handleUDPTransportFallback(feed)
-		}
-	}
-	key, err := base64.StdEncoding.DecodeString(state.UDPKey)
-	ip := net.ParseIP(strings.TrimSpace(a.info.ConnectedIP))
-	if err != nil || len(key) != 32 || ip == nil {
-		triggerFallback()
-		return
-	}
-	go func() {
-		session, err := screenudp.Dial(&net.UDPAddr{IP: ip, Port: state.UDPPort}, screenudp.Config{Key: key})
-		if err != nil {
-			triggerFallback()
-			return
-		}
-		defer session.Close()
-		defer feed.udpActive.Store(false)
-		go func() { <-feed.done; _ = session.Close() }()
-		deadline := time.Now().Add(300 * time.Millisecond)
-		first := true
-		for time.Now().Before(deadline) || !first {
-			frame, err := session.Receive(time.Until(deadline))
-			if err != nil {
-				if first {
-					triggerFallback()
-				}
-				return
-			}
-			feed.pushUDP(frame)
-			feed.udpActive.Store(true)
-			first = false
-			deadline = time.Now().Add(24 * time.Hour)
-		}
-	}()
 }
 
 func (a *app) screenZoomPreview(zoom float64) {

@@ -118,12 +118,20 @@ func TestScreenQualityMenuInteractionAndTransportSwitch(t *testing.T) {
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true,"transport":"webrtc"}`)
 	v.Frame()
 
-	// Open Quality & Transport menu via 画质 button.
+	// Open Quality menu via 画质 button.
 	v.click("画质")
 	v.Frame()
-	v.bounds("画质与传输")
-	if !v.HasText("当前：标准模式 · 1920×1200 · 60fps") {
+	v.bounds("画质设置")
+	if !v.HasText("当前：WebRTC · 1920×1200 · 60fps") {
 		t.Fatalf("expected readable current status in menu, got %v", v.Texts())
+	}
+	for _, forbidden := range []string{"极速直连 (UDP)", "标准模式 (WebRTC)", "传输方式"} {
+		if _, ok := v.Find(forbidden); ok {
+			t.Fatalf("quality menu must not expose retired transport toggle %q", forbidden)
+		}
+		if v.HasText(forbidden) {
+			t.Fatalf("quality menu must not render retired transport label %q", forbidden)
+		}
 	}
 
 	// Select each of the 4 quality presets without stopping the desktop stream.
@@ -156,24 +164,6 @@ func TestScreenQualityMenuInteractionAndTransportSwitch(t *testing.T) {
 		}
 	}
 
-	// Switch transport to Direct Fast (UDP) and back to Standard (WebRTC).
-	v.messages = nil
-	v.click("极速直连 (UDP)")
-	v.Frame()
-	if v.remote.prefs.ScreenTransport != screenTransportUDPFEC {
-		t.Fatalf("expected ScreenTransport=udp_fec, got %q", v.remote.prefs.ScreenTransport)
-	}
-	if msg := v.last(); msg.Type != "screen" || msg.Action != "start" || msg.Transport != screenTransportUDPFEC {
-		t.Fatalf("expected screen start with transport=udp_fec, got %+v", msg)
-	}
-
-	v.messages = nil
-	v.click("标准模式 (WebRTC)")
-	v.Frame()
-	if v.remote.prefs.ScreenTransport != screenTransportWebRTC {
-		t.Fatalf("expected ScreenTransport=webrtc, got %q", v.remote.prefs.ScreenTransport)
-	}
-
 	// Debug mode includes the Live Video Metrics toggle inside the menu.
 	v.click("实时技术指标")
 	v.Frame()
@@ -188,7 +178,7 @@ func TestScreenQualityMenuInteractionAndTransportSwitch(t *testing.T) {
 	if v.remote.qualityMenuOpen() {
 		t.Fatal("expected quality menu closed after clicking backdrop")
 	}
-	if _, ok := v.Find("画质与传输"); ok {
+	if _, ok := v.Find("画质设置"); ok {
 		t.Fatal("quality menu should not remain rendered after closing")
 	}
 	v.bounds("画面技术指标")
@@ -215,13 +205,12 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 	v.Resize(402, 874)
 	v.Frame()
 	v.message(availableScreen)
-	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"transport":"udp_fec"}`)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"transport":"webrtc"}`)
 	v.Frame()
 
 	// Wire a real screenFeed with telemetry (no metricsOverride) and observer callback.
 	f := newScreenFeed()
 	f.caps.HEVCMain10 = true
-	f.udpActive.Store(true)
 	f.telemetry.markStart(time.Now().Add(-85 * time.Millisecond))
 	f.telemetry.recordFirstFrame(time.Now())
 	f.telemetry.recordDecodeDuration(1500 * time.Microsecond)
@@ -236,8 +225,7 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 		Height:         1600,
 		Tier:           4,
 		Codec:          "hevc",
-		Transport:      screenTransportUDPFEC,
-		UDPActive:      true,
+		Transport:      screenTransportWebRTC,
 		ZeroCopyActive: true,
 		Dropped:        2,
 	})
@@ -259,8 +247,7 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 		Height:         1600,
 		Tier:           4,
 		Codec:          "hevc",
-		Transport:      screenTransportUDPFEC,
-		UDPActive:      true,
+		Transport:      screenTransportWebRTC,
 		ZeroCopyActive: true,
 	})
 	if posted != 0 {
@@ -270,9 +257,9 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 	// Verify readScreenMetricsForHUD exposes all real currentScreenLiveMetrics() fields.
 	got := v.remote.readScreenMetricsForHUD()
 	if got.RTTMs != 4 || got.RTTPeakMs < 4 || got.RenderMs <= 2.0 || got.RenderFPS != 60 || got.TargetFPS != 60 ||
-		got.RxBitrateMbps != 14.2 || got.TotalDropped != 2 || !got.UDPActive || !got.ZeroCopyActive ||
+		got.RxBitrateMbps != 14.2 || got.TotalDropped != 2 || got.UDPActive || !got.ZeroCopyActive ||
 		got.FirstFrameMs <= 0 || got.Width != 2560 || got.Height != 1600 || got.Tier != 4 ||
-		got.Codec != "hevc" || got.Transport != screenTransportUDPFEC {
+		got.Codec != "hevc" || got.Transport != screenTransportWebRTC {
 		t.Fatalf("readScreenMetricsForHUD did not forward full live metrics: %+v", got)
 	}
 
@@ -288,7 +275,7 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 		"2.3 ms · 60/60 fps",
 		"2560×1600 · T4 · HEVC 10bit",
 		"14.2 Mbps · 丢帧 0 (累计 2)",
-		"极速直连 UDP · Metal 零拷贝",
+		"WebRTC · Metal 零拷贝",
 	} {
 		if !v.HasText(want) {
 			t.Fatalf("metrics HUD missing %q in %v", want, v.Texts())
@@ -314,9 +301,8 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 		Height:         1600,
 		Tier:           4,
 		Codec:          "hevc",
-		Transport:      screenTransportUDPFEC,
-		UDPActive:      true,
-		ZeroCopyActive: true,
+		Transport:      screenTransportWebRTC,
+		ZeroCopyActive: false,
 		StaticScreen:   true,
 	})
 	v.Frame()
@@ -334,6 +320,9 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 	}
 	if !v.HasText("11.8 Mbps · 丢帧 0 (累计 2)") {
 		t.Fatalf("expected updated live bitrate in HUD, got %v", v.Texts())
+	}
+	if !v.HasText("WebRTC · 软解") {
+		t.Fatalf("expected software decode path label in HUD, got %v", v.Texts())
 	}
 	if gotAfter := v.remote.readScreenMetricsForHUD(); gotAfter.RTTPeakMs < 28 || !gotAfter.StaticScreen {
 		t.Fatalf("expected RTTPeakMs>=28 and StaticScreen=true, got %+v", gotAfter)
@@ -462,7 +451,6 @@ func TestDesktopNaming2BSymmetryChineseAndEnglish(t *testing.T) {
 		backLabel   string
 		sectionText string
 		qualText    string
-		transText   string
 		mirrorText  string
 		vpadText    string
 	}{
@@ -473,7 +461,6 @@ func TestDesktopNaming2BSymmetryChineseAndEnglish(t *testing.T) {
 			backLabel:   "返回触控板",
 			sectionText: "桌面与画质",
 			qualText:    "桌面画质 · 自动",
-			transText:   "桌面传输 · 标准模式",
 			mirrorText:  "桌面左手模式 · 关",
 			vpadText:    "桌面虚拟触控板 · 开",
 		},
@@ -484,7 +471,6 @@ func TestDesktopNaming2BSymmetryChineseAndEnglish(t *testing.T) {
 			backLabel:   "Back to Trackpad",
 			sectionText: "Desktop & Quality",
 			qualText:    "Desktop Quality · Auto",
-			transText:   "Desktop Transport · Standard",
 			mirrorText:  "Left-handed Desktop Controls · Off",
 			vpadText:    "On-Screen Virtual Trackpad · 开",
 		},
@@ -508,12 +494,17 @@ func TestDesktopNaming2BSymmetryChineseAndEnglish(t *testing.T) {
 				t.Fatalf("locale %s missing top bar text %q in %v", tc.locale, tc.shortText, v.Texts())
 			}
 
-			// Settings shows all 2B localized names.
+			// Settings shows all 2B localized names and omits retired Desktop Transport toggle.
 			v.click("设置")
 			v.Frame()
-			for _, want := range []string{tc.sectionText, tc.qualText, tc.transText, tc.mirrorText, tc.vpadText} {
+			for _, want := range []string{tc.sectionText, tc.qualText, tc.mirrorText, tc.vpadText} {
 				if !v.HasText(want) {
 					t.Fatalf("locale %s settings missing %q in %v", tc.locale, want, v.Texts())
+				}
+			}
+			for _, forbidden := range []string{"桌面传输", "Desktop Transport"} {
+				if v.HasText(forbidden) {
+					t.Fatalf("locale %s settings must not expose retired %q", tc.locale, forbidden)
 				}
 			}
 		})

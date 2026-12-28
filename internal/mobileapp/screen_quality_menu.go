@@ -233,26 +233,6 @@ func (a *app) setScreenQuality(preset string) {
 	a.refresh()
 }
 
-// setScreenTransport switches between Standard (WebRTC) and Direct Fast (UDP FEC).
-func (a *app) setScreenTransport(mode string) {
-	next := normalizeScreenTransport(mode)
-	if normalizeScreenTransport(a.prefs.ScreenTransport) == next {
-		a.bumpQualityMenu()
-		return
-	}
-	a.prefs.ScreenTransport = next
-	a.savePreferences()
-	if a.pad.haptic != nil {
-		a.pad.haptic.Selection()
-	}
-	a.bumpQualityMenu()
-	if a.desktop.open && a.desktop.state.Active {
-		a.screenZoom("start", max(1, a.desktop.zoom))
-		return
-	}
-	a.refresh()
-}
-
 // readScreenMetricsForHUD adapts live screen telemetry from u47's
 // currentScreenLiveMetrics() for the floating HUD card and quality menu.
 func (a *app) readScreenMetricsForHUD() screenHUDMetrics {
@@ -442,11 +422,7 @@ func (a *app) fullscreenMetricsToggleBtn(width, height float32) {
 
 func (a *app) screenQualityMenuStatusSummary(lang domain.Language) string {
 	m := a.readScreenMetricsForHUD()
-	transportText := i18n.T(lang, "screen.transport.webrtc")
-	if m.UDPActive || (m.Transport == screenTransportUDPFEC && normalizeScreenTransport(a.prefs.ScreenTransport) == screenTransportUDPFEC) {
-		transportText = i18n.T(lang, "screen.transport.udpFec")
-	}
-	parts := []string{transportText}
+	parts := []string{"WebRTC"}
 	if m.Width > 0 && m.Height > 0 {
 		parts = append(parts, fmt.Sprintf("%d×%d", m.Width, m.Height))
 	}
@@ -604,52 +580,10 @@ func (a *app) screenQualityMenuOverlay() {
 					}
 				})
 
-				// Section 2: Transport segmented toggle + status line
-				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-					ui.Text(i18n.T(lang, "screen.quality.sectionTransport")).Style(
-						s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#94A3B8")),
-					)
-					ui.Row().KeepFocus().Style(
-						s.Width(s.Fill), s.Height(34), s.Padding(3), s.Gap(4),
-						s.Radius(10), s.Background(s.Hex("#FFFFFF").Alpha(0.05)),
-						s.BorderWidth(1), s.BorderColor(s.Hex("#FFFFFF").Alpha(0.08)),
-						s.Align(s.Center),
-					).Children(func() {
-						for _, tr := range []struct {
-							id       string
-							labelKey string
-						}{
-							{screenTransportWebRTC, "screen.quality.transportWebRTC"},
-							{screenTransportUDPFEC, "screen.quality.transportUDP"},
-						} {
-							tOpt := tr
-							selected := st.transport == tOpt.id
-							bg := s.Transparent
-							fg := s.Hex("#94A3B8")
-							if selected {
-								bg = s.Hex("#3B82F6").Alpha(0.24)
-								fg = s.Hex("#93C5FD")
-							}
-							lbl := i18n.T(lang, tOpt.labelKey)
-							ui.Box().KeepFocus().Role(ui.RoleButton).Label(lbl).OnClick(func() {
-								a.lastActivity = ctx.Now()
-								a.setScreenTransport(tOpt.id)
-							}).Style(
-								s.Grow(1), s.Basis(0), s.Height(26), s.Radius(8),
-								s.Background(bg), s.Align(s.Center), s.Justify(s.Center),
-								s.Pressed(s.Scale(.96)),
-							).Children(func() {
-								ui.Text(lbl).Style(
-									s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg),
-									s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
-								)
-							})
-						}
-					})
-					ui.Text(a.screenQualityMenuStatusSummary(lang)).Style(
-						s.FontSize(11), s.TextColor(s.Hex("#94A3B8")), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
-					)
-				})
+				// Current stream status summary
+				ui.Text(a.screenQualityMenuStatusSummary(lang)).Style(
+					s.FontSize(11), s.TextColor(s.Hex("#94A3B8")), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+				)
 
 				// Section 3 (Gated): Live technical metrics toggle row
 				if st.diag {
@@ -771,15 +705,11 @@ func (a *app) screenMetricsHUDOverlay() {
 				i18n.T(lang, "screen.metrics.totalDropped", m.TotalDropped),
 			)
 
-			transportLabel := i18n.T(lang, "screen.transport.webrtc") + " WebRTC"
-			if m.UDPActive {
-				transportLabel = i18n.T(lang, "screen.transport.udpFec") + " UDP"
-			}
 			renderPath := i18n.T(lang, "screen.metrics.softwareFallback")
 			if m.ZeroCopyActive {
 				renderPath = i18n.T(lang, "screen.metrics.zeroCopy")
 			}
-			pathText := transportLabel + " · " + renderPath
+			pathText := "WebRTC · " + renderPath
 
 			ui.Column().KeepFocus().Label(i18n.T(lang, "screen.metrics.title")).Style(
 				s.Width(216), s.Padding(8, 10), s.Gap(5),
