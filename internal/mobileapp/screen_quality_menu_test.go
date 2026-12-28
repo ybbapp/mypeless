@@ -131,11 +131,12 @@ func TestScreenQualityMenuInteractionAndTransportSwitch(t *testing.T) {
 		label      string
 		wantPreset string
 		wantEdge   int
+		wantManual bool
 	}{
-		{"流畅", screenQualitySmooth, 1600},
-		{"超清", screenQualityHD, 2560},
-		{"原画", screenQualityUltra, 3200},
-		{"自动", screenQualityAuto, 1920},
+		{"流畅", screenQualitySmooth, 1600, true},
+		{"超清", screenQualityHD, 2560, true},
+		{"原画", screenQualityUltra, 3200, true},
+		{"自动", screenQualityAuto, 1920, false},
 	} {
 		v.messages = nil
 		v.click(tc.label)
@@ -149,6 +150,9 @@ func TestScreenQualityMenuInteractionAndTransportSwitch(t *testing.T) {
 		msg := v.last()
 		if msg.Type != "screen" || msg.Action != "zoom" || msg.MaxEdge != tc.wantEdge {
 			t.Fatalf("expected live screen zoom update with MaxEdge=%d, got %+v", tc.wantEdge, msg)
+		}
+		if msg.ManualQuality == nil || *msg.ManualQuality != tc.wantManual {
+			t.Fatalf("quality %s: ManualQuality=%v want %v", tc.label, msg.ManualQuality, tc.wantManual)
 		}
 	}
 
@@ -214,25 +218,62 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false,"transport":"udp_fec"}`)
 	v.Frame()
 
-	// Seed rich telemetry metrics via adapter override (verifies HUD display contract for u47).
-	stUI := screenQualityUIFor(v.remote)
-	stUI.metricsOverride = &screenHUDMetrics{
-		Active:         true,
+	// Wire a real screenFeed with telemetry (no metricsOverride) and observer callback.
+	f := newScreenFeed()
+	f.caps.HEVCMain10 = true
+	f.udpActive.Store(true)
+	f.telemetry.markStart(time.Now().Add(-85 * time.Millisecond))
+	f.telemetry.recordFirstFrame(time.Now())
+	f.telemetry.recordDecodeDuration(1500 * time.Microsecond)
+	f.telemetry.recordPresentDuration(800 * time.Microsecond)
+	f.dropped.Add(2)
+	f.telemetry.publish(screenLiveMetrics{
+		RTTMs:          4,
+		RenderFPS:      60,
+		TargetFPS:      60,
+		RxBitrateMbps:  14.2,
 		Width:          2560,
 		Height:         1600,
 		Tier:           4,
 		Codec:          "hevc",
-		HEVCMain10:     true,
-		TargetFPS:      60,
-		RenderFPS:      60,
-		RTTMs:          4,
-		RenderMs:       2.3,
-		RxBitrateMbps:  14.2,
-		Dropped:        0,
-		TotalDropped:   2,
 		Transport:      screenTransportUDPFEC,
 		UDPActive:      true,
 		ZeroCopyActive: true,
+		Dropped:        2,
+	})
+	v.remote.desktop.feed = f
+
+	var posted int
+	v.remote.attachScreenMetricsObserver(f, func(fn func()) {
+		posted++
+		fn()
+	})
+
+	// When both HUD and quality menu are closed, onMetrics must do zero work.
+	f.telemetry.publish(screenLiveMetrics{
+		RTTMs:          4,
+		RenderFPS:      60,
+		TargetFPS:      60,
+		RxBitrateMbps:  14.2,
+		Width:          2560,
+		Height:         1600,
+		Tier:           4,
+		Codec:          "hevc",
+		Transport:      screenTransportUDPFEC,
+		UDPActive:      true,
+		ZeroCopyActive: true,
+	})
+	if posted != 0 {
+		t.Fatalf("expected zero observer posts when HUD and menu are closed, got %d", posted)
+	}
+
+	// Verify readScreenMetricsForHUD exposes all real currentScreenLiveMetrics() fields.
+	got := v.remote.readScreenMetricsForHUD()
+	if got.RTTMs != 4 || got.RTTPeakMs < 4 || got.RenderMs <= 2.0 || got.RenderFPS != 60 || got.TargetFPS != 60 ||
+		got.RxBitrateMbps != 14.2 || got.TotalDropped != 2 || !got.UDPActive || !got.ZeroCopyActive ||
+		got.FirstFrameMs <= 0 || got.Width != 2560 || got.Height != 1600 || got.Tier != 4 ||
+		got.Codec != "hevc" || got.Transport != screenTransportUDPFEC {
+		t.Fatalf("readScreenMetricsForHUD did not forward full live metrics: %+v", got)
 	}
 
 	// Toggle HUD open via 指标 button.
@@ -254,15 +295,48 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 		}
 	}
 
-	// Independent 1s refresh updates HUD signal WITHOUT calling a.refresh().
+	// No redundant independent ctx.After ticker: advancing time without onMetrics leaves metricsTick unchanged.
+	stUI := screenQualityUIFor(v.remote)
+	tickBefore := stUI.metricsTick.Peek()
+	v.Advance(2100 * time.Millisecond)
+	if stUI.metricsTick.Peek() != tickBefore {
+		t.Fatalf("unexpected redundant HUD ticker bump: before=%d after=%d", tickBefore, stUI.metricsTick.Peek())
+	}
+
+	// screenFeed onMetrics updates HUD signal WITHOUT calling a.refresh().
 	revBefore := v.remote.revision.Peek()
-	stUI.metricsOverride.RTTMs = 28
-	v.Advance(1100 * time.Millisecond)
+	f.telemetry.publish(screenLiveMetrics{
+		RTTMs:          28,
+		RenderFPS:      55,
+		TargetFPS:      60,
+		RxBitrateMbps:  11.8,
+		Width:          2560,
+		Height:         1600,
+		Tier:           4,
+		Codec:          "hevc",
+		Transport:      screenTransportUDPFEC,
+		UDPActive:      true,
+		ZeroCopyActive: true,
+		StaticScreen:   true,
+	})
+	v.Frame()
+	if posted != 1 {
+		t.Fatalf("expected observer post when HUD is open, got %d", posted)
+	}
 	if v.remote.revision.Peek() != revBefore {
 		t.Fatalf("metrics HUD refresh must not bump a.revision: before=%d after=%d", revBefore, v.remote.revision.Peek())
 	}
 	if !v.HasText("28 ms") {
-		t.Fatalf("expected independent 1s tick to update RTT to 28 ms, got %v", v.Texts())
+		t.Fatalf("expected onMetrics callback to update RTT to 28 ms, got %v", v.Texts())
+	}
+	if !v.HasText("2.3 ms · 静止保活") {
+		t.Fatalf("expected StaticScreen from live metrics in HUD, got %v", v.Texts())
+	}
+	if !v.HasText("11.8 Mbps · 丢帧 0 (累计 2)") {
+		t.Fatalf("expected updated live bitrate in HUD, got %v", v.Texts())
+	}
+	if gotAfter := v.remote.readScreenMetricsForHUD(); gotAfter.RTTPeakMs < 28 || !gotAfter.StaticScreen {
+		t.Fatalf("expected RTTPeakMs>=28 and StaticScreen=true, got %+v", gotAfter)
 	}
 
 	// Clicking [×] closes the metrics HUD cleanly.
@@ -274,6 +348,21 @@ func TestScreenMetricsHUDRenderingColorCodingAndIndependentRefresh(t *testing.T)
 	if _, ok := v.Find("画面技术指标"); ok {
 		t.Fatal("metrics HUD should not be rendered after closing")
 	}
+
+	// When quality menu is open (even with HUD closed), onMetrics triggers a lightweight update without a.refresh().
+	v.click("画质")
+	v.Frame()
+	revBefore = v.remote.revision.Peek()
+	f.telemetry.publish(screenLiveMetrics{RTTMs: 12, Width: 2560, Height: 1600, TargetFPS: 60})
+	v.Frame()
+	if posted != 2 {
+		t.Fatalf("expected observer post when quality menu is open, got %d", posted)
+	}
+	if v.remote.revision.Peek() != revBefore {
+		t.Fatalf("quality menu metrics update must not bump a.revision: before=%d after=%d", revBefore, v.remote.revision.Peek())
+	}
+	v.click("关闭画质菜单")
+	v.Frame()
 }
 
 func TestReleaseStableDiagnosticsGatingAndFiveTapVersionUnlock(t *testing.T) {

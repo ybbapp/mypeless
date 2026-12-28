@@ -30,6 +30,7 @@ type screenHUDMetrics struct {
 	TargetFPS      int
 	RenderFPS      float64
 	RTTMs          int
+	RTTPeakMs      int
 	RenderMs       float64
 	RxBitrateMbps  float64
 	Dropped        int
@@ -38,6 +39,7 @@ type screenHUDMetrics struct {
 	UDPActive      bool
 	ZeroCopyActive bool
 	StaticScreen   bool
+	FirstFrameMs   int64
 	HasLiveSample  bool
 }
 
@@ -69,31 +71,65 @@ func (a *app) bumpMetricsHUD() {
 	}
 }
 
+func (a *app) hasScreenMetricsObserver() bool {
+	if a == nil {
+		return false
+	}
+	st := screenQualityUIFor(a)
+	return st.qualityMenuOpen.Load() || st.metricsHUDOpen.Load()
+}
+
+// attachScreenMetricsObserver wires screenFeed's 1s onMetrics callback to the
+// lightweight metricsTick signal so HUD / quality-menu updates never call
+// a.refresh() and do no work when neither overlay is open.
+func (a *app) attachScreenMetricsObserver(f *screenFeed, post func(func())) {
+	if a == nil || f == nil {
+		return
+	}
+	cb := func(screenLiveMetrics) {
+		if !a.hasScreenMetricsObserver() {
+			return
+		}
+		notify := func() {
+			if a.desktop.feed == f && a.hasScreenMetricsObserver() {
+				a.bumpMetricsHUD()
+			}
+		}
+		if post != nil {
+			post(notify)
+		}
+	}
+	f.telemetry.onMetrics.Store(&cb)
+}
+
 func (a *app) qualityMenuOpen() bool {
-	return screenQualityUIFor(a).qualityMenuOpen
+	return screenQualityUIFor(a).qualityMenuOpen.Load()
 }
 
 func (a *app) openQualityMenu() {
 	st := screenQualityUIFor(a)
-	if st.qualityMenuOpen {
+	if st.qualityMenuOpen.Swap(true) {
 		return
 	}
-	st.qualityMenuOpen = true
 	a.bumpQualityMenu()
 }
 
 func (a *app) closeQualityMenu() {
 	st := screenQualityUIFor(a)
-	if !st.qualityMenuOpen {
+	if !st.qualityMenuOpen.Swap(false) {
 		return
 	}
-	st.qualityMenuOpen = false
 	a.bumpQualityMenu()
 }
 
 func (a *app) toggleQualityMenu() {
 	st := screenQualityUIFor(a)
-	st.qualityMenuOpen = !st.qualityMenuOpen
+	for {
+		cur := st.qualityMenuOpen.Load()
+		if st.qualityMenuOpen.CompareAndSwap(cur, !cur) {
+			break
+		}
+	}
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
 	}
@@ -104,7 +140,7 @@ func (a *app) metricsHUDOpen() bool {
 	if !a.screenDiagnosticsAllowed() {
 		return false
 	}
-	return screenQualityUIFor(a).metricsHUDOpen
+	return screenQualityUIFor(a).metricsHUDOpen.Load()
 }
 
 func (a *app) setMetricsHUDOpen(open bool) {
@@ -112,10 +148,9 @@ func (a *app) setMetricsHUDOpen(open bool) {
 	if open && !a.screenDiagnosticsAllowed() {
 		open = false
 	}
-	if st.metricsHUDOpen == open {
+	if st.metricsHUDOpen.Swap(open) == open {
 		return
 	}
-	st.metricsHUDOpen = open
 	a.bumpMetricsHUD()
 	a.bumpQualityMenu()
 }
@@ -125,7 +160,12 @@ func (a *app) toggleMetricsHUD() {
 		return
 	}
 	st := screenQualityUIFor(a)
-	st.metricsHUDOpen = !st.metricsHUDOpen
+	for {
+		cur := st.metricsHUDOpen.Load()
+		if st.metricsHUDOpen.CompareAndSwap(cur, !cur) {
+			break
+		}
+	}
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
 	}
@@ -149,7 +189,7 @@ func (a *app) handleVersionTap(lang domain.Language) bool {
 	st.versionTapCount = 0
 	a.prefs.DebugModeUnlocked = !a.prefs.DebugModeUnlocked
 	if !a.screenDiagnosticsAllowed() {
-		st.metricsHUDOpen = false
+		st.metricsHUDOpen.Store(false)
 		a.bumpMetricsHUD()
 	}
 	if a.prefs.DebugModeUnlocked {
@@ -179,12 +219,14 @@ func (a *app) setScreenQuality(preset string) {
 			zoom = 1
 		}
 		follow := zoom > 1
+		manual := a.isManualScreenQuality()
 		a.pad.send(command{
-			Type:    "screen",
-			Action:  "zoom",
-			Zoom:    zoom,
-			Follow:  &follow,
-			MaxEdge: a.preferredMaxEdge(),
+			Type:          "screen",
+			Action:        "zoom",
+			Zoom:          zoom,
+			Follow:        &follow,
+			MaxEdge:       a.preferredMaxEdge(),
+			ManualQuality: &manual,
 		})
 	}
 	a.bumpQualityMenu()
@@ -211,36 +253,49 @@ func (a *app) setScreenTransport(mode string) {
 	a.refresh()
 }
 
-// readScreenMetricsForHUD reads the current video diagnostic metrics for the
-// floating HUD card. When u47 lands currentScreenLiveMetrics(), connect its
-// live RTTMs / RenderMs / RenderFPS / RxBitrateMbps / TotalDropped / StaticScreen
-// fields directly inside this single adapter function.
+// readScreenMetricsForHUD adapts live screen telemetry from u47's
+// currentScreenLiveMetrics() for the floating HUD card and quality menu.
 func (a *app) readScreenMetricsForHUD() screenHUDMetrics {
 	stUI := screenQualityUIFor(a)
 	if stUI.metricsOverride != nil {
 		return *stUI.metricsOverride
 	}
-	state := a.desktop.state
+	live := a.currentScreenLiveMetrics()
 	feed := a.desktop.feed
+	hasLive := live.RTTMs > 0 || live.RTTPeakMs > 0 || live.RenderMs > 0 ||
+		live.RenderFPS > 0 || live.RxBitrateMbps > 0 || live.FirstFrameMs > 0 ||
+		live.StaticScreen || live.TotalDropped > 0 || live.Dropped > 0
 	m := screenHUDMetrics{
-		Active:    state.Active,
-		Width:     state.Width,
-		Height:    state.Height,
-		Tier:      state.Tier,
-		Codec:     state.Codec,
-		TargetFPS: state.FPS,
-		Transport: normalizeScreenTransport(state.Transport),
-	}
-	if state.Transport == "" {
-		m.Transport = normalizeScreenTransport(a.prefs.ScreenTransport)
+		Active:         a.desktop.state.Active,
+		Width:          live.Width,
+		Height:         live.Height,
+		Tier:           live.Tier,
+		Codec:          live.Codec,
+		TargetFPS:      live.TargetFPS,
+		RenderFPS:      live.RenderFPS,
+		RTTMs:          live.RTTMs,
+		RTTPeakMs:      live.RTTPeakMs,
+		RenderMs:       live.RenderMs,
+		RxBitrateMbps:  live.RxBitrateMbps,
+		Dropped:        live.Dropped,
+		TotalDropped:   live.TotalDropped,
+		Transport:      normalizeScreenTransport(live.Transport),
+		UDPActive:      live.UDPActive,
+		ZeroCopyActive: live.ZeroCopyActive,
+		StaticScreen:   live.StaticScreen,
+		FirstFrameMs:   live.FirstFrameMs,
+		HasLiveSample:  hasLive,
 	}
 	if feed != nil {
-		m.UDPActive = feed.udpActive.Load()
-		m.ZeroCopyActive = !feed.textureDisabled && feed.caps.ZeroCopy
 		m.HEVCMain10 = feed.caps.HEVCMain10
-		dropped := feed.dropped.Load()
-		m.Dropped = int(dropped)
-		m.TotalDropped = dropped
+		if !m.HasLiveSample && !feed.textureDisabled && feed.textureDecoder != nil {
+			m.ZeroCopyActive = true
+		}
+		if !m.HasLiveSample {
+			dropped := feed.dropped.Load()
+			m.Dropped = int(dropped)
+			m.TotalDropped = dropped
+		}
 	}
 	return m
 }
@@ -290,7 +345,7 @@ func (a *app) fullscreenQualityMenuBtn(width, height float32) {
 		}
 		return qBtnKey{
 			preset:   a.screenQualityPreset(),
-			menuOpen: st.qualityMenuOpen,
+			menuOpen: st.qualityMenuOpen.Load(),
 			lang:     a.resolveLocale(ctx),
 		}
 	}, func(st qBtnKey) {
@@ -347,7 +402,7 @@ func (a *app) fullscreenMetricsToggleBtn(width, height float32) {
 		allowed := a.screenDiagnosticsAllowed()
 		return mBtnKey{
 			allowed: allowed,
-			open:    allowed && st.metricsHUDOpen,
+			open:    allowed && st.metricsHUDOpen.Load(),
 			lang:    a.resolveLocale(ctx),
 		}
 	}, func(st mBtnKey) {
@@ -406,17 +461,18 @@ func (a *app) screenQualityMenuOverlay() {
 	safeArea := ctx.SafeArea()
 	size := ctx.Size()
 	type menuKey struct {
-		open      bool
-		desktop   bool
-		blackout  bool
-		preset    string
-		transport string
-		diag      bool
-		hudOpen   bool
-		streamW   int
-		streamH   int
-		streamFPS int
-		lang      domain.Language
+		open        bool
+		desktop     bool
+		blackout    bool
+		preset      string
+		transport   string
+		diag        bool
+		hudOpen     bool
+		streamW     int
+		streamH     int
+		streamFPS   int
+		metricsTick int
+		lang        domain.Language
 	}
 	ui.DynamicOn(func() menuKey {
 		a.revision.Get()
@@ -424,22 +480,25 @@ func (a *app) screenQualityMenuOverlay() {
 		if st.menuTick != nil {
 			st.menuTick.Get()
 		}
-		if st.metricsTick != nil {
-			st.metricsTick.Get()
+		open := st.qualityMenuOpen.Load()
+		var metricsTick int
+		if open && st.metricsTick != nil {
+			metricsTick = st.metricsTick.Get()
 		}
 		diag := a.screenDiagnosticsAllowed()
 		return menuKey{
-			open:      st.qualityMenuOpen,
-			desktop:   a.desktop.open,
-			blackout:  a.blackout,
-			preset:    a.screenQualityPreset(),
-			transport: normalizeScreenTransport(a.prefs.ScreenTransport),
-			diag:      diag,
-			hudOpen:   diag && st.metricsHUDOpen,
-			streamW:   a.desktop.state.Width,
-			streamH:   a.desktop.state.Height,
-			streamFPS: a.desktop.state.FPS,
-			lang:      a.resolveLocale(ctx),
+			open:        open,
+			desktop:     a.desktop.open,
+			blackout:    a.blackout,
+			preset:      a.screenQualityPreset(),
+			transport:   normalizeScreenTransport(a.prefs.ScreenTransport),
+			diag:        diag,
+			hudOpen:     diag && st.metricsHUDOpen.Load(),
+			streamW:     a.desktop.state.Width,
+			streamH:     a.desktop.state.Height,
+			streamFPS:   a.desktop.state.FPS,
+			metricsTick: metricsTick,
+			lang:        a.resolveLocale(ctx),
 		}
 	}, func(st menuKey) {
 		if !st.open || !st.desktop || st.blackout {
@@ -636,25 +695,6 @@ func (a *app) screenMetricsHUDOverlay() {
 	ctx := ui.Current()
 	stUI := screenQualityUIFor(a)
 
-	// Lightweight 1s refresh scoped solely to the metrics HUD signal (never calls a.refresh()).
-	var cancelTick func()
-	var scheduleTick func()
-	scheduleTick = func() {
-		cancelTick = ctx.After(time.Second, func() {
-			cancelTick = nil
-			if a.desktop.open && a.metricsHUDOpen() {
-				a.bumpMetricsHUD()
-				scheduleTick()
-			}
-		})
-	}
-	ui.OnCleanup(func() {
-		if cancelTick != nil {
-			cancelTick()
-			cancelTick = nil
-		}
-	})
-
 	type hudKey struct {
 		open bool
 		tick int
@@ -676,14 +716,7 @@ func (a *app) screenMetricsHUDOverlay() {
 			}
 		}, func(k hudKey) {
 			if !k.open {
-				if cancelTick != nil {
-					cancelTick()
-					cancelTick = nil
-				}
 				return
-			}
-			if cancelTick == nil {
-				scheduleTick()
 			}
 			lang := k.lang
 			m := a.readScreenMetricsForHUD()

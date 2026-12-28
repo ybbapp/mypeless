@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -94,8 +95,8 @@ type preferences struct {
 // screenQualityUIState holds ephemeral quality-menu, technical-metrics HUD,
 // and Settings version-tap unlock state per *app without modifying app.go.
 type screenQualityUIState struct {
-	qualityMenuOpen bool
-	metricsHUDOpen  bool
+	qualityMenuOpen atomic.Bool
+	metricsHUDOpen  atomic.Bool
 	metricsTick     *ui.Signal[int]
 	menuTick        *ui.Signal[int]
 	versionTapCount int

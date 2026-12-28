@@ -1021,6 +1021,7 @@ func (a *app) stopFeed() {
 		if prev := v.feed.latest.Swap(nil); prev != nil {
 			v.feed.recycle(prev)
 		}
+		v.feed.telemetry.onMetrics.Store(nil)
 		close(v.feed.done)
 		v.feed = nil
 	}
@@ -1386,6 +1387,7 @@ func (a *app) startScreenAttempt(isRetry bool) {
 		f := newScreenFeed()
 		f.telemetry.markStart(a.currentTime())
 		f.seedDimensions(v.state)
+		a.attachScreenMetricsObserver(f, a.window.Update)
 		v.feed = f
 		peer.video.Store(f)
 		go a.decodeScreen(peer, f)
