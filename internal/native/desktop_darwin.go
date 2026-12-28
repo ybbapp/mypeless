@@ -804,11 +804,23 @@ func (d *macDesktop) capturePasteTarget(pid int) pasteTarget {
 	defer autoreleasePool()()
 	defer runtime.KeepAlive(d)
 	a := d.api
+	var app objc.ID
 	if pid <= 0 {
-		app := send[objc.ID](workspace(), "frontmostApplication")
+		app = send[objc.ID](workspace(), "frontmostApplication")
 		pid = int(send[int32](app, "processIdentifier"))
+	} else {
+		front := send[objc.ID](workspace(), "frontmostApplication")
+		if front != 0 && int(send[int32](front, "processIdentifier")) == pid {
+			app = front
+		} else {
+			app = send[objc.ID](class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(pid))
+		}
 	}
-	target := pasteTarget{pid: pid}
+	bundleID := ""
+	if app != 0 {
+		bundleID = goString(send[objc.ID](app, "bundleIdentifier"))
+	}
+	target := pasteTarget{pid: pid, bundleID: bundleID}
 	if pid <= 0 || !a.axTrusted() {
 		return target
 	}
@@ -824,6 +836,7 @@ func (d *macDesktop) capturePasteTarget(pid int) pasteTarget {
 	}
 	a.axTimeout(elem, 0.25)
 	target.element = elem
+	target.hasElement = true
 	target.role, _ = a.axStringPresent(elem, axRole)
 	target.subrole, _ = a.axStringPresent(elem, axSubrole)
 	target.secureField = target.subrole == axSecureTextField

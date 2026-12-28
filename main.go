@@ -341,6 +341,13 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
 	capsule.Start(ctx)
 
+	recoveryWindow, err := overlay.NewRecoveryWindow(app, ctrl, tr)
+	if err != nil {
+		return err
+	}
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { recoveryWindow.Close() })
+	recoveryWindow.Start(ctx)
+
 	visualSelect = overlay.NewVisualSelectOverlay(app, tr, func() domain.Language {
 		lang := ctrl.Snapshot().Settings.Language
 		if lang == "" {

@@ -349,49 +349,62 @@ func TestRemoteComputeWithInjectFallbackRecoveryAndSelfApp(t *testing.T) {
 			ErrorResetDelay:   30 * time.Millisecond,
 		}, engine, func(*domain.Settings) {})
 
+		native.mu.Lock()
+		native.clipboard = "untouched-clip"
+		native.mu.Unlock()
 		res, outcome, err := ctrl.RemoteComputeWithInject(t.Context(), domain.ComputeRequest{
 			DeviceName: "Apple Watch",
 			Audio:      &domain.AudioBuffer{Duration: time.Second},
 		}, func(context.Context, string) (domain.InjectionResult, error) {
 			return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrPasteUnconfirmed
 		})
-		if err != nil || outcome.Injected || !outcome.Copied || res.FinalText != "帮我记一下这件事" {
+		if err != nil || outcome.Injected || outcome.Copied || res.FinalText != "帮我记一下这件事" {
 			t.Fatalf("unexpected outcome: res=%+v outcome=%+v err=%v", res, outcome, err)
 		}
 
 		native.mu.Lock()
 		clip := native.clipboard
 		native.mu.Unlock()
-		if clip != "帮我记一下这件事" {
-			t.Fatalf("clipboard = %q, want fallback text", clip)
+		if clip != "untouched-clip" {
+			t.Fatalf("clipboard was polluted = %q, want untouched", clip)
 		}
 
 		snap := ctrl.Snapshot()
-		if snap.Capsule.Phase != domain.CapsuleError || !snap.Capsule.NeedsManualCopy || !snap.Capsule.CopiedToClipboard || snap.Capsule.ResultText != "帮我记一下这件事" {
-			t.Fatalf("recovery bar capsule = %+v", snap.Capsule)
+		if snap.Capsule.Phase != domain.CapsuleIdle || !snap.Recovery.Visible || snap.Recovery.Text != "帮我记一下这件事" || snap.Recovery.Reason != domain.RecoveryReasonUnconfirmed {
+			t.Fatalf("recovery dock = %+v capsule = %+v", snap.Recovery, snap.Capsule)
 		}
 
-		// Recovery bar stays visible (does not auto-reset after ErrorResetDelay).
+		// Recovery dock stays visible (does not auto-reset after ErrorResetDelay).
 		time.Sleep(60 * time.Millisecond)
-		if !ctrl.Snapshot().Capsule.NeedsManualCopy {
-			t.Fatal("recovery bar unexpectedly auto-dismissed")
+		if !ctrl.Snapshot().Recovery.Visible {
+			t.Fatal("recovery dock unexpectedly auto-dismissed")
 		}
 
 		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
-		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputCopied || page.Entries[0].OutputMessage.Key != "history.outputStatus.copied" {
+		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputFailed {
 			t.Fatalf("unexpected history: %+v err=%v", page, err)
 		}
 
-		// User clicks "Insert here" on the recovery bar -> inserts and resets to Idle.
-		if err := ctrl.InsertCapsuleResultHere(t.Context()); err != nil {
-			t.Fatalf("InsertCapsuleResultHere: %v", err)
+		// User clicks Copy on the recovery dock -> writes clipboard, then Dismiss closes it.
+		if err := ctrl.CopyRecoveryResult(t.Context()); err != nil {
+			t.Fatalf("CopyRecoveryResult: %v", err)
 		}
-		awaitPhase(t, sub, domain.CapsuleIdle)
+		native.mu.Lock()
+		clip = native.clipboard
+		native.mu.Unlock()
+		if clip != "帮我记一下这件事" {
+			t.Fatalf("clipboard after CopyRecoveryResult = %q", clip)
+		}
+		if err := ctrl.DismissRecovery(t.Context()); err != nil {
+			t.Fatalf("DismissRecovery: %v", err)
+		}
+		waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
 	})
 
 	t.Run("self_app_frontmost_skips_paste_and_recovers", func(t *testing.T) {
 		native := &fakeNative{
 			activeApp: domain.ActiveAppContext{AppName: "Mypeless", BundleID: "dev.ybbapp.mypeless", ProcessID: 999},
+			clipboard: "keep-self",
 		}
 		engine := &fakeSTTEngine{
 			id: domain.STTAppleSpeech,
@@ -409,15 +422,15 @@ func TestRemoteComputeWithInjectFallbackRecoveryAndSelfApp(t *testing.T) {
 			injectCalled = true
 			return domain.InjectionResult{Status: domain.OutputInserted}, nil
 		})
-		if err != nil || injectCalled || outcome.Injected || !outcome.Copied {
-			t.Fatalf("self app should copy+recover without pasting: injectCalled=%v outcome=%+v err=%v", injectCalled, outcome, err)
+		if err != nil || injectCalled || outcome.Injected || outcome.Copied || !errors.Is(outcome.Err, domain.ErrNoEditableField) {
+			t.Fatalf("self app should enter recovery dock without pasting/copying: injectCalled=%v outcome=%+v err=%v", injectCalled, outcome, err)
 		}
-		snap := ctrl.Snapshot().Capsule
-		if snap.Phase != domain.CapsuleError || !snap.NeedsManualCopy || !snap.CopiedToClipboard || snap.ResultText != "Mypeless 前台测试" {
-			t.Fatalf("recovery capsule = %+v", snap)
+		snap := ctrl.Snapshot()
+		if snap.Capsule.Phase != domain.CapsuleIdle || !snap.Recovery.Visible || snap.Recovery.Text != "Mypeless 前台测试" || snap.Recovery.Reason != domain.RecoveryReasonNoEditable {
+			t.Fatalf("recovery = %+v capsule = %+v", snap.Recovery, snap.Capsule)
 		}
 		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
-		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputCopied {
+		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputFailed {
 			t.Fatalf("unexpected history: %+v err=%v", page, err)
 		}
 	})
@@ -450,9 +463,9 @@ func TestRemoteComputeWithInjectFallbackRecoveryAndSelfApp(t *testing.T) {
 		if clip != "untouched" {
 			t.Fatalf("secure field leaked into clipboard: %q", clip)
 		}
-		snap := ctrl.Snapshot().Capsule
-		if snap.Phase != domain.CapsuleError || !snap.NeedsManualCopy || snap.CopiedToClipboard || snap.Message.Key != "capsule.errors.secure_field" {
-			t.Fatalf("secure field recovery capsule = %+v", snap)
+		snap := ctrl.Snapshot()
+		if snap.Capsule.Phase != domain.CapsuleIdle || !snap.Recovery.Visible || snap.Recovery.Reason != domain.RecoveryReasonSecureField || snap.Recovery.Text != "secret note" {
+			t.Fatalf("secure field recovery = %+v capsule = %+v", snap.Recovery, snap.Capsule)
 		}
 		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
 		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputFailed {
@@ -482,9 +495,9 @@ func TestRemoteComputeWithInjectFallbackRecoveryAndSelfApp(t *testing.T) {
 		if err != nil || outcome.Injected || outcome.Copied {
 			t.Fatalf("clipboard failure outcome = %+v err=%v", outcome, err)
 		}
-		snap := ctrl.Snapshot().Capsule
-		if snap.Phase != domain.CapsuleError || !snap.NeedsManualCopy || snap.CopiedToClipboard || snap.ResultText != "clipboard error" {
-			t.Fatalf("clipboard failure capsule = %+v", snap)
+		snap := ctrl.Snapshot()
+		if snap.Capsule.Phase != domain.CapsuleIdle || !snap.Recovery.Visible || snap.Recovery.Text != "clipboard error" {
+			t.Fatalf("recovery = %+v capsule = %+v", snap.Recovery, snap.Capsule)
 		}
 		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
 		if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputFailed {
@@ -902,17 +915,17 @@ func TestRemoteStreamSilentCancelDesktopCancelAndRecoveryBar(t *testing.T) {
 				return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrPasteUnconfirmed
 			},
 		)
-		if err != nil || outcome.Injected || !outcome.Copied || res.FinalText != "流式恢复条测试" {
+		if err != nil || outcome.Injected || outcome.Copied || res.FinalText != "流式恢复条测试" {
 			t.Fatalf("unexpected recovery outcome: res=%+v outcome=%+v err=%v", res, outcome, err)
 		}
-		snap := ctrl.Snapshot().Capsule
-		if snap.Phase != domain.CapsuleError || !snap.NeedsManualCopy || !snap.CopiedToClipboard || snap.ResultText != "流式恢复条测试" {
-			t.Fatalf("expected recovery bar, got %+v", snap)
+		snap := ctrl.Snapshot()
+		if snap.Capsule.Phase != domain.CapsuleIdle || !snap.Recovery.Visible || snap.Recovery.Text != "流式恢复条测试" || snap.Recovery.Reason != domain.RecoveryReasonUnconfirmed {
+			t.Fatalf("expected bottom-left recovery dock, got recovery=%+v capsule=%+v", snap.Recovery, snap.Capsule)
 		}
-		if err := ctrl.InsertCapsuleResultHere(t.Context()); err != nil {
-			t.Fatalf("InsertCapsuleResultHere: %v", err)
+		if err := ctrl.DismissRecovery(t.Context()); err != nil {
+			t.Fatalf("DismissRecovery: %v", err)
 		}
-		awaitPhase(t, sub, domain.CapsuleIdle)
+		waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
 	})
 }
 

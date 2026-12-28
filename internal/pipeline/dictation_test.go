@@ -530,34 +530,40 @@ func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
 				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
 			})
 			before := ctrl.Snapshot().LibraryRevision
+			native.mu.Lock()
+			native.clipboard = "user-original-clipboard"
+			native.mu.Unlock()
 			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 				t.Fatal(err)
 			}
 			if err := ctrl.StopRecording(ctx); err != nil {
 				t.Fatal(err)
 			}
-			got := awaitPhase(t, sub, domain.CapsuleError)
-			if !got.NeedsManualCopy || !got.CopiedToClipboard || got.ResultText != tc.wantText {
-				t.Fatalf("capsule after clipboard fallback = %+v, want recovery bar with CopiedToClipboard and text %q", got, tc.wantText)
+			snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+				return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+			})
+			if snap.Recovery.Text != tc.wantText {
+				t.Fatalf("recovery = %+v, want text %q", snap.Recovery, tc.wantText)
 			}
-			if clip, err := native.ClipboardRead(ctx); err != nil || clip != tc.wantText {
-				t.Fatalf("clipboard = %q, err = %v, want %q", clip, err, tc.wantText)
+			// Strict 1A invariant: never silently overwrite the user's clipboard.
+			if clip, err := native.ClipboardRead(ctx); err != nil || clip != "user-original-clipboard" {
+				t.Fatalf("clipboard was polluted: got %q (err=%v), want untouched %q", clip, err, "user-original-clipboard")
 			}
-			if ctrl.Snapshot().LibraryRevision != before+1 {
-				t.Fatalf("library revision = %d, want %d", ctrl.Snapshot().LibraryRevision, before+1)
+			if snap.LibraryRevision != before+1 {
+				t.Fatalf("library revision = %d, want %d", snap.LibraryRevision, before+1)
 			}
 			page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
 			if err != nil || len(page.Entries) != 1 {
 				t.Fatalf("history = %+v, err = %v", page, err)
 			}
 			entry := page.Entries[0]
-			if entry.ProcessedText != tc.wantText || entry.OutputStatus != domain.OutputCopied || entry.OutputMessage.Key != "history.outputStatus.clipboardFallback" {
-				t.Fatalf("fallback history entry = %+v", entry)
+			if entry.ProcessedText != tc.wantText || entry.OutputStatus != domain.OutputFailed {
+				t.Fatalf("failed history entry = %+v", entry)
 			}
-			if err := ctrl.CancelRecording(ctx); err != nil {
+			if err := ctrl.DismissRecovery(ctx); err != nil {
 				t.Fatal(err)
 			}
-			awaitPhase(t, sub, domain.CapsuleIdle)
+			waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
 		})
 	}
 }
@@ -565,17 +571,14 @@ func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
 func TestRecoverFailedDictationOutput(t *testing.T) {
 	const rawText, polishedText = "嗯，保留这段话", "保留这段话。"
 	const resetDelay = 30 * time.Millisecond
-	for _, action := range []string{"copy", "retry", "close", "record again"} {
+	for _, action := range []string{"copy", "close", "record again"} {
 		t.Run(action, func(t *testing.T) {
 			ctx := context.Background()
 			outputErr, outputKey := domain.ErrTargetChanged, "errors.target_changed"
-			if action == "retry" {
-				outputErr, outputKey = errors.New("keyboard unavailable"), "capsule.errors.output_failed"
-			}
 			native := &fakeNative{
-				activeApp:    domain.ActiveAppContext{BundleID: "test.editor", TargetToken: "original window"},
-				injectErr:    outputErr,
-				clipboardErr: errors.New("clipboard unavailable"),
+				activeApp: domain.ActiveAppContext{BundleID: "test.editor", AppName: "Editor", TargetToken: "original window"},
+				injectErr: outputErr,
+				clipboard: "keep-me",
 			}
 			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 				return domain.Transcription{Text: rawText}, nil
@@ -600,10 +603,11 @@ func TestRecoverFailedDictationOutput(t *testing.T) {
 			if err := ctrl.StopRecording(ctx); err != nil {
 				t.Fatal(err)
 			}
-			snapshot := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.Capsule.Phase == domain.CapsuleError })
-			capsule := snapshot.Capsule
-			if capsule.Message.Key != outputKey || capsule.ResultText != polishedText || !capsule.NeedsManualCopy || capsule.CanSkipPolish {
-				t.Fatalf("recoverable capsule = %+v", capsule)
+			snapshot := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+				return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+			})
+			if snapshot.Recovery.Text != polishedText || snapshot.Recovery.Reason != domain.RecoveryReasonFocusChanged {
+				t.Fatalf("recovery = %+v", snapshot.Recovery)
 			}
 			if snapshot.LibraryRevision != before+1 {
 				t.Fatalf("library revision = %d, want %d", snapshot.LibraryRevision, before+1)
@@ -616,64 +620,55 @@ func TestRecoverFailedDictationOutput(t *testing.T) {
 			if entry.RawText != rawText || entry.ProcessedText != polishedText || entry.OutputStatus != domain.OutputFailed || entry.OutputMessage.Key != outputKey {
 				t.Fatalf("failed output history = %+v", entry)
 			}
+			// Never auto-dismisses without user action.
 			if action == "copy" {
 				select {
 				case update := <-sub:
-					t.Fatalf("recoverable result dismissed without user action: %+v", update.Capsule)
+					t.Fatalf("recovery dismissed without user action: %+v", update.Recovery)
 				case <-time.After(4 * resetDelay):
 				}
 			}
 
-			wantPhase, wantKey := domain.CapsuleSuccess, "capsule.success"
 			switch action {
 			case "copy":
-				wantKey = "capsule.copied"
-				native.mu.Lock()
-				native.clipboardErr = nil
-				native.mu.Unlock()
-				if err := ctrl.CopyCapsuleResult(ctx); err != nil {
+				if err := ctrl.CopyRecoveryResult(ctx); err != nil {
 					t.Fatal(err)
 				}
 				if text, err := native.ClipboardRead(ctx); err != nil || text != polishedText {
 					t.Fatalf("clipboard = %q, err = %v", text, err)
 				}
-			case "retry":
-				if err := ctrl.InsertCapsuleResultHere(ctx); !errors.Is(err, outputErr) {
-					t.Fatalf("retry error = %v", err)
-				}
-				if got := ctrl.Snapshot().Capsule; got.ResultText != polishedText || !got.NeedsManualCopy {
-					t.Fatalf("retry discarded result: %+v", got)
-				}
-				native.injectErr = nil
-				if err := ctrl.InsertCapsuleResultHere(ctx); err != nil {
+				if err := ctrl.DismissRecovery(ctx); err != nil {
 					t.Fatal(err)
 				}
-				want := domain.InjectionRequest{Text: polishedText, Mode: domain.InjectAtCursor, Method: domain.OutputClipboardPaste, ProtectClipboard: true}
-				if len(native.injections) != 3 || !reflect.DeepEqual(native.injections[1:], []domain.InjectionRequest{want, want}) {
-					t.Fatalf("manual injection requests = %+v, want empty target with %+v", native.injections, want)
-				}
+				waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
 			case "close":
-				wantPhase, wantKey = domain.CapsuleIdle, "capsule.idle"
-				if err := ctrl.CancelRecording(ctx); err != nil {
+				if err := ctrl.DismissRecovery(ctx); err != nil {
 					t.Fatal(err)
+				}
+				waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
+				if text, err := native.ClipboardRead(ctx); err != nil || text != "keep-me" {
+					t.Fatalf("dismiss modified clipboard: %q (err=%v)", text, err)
 				}
 			case "record again":
-				wantPhase, wantKey = domain.CapsuleListening, "capsule.listening"
+				// Starting a brand-new recording MUST NOT clear an unhandled recovery dock.
 				if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if got := awaitPhase(t, sub, wantPhase); got.Message.Key != wantKey || got.ResultText != "" || got.NeedsManualCopy {
-				t.Fatalf("capsule after %s = %+v", action, got)
-			}
-			if wantPhase == domain.CapsuleSuccess {
-				awaitPhase(t, sub, domain.CapsuleIdle)
-			}
-			if err := ctrl.CopyCapsuleResult(ctx); !errors.Is(err, domain.ErrNotFound) {
-				t.Fatalf("copy without result = %v", err)
-			}
-			if err := ctrl.InsertCapsuleResultHere(ctx); !errors.Is(err, domain.ErrNotFound) {
-				t.Fatalf("insert without result = %v", err)
+				listening := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+					return s.Capsule.Phase == domain.CapsuleListening
+				})
+				if !listening.Recovery.Visible || listening.Recovery.Text != polishedText {
+					t.Fatalf("StartRecording cleared pending recovery: %+v", listening.Recovery)
+				}
+				if err := ctrl.CancelRecording(ctx); err != nil {
+					t.Fatal(err)
+				}
+				cancelled := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+					return s.Capsule.Phase == domain.CapsuleCancelled
+				})
+				if !cancelled.Recovery.Visible || cancelled.Recovery.Text != polishedText {
+					t.Fatalf("CancelRecording cleared pending recovery: %+v", cancelled.Recovery)
+				}
 			}
 		})
 	}
@@ -1013,7 +1008,15 @@ func TestPolishSkipAndCancellation(t *testing.T) {
 			case "skip hotkey":
 				hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeySkipPolish}
 			case "cancel hotkey":
+				// Global cancel hotkeys are disabled; manual CancelRecording (Capsule ×) still cancels.
 				hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeyCancel}
+				time.Sleep(25 * time.Millisecond)
+				if ctrl.Snapshot().Capsule.Phase != domain.CapsulePolishing {
+					t.Fatalf("HotkeyCancel unexpectedly cancelled polishing: %+v", ctrl.Snapshot().Capsule)
+				}
+				if err := ctrl.CancelRecording(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			awaitValue(t, requestCancelled)
 			if awaitValue(t, hotkeys.gates) {
@@ -1234,7 +1237,11 @@ func TestStartupStopAndEscape(t *testing.T) {
 				t.Error(err)
 			}
 			if action == "escape" {
+				// HotkeyCancel must be ignored; only manual CancelRecording cancels.
 				ctrl.handleHotkeyEvent(t.Context(), domain.HotkeyEvent{Type: domain.HotkeyCancel})
+				if err := ctrl.CancelRecording(t.Context()); err != nil {
+					t.Error(err)
+				}
 			}
 			close(audio.release)
 			if err := awaitValue(t, done); err != nil {
@@ -1334,7 +1341,14 @@ func TestCrossDeviceRecording(t *testing.T) {
 				}
 				switch finish {
 				case "esc":
+					// Global HotkeyCancel must be ignored; manual CancelRecording (Capsule ×) cancels.
 					ctrl.handleHotkeyEvent(ctx, domain.HotkeyEvent{Type: domain.HotkeyCancel})
+					if !audio.IsRecording() {
+						t.Fatal("HotkeyCancel unexpectedly stopped recording")
+					}
+					if err := ctrl.CancelRecording(ctx); err != nil {
+						t.Fatal(err)
+					}
 				case "desktop":
 					ctrl.handleHotkeyEvent(ctx, press)
 				case "phone":

@@ -250,7 +250,7 @@ func TestPasteVerifyCaretOnlyWaitsFullRestoreWindow(t *testing.T) {
 	})
 }
 
-func TestPasteVerifyUnchangedKeepsClipboardAndSkipsAutoEnter(t *testing.T) {
+func TestPasteVerifyUnchangedRestoresProtectedClipboardAndSkipsAutoEnter(t *testing.T) {
 	for _, secureInput := range []bool{false, true} {
 		name := "plain_unchanged"
 		wantErr := domain.ErrPasteUnconfirmed
@@ -274,17 +274,15 @@ func TestPasteVerifyUnchangedKeepsClipboardAndSkipsAutoEnter(t *testing.T) {
 					ProtectClipboard: true,
 					PostPasteKeys:    []domain.KeyPress{{KeyCode: 36}},
 				})
-				if !errors.Is(err, wantErr) || res.Status != domain.OutputCopied ||
+				if !errors.Is(err, wantErr) || res.Status != domain.OutputFailed ||
 					res.Message.Key != wantKey || !res.PostPasteSkipped || res.SecureInput != secureInput {
 					t.Fatalf("res = %+v, err = %v, wantErr = %v key = %q", res, err, wantErr, wantKey)
 				}
 				if len(fd.postKeys) != 0 {
 					t.Fatalf("auto-Enter must be skipped on unchanged paste, got %+v", fd.postKeys)
 				}
-				time.Sleep(2 * time.Second)
-				synctest.Wait()
-				if fd.restoreCalls != 0 || fd.clip != "new dictation" {
-					t.Fatalf("clipboard was not kept: restoreCalls=%d clip=%q", fd.restoreCalls, fd.clip)
+				if fd.restoreCalls != 1 {
+					t.Fatalf("protected clipboard must be restored on failed paste: restoreCalls=%d", fd.restoreCalls)
 				}
 			})
 		})
@@ -353,7 +351,7 @@ func TestSecureFieldNeverWritten(t *testing.T) {
 }
 
 func TestPasteAndTypeFailureWithSecureInputDiagnosesCause(t *testing.T) {
-	t.Run("paste failure keeps clipboard", func(t *testing.T) {
+	t.Run("paste failure restores protected clipboard", func(t *testing.T) {
 		b, fd := newVerifyingTestBridge(pasteTarget{role: "AXTextField", before: readableValue("", 0, 0)})
 		fd.secureInput = true
 		fd.pasteErr = errors.New("event blocked")
@@ -364,8 +362,8 @@ func TestPasteAndTypeFailureWithSecureInputDiagnosesCause(t *testing.T) {
 			ProtectClipboard: true,
 			PostPasteKeys:    []domain.KeyPress{{KeyCode: 36}},
 		})
-		if !errors.Is(err, domain.ErrSecureInput) || res.Status != domain.OutputCopied ||
-			!res.SecureInput || !res.PostPasteSkipped || fd.restoreCalls != 0 {
+		if !errors.Is(err, domain.ErrSecureInput) || res.Status != domain.OutputFailed ||
+			!res.SecureInput || !res.PostPasteSkipped || fd.restoreCalls != 1 {
 			t.Fatalf("res = %+v, err = %v, restoreCalls = %d", res, err, fd.restoreCalls)
 		}
 	})
@@ -383,4 +381,47 @@ func TestPasteAndTypeFailureWithSecureInputDiagnosesCause(t *testing.T) {
 			t.Fatalf("res = %+v, err = %v", res, err)
 		}
 	})
+}
+
+func TestNonEditableFieldBlockedBeforeKeyboardOrPaste(t *testing.T) {
+	cases := []struct {
+		name     string
+		target   pasteTarget
+		editable bool
+	}{
+		{"finder no element", pasteTarget{bundleID: "com.apple.finder"}, false},
+		{"desktop window", pasteTarget{bundleID: "com.apple.finder", hasElement: true, role: "AXWindow"}, false},
+		{"button focused", pasteTarget{bundleID: "com.apple.Safari", hasElement: true, role: "AXButton"}, false},
+		{"static web page", pasteTarget{bundleID: "com.apple.Safari", hasElement: true, role: "AXWebArea"}, false},
+		{"editable web area", pasteTarget{bundleID: "com.apple.Safari", hasElement: true, role: "AXWebArea", editableRegion: true}, true},
+		{"terminal without AX element", pasteTarget{bundleID: "com.mitchellh.ghostty"}, true},
+		{"herdr terminal window", pasteTarget{bundleID: "dev.herdr.app", hasElement: true, role: "AXWindow"}, true},
+		{"native text field", pasteTarget{bundleID: "com.apple.Notes", hasElement: true, role: "AXTextField"}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEditablePasteTarget(tc.target); got != tc.editable {
+				t.Fatalf("isEditablePasteTarget(%+v) = %v, want %v", tc.target, got, tc.editable)
+			}
+			if tc.editable {
+				return
+			}
+			for _, method := range []domain.OutputMethod{domain.OutputKeyboard, domain.OutputClipboardPaste} {
+				b, fd := newVerifyingTestBridge(tc.target)
+				res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+					Target:           fd.app,
+					Method:           method,
+					Text:             "do not swallow me",
+					ProtectClipboard: true,
+				})
+				if !errors.Is(err, domain.ErrNoEditableField) || res.Status != domain.OutputFailed || res.Message.Key != "errors.no_editable_field" {
+					t.Fatalf("%s (%s): res=%+v err=%v, want ErrNoEditableField", tc.name, method, res, err)
+				}
+				if fd.writes != 0 || fd.pastes != 0 || len(fd.typed) != 0 || len(fd.prepared) != 0 {
+					t.Fatalf("%s (%s): non-editable target was touched: writes=%d pastes=%d typed=%v", tc.name, method, fd.writes, fd.pastes, fd.typed)
+				}
+			}
+		})
+	}
 }

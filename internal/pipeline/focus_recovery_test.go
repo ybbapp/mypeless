@@ -108,16 +108,16 @@ func (n *focusTestNative) ClipboardWrite(_ context.Context, text string) error {
 	return nil
 }
 
-func TestDictationFollowsNewExternalWindowOnTargetChanged(t *testing.T) {
+func TestDictationFocusDriftEntersBottomLeftRecoveryDock(t *testing.T) {
 	ctx := context.Background()
 	herdr := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", TargetToken: "t1"}
 	wechat := domain.ActiveAppContext{ProcessID: 202, BundleID: "com.tencent.xinWeChat", AppName: "WeChat", TargetToken: "t2"}
 
-	native := &focusTestNative{front: herdr}
+	native := &focusTestNative{front: herdr, clipboard: "existing-clip"}
 	engine := &fakeSTTEngine{
 		id: domain.STTAppleSpeech,
 		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
-			return domain.Transcription{Text: "把这段话发到新窗口"}, nil
+			return domain.Transcription{Text: "不要误发到新切换的微信窗口"}, nil
 		},
 	}
 
@@ -135,34 +135,42 @@ func TestDictationFollowsNewExternalWindowOnTargetChanged(t *testing.T) {
 	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
-	// User switches from Herdr to WeChat mid-speech.
+	// User switches from Herdr to WeChat mid-speech (even though WeChat has an input box).
 	native.setFront(wechat)
 
 	if err := ctrl.StopRecording(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	got := awaitPhase(t, sub, domain.CapsuleSuccess)
-	if got.NeedsManualCopy || got.FocusDrifted {
-		t.Fatalf("expected clean auto-follow insertion, got %+v", got)
+	snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+	})
+	if snap.Recovery.Reason != domain.RecoveryReasonFocusChanged ||
+		snap.Recovery.Text != "不要误发到新切换的微信窗口" ||
+		snap.Recovery.OriginApp != "Herdr" {
+		t.Fatalf("unexpected recovery state: %+v", snap.Recovery)
 	}
 
 	native.mu.Lock()
 	injections := append([]domain.InjectionRequest(nil), native.injections...)
+	clip := native.clipboard
 	native.mu.Unlock()
-	if len(injections) != 2 {
-		t.Fatalf("expected 2 injection attempts (original + followed), got %d: %+v", len(injections), injections)
+	// 1A: MUST NOT retry into the newly switched app (PID 202).
+	if len(injections) != 1 || injections[0].Target.ProcessID != 101 {
+		t.Fatalf("1A must not inject into switched app; injections = %+v", injections)
 	}
-	if injections[0].Target.ProcessID != 101 || injections[1].Target.ProcessID != 202 {
-		t.Fatalf("unexpected injection target PIDs: first=%d second=%d", injections[0].Target.ProcessID, injections[1].Target.ProcessID)
+	// Strict invariant: NEVER pollute user's clipboard until they explicitly click Copy.
+	if clip != "existing-clip" {
+		t.Fatalf("clipboard polluted = %q, want %q", clip, "existing-clip")
 	}
 
+	// Strict invariant: SQLite history persisted before recovery dock appears.
 	page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
 	if err != nil || len(page.Entries) != 1 {
 		t.Fatalf("history = %+v, err = %v", page, err)
 	}
-	if page.Entries[0].AppName != "WeChat" || page.Entries[0].OutputStatus != domain.OutputInserted {
-		t.Fatalf("history entry = %+v, want WeChat/inserted", page.Entries[0])
+	if page.Entries[0].AppName != "Herdr" || page.Entries[0].ProcessedText != "不要误发到新切换的微信窗口" || page.Entries[0].OutputStatus != domain.OutputFailed {
+		t.Fatalf("history entry = %+v", page.Entries[0])
 	}
 }
 
@@ -171,7 +179,7 @@ func TestDictationReplaceSelectionDoesNotFollowNewWindow(t *testing.T) {
 	cursor := domain.ActiveAppContext{ProcessID: 101, BundleID: "com.todesktop.cursor", AppName: "Cursor", TargetToken: "t1"}
 	slack := domain.ActiveAppContext{ProcessID: 202, BundleID: "com.tinyspeck.slackmacgap", AppName: "Slack", TargetToken: "t2"}
 
-	native := &focusTestNative{front: cursor, selected: "old selection"}
+	native := &focusTestNative{front: cursor, selected: "old selection", clipboard: "keep-clip"}
 	engine := &fakeSTTEngine{
 		id: domain.STTAppleSpeech,
 		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
@@ -204,9 +212,11 @@ func TestDictationReplaceSelectionDoesNotFollowNewWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := awaitPhase(t, sub, domain.CapsuleError)
-	if !got.NeedsManualCopy || !got.CopiedToClipboard || !got.FocusDrifted || got.ReturnAppName != "Cursor" {
-		t.Fatalf("expected protected recovery bar for replace-selection, got %+v", got)
+	snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+	})
+	if snap.Recovery.Reason != domain.RecoveryReasonFocusChanged || snap.Recovery.OriginApp != "Cursor" || snap.Recovery.Text != "更简洁的写法" {
+		t.Fatalf("expected recovery dock for replace-selection focus switch, got %+v", snap.Recovery)
 	}
 
 	native.mu.Lock()
@@ -216,12 +226,12 @@ func TestDictationReplaceSelectionDoesNotFollowNewWindow(t *testing.T) {
 	if len(injections) != 1 || injections[0].Mode != domain.InjectReplaceSelection {
 		t.Fatalf("replace-selection must not retry into new window; got %+v", injections)
 	}
-	if clip != "更简洁的写法" {
-		t.Fatalf("clipboard = %q, want %q", clip, "更简洁的写法")
+	if clip != "keep-clip" {
+		t.Fatalf("clipboard = %q, want untouched %q", clip, "keep-clip")
 	}
 }
 
-func TestDictationSelfWindowAndUnconfirmedPasteEnterRecoveryBar(t *testing.T) {
+func TestDictationSelfWindowAndUneditableFieldEnterRecoveryDock(t *testing.T) {
 	const selfPID = 999
 	herdr := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", TargetToken: "t1"}
 	selfApp := domain.ActiveAppContext{ProcessID: selfPID, BundleID: "dev.ybbapp.mypeless", AppName: "Mypeless", TargetToken: "self"}
@@ -229,7 +239,7 @@ func TestDictationSelfWindowAndUnconfirmedPasteEnterRecoveryBar(t *testing.T) {
 
 	t.Run("self window steals focus", func(t *testing.T) {
 		ctx := context.Background()
-		native := &focusTestNative{front: herdr}
+		native := &focusTestNative{front: herdr, clipboard: "user-clip"}
 		engine := &fakeSTTEngine{
 			id: domain.STTAppleSpeech,
 			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
@@ -252,9 +262,11 @@ func TestDictationSelfWindowAndUnconfirmedPasteEnterRecoveryBar(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		got := awaitPhase(t, sub, domain.CapsuleError)
-		if !got.NeedsManualCopy || !got.CopiedToClipboard || !got.FocusDrifted || got.ReturnAppName != "Herdr" || got.ResultText != "不要插进自己窗口" {
-			t.Fatalf("unexpected recovery state for self window: %+v", got)
+		snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		if snap.Recovery.Reason != domain.RecoveryReasonFocusChanged || snap.Recovery.OriginApp != "Herdr" || snap.Recovery.Text != "不要插进自己窗口" {
+			t.Fatalf("unexpected recovery state for self window: %+v", snap.Recovery)
 		}
 		native.mu.Lock()
 		injections := append([]domain.InjectionRequest(nil), native.injections...)
@@ -263,54 +275,42 @@ func TestDictationSelfWindowAndUnconfirmedPasteEnterRecoveryBar(t *testing.T) {
 		if len(injections) != 1 {
 			t.Fatalf("must not inject into self process; got %+v", injections)
 		}
-		if clip != "不要插进自己窗口" {
-			t.Fatalf("clipboard = %q, want text copied", clip)
+		if clip != "user-clip" {
+			t.Fatalf("clipboard polluted = %q, want untouched %q", clip, "user-clip")
 		}
 
-		// Clicking "插回 Herdr" activates PID 101 and injects cleanly.
-		native.activateFn = func(pid int) error {
-			if pid == herdr.ProcessID {
-				native.setFront(herdr)
-			}
-			return nil
-		}
-		if err := ctrl.InsertCapsuleResultIntoOriginal(ctx); err != nil {
-			t.Fatalf("InsertCapsuleResultIntoOriginal failed: %v", err)
-		}
-		after := awaitPhase(t, sub, domain.CapsuleSuccess)
-		if after.NeedsManualCopy || after.FocusDrifted || after.ResultText != "" {
-			t.Fatalf("capsule after insert into original = %+v", after)
+		// User explicitly clicks Copy -> writes clipboard, then Dismiss hides dock.
+		if err := ctrl.CopyRecoveryResult(ctx); err != nil {
+			t.Fatalf("CopyRecoveryResult failed: %v", err)
 		}
 		native.mu.Lock()
-		pids := append([]int(nil), native.activatedPID...)
-		lastReq := native.injections[len(native.injections)-1]
+		clip = native.clipboard
 		native.mu.Unlock()
-		if len(pids) != 1 || pids[0] != 101 {
-			t.Fatalf("activated PIDs = %v, want [101]", pids)
+		if clip != "不要插进自己窗口" {
+			t.Fatalf("clipboard after CopyRecoveryResult = %q", clip)
 		}
-		if lastReq.Target.ProcessID != 101 || lastReq.Text != "不要插进自己窗口" {
-			t.Fatalf("last injection = %+v", lastReq)
+		if err := ctrl.DismissRecovery(ctx); err != nil {
+			t.Fatalf("DismissRecovery failed: %v", err)
 		}
+		waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return !s.Recovery.Visible })
 	})
 
-	t.Run("new external window has no editable input", func(t *testing.T) {
+	t.Run("same window has no editable input", func(t *testing.T) {
 		ctx := context.Background()
 		native := &focusTestNative{
-			front: herdr,
+			front:     finder,
+			clipboard: "keep-finder-clip",
 			injectFn: func(req domain.InjectionRequest, front domain.ActiveAppContext) (domain.InjectionResult, error) {
-				if req.Target.ProcessID != front.ProcessID {
-					return domain.InjectionResult{Status: domain.OutputFailed, Message: domain.Message{Key: "errors.target_changed"}}, domain.ErrTargetChanged
-				}
 				return domain.InjectionResult{
-					Status:  domain.OutputCopied,
-					Message: domain.Message{Key: "errors.paste_unconfirmed"},
-				}, domain.ErrPasteUnconfirmed
+					Status:  domain.OutputFailed,
+					Message: domain.Message{Key: "errors.no_editable_field"},
+				}, domain.ErrNoEditableField
 			},
 		}
 		engine := &fakeSTTEngine{
 			id: domain.STTAppleSpeech,
 			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
-				return domain.Transcription{Text: "弹出窗口没有输入框"}, nil
+				return domain.Transcription{Text: "桌面窗口没有输入框"}, nil
 			},
 		}
 		ctrl, sub := dictationFixture(t, Deps{
@@ -324,14 +324,21 @@ func TestDictationSelfWindowAndUnconfirmedPasteEnterRecoveryBar(t *testing.T) {
 		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 			t.Fatal(err)
 		}
-		native.setFront(finder)
 		if err := ctrl.StopRecording(ctx); err != nil {
 			t.Fatal(err)
 		}
 
-		got := awaitPhase(t, sub, domain.CapsuleError)
-		if !got.NeedsManualCopy || !got.CopiedToClipboard || !got.FocusDrifted || got.ReturnAppName != "Herdr" || got.Message.Key != "capsule.errors.paste_unconfirmed" {
-			t.Fatalf("unexpected recovery state for unconfirmed paste: %+v", got)
+		snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		if snap.Recovery.Reason != domain.RecoveryReasonNoEditable || snap.Recovery.Text != "桌面窗口没有输入框" {
+			t.Fatalf("unexpected recovery state for non-editable window: %+v", snap.Recovery)
+		}
+		native.mu.Lock()
+		clip := native.clipboard
+		native.mu.Unlock()
+		if clip != "keep-finder-clip" {
+			t.Fatalf("clipboard polluted = %q", clip)
 		}
 	})
 }

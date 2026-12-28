@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,6 +111,7 @@ type Controller struct {
 	mu         sync.Mutex
 	snapshot   domain.AppSnapshot
 	resetGen   uint64
+	recoveryID uint64
 	stopped    bool
 	settingsMu sync.Mutex
 	models     modelCache
@@ -516,14 +518,6 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 		}
 	case domain.HotkeySkipPolish:
 		_ = c.SkipPolish(ctx)
-	case domain.HotkeyCancel:
-		c.mu.Lock()
-		recActive := c.recStarting != nil || c.rec != nil || c.procActive
-		c.mu.Unlock()
-
-		if recActive {
-			_ = c.CancelRecording(ctx)
-		}
 	}
 }
 
@@ -733,6 +727,71 @@ func (c *Controller) CopyCapsuleResult(ctx context.Context) error {
 	return c.useCapsuleResult("capsule.copied", func(req domain.InjectionRequest) error {
 		return c.deps.Native.ClipboardWrite(ctx, req.Text)
 	})
+}
+
+// CopyRecoveryResult writes the retained bottom-left recovery dock text to the
+// system clipboard without touching the main Capsule state. The caller is
+// responsible for calling DismissRecovery (for example after brief feedback).
+func (c *Controller) CopyRecoveryResult(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	rec := c.snapshot.Recovery
+	if !rec.Visible || strings.TrimSpace(rec.Text) == "" {
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if c.deps.Native == nil {
+		c.mu.Unlock()
+		return domain.ErrInvalidConfig
+	}
+	c.mu.Unlock()
+
+	return c.deps.Native.ClipboardWrite(ctx, rec.Text)
+}
+
+// DismissRecovery hides and clears the independent bottom-left recovery dock
+// without modifying the system clipboard.
+func (c *Controller) DismissRecovery(_ context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped {
+		return context.Canceled
+	}
+	if !c.snapshot.Recovery.Visible && c.snapshot.Recovery.Text == "" {
+		return nil
+	}
+	c.snapshot.Recovery = domain.RecoveryState{}
+	c.publishLocked()
+	return nil
+}
+
+// setRecoveryAndIdleCapsuleLocked moves unsent dictation output into the
+// independent bottom-left recovery dock and resets the center capsule to idle.
+// Caller must hold c.mu.
+func (c *Controller) setRecoveryAndIdleCapsuleLocked(reason domain.RecoveryReason, text, originApp string, visualCount int) {
+	c.recoveryID++
+	c.snapshot.Recovery = domain.RecoveryState{
+		ID:          c.recoveryID,
+		Visible:     true,
+		Reason:      reason,
+		Text:        text,
+		OriginApp:   originApp,
+		VisualCount: visualCount,
+		CreatedAt:   c.now(),
+	}
+	c.resetGen++
+	c.capsuleTarget = domain.ActiveAppContext{}
+	c.snapshot.Capsule = domain.CapsuleState{
+		Phase:   domain.CapsuleIdle,
+		Message: domain.Message{Key: "capsule.idle"},
+	}
+	c.publishLocked()
 }
 
 func (c *Controller) InsertCapsuleResultHere(ctx context.Context) error {

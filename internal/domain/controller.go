@@ -18,6 +18,7 @@ var (
 	ErrSecureField        = errors.New("focused field is a password field")
 	ErrSecureInput        = errors.New("secure keyboard input is enabled")
 	ErrPasteUnconfirmed   = errors.New("paste could not be confirmed")
+	ErrNoEditableField    = errors.New("no editable text field is focused")
 	ErrNoPhoneAudio       = errors.New("no phone audio received")
 	ErrNoSpeech           = errors.New("no speech detected")
 )
@@ -246,6 +247,31 @@ type CapsuleState struct {
 	OCRContextReady   bool          `json:"ocrContextReady,omitempty"`
 }
 
+type RecoveryReason string
+
+const (
+	RecoveryReasonNone         RecoveryReason = ""
+	RecoveryReasonFocusChanged RecoveryReason = "focus_changed"
+	RecoveryReasonNoEditable   RecoveryReason = "no_editable"
+	RecoveryReasonSecureField  RecoveryReason = "secure_field"
+	RecoveryReasonSecureInput  RecoveryReason = "secure_input"
+	RecoveryReasonUnconfirmed  RecoveryReason = "unconfirmed"
+	RecoveryReasonInjectFailed RecoveryReason = "inject_failed"
+)
+
+// RecoveryState holds an unsent dictation result anchored in the independent
+// bottom-left recovery dock so focus switches or uneditable windows never lose
+// text or overwrite the user's clipboard.
+type RecoveryState struct {
+	ID          uint64         `json:"id,omitempty"`
+	Visible     bool           `json:"visible,omitempty"`
+	Reason      RecoveryReason `json:"reason,omitempty"`
+	Text        string         `json:"text,omitempty"`
+	OriginApp   string         `json:"originApp,omitempty"`
+	VisualCount int            `json:"visualCount,omitempty"`
+	CreatedAt   time.Time      `json:"createdAt,omitempty"`
+}
+
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
 // The publisher must not mutate its slices or pointed-to data after publication.
 type AppSnapshot struct {
@@ -254,6 +280,7 @@ type AppSnapshot struct {
 	LibraryRevision uint64 // increases on successful history, scene or rule mutations
 	Settings        Settings
 	Capsule         CapsuleState
+	Recovery        RecoveryState
 	Buffer          BufferSnapshot
 	Permissions     PermissionStatus
 }
@@ -353,4 +380,11 @@ type VisualCaptureController interface {
 	SnapshotVisualAnchor() VisualAnchor
 	AddVisualCaptureWithAnchor(data []byte, mime string, width, height int, anchor VisualAnchor) bool
 	RemoveVisualCapture(seq int) bool
+}
+
+// RecoveryController defines optional commands for copying or dismissing text
+// retained in the independent bottom-left recovery dock.
+type RecoveryController interface {
+	CopyRecoveryResult(ctx context.Context) error
+	DismissRecovery(ctx context.Context) error
 }

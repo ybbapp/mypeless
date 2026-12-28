@@ -250,19 +250,19 @@ type keyEvent struct {
 }
 
 type matcher struct {
-	bindings               []binding
-	active                 *binding
-	mods                   modifiers
-	sides                  sides
-	swallowed              map[uint16]bool
-	swallowFn              bool
-	polishSkipEnabled      bool
-	recordingCancelEnabled bool
-	tap                    *firstTap
-	doubleTapStarting      bool
-	doubleTapKey           uint16
-	stopTap                bool
-	stopBinding            *binding
+	bindings                []binding
+	active                  *binding
+	mods                    modifiers
+	sides                   sides
+	swallowed               map[uint16]bool
+	swallowFn               bool
+	polishSkipEnabled       bool
+	externalRecordingActive bool
+	tap                     *firstTap
+	doubleTapStarting       bool
+	doubleTapKey            uint16
+	stopTap                 bool
+	stopBinding             *binding
 }
 
 type firstTap struct {
@@ -276,23 +276,12 @@ func newMatcher(bindings []binding) matcher {
 	return matcher{bindings: bindings, swallowed: make(map[uint16]bool)}
 }
 
-func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
-	m.tap = nil
-	m.stopTap = false
-	m.stopBinding = nil
-	m.doubleTapStarting = false
-	if m.active == nil {
-		return domain.HotkeyEvent{}
-	}
-	return m.finish(domain.HotkeyCancel, at)
-}
-
 func (m *matcher) finish(kind domain.HotkeyEventType, at time.Time) domain.HotkeyEvent {
 	event := domain.HotkeyEvent{Type: kind, Mode: m.active.mode, At: at}
 	m.active = nil
 	m.stopTap = false
 	m.stopBinding = nil
-	m.recordingCancelEnabled = false
+	m.externalRecordingActive = false
 	return event
 }
 
@@ -308,16 +297,6 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 	case keyDown:
 		if input.repeat || m.swallowed[input.key] {
 			return event, m.swallowed[input.key]
-		}
-		if input.key == escape && (m.active != nil || m.recordingCancelEnabled || m.polishSkipEnabled) {
-			m.swallowed[input.key] = true
-			m.polishSkipEnabled = false
-			m.recordingCancelEnabled = false
-			ev := m.cancel(input.at)
-			if ev.Type == "" {
-				ev = domain.HotkeyEvent{Type: domain.HotkeyCancel, At: input.at}
-			}
-			return ev, true
 		}
 		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
 			m.polishSkipEnabled = false
@@ -344,7 +323,7 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		return m.finish(domain.HotkeyRelease, input.at), swallow
 	}
 
-	if m.active == nil && m.recordingCancelEnabled {
+	if m.active == nil && m.externalRecordingActive {
 		return m.matchExternalRecordingStop(input, previousMods, previousSides, swallow)
 	}
 
@@ -433,7 +412,7 @@ func (m *matcher) matchExternalRecordingStop(input keyEvent, previousMods modifi
 			m.tap = nil
 			m.stopTap = false
 			m.stopBinding = nil
-			m.recordingCancelEnabled = false
+			m.externalRecordingActive = false
 			return domain.HotkeyEvent{Type: domain.HotkeyRelease, Mode: b.mode, At: input.at}, swallow
 		}
 		if tapInterrupted(input, m.doubleTapKey, previousMods, previousSides) {
@@ -471,7 +450,7 @@ func (m *matcher) matchExternalRecordingStop(input keyEvent, previousMods modifi
 		m.tap = nil
 		m.stopTap = false
 		m.stopBinding = nil
-		m.recordingCancelEnabled = false
+		m.externalRecordingActive = false
 		swallow = m.swallowDown(b, input) || swallow
 		return domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: b.mode, At: input.at}, swallow
 	}

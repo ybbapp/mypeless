@@ -43,9 +43,10 @@ func testTinyJPEG(t *testing.T, c color.RGBA) []byte {
 
 type multimodalFakeDesktop struct {
 	fakeDesktop
-	ops       []string
-	pngWrites [][]byte
-	secure    bool
+	ops         []string
+	pngWrites   [][]byte
+	secure      bool
+	nonEditable bool
 }
 
 func (m *multimodalFakeDesktop) typeText(pid int, units []uint16) error {
@@ -89,7 +90,10 @@ func (m *multimodalFakeDesktop) clipboardRestore(snapshot clipboardSnapshot, exp
 
 func (m *multimodalFakeDesktop) secureInputEnabled() bool { return false }
 func (m *multimodalFakeDesktop) capturePasteTarget(pid int) pasteTarget {
-	return pasteTarget{pid: pid, secureField: m.secure}
+	if m.nonEditable {
+		return pasteTarget{pid: pid, bundleID: m.app.BundleID, role: "AXWindow", hasElement: true}
+	}
+	return pasteTarget{pid: pid, bundleID: m.app.BundleID, role: "AXTextArea", hasElement: true, secureField: m.secure}
 }
 func (m *multimodalFakeDesktop) readPasteField(pasteTarget) fieldReading   { return fieldReading{} }
 func (m *multimodalFakeDesktop) pasteFocusMoved(pasteTarget) bool          { return false }

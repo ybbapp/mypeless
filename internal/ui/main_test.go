@@ -979,7 +979,7 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics tab primary hotkey visible", func() bool {
-		return tt.HasText("Start dictation") && tt.HasText("Double-press Fn (Function)") && tt.HasText("Esc") && tt.HasText("Space")
+		return tt.HasText("Start dictation") && tt.HasText("Double-press Fn (Function)") && !tt.HasText("Esc") && tt.HasText("Space")
 	})
 	if !tt.HasText("Dictate & translate") {
 		t.Fatalf("missing translation shortcut")
@@ -1569,7 +1569,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	}
 	waitFor(t, tt, "basics and permissions tab shows core cards", func() bool {
 		return tt.HasText("开始听写") &&
-			tt.HasText("Esc") &&
+			!tt.HasText("Esc") &&
 			tt.HasText("Space") &&
 			tt.HasText("外观与启动") &&
 			tt.HasText("开机自启") && tt.HasText("权限管理")
