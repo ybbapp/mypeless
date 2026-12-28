@@ -348,6 +348,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}
 		return lang
 	}, nil)
+	visualSelect.SetHintSeenProvider(func() bool {
+		return ctrl.Snapshot().Settings.VisualSelectHintSeen
+	})
 	hotkey.SetVisualSelectEscInterceptor(visualSelect.HandleEsc)
 	hotkey.SetMouseShakeHandler(func() {
 		if !ctrl.HasActiveRecording() {
@@ -378,6 +381,19 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			if !ctrl.AddVisualCaptureWithAnchor(data, "image/jpeg", w, h, anchor) {
 				ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
 				return
+			}
+			visualSelect.MarkHintSeen()
+			if !ctrl.Snapshot().Settings.VisualSelectHintSeen {
+				go func() {
+					settings := ctrl.Snapshot().Settings
+					if settings.VisualSelectHintSeen {
+						return
+					}
+					settings.VisualSelectHintSeen = true
+					if err := ctrl.UpdateSettings(ctx, settings); err != nil {
+						log.Printf("persist visualSelectHintSeen: %v", err)
+					}
+				}()
 			}
 			visualSelect.ShowRect(rect, ctrl.LastVisualCaptureSeq())
 		})
