@@ -18,16 +18,17 @@ import (
 )
 
 const (
-	visualPulseWindowSize     = 180
-	visualPulseDuration       = 400 * time.Millisecond
-	visualSelectArmTimeout    = 4500 * time.Millisecond
-	visualSelectFadeTail      = 500 * time.Millisecond
-	visualSelectIntroDuration = 260 * time.Millisecond
-	visualSelectWavePeriod    = 1650 * time.Millisecond
-	visualSelectWaveCount     = 3
-	visualSelectMinDragSize   = 12.0
-	visualShimmerDuration     = 180 * time.Millisecond
-	visualCaptureSettleDelay  = 16 * time.Millisecond
+	visualPulseWindowSize           = 180
+	visualPulseDuration             = 400 * time.Millisecond
+	visualSelectArmTimeout          = 4500 * time.Millisecond
+	visualSelectFadeTail            = 500 * time.Millisecond
+	visualSelectIntroDuration       = 260 * time.Millisecond
+	visualSelectWavePeriod          = 1500 * time.Millisecond
+	visualSelectWaveCount           = 3
+	visualSelectMinDragSize         = 12.0
+	visualSelectMaxUnconsumedShakes = 3
+	visualShimmerDuration           = 180 * time.Millisecond
+	visualCaptureSettleDelay        = 16 * time.Millisecond
 )
 
 // prepareTransparentOverlayView clears MyGo's implicit root element background.
@@ -60,38 +61,42 @@ const (
 
 // VisualSelectConfig configures a zero-dim interactive box-selection session.
 type VisualSelectConfig struct {
-	Bounds      screen.Rect
-	Cursor      screen.Point
-	HasCursor   bool
-	NextSeq     int
-	HintSeen    bool
-	MinDragSize float64
-	Timeout     time.Duration
-	ArmedAt     time.Time
-	OnDragStart func()
-	OnSelect    func(globalRect screen.Rect)
-	OnCancel    func()
+	Bounds          screen.Rect
+	Cursor          screen.Point
+	HasCursor       bool
+	CursorPosFn     func() (screen.Point, bool)
+	OnCursorOutside func(globalCursor screen.Point) (screen.Rect, bool)
+	NextSeq         int
+	HintSeen        bool
+	MinDragSize     float64
+	Timeout         time.Duration
+	ArmedAt         time.Time
+	OnDragStart     func()
+	OnSelect        func(globalRect screen.Rect)
+	OnCancel        func()
 }
 
 // VisualSelectState holds the pure, testable state machine for the zero-dim
 // box-selection overlay (1A: click or <12px drag silently cancels).
 type VisualSelectState struct {
-	mu          sync.Mutex
-	bounds      screen.Rect
-	cursor      screen.Point
-	hasCursor   bool
-	start       screen.Point
-	current     screen.Point
-	phase       VisualSelectPhase
-	nextSeq     int
-	hintSeen    bool
-	minDragSize float64
-	timeout     time.Duration
-	armedAt     time.Time
-	onDragStart func()
-	onSelect    func(screen.Rect)
-	onCancel    func()
-	onChange    func()
+	mu              sync.Mutex
+	bounds          screen.Rect
+	cursor          screen.Point
+	hasCursor       bool
+	cursorPosFn     func() (screen.Point, bool)
+	onCursorOutside func(screen.Point) (screen.Rect, bool)
+	start           screen.Point
+	current         screen.Point
+	phase           VisualSelectPhase
+	nextSeq         int
+	hintSeen        bool
+	minDragSize     float64
+	timeout         time.Duration
+	armedAt         time.Time
+	onDragStart     func()
+	onSelect        func(screen.Rect)
+	onCancel        func()
+	onChange        func()
 }
 
 // NewVisualSelectState constructs a VisualSelectState starting in VisualSelectArmed.
@@ -112,21 +117,110 @@ func NewVisualSelectState(cfg VisualSelectConfig) *VisualSelectState {
 	if seq <= 0 {
 		seq = 1
 	}
+	cur := cfg.Cursor
 	hasCur := cfg.HasCursor || cfg.Cursor.X != 0 || cfg.Cursor.Y != 0
-	return &VisualSelectState{
-		bounds:      cfg.Bounds,
-		cursor:      cfg.Cursor,
-		hasCursor:   hasCur,
-		phase:       VisualSelectArmed,
-		nextSeq:     seq,
-		hintSeen:    cfg.HintSeen,
-		minDragSize: minSize,
-		timeout:     timeout,
-		armedAt:     armedAt,
-		onDragStart: cfg.OnDragStart,
-		onSelect:    cfg.OnSelect,
-		onCancel:    cfg.OnCancel,
+	if !hasCur && cfg.CursorPosFn != nil {
+		if pt, ok := cfg.CursorPosFn(); ok {
+			cur = pt
+			hasCur = true
+		}
 	}
+	return &VisualSelectState{
+		bounds:          cfg.Bounds,
+		cursor:          cur,
+		hasCursor:       hasCur,
+		cursorPosFn:     cfg.CursorPosFn,
+		onCursorOutside: cfg.OnCursorOutside,
+		phase:           VisualSelectArmed,
+		nextSeq:         seq,
+		hintSeen:        cfg.HintSeen,
+		minDragSize:     minSize,
+		timeout:         timeout,
+		armedAt:         armedAt,
+		onDragStart:     cfg.OnDragStart,
+		onSelect:        cfg.OnSelect,
+		onCancel:        cfg.OnCancel,
+	}
+}
+
+// SetBounds updates the overlay window's global display bounds (for example
+// when following the cursor across displays while armed).
+func (s *VisualSelectState) SetBounds(bounds screen.Rect) {
+	if bounds.Width <= 0 || bounds.Height <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.bounds == bounds {
+		s.mu.Unlock()
+		return
+	}
+	s.bounds = bounds
+	changeFn := s.onChange
+	s.mu.Unlock()
+	if changeFn != nil {
+		changeFn()
+	}
+}
+
+// PollCursor refreshes the live global cursor position from CursorPosFn while
+// in VisualSelectArmed (before dragging). This ensures the cursor glow tracks
+// at 60fps even on macOS where inactive Panel windows do not continuously
+// receive PointerMove events.
+func (s *VisualSelectState) PollCursor() bool {
+	s.mu.Lock()
+	if s.phase != VisualSelectArmed || s.cursorPosFn == nil {
+		s.mu.Unlock()
+		return false
+	}
+	posFn := s.cursorPosFn
+	outsideFn := s.onCursorOutside
+	bounds := s.bounds
+	s.mu.Unlock()
+
+	cur, ok := posFn()
+	if !ok {
+		return false
+	}
+
+	var nextBounds screen.Rect
+	boundsSwitched := false
+	if outsideFn != nil && bounds.Width > 0 && bounds.Height > 0 && !rectContainsPoint(bounds, cur) {
+		if nb, switched := outsideFn(cur); switched && nb.Width > 0 && nb.Height > 0 {
+			nextBounds = nb
+			boundsSwitched = true
+		}
+	}
+
+	s.mu.Lock()
+	if s.phase != VisualSelectArmed {
+		s.mu.Unlock()
+		return false
+	}
+	changed := !s.hasCursor || s.cursor != cur
+	s.cursor = cur
+	s.hasCursor = true
+	if boundsSwitched && s.bounds != nextBounds {
+		s.bounds = nextBounds
+		changed = true
+	}
+	changeFn := s.onChange
+	s.mu.Unlock()
+
+	if changed && changeFn != nil {
+		changeFn()
+	}
+	return changed
+}
+
+func rectContainsPoint(r screen.Rect, p screen.Point) bool {
+	return p.X >= r.X && p.X < r.X+r.Width && p.Y >= r.Y && p.Y < r.Y+r.Height
+}
+
+func clampFloat32(v, lo, hi float32) float32 {
+	if hi < lo {
+		return lo
+	}
+	return max(lo, min(hi, v))
 }
 
 func (s *VisualSelectState) setOnChange(fn func()) {
@@ -366,31 +460,34 @@ func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Du
 	}
 
 	sec := elapsed.Seconds()
-	breath := float32(0.5 + 0.5*math.Sin(sec*2*math.Pi/1.4))
+	breath := float32(0.5 + 0.5*math.Sin(sec*2*math.Pi/1.35))
 
-	// 1. Subtle ambient radial aura centered under the pointer.
-	auraR := (28 + 4*breath) * tailScale
+	// 1. Soft, luminous radial aura centered under the pointer (Gaussian-like
+	// falloff so the cursor visibly glows on both light and dark screens without
+	// obstructing nearby text).
+	auraR := (34 + 4.5*breath) * tailScale
 	p.FillRadialGradient(circleRect(cx, cy, auraR), ui.RadialGradient{
 		Stops: []ui.GradientStop{
-			{Color: style.RGBA(56, 189, 248, (0.16+0.06*breath)*alpha), At: 0},
-			{Color: style.RGBA(125, 211, 252, (0.065+0.025*breath)*alpha), At: 0.48},
+			{Color: style.RGBA(56, 189, 248, (0.20+0.06*breath)*alpha), At: 0},
+			{Color: style.RGBA(125, 211, 252, (0.115+0.035*breath)*alpha), At: 0.34},
+			{Color: style.RGBA(56, 189, 248, (0.038+0.014*breath)*alpha), At: 0.68},
 			{Color: style.Transparent, At: 1},
 		},
 	}, auraR)
 
-	// 2. Three staggered continuous expanding light ripples (14px -> 52px).
+	// 2. Three staggered continuous expanding light ripples (12px -> 50px).
 	periodSec := visualSelectWavePeriod.Seconds()
 	for i := range visualSelectWaveCount {
 		phase := math.Mod(sec/periodSec+float64(i)/float64(visualSelectWaveCount), 1.0)
 		inv := 1.0 - phase
 		eased := 1.0 - inv*inv*inv
-		radius := float32(14.0+38.0*eased) * tailScale
+		radius := float32(12.0+38.0*eased) * tailScale
 
 		fadeIn := 1.0
-		if phase < 0.14 {
-			fadeIn = math.Sin((phase / 0.14) * (math.Pi / 2))
+		if phase < 0.16 {
+			fadeIn = math.Sin((phase / 0.16) * (math.Pi / 2))
 		}
-		fadeOut := math.Pow(inv, 1.85)
+		fadeOut := math.Pow(inv, 1.75)
 		waveAlpha := float32(fadeIn*fadeOut) * alpha
 		if waveAlpha <= 0.01 {
 			continue
@@ -398,20 +495,20 @@ func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Du
 
 		ring := circleRect(cx, cy, radius)
 		// Soft feathered sky-blue outer halo.
-		outerW := max(1.0, float32(3.4-1.8*eased))
-		p.Border(ring, style.RGBA(56, 189, 248, 0.24*waveAlpha), outerW, radius)
-		// Crisp ice-blue inner wave crest.
-		innerW := max(0.75, float32(1.55-0.75*eased))
-		p.Border(ring, style.RGBA(186, 230, 253, 0.78*waveAlpha), innerW, radius)
+		outerW := max(1.0, float32(3.2-1.7*eased))
+		p.Border(ring, style.RGBA(56, 189, 248, 0.28*waveAlpha), outerW, radius)
+		// Crisp luminous ice-white inner wave crest.
+		innerW := max(0.7, float32(1.45-0.72*eased))
+		p.Border(ring, style.RGBA(224, 242, 254, 0.82*waveAlpha), innerW, radius)
 	}
 
 	// 3. Four delicate breathing viewfinder micro-corners around the pointer.
-	half := (12.0 + 1.8*breath) * tailScale
-	arm := 4.5 * tailScale
-	shadowCol := style.RGBA(15, 23, 42, 0.24*alpha)
-	cornerCol := style.RGBA(224, 242, 254, 0.88*alpha)
+	half := (13.0 + 1.6*breath) * tailScale
+	arm := 4.8 * tailScale
+	shadowCol := style.RGBA(15, 23, 42, 0.26*alpha)
+	cornerCol := style.RGBA(240, 249, 255, 0.90*alpha)
 	drawTick := func(x1, y1, x2, y2 float32) {
-		p.Line(x1, y1, x2, y2, 2.3, shadowCol)
+		p.Line(x1, y1, x2, y2, 2.2, shadowCol)
 		p.Line(x1, y1, x2, y2, 1.25, cornerCol)
 	}
 	l, t, ri, b := cx-half, cy-half, cx+half, cy+half
@@ -424,19 +521,20 @@ func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Du
 	drawTick(ri-arm, b, ri, b)
 	drawTick(ri, b-arm, ri, b)
 
-	// 4. Luminous sky-blue center core with bright specular nucleus.
-	bloomR := 9.5 * tailScale
+	// 4. Luminous sky-blue center glow with crisp specular nucleus.
+	bloomR := 10.5 * tailScale
 	p.FillRadialGradient(circleRect(cx, cy, bloomR), ui.RadialGradient{
 		Stops: []ui.GradientStop{
-			{Color: style.RGBA(56, 189, 248, 0.42*alpha), At: 0},
+			{Color: style.RGBA(125, 211, 252, 0.44*alpha), At: 0},
+			{Color: style.RGBA(56, 189, 248, 0.14*alpha), At: 0.5},
 			{Color: style.Transparent, At: 1},
 		},
 	}, bloomR)
-	contrastR := 4.0 * tailScale
-	p.Fill(circleRect(cx, cy, contrastR), style.RGBA(15, 23, 42, 0.24*alpha), contrastR)
-	coreR := 3.0 * tailScale
-	p.Fill(circleRect(cx, cy, coreR), style.RGBA(56, 189, 248, 0.94*alpha), coreR)
-	specR := 1.45 * tailScale
+	contrastR := 3.6 * tailScale
+	p.Fill(circleRect(cx, cy, contrastR), style.RGBA(15, 23, 42, 0.22*alpha), contrastR)
+	coreR := 2.7 * tailScale
+	p.Fill(circleRect(cx, cy, coreR), style.RGBA(56, 189, 248, 0.92*alpha), coreR)
+	specR := 1.3 * tailScale
 	p.Fill(circleRect(cx, cy, specR), style.RGBA(255, 255, 255, 0.98*alpha), specR)
 
 	return true
@@ -454,6 +552,9 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 		rev := ui.NewSignal(0)
 		state.setOnChange(func() {
 			rev.Set(rev.Peek() + 1)
+		})
+		ui.OnCleanup(func() {
+			state.setOnChange(nil)
 		})
 
 		var animOrigin time.Time
@@ -491,6 +592,19 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 				}
 			})
 
+		// Poll live system cursor position every display frame while armed so the
+		// halo and hint pill smoothly follow the hardware pointer at 60fps even
+		// when macOS does not deliver PointerMove to an inactive Panel window.
+		ui.OnFrame(func(ui.Frame) bool {
+			if state.Phase() != VisualSelectArmed {
+				return false
+			}
+			if state.PollCursor() {
+				overlayEl.Repaint()
+			}
+			return true
+		})
+
 		overlayEl.Draw(func(p *ui.Painter, r ui.Rect) {
 			phase, cur, hasCur, rect, nextSeq, _, armedAt, timeout := state.renderSnapshot()
 			now := p.Now()
@@ -513,6 +627,9 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 				cx, cy := float32(cur.X), float32(cur.Y)
 				if !hasCur {
 					cx, cy = r.W/2, r.H/2
+				} else {
+					cx = clampFloat32(cx, 0, r.W)
+					cy = clampFloat32(cy, 0, r.H)
 				}
 				if drawArmedCursorHalo(p, cx, cy, elapsed, timeout) {
 					p.AnimationFrame()
@@ -566,16 +683,23 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 						state.mu.Lock()
 						bw, bh := float32(state.bounds.Width), float32(state.bounds.Height)
 						state.mu.Unlock()
-						x, y := float32(cur.X)+26, float32(cur.Y)+26
+						localX, localY := float32(cur.X), float32(cur.Y)
+						if bw > 0 {
+							localX = clampFloat32(localX, 0, bw)
+						}
+						if bh > 0 {
+							localY = clampFloat32(localY, 0, bh)
+						}
+						x, y := localX+26, localY+26
 						if !hasCur {
 							x, y = bw/2+26, bh/2+26
 						}
 						const estW, estH = float32(124), float32(22)
 						if bw > 0 && x+estW > bw-8 {
-							x = max(8, float32(cur.X)-estW-22)
+							x = max(8, localX-estW-22)
 						}
 						if bh > 0 && y+estH > bh-8 {
-							y = max(8, float32(cur.Y)-estH-22)
+							y = max(8, localY-estH-22)
 						}
 						return style.Of(
 							style.Position(style.Absolute),
@@ -868,6 +992,15 @@ func VisualRectShimmerView(state *VisualPulseState, seq int) func() {
 	}
 }
 
+type overlayWindow interface {
+	SetBounds(mygo.Rectangle)
+	SetIgnoreMouseEvents(bool)
+	SetVisibleOnAllWorkspaces(bool)
+	ShowInactive()
+	Destroy()
+	IsDestroyed() bool
+}
+
 // VisualSelectOverlay manages both the zero-dim interactive box-selection
 // overlay and the lightweight click-through confirmation shimmer.
 type VisualSelectOverlay struct {
@@ -876,17 +1009,24 @@ type VisualSelectOverlay struct {
 	lang      func() domain.Language
 	onCapture func(screen.Rect)
 
-	mu           sync.Mutex
-	hintSeen     func() bool
-	hintMarked   atomic.Bool
-	selectWin    *mygo.Window
-	selectState  *VisualSelectState
-	armTimer     *time.Timer
-	selectOpen   bool
-	selectGen    uint64
-	shimmerWin   *mygo.Window
-	shimmerTimer *time.Timer
-	shimmerGen   uint64
+	mu               sync.Mutex
+	hintSeen         func() bool
+	hintMarked       atomic.Bool
+	cursorPosFn      func() (screen.Point, bool)
+	displayBoundsFn  func(screen.Point) screen.Rect
+	newWindowFn      func(mygo.WindowOptions) overlayWindow
+	runOnMainFn      func(func())
+	armTimeout       time.Duration
+	captureSettle    time.Duration
+	unconsumedShakes int
+	selectWin        overlayWindow
+	selectState      *VisualSelectState
+	armTimer         *time.Timer
+	selectOpen       bool
+	selectGen        uint64
+	shimmerWin       overlayWindow
+	shimmerTimer     *time.Timer
+	shimmerGen       uint64
 }
 
 // NewVisualSelectOverlay creates a VisualSelectOverlay bound to app.
@@ -895,11 +1035,104 @@ func NewVisualSelectOverlay(app *mygo.Application, tr *i18n.Translator, lang fun
 		app = mygo.App
 	}
 	return &VisualSelectOverlay{
-		app:       app,
-		tr:        translatorOrDefault(tr),
-		lang:      lang,
-		onCapture: onCapture,
+		app:             app,
+		tr:              translatorOrDefault(tr),
+		lang:            lang,
+		onCapture:       onCapture,
+		cursorPosFn:     screen.CursorLocation,
+		displayBoundsFn: screen.DisplayBoundsAt,
+		newWindowFn: func(opts mygo.WindowOptions) overlayWindow {
+			return mygo.NewWindow(opts)
+		},
+		runOnMainFn:   mygo.RunOnMain,
+		armTimeout:    visualSelectArmTimeout,
+		captureSettle: visualCaptureSettleDelay,
 	}
+}
+
+func (o *VisualSelectOverlay) cursorLocation() (screen.Point, bool) {
+	o.mu.Lock()
+	fn := o.cursorPosFn
+	o.mu.Unlock()
+	if fn == nil {
+		return screen.CursorLocation()
+	}
+	return fn()
+}
+
+func (o *VisualSelectOverlay) displayBoundsAt(p screen.Point) screen.Rect {
+	o.mu.Lock()
+	fn := o.displayBoundsFn
+	o.mu.Unlock()
+	if fn == nil {
+		return screen.DisplayBoundsAt(p)
+	}
+	return fn(p)
+}
+
+func (o *VisualSelectOverlay) createWindow(opts mygo.WindowOptions) overlayWindow {
+	o.mu.Lock()
+	fn := o.newWindowFn
+	o.mu.Unlock()
+	if fn == nil {
+		return mygo.NewWindow(opts)
+	}
+	return fn(opts)
+}
+
+func (o *VisualSelectOverlay) dispatchMain(fn func()) {
+	o.mu.Lock()
+	run := o.runOnMainFn
+	o.mu.Unlock()
+	if run == nil {
+		mygo.RunOnMain(fn)
+		return
+	}
+	run(fn)
+}
+
+func (o *VisualSelectOverlay) effectiveArmTimeout() time.Duration {
+	o.mu.Lock()
+	d := o.armTimeout
+	o.mu.Unlock()
+	if d <= 0 {
+		return visualSelectArmTimeout
+	}
+	return d
+}
+
+func (o *VisualSelectOverlay) effectiveCaptureSettle() time.Duration {
+	o.mu.Lock()
+	d := o.captureSettle
+	o.mu.Unlock()
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// ResetSession clears per-recording anti-disturbance state so the next
+// dictation starts with shake wake enabled normally.
+func (o *VisualSelectOverlay) ResetSession() {
+	o.mu.Lock()
+	o.unconsumedShakes = 0
+	o.mu.Unlock()
+}
+
+// UnconsumedShakes returns the count of consecutive shake-triggered overlays
+// in the current recording that ended without a capture.
+func (o *VisualSelectOverlay) UnconsumedShakes() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.unconsumedShakes
+}
+
+// IsShakeSuppressed reports whether mouse-shake wake is silently muted for the
+// rest of the current recording after reaching the unconsumed-shake limit.
+func (o *VisualSelectOverlay) IsShakeSuppressed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.unconsumedShakes >= visualSelectMaxUnconsumedShakes
 }
 
 // SetHintSeenProvider wires a reader for the persisted VisualSelectHintSeen setting.
@@ -961,10 +1194,20 @@ func closeBeforeCapture(closeWindow func(afterClose func()), settle time.Duratio
 }
 
 // BeginSelect opens the zero-dim box-selection overlay on the cursor's display.
-// Mouse shake detection is suspended until the overlay closes.
+// Mouse shake detection is suspended until the overlay closes. After 3
+// consecutive unconsumed shakes in the same recording, subsequent calls are
+// silently ignored until a capture completes or Close/ResetSession ends the
+// recording (without affecting Option+double-tap quick capture via Show).
 func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSelect func(screen.Rect)) {
-	cur, ok := screen.CursorLocation()
-	bounds := screen.DisplayBoundsAt(cur)
+	o.mu.Lock()
+	if o.unconsumedShakes >= visualSelectMaxUnconsumedShakes {
+		o.mu.Unlock()
+		return
+	}
+	o.mu.Unlock()
+
+	cur, ok := o.cursorLocation()
+	bounds := o.displayBoundsAt(cur)
 	if bounds.Width <= 0 || bounds.Height <= 0 {
 		bounds = screen.Rect{X: 0, Y: 0, Width: 1440, Height: 900}
 	}
@@ -974,8 +1217,14 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 	if onSelect == nil {
 		onSelect = o.onCapture
 	}
+	armTimeout := o.effectiveArmTimeout()
+	captureSettle := o.effectiveCaptureSettle()
 
 	o.mu.Lock()
+	if o.unconsumedShakes >= visualSelectMaxUnconsumedShakes {
+		o.mu.Unlock()
+		return
+	}
 	prevWin := o.selectWin
 	prevTimer := o.armTimer
 	o.selectWin = nil
@@ -992,7 +1241,7 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 
 	closeOverlay := func(afterClose func()) {
 		o.mu.Lock()
-		if o.selectGen != gen {
+		if !o.selectOpen || o.selectGen != gen {
 			o.mu.Unlock()
 			return
 		}
@@ -1009,7 +1258,7 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		}
 		hotkey.SetMouseShakeSuspended(false)
 
-		mygo.RunOnMain(func() {
+		o.dispatchMain(func() {
 			if w != nil && !w.IsDestroyed() {
 				w.Destroy()
 			}
@@ -1019,22 +1268,68 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		})
 	}
 
+	targetBounds := bounds
 	state := NewVisualSelectState(VisualSelectConfig{
 		Bounds:      bounds,
 		Cursor:      cur,
 		HasCursor:   true,
+		CursorPosFn: o.cursorLocation,
+		OnCursorOutside: func(globalCursor screen.Point) (screen.Rect, bool) {
+			nextBounds := o.displayBoundsAt(globalCursor)
+			if nextBounds.Width <= 0 || nextBounds.Height <= 0 {
+				return screen.Rect{}, false
+			}
+			o.mu.Lock()
+			if !o.selectOpen || o.selectGen != gen || o.selectWin == nil || targetBounds == nextBounds {
+				o.mu.Unlock()
+				return screen.Rect{}, false
+			}
+			targetBounds = nextBounds
+			w := o.selectWin
+			st := o.selectState
+			o.mu.Unlock()
+
+			o.dispatchMain(func() {
+				o.mu.Lock()
+				active := o.selectOpen && o.selectGen == gen && o.selectWin == w
+				o.mu.Unlock()
+				if !active || w.IsDestroyed() {
+					return
+				}
+				w.SetBounds(mygo.Rectangle{
+					X:      int(math.Round(nextBounds.X)),
+					Y:      int(math.Round(nextBounds.Y)),
+					Width:  max(1, int(math.Round(nextBounds.Width))),
+					Height: max(1, int(math.Round(nextBounds.Height))),
+				})
+				if st != nil {
+					st.SetBounds(nextBounds)
+				}
+			})
+			return screen.Rect{}, false
+		},
 		NextSeq:     nextSeq,
 		HintSeen:    o.isHintSeen(),
 		MinDragSize: visualSelectMinDragSize,
-		Timeout:     visualSelectArmTimeout,
+		Timeout:     armTimeout,
 		ArmedAt:     time.Now(),
 		OnDragStart: onDragStart,
 		OnSelect: func(globalRect screen.Rect) {
+			o.mu.Lock()
+			if o.selectOpen && o.selectGen == gen {
+				o.unconsumedShakes = 0
+			}
+			o.mu.Unlock()
 			// Critical ordering: close/hide the overlay window FIRST, then let
 			// the compositor drop a frame (~16ms) before capturing clean pixels.
-			closeBeforeCapture(closeOverlay, visualCaptureSettleDelay, onSelect, globalRect)
+			closeBeforeCapture(closeOverlay, captureSettle, onSelect, globalRect)
 		},
 		OnCancel: func() {
+			o.mu.Lock()
+			if o.selectOpen && o.selectGen == gen {
+				o.unconsumedShakes++
+			}
+			o.mu.Unlock()
 			closeOverlay(nil)
 		},
 	})
@@ -1043,7 +1338,7 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 	o.selectState = state
 	o.mu.Unlock()
 
-	mygo.RunOnMain(func() {
+	o.dispatchMain(func() {
 		if prevWin != nil && !prevWin.IsDestroyed() {
 			prevWin.Destroy()
 		}
@@ -1054,11 +1349,11 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 		}
 		o.mu.Unlock()
 
-		win := mygo.NewWindow(VisualSelectWindowOptions(bounds, state, o.tr, o.lang))
+		win := o.createWindow(VisualSelectWindowOptions(bounds, state, o.tr, o.lang))
 		win.SetVisibleOnAllWorkspaces(true)
 		win.ShowInactive()
 
-		armTimer := time.AfterFunc(visualSelectArmTimeout, func() {
+		armTimer := time.AfterFunc(armTimeout, func() {
 			state.Expire(time.Now())
 		})
 
@@ -1080,9 +1375,9 @@ func (o *VisualSelectOverlay) BeginSelect(nextSeq int, onDragStart func(), onSel
 // Show displays a lightweight 180x180 click-through pulse window centered at
 // the cursor and automatically destroys it after ~400ms.
 func (o *VisualSelectOverlay) Show() {
-	cur, ok := screen.CursorLocation()
+	cur, ok := o.cursorLocation()
 	if !ok {
-		bounds := screen.DisplayBoundsAt(cur)
+		bounds := o.displayBoundsAt(cur)
 		if bounds.Width <= 0 || bounds.Height <= 0 {
 			bounds = screen.Rect{X: 0, Y: 0, Width: 1440, Height: 900}
 		}
@@ -1137,7 +1432,7 @@ func (o *VisualSelectOverlay) showShimmerWindow(opts mygo.WindowOptions, duratio
 		prevTimer.Stop()
 	}
 
-	mygo.RunOnMain(func() {
+	o.dispatchMain(func() {
 		if prevWin != nil && !prevWin.IsDestroyed() {
 			prevWin.Destroy()
 		}
@@ -1148,7 +1443,7 @@ func (o *VisualSelectOverlay) showShimmerWindow(opts mygo.WindowOptions, duratio
 		}
 		o.mu.Unlock()
 
-		win := mygo.NewWindow(opts)
+		win := o.createWindow(opts)
 		win.SetIgnoreMouseEvents(true)
 		win.SetVisibleOnAllWorkspaces(true)
 		win.ShowInactive()
@@ -1164,7 +1459,7 @@ func (o *VisualSelectOverlay) showShimmerWindow(opts mygo.WindowOptions, duratio
 			o.shimmerTimer = nil
 			o.mu.Unlock()
 			if w != nil {
-				mygo.RunOnMain(func() {
+				o.dispatchMain(func() {
 					if !w.IsDestroyed() {
 						w.Destroy()
 					}
@@ -1187,7 +1482,8 @@ func (o *VisualSelectOverlay) showShimmerWindow(opts mygo.WindowOptions, duratio
 	})
 }
 
-// Close hides and destroys any open selection or confirmation shimmer window.
+// Close hides and destroys any open selection or confirmation shimmer window
+// and resets the per-recording anti-disturbance shake counter.
 func (o *VisualSelectOverlay) Close() {
 	o.mu.Lock()
 	selWin := o.selectWin
@@ -1198,6 +1494,7 @@ func (o *VisualSelectOverlay) Close() {
 	o.selectState = nil
 	o.selectOpen = false
 	o.selectGen++
+	o.unconsumedShakes = 0
 
 	shimWin := o.shimmerWin
 	shimTimer := o.shimmerTimer
@@ -1216,7 +1513,7 @@ func (o *VisualSelectOverlay) Close() {
 		hotkey.SetMouseShakeSuspended(false)
 	}
 	if selWin != nil || shimWin != nil {
-		mygo.RunOnMain(func() {
+		o.dispatchMain(func() {
 			if selWin != nil && !selWin.IsDestroyed() {
 				selWin.Destroy()
 			}
