@@ -165,6 +165,7 @@ type app struct {
 	liveActivityFn                         func(method string, payload map[string]any)
 	updater                                *mobileUpdater
 	updateTick                             *ui.Signal[int]
+	standbyMic                             *standbyMicState
 }
 
 type liveActivitySnapshot struct {
@@ -476,6 +477,9 @@ func Open() {
 		if json.Unmarshal(raw, &req) != nil || req.ID == "" {
 			return
 		}
+		if req.Op != "cancel" && remote.window != nil {
+			remote.window.Update(remote.noteVoiceActivity)
+		}
 		go remote.runComputeProxyRequest(context.Background(), req, func(payload map[string]any) {
 			_ = plugin.Call(context.Background(), "computeProxyResponse", payload, nil)
 		})
@@ -640,14 +644,17 @@ func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
 	case "live/open-desktop":
 		remote.openDesktopFromLiveActivity()
 	case "voice-arm":
+		remote.noteVoiceActivity()
 		if callNative != nil {
 			callNative("voiceArm")
 		}
 	case "dictate":
+		remote.noteVoiceActivity()
 		if callNative != nil {
 			callNative("observe")
 		}
 	case "confirm-dictation":
+		remote.noteVoiceActivity()
 		if callNative != nil {
 			callNative("confirmDictation")
 		}
@@ -956,6 +963,7 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string, localIPs []strin
 
 func (remote *app) disconnect() {
 	remote.cancelLANPairRequest()
+	remote.cancelStandbyMic(true)
 	remote.generation++
 	if remote.retry != nil {
 		remote.retry.Stop()
@@ -976,6 +984,7 @@ func (remote *app) disconnect() {
 }
 
 func (remote *app) resetPeer() {
+	remote.cancelStandbyMic(true)
 	if remote.peer != nil {
 		remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
 	}
@@ -1356,6 +1365,8 @@ func (remote *app) dial() {
 				remote.resetBackoff()
 				remote.reconnecting, remote.status = false, ""
 				remote.lastActivity = remote.now()
+				remote.syncStandbyMicTimer()
+				remote.syncPower()
 				remote.setMuted(remote.muted)
 				remote.syncMic()
 				remote.syncVolumeControl()
@@ -1748,6 +1759,9 @@ func (remote *app) startVoice() {
 		return
 	}
 	if !remote.connected || remote.muted || !remote.hasControl() {
+		if remote.connected && !remote.reconnecting && !remote.muted && !remote.hasControl() {
+			remote.noteVoiceActivity()
+		}
 		remote.refresh()
 		return
 	}
@@ -1801,7 +1815,7 @@ func (remote *app) isUpdateAutoCheckBlocked() bool {
 }
 
 func (remote *app) wantMic() bool {
-	return (!remote.backgrounded || remote.prefs.KeepAlive) && remote.connected && !remote.reconnecting && remote.peer != nil && !remote.muted && remote.hasControl() && remote.window != nil
+	return (!remote.backgrounded || remote.prefs.KeepAlive) && remote.connected && !remote.reconnecting && remote.peer != nil && !remote.muted && remote.hasControl() && !remote.isStandbyMicOff() && remote.window != nil
 }
 
 // A valid native frame is stronger evidence than a delayed micState event.

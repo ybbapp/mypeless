@@ -253,6 +253,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var sessionCategory: AVAudioSession.Category?
     private var sessionMode: AVAudioSession.Mode?
     private var keepAlive = false
+    private var micKeepAlive = false
+    private var standbyOff = false
     private var callKitWanted = false
     private var proximityWanted = false
     private let motion = CMMotionManager()
@@ -870,11 +872,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         action.fulfill()
         if !programmatic {
             keepAlive = false
+            micKeepAlive = false
             callKitWanted = false
             recording = false
             PluginHost.emit("remoteinput", "callEnded")
         } else {
             recoverAudio()
+            if standbyOff && !recording && !hostVoiceBridge.isArmed && !volumeControlActive {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
     }
 
@@ -1195,8 +1201,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         return target
     }
 
+    fileprivate var isStandbyOff: Bool {
+        standbyOff
+    }
+
     fileprivate var canHostBridgeDeactivateAudioSession: Bool {
-        !recording && !keepAlive && activeCallUUID == nil && bridge == nil && !keyboardCapturing && !volumeControlActive
+        if standbyOff && !recording && bridge == nil && !keyboardCapturing && !volumeControlActive {
+            return true
+        }
+        return !recording && !keepAlive && activeCallUUID == nil && bridge == nil && !keyboardCapturing && !volumeControlActive
     }
 
     fileprivate var hasLiveRemoteInputTap: Bool {
@@ -1310,7 +1323,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "screenVideoCapabilities":
                 // Conservative: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) alone does not verify
                 // 10-bit IOSurface zero-copy compatibility; keep Main10 off to avoid Mac encoder rebuild & NV12 fallback.
-                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": false, "hevcMain444": false]))
+                let pixelLongEdge = Int(max(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height))
+                reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": false, "hevcMain444": false, "pixelLongEdge": pixelLongEdge]))
             case "applyIMEPack", "imePackState":
                 IMEPackStore.writer.async {
                     do {
@@ -1573,7 +1587,14 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 )
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
-                keepAlive = args["enabled"] as? Bool == true
+                let enabled = args["enabled"] as? Bool == true
+                let nextStandbyOff = args["standbyOff"] as? Bool == true
+                let nextMicKeepAlive = (args["micKeepAlive"] as? Bool) ?? (enabled && !nextStandbyOff)
+                let wasStandbyOff = standbyOff
+                let hadEngine = engine != nil
+                standbyOff = nextStandbyOff
+                micKeepAlive = nextMicKeepAlive
+                keepAlive = enabled && nextMicKeepAlive && !nextStandbyOff
                 callKitWanted = keepAlive && (args["callKit"] as? Bool == true)
                 if let prox = args["proximity"] as? Bool {
                     proximityWanted = prox
@@ -1585,10 +1606,18 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 if callKitWanted {
                     startCallKitSession()
                 } else {
+                    if standbyOff && !recording && !hostVoiceBridge.isRecording && hostVoiceBridge.isArmed {
+                        hostVoiceBridge.disarm(reason: "idle_timeout")
+                    }
                     if activeCallUUID != nil {
                         endCallKitSession()
+                    } else {
+                        try updateAudio()
+                        if standbyOff && !wasStandbyOff && !recording && !hostVoiceBridge.isRecording &&
+                            !hostVoiceBridge.isArmed && !volumeControlActive && !hadEngine {
+                            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                        }
                     }
-                    try updateAudio()
                 }
                 syncProximityMonitoring()
             case "setCallMuted":
@@ -2395,6 +2424,10 @@ private final class HostVoiceBridge {
         pendingAutoReturnWork = nil
         returningToPreviousApp = false
         if isArmed {
+            if owner?.isStandbyOff == true && !isRecording {
+                disarm(reason: "idle_timeout")
+                return
+            }
             let now = Date().timeIntervalSince1970
             armedUntil = max(armedUntil, now + Self.idleTimeoutSeconds)
             persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: false)
@@ -2405,6 +2438,7 @@ private final class HostVoiceBridge {
 
     func armSilentlyIfBackgroundReady() {
         guard !isArmed else { return }
+        guard owner?.isStandbyOff != true else { return }
         guard AVAudioSession.sharedInstance().recordPermission == .granted else { return }
         guard owner?.hasLiveRemoteInputTap == true || owner?.hasActiveCallKitAudio == true else { return }
         do {
