@@ -1,5 +1,6 @@
 package dev.mygo
 
+import android.graphics.ImageFormat
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -25,6 +26,7 @@ object ScreenStream : NativeModule() {
         }.getOrDefault(60f)
     }
 
+    @Suppress("unused")
     private fun supportsHevcMain10(): Boolean = runCatching {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             if (info.isEncoder) return@any false
@@ -43,7 +45,10 @@ object ScreenStream : NativeModule() {
 
     fun capabilities(): org.json.JSONObject {
         val hz = displayRefreshRate().coerceAtLeast(30f)
-        val hevcMain10 = supportsHevcMain10()
+        // Aligned with iOS (u49): copyNV12() and Go ui.NV12 are strictly 8-bit NV12.
+        // Advertising Main10 lets Qualcomm decoders output 16-bit/P010 samples,
+        // causing alternating vertical stripes and bright green corruption.
+        val hevcMain10 = false
         return org.json.JSONObject()
             .put("zeroCopy", false)
             .put("maxRefreshHz", hz.toInt())
@@ -97,6 +102,7 @@ private class Decoder : AutoCloseable {
     private var vRow = ByteArray(0)
     private var uvOut = ByteArray(0)
     private var loggedInvalidDims = false
+    private var loggedUnsupportedFormat = false
 
     override fun close() {
         val current = codec
@@ -230,6 +236,7 @@ private class Decoder : AutoCloseable {
         configuredHeight = initH
         configuredHEVC = hevc
         loggedInvalidDims = false
+        loggedUnsupportedFormat = false
         Log.i(TAG, "ScreenStream: started codec=$codecName mime=$mime size=${initW}x${initH} cfgBytes=${parsed.configBytes.size}")
         return parsed.vclOffset
     }
@@ -311,6 +318,38 @@ private class Decoder : AutoCloseable {
     }
 
     private fun copyNV12(image: Image, output: ByteBuffer): Long {
+        val planes = image.planes
+        val format = image.format
+        if (format != ImageFormat.YUV_420_888 || planes.size < 3) {
+            if (!loggedUnsupportedFormat) {
+                loggedUnsupportedFormat = true
+                val yPS = planes.getOrNull(0)?.pixelStride
+                val uPS = planes.getOrNull(1)?.pixelStride
+                val vPS = planes.getOrNull(2)?.pixelStride
+                Log.w(
+                    TAG,
+                    "ScreenStream: skipping unsupported frame format=$format planes=${planes.size} yPixelStride=$yPS uPixelStride=$uPS vPixelStride=$vPS (expected YUV_420_888 8-bit NV12)"
+                )
+            }
+            return 0L
+        }
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val yPS = yPlane.pixelStride
+        val uPS = uPlane.pixelStride
+        val vPS = vPlane.pixelStride
+        if (yPS != 1 || (uPS != 1 && uPS != 2) || (vPS != 1 && vPS != 2)) {
+            if (!loggedUnsupportedFormat) {
+                loggedUnsupportedFormat = true
+                Log.w(
+                    TAG,
+                    "ScreenStream: skipping non-8-bit frame format=$format yPixelStride=$yPS uPixelStride=$uPS vPixelStride=$vPS (expected y=1, u/v=1 or 2)"
+                )
+            }
+            return 0L
+        }
+
         val crop = image.cropRect
         val w = crop.width()
         val h = crop.height()
@@ -321,10 +360,9 @@ private class Decoder : AutoCloseable {
         output.clear()
 
         // 1. Bulk-copy Y luma plane (single shot when rowStride == w).
-        val yPlane = image.planes[0]
         val ySrc = yPlane.buffer
-        val yBase = ySrc.position() + crop.top * yPlane.rowStride + crop.left * yPlane.pixelStride
-        if (yPlane.pixelStride == 1 && yPlane.rowStride == w) {
+        val yBase = ySrc.position() + crop.top * yPlane.rowStride + crop.left * yPS
+        if (yPlane.rowStride == w) {
             ySrc.limit(yBase + w * h)
             ySrc.position(yBase)
             output.put(ySrc)
@@ -339,12 +377,8 @@ private class Decoder : AutoCloseable {
 
         // 2. Fast bulk-read + primitive ByteArray UV interleave (avoids millions
         // of per-byte ByteBuffer get/put calls on 2K/3K 60fps streams).
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
         val uSrc = uPlane.buffer
         val vSrc = vPlane.buffer
-        val uPS = uPlane.pixelStride
-        val vPS = vPlane.pixelStride
         val halfW = w / 2
         val halfH = h / 2
         val uSpan = (halfW - 1) * uPS + 1
