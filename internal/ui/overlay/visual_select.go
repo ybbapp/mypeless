@@ -2,6 +2,7 @@ package overlay
 
 import (
 	"fmt"
+	"image"
 	"math"
 	"strings"
 	"sync"
@@ -22,13 +23,21 @@ const (
 	visualPulseDuration             = 400 * time.Millisecond
 	visualSelectArmTimeout          = 4500 * time.Millisecond
 	visualSelectFadeTail            = 500 * time.Millisecond
-	visualSelectIntroDuration       = 260 * time.Millisecond
-	visualSelectWavePeriod          = 1500 * time.Millisecond
-	visualSelectWaveCount           = 3
+	visualSelectIntroDuration       = 220 * time.Millisecond
+	visualSelectBreathPeriodSec     = 1.6
 	visualSelectMinDragSize         = 12.0
 	visualSelectMaxUnconsumedShakes = 3
 	visualShimmerDuration           = 180 * time.Millisecond
 	visualCaptureSettleDelay        = 16 * time.Millisecond
+
+	cursorGlowPadPt             = 12.0
+	cursorGlowSampleInterval    = 50 * time.Millisecond
+	cursorGlowCacheCapacity     = 8
+	cursorFallbackArrowScale    = 2.0
+	cursorFallbackArrowWidthPt  = 24.0
+	cursorFallbackArrowHeightPt = 24.0
+	cursorFallbackArrowHotX     = 4.0
+	cursorFallbackArrowHotY     = 4.0
 )
 
 // prepareTransparentOverlayView clears MyGo's implicit root element background.
@@ -84,6 +93,7 @@ type VisualSelectState struct {
 	cursor          screen.Point
 	hasCursor       bool
 	cursorPosFn     func() (screen.Point, bool)
+	cursorMaskFn    func() (cursorAlphaMask, bool)
 	onCursorOutside func(screen.Point) (screen.Rect, bool)
 	start           screen.Point
 	current         screen.Point
@@ -422,14 +432,526 @@ func VisualSelectWindowOptions(bounds screen.Rect, state *VisualSelectState, tr 
 	}
 }
 
-func circleRect(cx, cy, r float32) ui.Rect {
-	return ui.Rect{X: cx - r, Y: cy - r, W: r * 2, H: r * 2}
+// cursorAlphaMask holds a top-down rasterized cursor silhouette and its
+// logical geometry in DIPs (top-left origin for HotSpot, matching NSCursor).
+type cursorAlphaMask struct {
+	Width          int
+	Height         int
+	WidthPt        float64
+	HeightPt       float64
+	HotSpotX       float64
+	HotSpotY       float64
+	Scale          float64
+	Alpha          []uint8
+	FromSystemIcon bool
 }
 
-// drawArmedCursorHalo paints the 0%-dim continuous cursor light-ripple halo:
-// soft ambient glow + 3 staggered outward-feathering ripples + 4 delicate
-// breathing viewfinder corners + luminous ice-blue/white center core.
-func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Duration) bool {
+// cursorGlowSprite holds precomputed 2x Retina premultiplied RGBA outer-glow
+// layers (tight luminous edge rim + soft feathered outer halo) that strictly
+// trace the cursor's outer silhouette while leaving the cursor interior clean.
+type cursorGlowSprite struct {
+	sig      uint64
+	rimImg   *image.RGBA
+	haloImg  *image.RGBA
+	rimBM    *ui.Bitmap
+	haloBM   *ui.Bitmap
+	widthPt  float32
+	heightPt float32
+	hotSpotX float32
+	hotSpotY float32
+	padPt    float32
+	scale    float32
+}
+
+func cursorMaskSignature(w, h int, wPt, hPt, hotX, hotY float64, fromSys bool, alpha []uint8) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	mix64 := func(h uint64, v uint64) uint64 {
+		for range 8 {
+			h ^= v & 0xff
+			h *= prime64
+			v >>= 8
+		}
+		return h
+	}
+	sig := uint64(offset64)
+	sig = mix64(sig, uint64(w))
+	sig = mix64(sig, uint64(h))
+	sig = mix64(sig, math.Float64bits(math.Round(wPt*100)))
+	sig = mix64(sig, math.Float64bits(math.Round(hPt*100)))
+	sig = mix64(sig, math.Float64bits(math.Round(hotX*100)))
+	sig = mix64(sig, math.Float64bits(math.Round(hotY*100)))
+	if fromSys {
+		sig ^= 1
+		sig *= prime64
+	}
+	for _, b := range alpha {
+		sig ^= uint64(b)
+		sig *= prime64
+	}
+	return sig
+}
+
+func smoothstepFloat32(edge0, edge1, x float32) float32 {
+	if edge1 <= edge0 {
+		if x >= edge1 {
+			return 1
+		}
+		return 0
+	}
+	t := clampFloat32((x-edge0)/(edge1-edge0), 0, 1)
+	return t * t * (3 - 2*t)
+}
+
+func buildGaussianKernel1D(sigma float64) []float32 {
+	if sigma <= 0.1 {
+		return []float32{1}
+	}
+	radius := max(1, int(math.Ceil(sigma*3.0)))
+	k := make([]float32, radius*2+1)
+	var sum float64
+	inv2Sig2 := 1.0 / (2.0 * sigma * sigma)
+	for i := -radius; i <= radius; i++ {
+		w := math.Exp(-float64(i*i) * inv2Sig2)
+		k[i+radius] = float32(w)
+		sum += w
+	}
+	invSum := float32(1.0 / sum)
+	for i := range k {
+		k[i] *= invSum
+	}
+	return k
+}
+
+func separableGaussianBlur(src []float32, w, h int, sigma float64) []float32 {
+	if w <= 0 || h <= 0 || len(src) < w*h {
+		return nil
+	}
+	kernel := buildGaussianKernel1D(sigma)
+	radius := len(kernel) / 2
+	tmp := make([]float32, w*h)
+	dst := make([]float32, w*h)
+
+	// Horizontal pass (zero-padded outside bounds).
+	for y := 0; y < h; y++ {
+		row := y * w
+		for x := 0; x < w; x++ {
+			var acc float32
+			for k := -radius; k <= radius; k++ {
+				sx := x + k
+				if sx >= 0 && sx < w {
+					acc += src[row+sx] * kernel[k+radius]
+				}
+			}
+			tmp[row+x] = acc
+		}
+	}
+	// Vertical pass (zero-padded outside bounds).
+	for y := 0; y < h; y++ {
+		row := y * w
+		for x := 0; x < w; x++ {
+			var acc float32
+			for k := -radius; k <= radius; k++ {
+				sy := y + k
+				if sy >= 0 && sy < h {
+					acc += tmp[sy*w+x] * kernel[k+radius]
+				}
+			}
+			dst[row+x] = acc
+		}
+	}
+	return dst
+}
+
+func dilateDisk(src []float32, w, h int, radius float64) []float32 {
+	if w <= 0 || h <= 0 || len(src) < w*h {
+		return nil
+	}
+	rInt := int(math.Ceil(radius))
+	if rInt <= 0 {
+		out := make([]float32, w*h)
+		copy(out, src[:w*h])
+		return out
+	}
+	type diskOff struct{ dx, dy int }
+	r2 := radius * radius
+	offsets := make([]diskOff, 0, (2*rInt+1)*(2*rInt+1))
+	for dy := -rInt; dy <= rInt; dy++ {
+		for dx := -rInt; dx <= rInt; dx++ {
+			if float64(dx*dx+dy*dy) <= r2+1e-6 {
+				offsets = append(offsets, diskOff{dx: dx, dy: dy})
+			}
+		}
+	}
+	dst := make([]float32, w*h)
+	for y := 0; y < h; y++ {
+		row := y * w
+		for x := 0; x < w; x++ {
+			var m float32
+			for _, off := range offsets {
+				sx := x + off.dx
+				sy := y + off.dy
+				if sx >= 0 && sx < w && sy >= 0 && sy < h {
+					if v := src[sy*w+sx]; v > m {
+						m = v
+						if m >= 0.9999 {
+							break
+						}
+					}
+				}
+			}
+			dst[row+x] = m
+		}
+	}
+	return dst
+}
+
+// buildCursorContourGlow synthesizes a pure outer-contour glow sprite from a
+// cursor alpha silhouette. Pixels inside the cursor body are hollowed out
+// (1 - coreAlpha) so the OS pointer remains razor sharp, while a tight luminous
+// rim and soft feathered halo radiate cleanly along the true pointer contour.
+func buildCursorContourGlow(mask cursorAlphaMask) *cursorGlowSprite {
+	if mask.Width <= 0 || mask.Height <= 0 || len(mask.Alpha) < mask.Width*mask.Height {
+		return nil
+	}
+	scale := mask.Scale
+	if scale <= 0 {
+		if mask.WidthPt > 0 {
+			scale = float64(mask.Width) / mask.WidthPt
+		} else {
+			scale = cursorFallbackArrowScale
+		}
+	}
+	wPt := mask.WidthPt
+	if wPt <= 0 {
+		wPt = float64(mask.Width) / scale
+	}
+	hPt := mask.HeightPt
+	if hPt <= 0 {
+		hPt = float64(mask.Height) / scale
+	}
+
+	padPx := max(4, int(math.Round(cursorGlowPadPt*scale)))
+	padPt := float64(padPx) / scale
+	outW := mask.Width + 2*padPx
+	outH := mask.Height + 2*padPx
+
+	// 1. Place cursor silhouette into padded float32 canvas.
+	// When sourced from macOS NSCursor, strip the system cursor's faint baked
+	// drop shadow (~0.02..0.38 alpha) while preserving the crisp pointer body
+	// and its anti-aliased white border.
+	core := make([]float32, outW*outH)
+	var maxRaw float32
+	if mask.FromSystemIcon {
+		for _, a := range mask.Alpha[:mask.Width*mask.Height] {
+			if f := float32(a) / 255.0; f > maxRaw {
+				maxRaw = f
+			}
+		}
+	}
+	loThresh := float32(0.42)
+	hiThresh := float32(0.72)
+	if mask.FromSystemIcon && maxRaw > 0 && maxRaw < 0.75 {
+		loThresh = 0.35 * maxRaw
+		hiThresh = 0.65 * maxRaw
+	}
+	for y := 0; y < mask.Height; y++ {
+		srcRow := y * mask.Width
+		dstRow := (y + padPx) * outW
+		for x := 0; x < mask.Width; x++ {
+			a := float32(mask.Alpha[srcRow+x]) / 255.0
+			if mask.FromSystemIcon {
+				a = smoothstepFloat32(loThresh, hiThresh, a)
+			}
+			core[dstRow+x+padPx] = a
+		}
+	}
+
+	// 2. Tight luminous rim hugging the cursor contour (dilate ~1.5pt + soft blur ~1.0pt).
+	dilated := dilateDisk(core, outW, outH, 1.5*scale)
+	rimBlurred := separableGaussianBlur(dilated, outW, outH, 1.05*scale)
+
+	// 3. Soft feathered outer glow (~3.4pt Gaussian) fading cleanly to 0 before canvas edge.
+	haloBlurred := separableGaussianBlur(dilated, outW, outH, 3.4*scale)
+
+	rimImg := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	haloImg := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	fadeEdgePx := float32(max(2.0, 2.5*scale))
+
+	for y := 0; y < outH; y++ {
+		dyEdge := float32(min(y, outH-1-y))
+		fy := smoothstepFloat32(0, fadeEdgePx, dyEdge)
+		row := y * outW
+		for x := 0; x < outW; x++ {
+			idx := row + x
+			outer := 1.0 - core[idx]
+			if outer <= 0.002 {
+				continue
+			}
+			dxEdge := float32(min(x, outW-1-x))
+			edgeFade := fy * smoothstepFloat32(0, fadeEdgePx, dxEdge)
+			if edgeFade <= 0.002 {
+				continue
+			}
+
+			// Tight rim: crisp luminous sky-cyan/ice-white edge right outside silhouette.
+			rimRaw := rimBlurred[idx] * outer * edgeFade
+			if rimRaw > 0.004 {
+				rimStrength := float32(math.Pow(float64(clampFloat32(rimRaw, 0, 1)), 0.85))
+				a := clampFloat32(rimStrength*0.90, 0, 0.92)
+				// Blend vivid sky-blue (#38BDF8) to bright ice-cyan (#D4F2FF) at the crest.
+				t := clampFloat32(rimStrength, 0, 1)
+				r := 56.0 + (212.0-56.0)*t*0.78
+				g := 189.0 + (242.0-189.0)*t*0.78
+				b := 248.0 + (255.0-248.0)*t*0.78
+				off := idx * 4
+				rimImg.Pix[off+0] = uint8(math.Round(float64(r * a)))
+				rimImg.Pix[off+1] = uint8(math.Round(float64(g * a)))
+				rimImg.Pix[off+2] = uint8(math.Round(float64(b * a)))
+				rimImg.Pix[off+3] = uint8(math.Round(float64(255.0 * a)))
+			}
+
+			// Outer halo: delicate feathered sky-blue glow radiating outward.
+			haloRaw := haloBlurred[idx] * outer * edgeFade
+			if haloRaw > 0.004 {
+				haloStrength := clampFloat32(haloRaw, 0, 1)
+				a := clampFloat32(haloStrength*0.48, 0, 0.50)
+				r := 56.0 + (112.0-56.0)*haloStrength*0.5
+				g := 189.0 + (214.0-189.0)*haloStrength*0.5
+				b := 248.0 + (255.0-248.0)*haloStrength*0.5
+				off := idx * 4
+				haloImg.Pix[off+0] = uint8(math.Round(float64(r * a)))
+				haloImg.Pix[off+1] = uint8(math.Round(float64(g * a)))
+				haloImg.Pix[off+2] = uint8(math.Round(float64(b * a)))
+				haloImg.Pix[off+3] = uint8(math.Round(float64(255.0 * a)))
+			}
+		}
+	}
+
+	sig := cursorMaskSignature(mask.Width, mask.Height, wPt, hPt, mask.HotSpotX, mask.HotSpotY, mask.FromSystemIcon, mask.Alpha)
+	return &cursorGlowSprite{
+		sig:      sig,
+		rimImg:   rimImg,
+		haloImg:  haloImg,
+		rimBM:    ui.NewBitmap(rimImg),
+		haloBM:   ui.NewBitmap(haloImg),
+		widthPt:  float32(wPt + 2*padPt),
+		heightPt: float32(hPt + 2*padPt),
+		hotSpotX: float32(mask.HotSpotX),
+		hotSpotY: float32(mask.HotSpotY),
+		padPt:    float32(padPt),
+		scale:    float32(scale),
+	}
+}
+
+// pointInPolygon reports whether (px, py) lies inside polygon poly (ray casting).
+func pointInPolygon(px, py float64, poly [][2]float64) bool {
+	inside := false
+	n := len(poly)
+	for i, j := 0, n-1; i < n; j, i = i, i+1 {
+		xi, yi := poly[i][0], poly[i][1]
+		xj, yj := poly[j][0], poly[j][1]
+		if ((yi > py) != (yj > py)) &&
+			(px < (xj-xi)*(py-yi)/(yj-yi)+xi) {
+			inside = !inside
+		}
+	}
+	return inside
+}
+
+// fallbackArrowCursorMask rasterizes a crisp classic macOS pointer arrow
+// silhouette (24x24pt @ 2x Retina, hotSpot at tip (4, 4)) for platforms or
+// headless environments where NSCursor.currentSystemCursor is unavailable.
+func fallbackArrowCursorMask() cursorAlphaMask {
+	const (
+		scale = cursorFallbackArrowScale
+		wPt   = cursorFallbackArrowWidthPt
+		hPt   = cursorFallbackArrowHeightPt
+		hotX  = cursorFallbackArrowHotX
+		hotY  = cursorFallbackArrowHotY
+		ss    = 4 // 4x4 supersampling for smooth anti-aliased edges
+	)
+	w := int(math.Round(wPt * scale))
+	h := int(math.Round(hPt * scale))
+
+	// Classic macOS pointer arrow polygon in logical points, tip at (4, 4).
+	poly := [][2]float64{
+		{hotX + 0.0, hotY + 0.0},
+		{hotX + 0.0, hotY + 15.6},
+		{hotX + 4.1, hotY + 11.7},
+		{hotX + 6.9, hotY + 17.6},
+		{hotX + 9.2, hotY + 16.5},
+		{hotX + 6.4, hotY + 10.7},
+		{hotX + 11.8, hotY + 10.6},
+	}
+
+	alpha := make([]uint8, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			hits := 0
+			for sy := 0; sy < ss; sy++ {
+				py := (float64(y) + (float64(sy)+0.5)/ss) / scale
+				for sx := 0; sx < ss; sx++ {
+					px := (float64(x) + (float64(sx)+0.5)/ss) / scale
+					if pointInPolygon(px, py, poly) {
+						hits++
+					}
+				}
+			}
+			if hits > 0 {
+				alpha[y*w+x] = uint8(math.Round(255.0 * float64(hits) / float64(ss*ss)))
+			}
+		}
+	}
+	return cursorAlphaMask{
+		Width:          w,
+		Height:         h,
+		WidthPt:        wPt,
+		HeightPt:       hPt,
+		HotSpotX:       hotX,
+		HotSpotY:       hotY,
+		Scale:          scale,
+		Alpha:          alpha,
+		FromSystemIcon: false,
+	}
+}
+
+// cursorGlowCache keeps a small LRU of synthesized cursor contour glow sprites
+// keyed by mask content signature so 60fps rendering performs zero re-rasterization
+// and zero allocations while the cursor shape is unchanged.
+type cursorGlowCache struct {
+	mu           sync.Mutex
+	entries      []*cursorGlowSprite // most-recently-used at index 0
+	fallback     *cursorGlowSprite
+	last         *cursorGlowSprite
+	lastSampleAt time.Time
+}
+
+func (c *cursorGlowCache) lookupLocked(sig uint64) (*cursorGlowSprite, bool) {
+	for i, e := range c.entries {
+		if e.sig == sig {
+			if i > 0 {
+				copy(c.entries[1:i+1], c.entries[:i])
+				c.entries[0] = e
+			}
+			return e, true
+		}
+	}
+	return nil, false
+}
+
+func (c *cursorGlowCache) insertLocked(s *cursorGlowSprite) {
+	if s == nil {
+		return
+	}
+	if _, ok := c.lookupLocked(s.sig); ok {
+		return
+	}
+	if len(c.entries) >= cursorGlowCacheCapacity {
+		c.entries = c.entries[:cursorGlowCacheCapacity-1]
+	}
+	c.entries = append(c.entries, nil)
+	copy(c.entries[1:], c.entries[:len(c.entries)-1])
+	c.entries[0] = s
+}
+
+func (c *cursorGlowCache) fallbackSpriteLocked() *cursorGlowSprite {
+	if c.fallback == nil {
+		c.fallback = buildCursorContourGlow(fallbackArrowCursorMask())
+	}
+	return c.fallback
+}
+
+// resolve returns the active cursor contour glow sprite for now.
+// When customMaskFn is nil, it samples the real OS cursor at most once every
+// cursorGlowSampleInterval (~20Hz) while reusing the cached sprite at 60fps.
+func (c *cursorGlowCache) resolve(now time.Time, customMaskFn func() (cursorAlphaMask, bool)) *cursorGlowSprite {
+	c.mu.Lock()
+	if customMaskFn == nil && c.last != nil && !c.lastSampleAt.IsZero() && now.Sub(c.lastSampleAt) < cursorGlowSampleInterval {
+		s := c.last
+		c.mu.Unlock()
+		return s
+	}
+	c.mu.Unlock()
+
+	if customMaskFn != nil {
+		mask, ok := customMaskFn()
+		if !ok || mask.Width <= 0 || mask.Height <= 0 || len(mask.Alpha) < mask.Width*mask.Height {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.last != nil {
+				return c.last
+			}
+			return c.fallbackSpriteLocked()
+		}
+		sig := cursorMaskSignature(mask.Width, mask.Height, mask.WidthPt, mask.HeightPt, mask.HotSpotX, mask.HotSpotY, mask.FromSystemIcon, mask.Alpha)
+		c.mu.Lock()
+		if hit, found := c.lookupLocked(sig); found {
+			c.last = hit
+			c.lastSampleAt = now
+			c.mu.Unlock()
+			return hit
+		}
+		c.mu.Unlock()
+
+		sprite := buildCursorContourGlow(mask)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if sprite != nil {
+			c.insertLocked(sprite)
+			c.last = sprite
+			c.lastSampleAt = now
+			return sprite
+		}
+		if c.last != nil {
+			return c.last
+		}
+		return c.fallbackSpriteLocked()
+	}
+
+	// Real OS cursor path: probe signature first to skip allocation/recompute on hit.
+	hit, mask, _, ok := captureSystemCursorSprite(func(sig uint64) (*cursorGlowSprite, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.lookupLocked(sig)
+	})
+	if ok && hit != nil {
+		c.mu.Lock()
+		c.last = hit
+		c.lastSampleAt = now
+		c.mu.Unlock()
+		return hit
+	}
+	if ok {
+		sprite := buildCursorContourGlow(mask)
+		if sprite != nil {
+			c.mu.Lock()
+			c.insertLocked(sprite)
+			c.last = sprite
+			c.lastSampleAt = now
+			c.mu.Unlock()
+			return sprite
+		}
+	}
+
+	// Transient nil cursor retains last valid real cursor; otherwise use arrow contour fallback.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastSampleAt = now
+	if c.last != nil {
+		return c.last
+	}
+	return c.fallbackSpriteLocked()
+}
+
+var sharedCursorGlowCache cursorGlowCache
+
+// drawArmedCursorContourGlow paints a pure, restrained breathing outer glow
+// aligned pixel-for-pixel to the real macOS system cursor contour—with zero
+// extra dots, concentric rings, or radial orbs.
+func drawArmedCursorContourGlow(p *ui.Painter, sprite *cursorGlowSprite, cx, cy float32, elapsed, timeout time.Duration) bool {
 	if elapsed < 0 {
 		elapsed = 0
 	}
@@ -437,21 +959,22 @@ func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Du
 	if remaining <= 0 {
 		return false
 	}
+	if sprite == nil || (sprite.rimBM == nil && sprite.haloBM == nil) {
+		return true
+	}
 
-	// Smooth fade-in on wake (starts softly visible at frame 0 so wake feels instant).
+	// Smooth wake ease-in so the contour glow blooms naturally around the pointer.
 	introAlpha := float32(1.0)
 	if elapsed < visualSelectIntroDuration {
 		t := float32(elapsed) / float32(visualSelectIntroDuration)
-		introAlpha = 0.22 + 0.78*(t*t*(3-2*t))
+		introAlpha = 0.24 + 0.76*(t*t*(3-2*t))
 	}
 
-	// Soft shrink + fade-out during the exit tail.
+	// Gentle fade-out during the exit tail.
 	tailAlpha := float32(1.0)
-	tailScale := float32(1.0)
 	if remaining < visualSelectFadeTail {
 		u := float32(remaining) / float32(visualSelectFadeTail)
 		tailAlpha = u * u
-		tailScale = 0.72 + 0.28*u
 	}
 
 	alpha := introAlpha * tailAlpha
@@ -460,83 +983,26 @@ func drawArmedCursorHalo(p *ui.Painter, cx, cy float32, elapsed, timeout time.Du
 	}
 
 	sec := elapsed.Seconds()
-	breath := float32(0.5 + 0.5*math.Sin(sec*2*math.Pi/1.35))
+	breath := float32(0.5 + 0.5*math.Sin(sec*2*math.Pi/visualSelectBreathPeriodSec))
+	haloAlpha := clampFloat32(alpha*(0.52+0.48*breath), 0, 1)
+	rimAlpha := clampFloat32(alpha*(0.76+0.24*breath), 0, 1)
 
-	// 1. Soft, luminous radial aura centered under the pointer (Gaussian-like
-	// falloff so the cursor visibly glows on both light and dark screens without
-	// obstructing nearby text).
-	auraR := (34 + 4.5*breath) * tailScale
-	p.FillRadialGradient(circleRect(cx, cy, auraR), ui.RadialGradient{
-		Stops: []ui.GradientStop{
-			{Color: style.RGBA(56, 189, 248, (0.20+0.06*breath)*alpha), At: 0},
-			{Color: style.RGBA(125, 211, 252, (0.115+0.035*breath)*alpha), At: 0.34},
-			{Color: style.RGBA(56, 189, 248, (0.038+0.014*breath)*alpha), At: 0.68},
-			{Color: style.Transparent, At: 1},
-		},
-	}, auraR)
-
-	// 2. Three staggered continuous expanding light ripples (12px -> 50px).
-	periodSec := visualSelectWavePeriod.Seconds()
-	for i := range visualSelectWaveCount {
-		phase := math.Mod(sec/periodSec+float64(i)/float64(visualSelectWaveCount), 1.0)
-		inv := 1.0 - phase
-		eased := 1.0 - inv*inv*inv
-		radius := float32(12.0+38.0*eased) * tailScale
-
-		fadeIn := 1.0
-		if phase < 0.16 {
-			fadeIn = math.Sin((phase / 0.16) * (math.Pi / 2))
-		}
-		fadeOut := math.Pow(inv, 1.75)
-		waveAlpha := float32(fadeIn*fadeOut) * alpha
-		if waveAlpha <= 0.01 {
-			continue
-		}
-
-		ring := circleRect(cx, cy, radius)
-		// Soft feathered sky-blue outer halo.
-		outerW := max(1.0, float32(3.2-1.7*eased))
-		p.Border(ring, style.RGBA(56, 189, 248, 0.28*waveAlpha), outerW, radius)
-		// Crisp luminous ice-white inner wave crest.
-		innerW := max(0.7, float32(1.45-0.72*eased))
-		p.Border(ring, style.RGBA(224, 242, 254, 0.82*waveAlpha), innerW, radius)
+	dst := ui.Rect{
+		X: cx - sprite.hotSpotX - sprite.padPt,
+		Y: cy - sprite.hotSpotY - sprite.padPt,
+		W: sprite.widthPt,
+		H: sprite.heightPt,
 	}
-
-	// 3. Four delicate breathing viewfinder micro-corners around the pointer.
-	half := (13.0 + 1.6*breath) * tailScale
-	arm := 4.8 * tailScale
-	shadowCol := style.RGBA(15, 23, 42, 0.26*alpha)
-	cornerCol := style.RGBA(240, 249, 255, 0.90*alpha)
-	drawTick := func(x1, y1, x2, y2 float32) {
-		p.Line(x1, y1, x2, y2, 2.2, shadowCol)
-		p.Line(x1, y1, x2, y2, 1.25, cornerCol)
+	if sprite.haloBM != nil && haloAlpha > 0.005 {
+		p.ImageRegion(sprite.haloBM, ui.Rect{}, dst, ui.ImageOptions{
+			Tint: style.RGBA(255, 255, 255, haloAlpha),
+		})
 	}
-	l, t, ri, b := cx-half, cy-half, cx+half, cy+half
-	drawTick(l, t, l+arm, t)
-	drawTick(l, t, l, t+arm)
-	drawTick(ri-arm, t, ri, t)
-	drawTick(ri, t, ri, t+arm)
-	drawTick(l, b, l+arm, b)
-	drawTick(l, b-arm, l, b)
-	drawTick(ri-arm, b, ri, b)
-	drawTick(ri, b-arm, ri, b)
-
-	// 4. Luminous sky-blue center glow with crisp specular nucleus.
-	bloomR := 10.5 * tailScale
-	p.FillRadialGradient(circleRect(cx, cy, bloomR), ui.RadialGradient{
-		Stops: []ui.GradientStop{
-			{Color: style.RGBA(125, 211, 252, 0.44*alpha), At: 0},
-			{Color: style.RGBA(56, 189, 248, 0.14*alpha), At: 0.5},
-			{Color: style.Transparent, At: 1},
-		},
-	}, bloomR)
-	contrastR := 3.6 * tailScale
-	p.Fill(circleRect(cx, cy, contrastR), style.RGBA(15, 23, 42, 0.22*alpha), contrastR)
-	coreR := 2.7 * tailScale
-	p.Fill(circleRect(cx, cy, coreR), style.RGBA(56, 189, 248, 0.92*alpha), coreR)
-	specR := 1.3 * tailScale
-	p.Fill(circleRect(cx, cy, specR), style.RGBA(255, 255, 255, 0.98*alpha), specR)
-
+	if sprite.rimBM != nil && rimAlpha > 0.005 {
+		p.ImageRegion(sprite.rimBM, ui.Rect{}, dst, ui.ImageOptions{
+			Tint: style.RGBA(255, 255, 255, rimAlpha),
+		})
+	}
 	return true
 }
 
@@ -558,6 +1024,16 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 		})
 
 		var animOrigin time.Time
+		var viewCursorCache *cursorGlowCache
+		state.mu.Lock()
+		customMaskFn := state.cursorMaskFn
+		state.mu.Unlock()
+		if customMaskFn != nil {
+			viewCursorCache = &cursorGlowCache{}
+		} else {
+			viewCursorCache = &sharedCursorGlowCache
+		}
+
 		var overlayEl ui.Element
 		overlayEl = ui.Box().
 			Label("visual-select-overlay").
@@ -565,7 +1041,13 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 				style.Width(style.Fill),
 				style.Height(style.Fill),
 				style.Background(style.Transparent),
-				style.Cursor(style.CursorCrosshair),
+				style.Dynamic(func() style.Attr {
+					_ = rev.Get()
+					if state.Phase() == VisualSelectDragging {
+						return style.Cursor(style.CursorCrosshair)
+					}
+					return style.Attr{}
+				}),
 			).
 			OnKey(func(e ui.KeyEvent) bool {
 				if e.Key == ui.KeyEscape {
@@ -593,8 +1075,8 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			})
 
 		// Poll live system cursor position every display frame while armed so the
-		// halo and hint pill smoothly follow the hardware pointer at 60fps even
-		// when macOS does not deliver PointerMove to an inactive Panel window.
+		// contour glow and hint pill smoothly follow the hardware pointer at 60fps
+		// even when macOS does not deliver PointerMove to an inactive Panel window.
 		ui.OnFrame(func(ui.Frame) bool {
 			if state.Phase() != VisualSelectArmed {
 				return false
@@ -614,7 +1096,7 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 			}
 
 			// 0% dim backdrop across all phases — every pixel outside the cursor
-			// halo or selection box stays strictly RGBA(0, 0, 0, 0).
+			// contour glow or selection box stays strictly RGBA(0, 0, 0, 0).
 			if phase == VisualSelectArmed {
 				if animOrigin.IsZero() {
 					if !armedAt.IsZero() && !now.Before(armedAt) && now.Sub(armedAt) < timeout {
@@ -631,7 +1113,11 @@ func NewVisualSelectView(state *VisualSelectState, tr *i18n.Translator, lang fun
 					cx = clampFloat32(cx, 0, r.W)
 					cy = clampFloat32(cy, 0, r.H)
 				}
-				if drawArmedCursorHalo(p, cx, cy, elapsed, timeout) {
+				state.mu.Lock()
+				maskFn := state.cursorMaskFn
+				state.mu.Unlock()
+				sprite := viewCursorCache.resolve(now, maskFn)
+				if drawArmedCursorContourGlow(p, sprite, cx, cy, elapsed, timeout) {
 					p.AnimationFrame()
 				}
 				return
