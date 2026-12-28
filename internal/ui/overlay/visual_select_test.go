@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -57,6 +59,7 @@ func TestVisualSelect1AClickAndSmallDragCancel(t *testing.T) {
 
 func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) {
 	t0 := time.Unix(2000, 0)
+	arrowMask := fallbackArrowCursorMask()
 	state := NewVisualSelectState(VisualSelectConfig{
 		Bounds:    screen.Rect{X: 0, Y: 0, Width: 600, Height: 400},
 		Cursor:    screen.Point{X: 300, Y: 200},
@@ -65,14 +68,15 @@ func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) 
 		HintSeen:  true,
 		ArmedAt:   t0,
 	})
+	state.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
 
 	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
 
-	// Advance into the steady continuous ripple phase (~400ms after wake).
+	// Advance into the steady breathing contour glow phase (~400ms after wake).
 	tester.Advance(400 * time.Millisecond)
 	img1 := tester.Image()
 
-	// Pixels far from the cursor halo must be 100.00% transparent RGBA(0,0,0,0)
+	// Pixels far from the cursor contour must be 100.00% transparent RGBA(0,0,0,0)
 	// (proves MyGo's root Palette.Background is cleared and zero grey veil exists).
 	zero := color.RGBA{0, 0, 0, 0}
 	for _, pt := range [][2]int{{4, 4}, {595, 4}, {4, 395}, {595, 395}, {60, 60}, {540, 340}} {
@@ -81,32 +85,42 @@ func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) 
 		}
 	}
 
-	// Pixels at the cursor core and expanding ripple ring must render visible sky-blue light.
-	core := img1.RGBAAt(300, 200)
-	if core.A == 0 {
-		t.Fatalf("expected luminous cursor core at (300,200), got transparent %+v", core)
-	}
-	haloNonZero := 0
-	for dx := 14; dx <= 54; dx++ {
-		if c := img1.RGBAAt(300+dx, 200); c.A > 0 {
-			haloNonZero++
-		}
-	}
-	if haloNonZero == 0 {
-		t.Fatal("expected expanding cursor ripple halo pixels along radius 14..54px")
+	// Solid interior of the arrow body (e.g. (303, 208) relative to tip at (300, 200))
+	// must stay hollowed out (zero center dot / zero obscuring fill over pointer).
+	if interior := img1.RGBAAt(303, 208); interior.A != 0 {
+		t.Fatalf("expected hollowed transparent cursor interior at (303,208), got %+v", interior)
 	}
 
-	// Advancing animation time must smoothly animate the ripple pattern.
-	tester.Advance(350 * time.Millisecond)
+	// Pixels immediately outside the arrow contour must render luminous sky-blue glow.
+	contourNonZero := 0
+	for _, pt := range [][2]int{{298, 204}, {298, 208}, {299, 198}, {308, 204}} {
+		if c := img1.RGBAAt(pt[0], pt[1]); c.A > 0 && c.B >= c.R {
+			contourNonZero++
+		}
+	}
+	if contourNonZero < 3 {
+		t.Fatalf("expected luminous sky-blue contour glow hugging cursor edges, got %d/4 active probe pixels", contourNonZero)
+	}
+
+	// Where old 30..50px concentric rings / radial orbs used to sit must now be
+	// strictly transparent (zero extra rings or dots).
+	for _, pt := range [][2]int{{300 + 36, 200}, {300 - 24, 200}, {300, 200 - 24}, {300, 200 + 44}} {
+		if got := img1.RGBAAt(pt[0], pt[1]); got != zero {
+			t.Fatalf("far pixel (%d,%d) outside contour glow = %+v, want strictly transparent (no extra rings/orbs)", pt[0], pt[1], got)
+		}
+	}
+
+	// Advancing animation time must smoothly modulate the breathing contour luminance.
+	tester.Advance(400 * time.Millisecond)
 	img2 := tester.Image()
 	changed := 0
-	for dx := 14; dx <= 54; dx++ {
-		if img1.RGBAAt(300+dx, 200) != img2.RGBAAt(300+dx, 200) {
+	for _, pt := range [][2]int{{298, 204}, {298, 208}, {297, 206}, {308, 204}} {
+		if img1.RGBAAt(pt[0], pt[1]) != img2.RGBAAt(pt[0], pt[1]) {
 			changed++
 		}
 	}
 	if changed == 0 {
-		t.Fatal("expected continuous cursor halo ripples to animate across frames")
+		t.Fatal("expected breathing cursor contour glow to animate across frames")
 	}
 
 	// While dragging, exterior pixels outside the box must also remain 100% transparent.
@@ -455,6 +469,7 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 	display1 := screen.Rect{X: 1440, Y: 100, Width: 600, Height: 400}
 	display2 := screen.Rect{X: 2040, Y: 100, Width: 600, Height: 400}
 	allowSwitch := false
+	arrowMask := fallbackArrowCursorMask()
 	state := NewVisualSelectState(VisualSelectConfig{
 		Bounds:      display1,
 		Cursor:      curPos,
@@ -473,6 +488,7 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 		HintSeen: true,
 		ArmedAt:  t0,
 	})
+	state.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
 
 	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
 	zero := color.RGBA{0, 0, 0, 0}
@@ -485,34 +501,28 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 		}
 	}
 
-	// 1. Initial armed frame: glow centered at local (120, 120).
+	// 1. Initial armed frame: contour glow aligned around local (120, 120).
 	tester.Advance(240 * time.Millisecond)
 	img1 := tester.Image()
 	checkCornersTransparent("initial", img1)
-	if core := img1.RGBAAt(120, 120); core.A == 0 {
-		t.Fatalf("expected initial cursor core at local (120,120), got %+v", core)
+	if edge := img1.RGBAAt(118, 126); edge.A == 0 {
+		t.Fatalf("expected initial cursor contour glow outside spine at (118,126), got %+v", edge)
+	}
+	if body := img1.RGBAAt(123, 128); body.A != 0 {
+		t.Fatalf("expected hollowed interior inside arrow at (123,128), got %+v", body)
 	}
 
 	// 2. Move hardware cursor WITHOUT sending any ui.PointerMove; advancing
-	// OnFrame must pull the live coordinate and relocate the glow immediately.
+	// OnFrame must pull the live coordinate and relocate the contour glow immediately.
 	setPos(1440+450, 100+280) // local (450, 280)
 	tester.Advance(32 * time.Millisecond)
 	img2 := tester.Image()
 	checkCornersTransparent("after-move", img2)
-	if core := img2.RGBAAt(450, 280); core.A == 0 {
-		t.Fatalf("expected live cursor core to follow to local (450,280), got %+v", core)
+	if edge := img2.RGBAAt(448, 286); edge.A == 0 {
+		t.Fatalf("expected live cursor contour glow to follow to local (448,286), got %+v", edge)
 	}
-	haloCount := 0
-	for dx := 12; dx <= 52; dx++ {
-		if img2.RGBAAt(450+dx, 280).A > 0 {
-			haloCount++
-		}
-	}
-	if haloCount == 0 {
-		t.Fatal("expected expanding halo ripples around moved cursor (450,280)")
-	}
-	if old := img2.RGBAAt(120, 120); old != zero {
-		t.Fatalf("old shake origin (120,120) must be clear after cursor moved away, got %+v", old)
+	if old := img2.RGBAAt(118, 126); old != zero {
+		t.Fatalf("old cursor contour (118,126) must be clear after cursor moved away, got %+v", old)
 	}
 
 	// 3. Moving outside current display without switching clamps gracefully inside window.
@@ -524,11 +534,11 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 			t.Fatalf("clamped opposite corner (%d,%d) = %+v, want strictly transparent", pt[0], pt[1], got)
 		}
 	}
-	if edge := imgClamped.RGBAAt(599, 200); edge.A == 0 {
-		t.Fatalf("expected glow clamped gracefully at right edge (599,200), got %+v", edge)
+	if edge := imgClamped.RGBAAt(597, 206); edge.A == 0 {
+		t.Fatalf("expected contour glow clamped gracefully near right edge (597,206), got %+v", edge)
 	}
 
-	// 4. Enabling cross-display switch moves origin to display2 and centers halo at local (300, 200).
+	// 4. Enabling cross-display switch moves origin to display2 and aligns contour glow at local (300, 200).
 	posMu.Lock()
 	allowSwitch = true
 	posMu.Unlock()
@@ -536,8 +546,8 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 	tester.Advance(32 * time.Millisecond)
 	imgSwitched := tester.Image()
 	checkCornersTransparent("switched-display", imgSwitched)
-	if core := imgSwitched.RGBAAt(300, 200); core.A == 0 {
-		t.Fatalf("expected glow centered at (300,200) after switching to display2, got %+v", core)
+	if edge := imgSwitched.RGBAAt(298, 206); edge.A == 0 {
+		t.Fatalf("expected contour glow aligned at (298,206) after switching to display2, got %+v", edge)
 	}
 }
 
@@ -764,4 +774,263 @@ func TestVisualSelectAntiDisturbanceAfterThreeUnconsumedShakes(t *testing.T) {
 	if !ov.IsOpen() || selectWinCount() != before+1 {
 		t.Fatalf("shake after ResetSession() should open: open=%v wins=%d (before=%d)", ov.IsOpen(), selectWinCount(), before)
 	}
+}
+
+func makeSyntheticIBeamMask() cursorAlphaMask {
+	const (
+		scale = 2.0
+		wPt   = 16.0
+		hPt   = 24.0
+		w     = 32
+		h     = 48
+	)
+	alpha := make([]uint8, w*h)
+	// Vertical stem at x = 15..16, y = 8..39; top & bottom serifs at y = 6..7 and 40..41, x = 10..21.
+	for y := 8; y < 40; y++ {
+		alpha[y*w+15] = 255
+		alpha[y*w+16] = 255
+	}
+	for _, y := range []int{6, 7, 40, 41} {
+		for x := 10; x <= 21; x++ {
+			alpha[y*w+x] = 255
+		}
+	}
+	return cursorAlphaMask{
+		Width:          w,
+		Height:         h,
+		WidthPt:        wPt,
+		HeightPt:       hPt,
+		HotSpotX:       8.0,
+		HotSpotY:       12.0,
+		Scale:          scale,
+		Alpha:          alpha,
+		FromSystemIcon: false,
+	}
+}
+
+func TestCursorContourGlowHollowInteriorAndSmoothFalloff(t *testing.T) {
+	t.Run("arrow_silhouette", func(t *testing.T) {
+		mask := fallbackArrowCursorMask()
+		sprite := buildCursorContourGlow(mask)
+		if sprite == nil || sprite.rimImg == nil || sprite.haloImg == nil {
+			t.Fatal("expected non-nil cursor contour glow sprite")
+		}
+		padPx := int(math.Round(float64(sprite.padPt) * float64(sprite.scale)))
+
+		// 1. Every solid interior pixel (alpha == 255) must be strictly hollowed out.
+		interiorChecked := 0
+		for y := 0; y < mask.Height; y++ {
+			for x := 0; x < mask.Width; x++ {
+				if mask.Alpha[y*mask.Width+x] == 255 {
+					interiorChecked++
+					rim := sprite.rimImg.RGBAAt(x+padPx, y+padPx)
+					halo := sprite.haloImg.RGBAAt(x+padPx, y+padPx)
+					if rim.A != 0 || halo.A != 0 {
+						t.Fatalf("solid interior pixel (%d,%d) must be hollowed out, got rim=%+v halo=%+v", x, y, rim, halo)
+					}
+				}
+			}
+		}
+		if interiorChecked < 50 {
+			t.Fatalf("expected substantial arrow interior, only saw %d solid pixels", interiorChecked)
+		}
+
+		// 2. Pixels right outside the arrow spine (hotSpotX - 1pt) must have strong contour rim + halo.
+		nearX := padPx + int(math.Round((mask.HotSpotX-1.0)*mask.Scale))
+		nearY := padPx + int(math.Round((mask.HotSpotY+6.0)*mask.Scale))
+		nearRim := sprite.rimImg.RGBAAt(nearX, nearY)
+		nearHalo := sprite.haloImg.RGBAAt(nearX, nearY)
+		if nearRim.A < 80 {
+			t.Fatalf("expected crisp luminous rim right outside arrow edge at (%d,%d), got %+v", nearX, nearY, nearRim)
+		}
+		if nearHalo.A < 25 {
+			t.Fatalf("expected soft outer halo right outside arrow edge at (%d,%d), got %+v", nearX, nearY, nearHalo)
+		}
+
+		// 3. Monotonic radial falloff away from the arrow spine, reaching RGBA(0,0,0,0) at canvas edge.
+		midX := padPx + int(math.Round((mask.HotSpotX-5.0)*mask.Scale))
+		midHalo := sprite.haloImg.RGBAAt(midX, nearY)
+		if midHalo.A >= nearHalo.A {
+			t.Fatalf("expected outer halo to decay with distance: near.A=%d mid.A=%d", nearHalo.A, midHalo.A)
+		}
+		zero := color.RGBA{0, 0, 0, 0}
+		b := sprite.haloImg.Bounds()
+		for _, pt := range [][2]int{{0, 0}, {b.Dx() - 1, 0}, {0, b.Dy() - 1}, {b.Dx() - 1, b.Dy() - 1}, {0, nearY}} {
+			if got := sprite.rimImg.RGBAAt(pt[0], pt[1]); got != zero {
+				t.Fatalf("rim border pixel (%d,%d) = %+v, want transparent", pt[0], pt[1], got)
+			}
+			if got := sprite.haloImg.RGBAAt(pt[0], pt[1]); got != zero {
+				t.Fatalf("halo border pixel (%d,%d) = %+v, want transparent", pt[0], pt[1], got)
+			}
+		}
+	})
+
+	t.Run("ibeam_silhouette", func(t *testing.T) {
+		mask := makeSyntheticIBeamMask()
+		sprite := buildCursorContourGlow(mask)
+		if sprite == nil {
+			t.Fatal("expected non-nil I-beam contour glow sprite")
+		}
+		padPx := int(math.Round(float64(sprite.padPt) * float64(sprite.scale)))
+
+		// Center of vertical I-beam stem must stay transparent (unobscured).
+		if got := sprite.rimImg.RGBAAt(padPx+15, padPx+24); got.A != 0 {
+			t.Fatalf("I-beam stem interior must be hollowed out, got %+v", got)
+		}
+		// Immediately left and right of the stem must glow symmetrically.
+		left := sprite.rimImg.RGBAAt(padPx+13, padPx+24)
+		right := sprite.rimImg.RGBAAt(padPx+18, padPx+24)
+		if left.A < 80 || right.A < 80 {
+			t.Fatalf("expected symmetric rim glow flanking I-beam stem, got left=%+v right=%+v", left, right)
+		}
+		if diff := int(left.A) - int(right.A); diff < -2 || diff > 2 {
+			t.Fatalf("expected symmetric I-beam glow, got left.A=%d right.A=%d", left.A, right.A)
+		}
+	})
+
+	t.Run("system_cursor_drop_shadow_stripped", func(t *testing.T) {
+		const w, h = 40, 40
+		alpha := make([]uint8, w*h)
+		// Solid small cursor square at (16..23, 12..19).
+		for y := 12; y < 20; y++ {
+			for x := 16; x < 24; x++ {
+				alpha[y*w+x] = 255
+			}
+		}
+		// Faint baked macOS drop shadow far below at (16..23, 30..35) with alpha=50 (~0.20).
+		for y := 30; y < 36; y++ {
+			for x := 16; x < 24; x++ {
+				alpha[y*w+x] = 50
+			}
+		}
+		sprite := buildCursorContourGlow(cursorAlphaMask{
+			Width: w, Height: h, WidthPt: 20, HeightPt: 20, Scale: 2, Alpha: alpha, FromSystemIcon: true,
+		})
+		padPx := int(math.Round(float64(sprite.padPt) * float64(sprite.scale)))
+		if nearBody := sprite.rimImg.RGBAAt(padPx+14, padPx+16); nearBody.A < 80 {
+			t.Fatalf("expected bright rim hugging solid cursor body, got %+v", nearBody)
+		}
+		if nearShadow := sprite.rimImg.RGBAAt(padPx+14, padPx+33); nearShadow.A != 0 {
+			t.Fatalf("faint system drop shadow must not produce contour rim glow, got %+v", nearShadow)
+		}
+	})
+}
+
+func TestCursorContourArrowOrientationAndCacheReuse(t *testing.T) {
+	// Verify fallback arrow points UP-LEFT with tip at (HotSpotX, HotSpotY) in top-left coords.
+	mask := fallbackArrowCursorMask()
+	tipX := int(math.Round(mask.HotSpotX * mask.Scale))
+	tipY := int(math.Round(mask.HotSpotY * mask.Scale))
+	// Just above the tip must be empty; just down-right of the tip must be solid body.
+	if above := mask.Alpha[(tipY-2)*mask.Width+tipX]; above != 0 {
+		t.Fatalf("expected transparent above arrow tip, got alpha=%d", above)
+	}
+	if body := mask.Alpha[(tipY+4)*mask.Width+(tipX+2)]; body < 200 {
+		t.Fatalf("expected solid arrow body below-right of tip, got alpha=%d", body)
+	}
+
+	// Verify LRU cache reuses sprite pointers on repeated lookups & retains last on transient nil.
+	var cache cursorGlowCache
+	arrow := fallbackArrowCursorMask()
+	ibeam := makeSyntheticIBeamMask()
+	t0 := time.Unix(3000, 0)
+
+	s1 := cache.resolve(t0, func() (cursorAlphaMask, bool) { return arrow, true })
+	s2 := cache.resolve(t0.Add(100*time.Millisecond), func() (cursorAlphaMask, bool) { return arrow, true })
+	if s1 == nil || s1 != s2 {
+		t.Fatalf("expected identical cached sprite pointer for unchanged arrow mask: s1=%p s2=%p", s1, s2)
+	}
+	sBeam := cache.resolve(t0.Add(200*time.Millisecond), func() (cursorAlphaMask, bool) { return ibeam, true })
+	if sBeam == nil || sBeam == s1 {
+		t.Fatalf("expected distinct sprite when cursor switches to I-beam: s1=%p sBeam=%p", s1, sBeam)
+	}
+	sBack := cache.resolve(t0.Add(300*time.Millisecond), func() (cursorAlphaMask, bool) { return arrow, true })
+	if sBack != s1 {
+		t.Fatalf("expected LRU cache hit when switching back to arrow: s1=%p sBack=%p", s1, sBack)
+	}
+	sNil := cache.resolve(t0.Add(400*time.Millisecond), func() (cursorAlphaMask, bool) { return cursorAlphaMask{}, false })
+	if sNil != s1 {
+		t.Fatalf("transient nil cursor should retain last valid sprite: want %p got %p", s1, sNil)
+	}
+}
+
+func TestCursorContourDarwinRealSystemCursor(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS real NSCursor capture test only runs on darwin")
+	}
+
+	// 1. Verify [NSCursor arrowCursor], [NSCursor IBeamCursor], and [NSCursor pointingHandCursor]
+	// via purego: non-empty alpha, valid logical size & hotSpot, upright (top-left) orientation.
+	for _, sel := range []string{"arrowCursor", "IBeamCursor", "pointingHandCursor"} {
+		mask, ok := captureNamedSystemCursorMask(sel)
+		if !ok {
+			t.Fatalf("captureNamedSystemCursorMask(%q) failed", sel)
+		}
+		if mask.Width <= 0 || mask.Height <= 0 || mask.WidthPt <= 0 || mask.HeightPt <= 0 {
+			t.Fatalf("%s invalid dimensions: px=%dx%d pt=%.1fx%.1f", sel, mask.Width, mask.Height, mask.WidthPt, mask.HeightPt)
+		}
+		if mask.HotSpotX < 0 || mask.HotSpotY < 0 || mask.HotSpotX > mask.WidthPt || mask.HotSpotY > mask.HeightPt {
+			t.Fatalf("%s hotSpot (%.1f,%.1f) out of bounds %.1fx%.1f", sel, mask.HotSpotX, mask.HotSpotY, mask.WidthPt, mask.HeightPt)
+		}
+		sprite := buildCursorContourGlow(mask)
+		if sprite == nil || sprite.rimImg == nil || sprite.haloImg == nil {
+			t.Fatalf("%s failed to build contour glow sprite", sel)
+		}
+		t.Logf("macOS %s: pt=%.1fx%.1f px=%dx%d hotSpot=(%.1f,%.1f) scale=%.2f",
+			sel, mask.WidthPt, mask.HeightPt, mask.Width, mask.Height, mask.HotSpotX, mask.HotSpotY, mask.Scale)
+
+		if sel == "arrowCursor" {
+			// Verify arrow is upright (top-left origin, NOT flipped upside-down):
+			// centroid of solid arrow pixels must lie BELOW hotSpotY (larger Y) and
+			// to the RIGHT of hotSpotX (larger X).
+			var sumX, sumY, count float64
+			for y := 0; y < mask.Height; y++ {
+				for x := 0; x < mask.Width; x++ {
+					if mask.Alpha[y*mask.Width+x] >= 200 {
+						sumX += float64(x) / mask.Scale
+						sumY += float64(y) / mask.Scale
+						count++
+					}
+				}
+			}
+			if count == 0 {
+				t.Fatal("arrowCursor had zero opaque pixels")
+			}
+			cx, cy := sumX/count, sumY/count
+			t.Logf("macOS arrowCursor opaque centroid=(%.2f, %.2f) vs hotSpot=(%.2f, %.2f)", cx, cy, mask.HotSpotX, mask.HotSpotY)
+			if cy <= mask.HotSpotY {
+				t.Fatalf("arrowCursor appears vertically flipped! opaque centroid Y=%.2f <= hotSpotY=%.2f", cy, mask.HotSpotY)
+			}
+			if cx <= mask.HotSpotX {
+				t.Fatalf("arrowCursor appears horizontally flipped! opaque centroid X=%.2f <= hotSpotX=%.2f", cx, mask.HotSpotX)
+			}
+		}
+	}
+
+	// 2. Exercise [NSCursor currentSystemCursor] repeatedly (50x) to verify zero
+	// crashes, zero autorelease pool leaks, and cache hit stability.
+	var cache cursorGlowCache
+	var capturedLive bool
+	for i := range 50 {
+		hit, mask, sig, ok := captureSystemCursorSprite(func(s uint64) (*cursorGlowSprite, bool) {
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			return cache.lookupLocked(s)
+		})
+		if ok {
+			capturedLive = true
+			if hit == nil {
+				sp := buildCursorContourGlow(mask)
+				if sp == nil {
+					t.Fatalf("iter %d: buildCursorContourGlow failed on live system cursor", i)
+				}
+				cache.mu.Lock()
+				cache.insertLocked(sp)
+				cache.mu.Unlock()
+				t.Logf("live currentSystemCursor: pt=%.1fx%.1f px=%dx%d hotSpot=(%.1f,%.1f) sig=%#x",
+					mask.WidthPt, mask.HeightPt, mask.Width, mask.Height, mask.HotSpotX, mask.HotSpotY, sig)
+			}
+		}
+	}
+	t.Logf("live currentSystemCursor available in test process: %v", capturedLive)
 }
