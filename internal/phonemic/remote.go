@@ -25,6 +25,7 @@ const (
 	defaultModifierOnceIdleTimeout   = 8 * time.Second
 	defaultModifierLockedIdleTimeout = 25 * time.Second
 	defaultVolumeReadDelay           = 25 * time.Millisecond
+	wakeDisplayThrottle              = 2 * time.Second
 
 	modifierModeOnce   = "once"
 	modifierModeLocked = "locked"
@@ -154,6 +155,7 @@ func (s *Service) injectRemoteText(ctx context.Context, text string) error {
 type remoteSession struct {
 	screen                 screenSession
 	controlEpoch           atomic.Uint64
+	lastWakeAt             atomic.Int64
 	appSwitch              appSwitchCoordinator
 	inputMirror            inputMirrorCoordinator
 	touchBar               touchBarCoordinator
@@ -713,6 +715,8 @@ type remoteCommand struct {
 	CursorSep                   bool
 	HasCursorSep                bool
 	MaxEdge                     int
+	ManualQuality               bool
+	HasManualQuality            bool
 	DisplayID                   uint32
 	SwitchID                    uint32
 	SwitchSeq                   uint32
@@ -780,6 +784,12 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			if valid {
 				if _, hasEdge := values["maxEdge"]; hasEdge {
 					valid = values.take("maxEdge", &msg.MaxEdge) && msg.MaxEdge >= 720 && msg.MaxEdge <= 4096
+				}
+			}
+			if valid {
+				if _, hasManual := values["manualQuality"]; hasManual {
+					msg.HasManualQuality = true
+					valid = values.take("manualQuality", &msg.ManualQuality)
 				}
 			}
 			if valid {
@@ -1218,7 +1228,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		}
 	}
 	switch msg.Type {
-	case "m", "s", "mouse-down", "mouse-click", "key", "text", "activate-app":
+	case "m", "s", "mouse-down", "mouse-click", "key", "text":
+		remote.maybeWakeDisplay(time.Now())
+	case "activate-app":
 		if w, ok := remote.screen.streamer.(wakeRecoverer); ok {
 			go func() { _ = w.WakeDisplay() }()
 		}
@@ -1268,6 +1280,22 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	case err == nil && msg.Type == "media" && isVolumeMediaAction(domain.RemoteMediaAction(msg.Action)):
 		remote.scheduleVolumeStateLocked(sender.ctx, control)
 	}
+}
+
+func (remote *remoteSession) maybeWakeDisplay(now time.Time) {
+	w, ok := remote.screen.streamer.(wakeRecoverer)
+	if !ok || w == nil {
+		return
+	}
+	nowNs := now.UnixNano()
+	prevNs := remote.lastWakeAt.Load()
+	if prevNs > 0 && nowNs-prevNs < wakeDisplayThrottle.Nanoseconds() {
+		return
+	}
+	if !remote.lastWakeAt.CompareAndSwap(prevNs, nowNs) {
+		return
+	}
+	go func() { _ = w.WakeDisplay() }()
 }
 
 func (remote *remoteSession) execute(ctx context.Context, msg remoteCommand) error {

@@ -17,7 +17,7 @@ var tiers = [...]struct{ edge, fps, hevc, h264 int }{
 }
 
 const (
-	adaptiveGraceWindow = 4 * time.Second
+	adaptiveGraceWindow = 1800 * time.Millisecond
 	adaptiveStaticFPS   = 4.0
 )
 
@@ -159,12 +159,22 @@ func (policy *adaptive) setDisplayHz(hz int) {
 
 // applyMaxEdge adjusts the adaptive ceiling (and initial starting tier) for
 // quality presets and large Retina displays while respecting any H.264 profile
-// level cap.
+// level cap. Callers that want explicit manual-lock anti-downgrade behavior
+// should use applyMaxEdge (default manual=true); automatic screen-derived caps
+// should pass manual=false via applyMaxEdgeWithMode.
 func (policy *adaptive) applyMaxEdge(maxEdge int) bool {
+	return policy.applyMaxEdgeWithMode(maxEdge, true)
+}
+
+func (policy *adaptive) applyMaxEdgeWithMode(maxEdge int, manual bool) bool {
 	if maxEdge <= 0 {
 		return false
 	}
-	policy.manualMaxEdge = maxEdge
+	if manual {
+		policy.manualMaxEdge = maxEdge
+	} else {
+		policy.manualMaxEdge = 0
+	}
 	policy.severeStreak = 0
 	wantCeiling := 3
 	wantFloor := 2
@@ -275,7 +285,7 @@ const (
 func (policy *adaptive) lower(now time.Time) bool {
 	policy.stable = time.Time{}
 	policy.severeStreak = 0
-	if policy.tier == 0 || policy.inGrace(now) || now.Sub(policy.changed) < 3*time.Second {
+	if policy.tier == 0 || policy.inGrace(now) || now.Sub(policy.changed) < adaptiveGraceWindow {
 		return false
 	}
 	policy.tier--
@@ -315,15 +325,24 @@ func (policy *adaptive) step(now time.Time, stats domain.ScreenClientStats) adap
 		policy.severeStreak = 0
 	}
 	policy.lastReport = now
-	// During startup/switch/wake/profile grace window, hold steady so the
-	// encoder, WebRTC, and BWE stabilize without spurious downgrades.
+	sentFPS := policy.sent.fps(now)
+	staticCadence := sentFPS < adaptiveStaticFPS
+	// During startup/switch/wake/profile grace window, hold tier steady so the
+	// encoder, WebRTC, and BWE stabilize without spurious resolution flashes.
+	// On active extreme congestion (bufferbloat guard), still allow a smooth
+	// small in-place bitrate trim while leaving static/keepalive frames untouched.
 	if policy.inGrace(now) {
 		policy.stable = time.Time{}
 		policy.severeStreak = 0
+		if !staticCadence && (stats.Dropped >= 5 || stats.RTTMs >= 160) {
+			next := max(0.75, policy.bitrateScale*0.90)
+			if next < policy.bitrateScale-0.02 {
+				policy.bitrateScale = next
+				return adaptiveBitrateOnly
+			}
+		}
 		return adaptiveNone
 	}
-	sentFPS := policy.sent.fps(now)
-	staticCadence := sentFPS < adaptiveStaticFPS
 	severe := !staticCadence && (stats.Dropped >= 3 || stats.RTTMs > 90 || (sentFPS >= 15 && stats.FPS >= 0 && stats.FPS < sentFPS*.45))
 	if severe {
 		if policy.isManual() {

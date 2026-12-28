@@ -103,7 +103,9 @@ func (p *screenPacer) Send(sample domain.ScreenSample) {
 	// Fast path: small P-frames bypass the pacer goroutine whenever the queue
 	// is already drained, adding zero scheduling jitter.
 	if len(packets) <= screenPacerDirectMax && len(p.queue) == 0 {
+		id := p.playoutID
 		for _, pkt := range packets {
+			_ = injectPlayoutDelayZero(pkt, id)
 			_ = p.track.WriteRTP(pkt)
 		}
 		p.mu.Unlock()

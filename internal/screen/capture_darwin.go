@@ -150,6 +150,7 @@ type streamer struct {
 	current          *capture
 	initial          zoomCamera
 	initialMaxEdge   int
+	initialManual    bool
 	disabledDisplays map[uint32]domain.ScreenDisplay
 	wakeLimiter      wakeRateLimiter
 	activityMu       sync.Mutex
@@ -377,7 +378,9 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	camera := service.initial
 	service.initial = zoomCamera{}
 	maxEdge := service.initialMaxEdge
+	manualQuality := service.initialManual
 	service.initialMaxEdge = 0
+	service.initialManual = false
 	if codec != domain.ScreenCodecHEVC && codec != domain.ScreenCodecH264 || onSample == nil || onStatus == nil {
 		return errCapture
 	}
@@ -432,7 +435,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		run.policy.limitH264(level)
 	}
 	if maxEdge > 0 {
-		run.policy.applyMaxEdge(maxEdge)
+		run.policy.applyMaxEdgeWithMode(maxEdge, manualQuality)
 	}
 	run.onSample = func(sample domain.ScreenSample) {
 		onSample(sample)
@@ -565,20 +568,32 @@ func (run *capture) settleZoom() {
 func (run *capture) watchDisplay() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var cached []displayInfo
+	var cachedAt time.Time
+	const displayCacheTTL = 500 * time.Millisecond
+	pointInAny := func(list []displayInfo, x, y float64) bool {
+		for _, d := range list {
+			b := d.Bounds
+			if x >= b.X && x <= b.X+b.Width && y >= b.Y && y <= b.Y+b.Height {
+				return true
+			}
+		}
+		return false
+	}
 	for {
 		select {
 		case <-run.done:
 			return
 		case now := <-ticker.C:
-			displays := activeDisplays()
-			if len(displays) < 2 {
-				continue
-			}
 			pos, ok := globalCursorPosition()
-			if !ok {
+			if len(cached) == 0 || now.Sub(cachedAt) >= displayCacheTTL || (ok && !pointInAny(cached, pos.X, pos.Y)) {
+				cached = activeDisplays()
+				cachedAt = now
+			}
+			if len(cached) < 2 || !ok {
 				continue
 			}
-			target, switched := run.tracker.Update(displays, pos.X, pos.Y, now)
+			target, switched := run.tracker.Update(cached, pos.X, pos.Y, now)
 			if !switched {
 				continue
 			}
@@ -592,6 +607,11 @@ func (run *capture) watchCursor() {
 	defer ticker.Stop()
 	var emitter cursorEmitter
 	var lastDisplayID uint32
+	var lastPos cgPoint
+	var hasLastPos bool
+	var lastShape domain.ScreenCursorShape = domain.ScreenCursorArrow
+	var lastShapeAt time.Time
+	const idleShapePollInterval = 48 * time.Millisecond
 	for {
 		select {
 		case <-run.done:
@@ -599,6 +619,7 @@ func (run *capture) watchCursor() {
 		case now := <-ticker.C:
 			if !run.owner.cursorSep.Load() {
 				emitter.reset()
+				hasLastPos = false
 				continue
 			}
 			cbPtr := run.owner.onCursor.Load()
@@ -630,6 +651,14 @@ func (run *capture) watchCursor() {
 			if dispID != lastDisplayID {
 				lastDisplayID = dispID
 				emitter.reset()
+				hasLastPos = false
+			}
+			moved := !hasLastPos || pos.X != lastPos.X || pos.Y != lastPos.Y
+			if moved || lastShapeAt.IsZero() || now.Sub(lastShapeAt) >= idleShapePollInterval {
+				lastShape = currentCursorShape()
+				lastShapeAt = now
+				lastPos = pos
+				hasLastPos = true
 			}
 			nx, ny, visible := normalizeCursorPos(pos.X, pos.Y, bounds)
 			state := domain.ScreenCursorState{
@@ -637,7 +666,7 @@ func (run *capture) watchCursor() {
 				X:         nx,
 				Y:         ny,
 				Visible:   visible,
-				Shape:     currentCursorShape(),
+				Shape:     lastShape,
 				Lens:      lens,
 			}
 			if emitter.shouldEmit(state, now) {
@@ -779,6 +808,10 @@ func (service *streamer) SetCursorCallback(fn func(domain.ScreenCursorState)) {
 }
 
 func (service *streamer) SetQuality(maxEdge int) {
+	service.SetQualityMode(maxEdge, true)
+}
+
+func (service *streamer) SetQualityMode(maxEdge int, manual bool) {
 	if maxEdge <= 0 {
 		return
 	}
@@ -787,9 +820,10 @@ func (service *streamer) SetQuality(maxEdge int) {
 	run := service.current
 	if run == nil {
 		service.initialMaxEdge = maxEdge
+		service.initialManual = manual
 		return
 	}
-	if run.policy.applyMaxEdge(maxEdge) {
+	if run.policy.applyMaxEdgeWithMode(maxEdge, manual) {
 		run.adjust()
 	}
 }

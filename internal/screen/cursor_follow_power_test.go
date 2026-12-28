@@ -353,7 +353,7 @@ func TestCursorNormalizationAndEmitter(t *testing.T) {
 		t.Fatal("stable shape change after debounce should flush immediately")
 	}
 	// Motion after minInterval emits with committed shape.
-	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.7, Y: 0.5, Visible: false, Shape: domain.ScreenCursorIBeam}, t0.Add(50*time.Millisecond)) {
+	if !emitter.shouldEmit(domain.ScreenCursorState{DisplayID: 1, X: 0.7, Y: 0.5, Visible: false, Shape: domain.ScreenCursorIBeam}, t0.Add(36*time.Millisecond+defaultCursorEmitInterval)) {
 		t.Fatal("motion after interval should emit")
 	}
 }

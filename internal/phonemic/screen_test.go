@@ -651,3 +651,87 @@ func TestClearScreenResetsGlobalBWE(t *testing.T) {
 		t.Fatalf("expected clearScreenLocked to reset global BWE to 0, got %d", got)
 	}
 }
+
+func TestDispatchScreenRejectsNonReadyPeerWithError(t *testing.T) {
+	fake := &startupRaceScreen{}
+	fake.permission.Store(true)
+	loop, phone := setupScreenPeer(t, fake)
+
+	errCodes := make(chan string, 4)
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var msg struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(data.Data, &msg) == nil && msg.Type == "remote-error" {
+			errCodes <- msg.Code
+		}
+	})
+
+	// Simulate takeover/state race where room.controller is temporarily nil.
+	loop.svc.mu.Lock()
+	origController := loop.svc.room.controller
+	loop.svc.room.controller = nil
+	loop.svc.mu.Unlock()
+	defer func() {
+		loop.svc.mu.Lock()
+		loop.svc.room.controller = origController
+		loop.svc.mu.Unlock()
+	}()
+
+	loop.svc.dispatchScreen(loop.svc.room, origController, origController.control, remoteCommand{
+		Type:   "screen",
+		Action: "start",
+	})
+
+	select {
+	case code := <-errCodes:
+		if code != "screen_not_ready" {
+			t.Fatalf("expected screen_not_ready, got %q", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected structured screen_not_ready remote-error instead of silent drop")
+	}
+}
+
+func TestWakeDisplayInputThrottling(t *testing.T) {
+	base := &fakeScreen{keys: make(chan bool, 4)}
+	base.permission.Store(true)
+	fake := &cursorWakeFakeScreen{fakeScreen: base}
+	remote := remoteSession{}
+	remote.screen.streamer = fake
+
+	t0 := time.Unix(10000, 0)
+	for range 20 {
+		remote.maybeWakeDisplay(t0)
+		t0 = t0.Add(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := fake.wakeCount.Load(); got != 1 {
+		t.Fatalf("expected rapid input to trigger at most 1 WakeDisplay within 2s, got %d", got)
+	}
+
+	remote.maybeWakeDisplay(t0.Add(wakeDisplayThrottle))
+	time.Sleep(30 * time.Millisecond)
+	if got := fake.wakeCount.Load(); got != 2 {
+		t.Fatalf("expected WakeDisplay allowed again after throttle window, got %d", got)
+	}
+}
+
+func TestParseControlManualQuality(t *testing.T) {
+	msg, ok := parseControl([]byte(`{"type":"screen","action":"start","maxEdge":2560,"manualQuality":false}`))
+	if !ok || !msg.HasManualQuality || msg.ManualQuality {
+		t.Fatalf("expected manualQuality=false parsed, got ok=%v msg=%+v", ok, msg)
+	}
+	msg, ok = parseControl([]byte(`{"type":"screen","action":"zoom","zoom":2,"maxEdge":2560,"manualQuality":true}`))
+	if !ok || !msg.HasManualQuality || !msg.ManualQuality {
+		t.Fatalf("expected manualQuality=true parsed, got ok=%v msg=%+v", ok, msg)
+	}
+	msg, ok = parseControl([]byte(`{"type":"screen","action":"start","maxEdge":2560}`))
+	if !ok || msg.HasManualQuality {
+		t.Fatalf("expected omitted manualQuality to keep HasManualQuality=false, got ok=%v msg=%+v", ok, msg)
+	}
+	if _, ok := parseControl([]byte(`{"type":"screen","action":"start","manualQuality":"yes"}`)); ok {
+		t.Fatal("expected non-bool manualQuality to be rejected")
+	}
+}

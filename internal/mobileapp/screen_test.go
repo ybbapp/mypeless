@@ -129,10 +129,40 @@ func TestScreenErrorRetry(t *testing.T) {
 	}
 
 	// 2. General unavailable error uses unified "桌面画面" terminology and does not blame lock screen.
+	// With fake timer scheduling enabled, the first failure auto-retries once after ~1.2s,
+	// and the second failure surfaces the error notice.
+	var retryFn func()
+	var retryDelay time.Duration
+	v.remote.after = func(d time.Duration, fn func()) func() {
+		retryDelay = d
+		retryFn = fn
+		return func() { retryFn = nil }
+	}
+	startCountBefore := 0
+	for _, m := range v.messages {
+		if m.Type == "screen" && m.Action == "start" {
+			startCountBefore++
+		}
+	}
+	v.message(`{"type":"remote-error","code":"screen_unavailable"}`)
+	if v.remote.desktop.notice != "" || retryFn == nil || retryDelay != screenStartRetryBackoff {
+		t.Fatalf("expected 1st screen_unavailable to schedule 1.2s auto retry without showing notice, got notice=%q delay=%s hasRetry=%v", v.remote.desktop.notice, retryDelay, retryFn != nil)
+	}
+	retryFn()
+	startCountAfter := 0
+	for _, m := range v.messages {
+		if m.Type == "screen" && m.Action == "start" {
+			startCountAfter++
+		}
+	}
+	if startCountAfter != startCountBefore+1 {
+		t.Fatalf("expected auto retry to resend screen.start once, before=%d after=%d", startCountBefore, startCountAfter)
+	}
 	v.message(`{"type":"remote-error","code":"screen_unavailable"}`)
 	if !strings.Contains(v.remote.desktop.notice, "桌面画面") || strings.Contains(v.remote.desktop.notice, "桌面直播") || strings.Contains(v.remote.desktop.notice, "未锁屏") {
 		t.Fatalf("expected unified 桌面画面 copy without blaming lock screen, got %q", v.remote.desktop.notice)
 	}
+	v.remote.after = nil
 	v.click("重试")
 	if v.last().Action != "start" || v.remote.desktop.notice != "" {
 		t.Fatal(v.last())
@@ -684,17 +714,26 @@ func (d *stallingDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 func (d *stallingDecoder) close() { close(d.closed) }
 
 func TestScreenWatchdogStaticVsRealStalls(t *testing.T) {
-	t.Run("first frame never arrives fails after 6 ticks", func(t *testing.T) {
+	t.Run("first frame never arrives fails after 9 ticks", func(t *testing.T) {
 		f := newScreenFeed()
 		f.tickInterval = 12 * time.Millisecond
 		dec := &stallingDecoder{closed: make(chan struct{})}
 		failed := make(chan struct{}, 1)
-		go f.run(dec, func(command) bool { return true }, func() int { return 5 }, func() {}, func() {
+		var ticks atomic.Int32
+		go f.run(dec, func(c command) bool {
+			if c.Type == "screen-stats" {
+				ticks.Add(1)
+			}
+			return true
+		}, func() int { return 5 }, func() {}, func() {
 			close(failed)
 		})
 		defer func() { close(f.done); <-dec.closed }()
 		select {
 		case <-failed:
+			if got := ticks.Load(); got != 9 {
+				t.Fatalf("expected first-frame timeout after 9 ticks, got %d", got)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("expected failure when first frame never arrives")
 		}
@@ -784,4 +823,55 @@ func TestScreenWatchdogStaticVsRealStalls(t *testing.T) {
 			t.Fatal("expected failure when packets arrive with zero decoder output")
 		}
 	})
+}
+
+func TestFirstConnectAwaitingControlStateAndManualQualityFlag(t *testing.T) {
+	v := render(t, func(a *app) {
+		a.desktop.awaitingControlState = true
+	})
+	v.message(availableScreen)
+	if v.remote.desktop.open {
+		t.Fatal("expected screen-state before control-state not to auto-open while awaitingControlState")
+	}
+	v.message(`{"type":"control-state","isController":false}`)
+	if v.remote.desktop.open {
+		t.Fatal("expected non-controller control-state not to auto-open")
+	}
+	v.message(`{"type":"control-state","isController":true}`)
+	if !v.remote.desktop.open {
+		t.Fatal("expected controller control-state to trigger auto-open")
+	}
+	start := v.last()
+	if start.Action != "start" || start.ManualQuality == nil || *start.ManualQuality {
+		t.Fatalf("expected auto quality start to send manualQuality=false, got %+v", start)
+	}
+
+	// Explicit preset sends manualQuality=true.
+	v.remote.prefs.ScreenQuality = screenQualityHD
+	v.remote.startScreen()
+	hdStart := v.last()
+	if hdStart.Action != "start" || hdStart.ManualQuality == nil || !*hdStart.ManualQuality {
+		t.Fatalf("expected HD preset start to send manualQuality=true, got %+v", hdStart)
+	}
+
+	// screen_not_ready retries once and resets autoOpened on terminal failure;
+	// foreground resume re-opens cleanly unless user explicitly exited home.
+	var retryFn func()
+	v.remote.after = func(_ time.Duration, fn func()) func() {
+		retryFn = fn
+		return func() { retryFn = nil }
+	}
+	v.message(`{"type":"remote-error","code":"screen_not_ready"}`)
+	if retryFn == nil || v.remote.desktop.notice != "" {
+		t.Fatalf("expected screen_not_ready to trigger retry, notice=%q hasRetry=%v", v.remote.desktop.notice, retryFn != nil)
+	}
+	retryFn()
+	v.message(`{"type":"remote-error","code":"screen_not_ready"}`)
+	if v.remote.desktop.notice == "" || v.remote.desktop.autoOpened {
+		t.Fatalf("expected 2nd screen_not_ready to fail and reset autoOpened, notice=%q autoOpened=%v", v.remote.desktop.notice, v.remote.desktop.autoOpened)
+	}
+	v.remote.resetAutoOpenOnForeground()
+	if v.remote.desktop.notice != "" || !v.remote.desktop.open {
+		t.Fatalf("expected foreground resume to recover from failed screen start, open=%v notice=%q", v.remote.desktop.open, v.remote.desktop.notice)
+	}
 }

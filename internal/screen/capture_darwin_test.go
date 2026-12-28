@@ -197,19 +197,20 @@ func TestInitialHEVCProfileAndHotSwitchGrace(t *testing.T) {
 		t.Fatalf("expected tier=3 scale=1.0 and grace active after profile switch, got tier=%d scale=%.2f grace=%v",
 			run.policy.tier, run.policy.bitrateScale, run.policy.inGrace(now))
 	}
-	// Within the 4s grace window, severe stats must not downgrade.
-	withinGrace := now.Add(3500 * time.Millisecond)
+	// Within the 1.8s grace window, extreme congestion (Dropped>=5) may trim
+	// bitrate smoothly in-place but must hold tier steady.
+	withinGrace := now.Add(1200 * time.Millisecond)
 	for frame := range 40 {
 		run.policy.sent.record(withinGrace.Add(-time.Duration(frame) * time.Second / 20))
 	}
 	if switched, action = applyStatsUpdate(run, badStats, withinGrace, func(HEVCProfile) (bool, bool) {
 		t.Fatal("unexpected second profile switch")
 		return false, false
-	}); switched || action != adaptiveNone || run.policy.tier != 3 {
-		t.Fatalf("expected hold during grace window, got switched=%v action=%v tier=%d", switched, action, run.policy.tier)
+	}); switched || action != adaptiveBitrateOnly || run.policy.tier != 3 || run.policy.bitrateScale >= 1.0 {
+		t.Fatalf("expected tier hold with smooth bitrate trim during grace window, got switched=%v action=%v tier=%d scale=%.2f", switched, action, run.policy.tier, run.policy.bitrateScale)
 	}
-	// After the 4s grace window, active severe stats downgrade normally.
-	afterGrace := now.Add(4100 * time.Millisecond)
+	// After the 1.8s grace window, active severe stats downgrade normally.
+	afterGrace := now.Add(1900 * time.Millisecond)
 	for frame := range 40 {
 		run.policy.sent.record(afterGrace.Add(-time.Duration(frame) * time.Second / 20))
 	}

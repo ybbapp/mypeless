@@ -35,6 +35,10 @@ type qualityStreamer interface {
 	SetQuality(maxEdge int)
 }
 
+type manualQualityStreamer interface {
+	SetQualityMode(maxEdge int, manual bool)
+}
+
 type displayController interface {
 	SelectDisplay(displayID uint32) error
 	SoloDisplay(keepID uint32) error
@@ -156,17 +160,21 @@ type screenSession struct {
 	udpKey       []byte
 	onSelect       func(x, y, w, h float64)
 	lastCaps       domain.ScreenClientStats
-	lastStatsLog   string
-	pendingQuality int
-	hasPendingZoom bool
-	pendingZoom    float64
-	pendingFollow  bool
-	hasPendingCS   bool
-	pendingCS      bool
+	lastStatsLog     string
+	pendingQuality   int
+	pendingHasManual bool
+	pendingManual    bool
+	hasPendingZoom   bool
+	pendingZoom      float64
+	pendingFollow    bool
+	hasPendingCS     bool
+	pendingCS        bool
 }
 
 func (screen *screenSession) clearPending() {
 	screen.pendingQuality = 0
+	screen.pendingHasManual = false
+	screen.pendingManual = false
 	screen.hasPendingZoom = false
 	screen.pendingZoom = 0
 	screen.pendingFollow = false
@@ -177,6 +185,8 @@ func (screen *screenSession) clearPending() {
 func (screen *screenSession) recordPendingZoom(msg remoteCommand) {
 	if msg.MaxEdge > 0 {
 		screen.pendingQuality = msg.MaxEdge
+		screen.pendingHasManual = msg.HasManualQuality
+		screen.pendingManual = msg.ManualQuality
 	}
 	screen.hasPendingZoom = true
 	screen.pendingZoom = msg.Zoom
@@ -187,12 +197,13 @@ func (screen *screenSession) recordPendingZoom(msg remoteCommand) {
 	}
 }
 
-func (screen *screenSession) takePending() (hasCS, cs bool, quality int, hasZoom bool, zoom float64, follow bool) {
+func (screen *screenSession) takePending() (hasCS, cs bool, quality int, hasManual, manual bool, hasZoom bool, zoom float64, follow bool) {
 	hasCS, cs = screen.hasPendingCS, screen.pendingCS
 	quality = screen.pendingQuality
+	hasManual, manual = screen.pendingHasManual, screen.pendingManual
 	hasZoom, zoom, follow = screen.hasPendingZoom, screen.pendingZoom, screen.pendingFollow
 	screen.clearPending()
-	return hasCS, cs, quality, hasZoom, zoom, follow
+	return hasCS, cs, quality, hasManual, manual, hasZoom, zoom, follow
 }
 
 func (screen *screenSession) cacheClientCaps(stats domain.ScreenClientStats) {
@@ -206,17 +217,30 @@ func (screen *screenSession) cacheClientCaps(stats domain.ScreenClientStats) {
 	}
 }
 
-func applyPendingScreenOptions(streamer domain.ScreenStreamer, hasCS, cs bool, quality int, hasZoom bool, zoom float64, follow bool) {
+func applyQualityOption(streamer domain.ScreenStreamer, maxEdge int, hasManual, manual bool) {
+	if maxEdge <= 0 {
+		return
+	}
+	if mq, ok := streamer.(manualQualityStreamer); ok {
+		if hasManual {
+			mq.SetQualityMode(maxEdge, manual)
+			return
+		}
+		mq.SetQualityMode(maxEdge, true)
+		return
+	}
+	if q, ok := streamer.(qualityStreamer); ok {
+		q.SetQuality(maxEdge)
+	}
+}
+
+func applyPendingScreenOptions(streamer domain.ScreenStreamer, hasCS, cs bool, quality int, hasManual, manual bool, hasZoom bool, zoom float64, follow bool) {
 	if hasCS {
 		if c, ok := streamer.(cursorStreamer); ok {
 			c.SetCursorSeparation(cs)
 		}
 	}
-	if quality > 0 {
-		if q, ok := streamer.(qualityStreamer); ok {
-			q.SetQuality(quality)
-		}
-	}
+	applyQualityOption(streamer, quality, hasManual, manual)
 	if hasZoom {
 		if z, ok := streamer.(zoomStreamer); ok {
 			z.SetZoom(zoom, follow)
@@ -454,6 +478,14 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 	valid := s.room == room && s.remotePeerLocked() == p && p.control == dc
 	s.mu.Unlock()
 	if !valid {
+		s.mu.Lock()
+		replyNotReady := s.room == room && p != nil && p.control == dc && dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen
+		hasStreamer := s.remote.screen.streamer != nil
+		s.mu.Unlock()
+		if replyNotReady && msg.Type == "screen" && msg.Action == "start" {
+			log.Printf("phonemic: screen start rejected: peer not ready (streamer=%v)", hasStreamer)
+			screenError(dc, "screen_not_ready")
+		}
 		return
 	}
 	s.syncScreenLocked(p)
@@ -543,19 +575,13 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		}
 	case msg.Action == "zoom" && screen.cancel != nil:
 		screen.clearPending()
-		if w, ok := screen.streamer.(wakeRecoverer); ok {
-			go func() { _ = w.WakeDisplay() }()
-		}
+		s.remote.maybeWakeDisplay(time.Now())
 		if msg.HasCursorSep {
 			if cs, ok := screen.streamer.(cursorStreamer); ok {
 				cs.SetCursorSeparation(msg.CursorSep)
 			}
 		}
-		if msg.MaxEdge > 0 {
-			if q, ok := screen.streamer.(qualityStreamer); ok {
-				q.SetQuality(msg.MaxEdge)
-			}
-		}
+		applyQualityOption(screen.streamer, msg.MaxEdge, msg.HasManualQuality, msg.ManualQuality)
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
 			zoomer.SetZoom(msg.Zoom, msg.Follow)
 		} else {
@@ -572,14 +598,14 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else if msg.Transport == "webrtc" {
 			screen.transport = "webrtc"
 		}
-		hasCS, pendingCS, pendingQuality, hasZoom, pendingZoom, pendingFollow := screen.takePending()
+		hasCS, pendingCS, pendingQuality, pendingHasManual, pendingManual, hasZoom, pendingZoom, pendingFollow := screen.takePending()
 		cursorSep := msg.CursorSep
 		if hasCS {
 			cursorSep = pendingCS
 		}
-		maxEdge := msg.MaxEdge
+		maxEdge, hasManual, manual := msg.MaxEdge, msg.HasManualQuality, msg.ManualQuality
 		if pendingQuality > 0 {
-			maxEdge = pendingQuality
+			maxEdge, hasManual, manual = pendingQuality, pendingHasManual, pendingManual
 		}
 		zoom, follow := msg.Zoom, msg.Follow
 		if hasZoom {
@@ -588,11 +614,7 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		if cs, ok := screen.streamer.(cursorStreamer); ok {
 			cs.SetCursorSeparation(cursorSep)
 		}
-		if maxEdge > 0 {
-			if q, ok := screen.streamer.(qualityStreamer); ok {
-				q.SetQuality(maxEdge)
-			}
-		}
+		applyQualityOption(screen.streamer, maxEdge, hasManual, manual)
 		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
 			zoomer.SetZoom(zoom, follow)
 		}
@@ -721,16 +743,16 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 	}
 	// Apply any zoom/quality/cursorSep changes that arrived during WakeDisplay
 	// before creating the capture session and encoder.
-	var preHasCS, preCS, preHasZoom, preFollow bool
+	var preHasCS, preCS, preHasManual, preManual, preHasZoom, preFollow bool
 	var preQuality int
 	var preZoom float64
 	if ctx.Err() == nil {
 		s.remote.mu.Lock()
 		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
-			preHasCS, preCS, preQuality, preHasZoom, preZoom, preFollow = s.remote.screen.takePending()
+			preHasCS, preCS, preQuality, preHasManual, preManual, preHasZoom, preZoom, preFollow = s.remote.screen.takePending()
 		}
 		s.remote.mu.Unlock()
-		applyPendingScreenOptions(streamer, preHasCS, preCS, preQuality, preHasZoom, preZoom, preFollow)
+		applyPendingScreenOptions(streamer, preHasCS, preCS, preQuality, preHasManual, preManual, preHasZoom, preZoom, preFollow)
 	}
 	var err error
 	if limited, ok := streamer.(levelStreamer); ok && video.codec == domain.ScreenCodecH264 {
@@ -751,16 +773,16 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		return
 	}
 	// Apply any zoom/quality/cursorSep changes that arrived while Start was in flight.
-	var postHasCS, postCS, postHasZoom, postFollow bool
+	var postHasCS, postCS, postHasManual, postManual, postHasZoom, postFollow bool
 	var postQuality int
 	var postZoom float64
 	if ctx.Err() == nil {
 		s.remote.mu.Lock()
 		if s.remote.screen.started == started && s.remote.screen.cancel != nil {
-			postHasCS, postCS, postQuality, postHasZoom, postZoom, postFollow = s.remote.screen.takePending()
+			postHasCS, postCS, postQuality, postHasManual, postManual, postHasZoom, postZoom, postFollow = s.remote.screen.takePending()
 		}
 		s.remote.mu.Unlock()
-		applyPendingScreenOptions(streamer, postHasCS, postCS, postQuality, postHasZoom, postZoom, postFollow)
+		applyPendingScreenOptions(streamer, postHasCS, postCS, postQuality, postHasManual, postManual, postHasZoom, postZoom, postFollow)
 	}
 }
 
