@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"log"
 	"math"
 	"runtime"
@@ -122,6 +123,9 @@ func (peer *client) reserveScreen(pc *webrtc.PeerConnection) error {
 		for {
 			packet, _, err := track.ReadRTP()
 			if err != nil {
+				if feed := peer.video.Load(); feed != nil {
+					feed.recordTrackReadErr(err)
+				}
 				return
 			}
 			feed := peer.video.Load()
@@ -167,6 +171,14 @@ type screenFeed struct {
 	done               chan struct{}
 	needKey            atomic.Bool
 	dropped            atomic.Int64
+	rtpPackets         atomic.Int64
+	rtpBytes           atomic.Int64
+	rtpDrops           atomic.Int64
+	assemblerPops      atomic.Int64
+	needKeyGated       atomic.Int64
+	trackReadErr       atomic.Value
+	icePairSummary     func() string
+	onStallFail        func(code string)
 	dimensions         atomic.Pointer[screenState]
 	latest             atomic.Pointer[ui.YUVImage]
 	release            func(*ui.YUVImage)
@@ -186,8 +198,44 @@ type screenFeed struct {
 
 func (f *screenFeed) onRTPDrop(uint16) {
 	f.dropped.Add(1)
+	f.rtpDrops.Add(1)
 	f.needKey.Store(true)
 	f.signalKeyframe()
+}
+
+func (f *screenFeed) recordTrackReadErr(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		return
+	}
+	f.trackReadErr.Store(err.Error())
+}
+
+func (f *screenFeed) lastTrackReadErr() string {
+	if v := f.trackReadErr.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func classifyScreenStallCode(unitsReceived, failures int) string {
+	if unitsReceived == 0 && failures == 0 {
+		return "stream_timeout"
+	}
+	return "decoder"
+}
+
+func formatICEPairSummary(info icePairInfo) string {
+	if !info.Available {
+		return ""
+	}
+	return fmt.Sprintf("local=%s:%d remote=%s:%d pair=%s/%s proto=%s",
+		info.LocalIP, info.LocalPort,
+		info.RemoteIP, info.RemotePort,
+		info.LocalType, info.RemoteType,
+		strings.ToLower(info.Protocol),
+	)
 }
 
 func newScreenFeed() *screenFeed {
@@ -245,21 +293,29 @@ func isKeyframeAccessUnit(data []byte, hevc bool) bool {
 }
 
 func (f *screenFeed) push(packet *rtp.Packet, hevc bool) {
+	if packet != nil {
+		f.rtpPackets.Add(1)
+		f.rtpBytes.Add(int64(len(packet.Payload)))
+	}
 	f.builder.Push(packet)
 	for sample := f.builder.Pop(); sample != nil; sample = f.builder.Pop() {
+		f.assemblerPops.Add(1)
 		keyframe := isKeyframeAccessUnit(sample.Data, hevc)
 		if sample.PrevDroppedPackets != 0 {
 			if f.builder.onDrop == nil {
 				f.dropped.Add(1)
+				f.rtpDrops.Add(1)
 			}
 			f.signalKeyframe()
 			if !keyframe {
 				f.needKey.Store(true)
+				f.needKeyGated.Add(1)
 				continue
 			}
 		}
 		if f.needKey.Load() {
 			if !keyframe {
+				f.needKeyGated.Add(1)
 				continue
 			}
 			f.needKey.Store(false)
@@ -370,8 +426,29 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 				maxStalls = 9
 			}
 			if stalls >= maxStalls {
-				log.Printf("screen: decode stalled after %ds (firstFrame=%v unitsThisTick=%d zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d last=%dx%d hevc=%v len=%d)", stalls, hasDecodedFrame, unitsThisTick, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10, failures, unitsReceived, keyframesReceived, lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen)
-				failed()
+				code := classifyScreenStallCode(unitsReceived, failures)
+				var extra strings.Builder
+				if readErr := f.lastTrackReadErr(); readErr != "" {
+					fmt.Fprintf(&extra, " trackReadErr=%q", readErr)
+				}
+				if f.icePairSummary != nil {
+					if pair := f.icePairSummary(); pair != "" {
+						extra.WriteByte(' ')
+						extra.WriteString(pair)
+					}
+				}
+				log.Printf("screen: decode stalled after %ds (code=%s firstFrame=%v unitsThisTick=%d zeroCopy=%v textureDisabled=%v hevcMain10=%v failures=%d units=%d keys=%d rtpPackets=%d rtpBytes=%d rtpDrops=%d assemblerPops=%d needKeyGated=%d last=%dx%d hevc=%v len=%d%s)",
+					stalls, code, hasDecodedFrame, unitsThisTick, f.caps.ZeroCopy, f.textureDisabled, f.caps.HEVCMain10,
+					failures, unitsReceived, keyframesReceived,
+					f.rtpPackets.Load(), f.rtpBytes.Load(), f.rtpDrops.Load(), f.assemblerPops.Load(), f.needKeyGated.Load(),
+					lastUnitW, lastUnitH, lastUnitHEVC, lastUnitLen,
+					extra.String(),
+				)
+				if f.onStallFail != nil {
+					f.onStallFail(code)
+				} else {
+					failed()
+				}
 				return
 			}
 			if stalls > 0 || f.needKey.Load() {
@@ -1397,11 +1474,20 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 			}
 		})
 	}()
-	failed := func() {
+	failedWithCode := func(code string) {
 		post(func() {
-			a.screenFailure("decoder")
+			a.screenFailure(code)
 			peer.send(command{Type: "screen", Action: "stop"})
 		})
+	}
+	failed := func() {
+		failedWithCode("decoder")
+	}
+	f.onStallFail = failedWithCode
+	if peer != nil {
+		f.icePairSummary = func() string {
+			return formatICEPairSummary(peer.iceCandidatePairInfo())
+		}
 	}
 	decoder, err := newScreenDecoder()
 	if err != nil {

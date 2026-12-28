@@ -1481,6 +1481,13 @@ func (remote *app) statusPosition(top float32) s.Attr {
 	})
 }
 
+func (remote *app) standbyMicHintText(lang domain.Language) string {
+	if remote == nil || !remote.isStandbyOff() {
+		return ""
+	}
+	return i18n.T(lang, "mobile.standby.micOff")
+}
+
 func (remote *app) sessionAlerts() {
 	context := ui.Current()
 	blocked := func() string { remote.revision.Get(); return remote.micBlockedText() }
@@ -1492,14 +1499,27 @@ func (remote *app) sessionAlerts() {
 		})
 	})
 	type controlView struct {
-		reconnecting, control, requester, motion bool
-		name                                     string
-		count, seconds, cluster                  int
-		pending                                  *controlRequest
+		reconnecting, control, requester, motion, standbyMicOff bool
+		name                                                    string
+		count, seconds, cluster                                 int
+		pending                                                 *controlRequest
+		lang                                                    domain.Language
 	}
 	watch(remote, func() controlView {
 		c := remote.control
-		return controlView{remote.reconnecting, remote.hasControl(), c.IsRequester, remote.motion.enabled, c.ControllerName, c.ConnectedCount, remote.remaining(context.Now()), remote.clusterRevision, c.PendingRequest}
+		return controlView{
+			reconnecting:  remote.reconnecting,
+			control:       remote.hasControl(),
+			requester:     c.IsRequester,
+			motion:        remote.motion.enabled,
+			standbyMicOff: remote.isStandbyOff(),
+			name:          c.ControllerName,
+			count:         c.ConnectedCount,
+			seconds:       remote.remaining(context.Now()),
+			cluster:       remote.clusterRevision,
+			pending:       c.PendingRequest,
+			lang:          remote.resolveLocale(context),
+		}
 	}, func() {
 		if remote.reconnecting {
 			row(func() {
@@ -1522,6 +1542,11 @@ func (remote *app) sessionAlerts() {
 				name = "其他设备"
 			}
 			ui.Text(fmt.Sprintf("当前由 %s 控制（共 %d 台在线）", name, state.ConnectedCount)).Style(s.FontWeight(s.Semibold), s.TextColor(slateText), s.MaxLines(2))
+			if hint := remote.standbyMicHintText(remote.resolveLocale(context)); hint != "" {
+				ui.Box().Style(s.Padding(4, 10), s.Radius(999), s.Background(slateControlBg), s.AlignSelf(s.Start)).Children(func() {
+					ui.Text(hint).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(slateText), s.MaxLines(1))
+				})
+			}
 			label := "请求控制"
 			if state.IsRequester {
 				label = fmt.Sprintf("%d 秒后接管控制…（点击取消）", seconds)

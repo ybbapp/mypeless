@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -880,5 +882,119 @@ func TestFirstConnectAwaitingControlStateAndManualQualityFlag(t *testing.T) {
 	v.remote.resetAutoOpenOnForeground()
 	if v.remote.desktop.notice != "" || !v.remote.desktop.open {
 		t.Fatalf("expected foreground resume to recover from failed screen start, open=%v notice=%q", v.remote.desktop.open, v.remote.desktop.notice)
+	}
+}
+
+func TestScreenStallDiagnosticsAndStreamTimeoutClassification(t *testing.T) {
+	if got := classifyScreenStallCode(0, 0); got != "stream_timeout" {
+		t.Fatalf("classifyScreenStallCode(0, 0) = %q, want stream_timeout", got)
+	}
+	if got := classifyScreenStallCode(1, 0); got != "decoder" {
+		t.Fatalf("classifyScreenStallCode(1, 0) = %q, want decoder", got)
+	}
+	if got := classifyScreenStallCode(0, 1); got != "decoder" {
+		t.Fatalf("classifyScreenStallCode(0, 1) = %q, want decoder", got)
+	}
+
+	f := newScreenFeed()
+	f.builder = screenBuilder(false, f.onRTPDrop)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 3000, Marker: true}, Payload: []byte{0x65, 1, 2}}, false)
+	// Sequence gap triggers RTP drop -> needKey=true; subsequent P-frame gets gated.
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 3, Timestamp: 6000, Marker: true}, Payload: []byte{0x41, 3}}, false)
+	f.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 4, Timestamp: 20000, Marker: true}, Payload: []byte{0x41, 4}}, false)
+	f.recordTrackReadErr(io.EOF)
+	if got := f.lastTrackReadErr(); got != "" {
+		t.Fatalf("EOF must not be recorded as trackReadErr, got %q", got)
+	}
+	f.recordTrackReadErr(errors.New("udp read closed"))
+	if got := f.lastTrackReadErr(); got != "udp read closed" {
+		t.Fatalf("trackReadErr = %q, want %q", got, "udp read closed")
+	}
+
+	if got := f.rtpPackets.Load(); got != 3 {
+		t.Fatalf("rtpPackets = %d, want 3", got)
+	}
+	if got := f.rtpBytes.Load(); got != 7 {
+		t.Fatalf("rtpBytes = %d, want 7", got)
+	}
+	if got := f.rtpDrops.Load(); got < 1 {
+		t.Fatalf("rtpDrops = %d, want >= 1", got)
+	}
+	if got := f.assemblerPops.Load(); got < 1 {
+		t.Fatalf("assemblerPops = %d, want >= 1", got)
+	}
+	if got := f.needKeyGated.Load(); got < 1 {
+		t.Fatalf("needKeyGated = %d, want >= 1", got)
+	}
+
+	// Verify first-frame stall with units=0 and failures=0 reports stream_timeout
+	// and includes RTP counters, trackReadErr, and ICE pair summary in the log.
+	stallFeed := newScreenFeed()
+	stallFeed.tickInterval = 10 * time.Millisecond
+	stallFeed.rtpPackets.Store(12)
+	stallFeed.rtpBytes.Store(14400)
+	stallFeed.rtpDrops.Store(3)
+	stallFeed.assemblerPops.Store(2)
+	stallFeed.needKeyGated.Store(1)
+	stallFeed.recordTrackReadErr(errors.New("dtls closed"))
+	stallFeed.icePairSummary = func() string {
+		return formatICEPairSummary(icePairInfo{
+			Available:  true,
+			LocalIP:    "10.1.0.99",
+			LocalPort:  50000,
+			LocalType:  "host",
+			RemoteIP:   "10.1.0.209",
+			RemotePort: 50001,
+			RemoteType: "host",
+			Protocol:   "UDP",
+		})
+	}
+
+	var logBuf bytes.Buffer
+	prevWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevWriter)
+
+	gotCode := make(chan string, 1)
+	stallFeed.onStallFail = func(code string) { gotCode <- code }
+	dec := &stallingDecoder{closed: make(chan struct{})}
+	go stallFeed.run(dec, func(command) bool { return true }, func() int { return 5 }, func() {}, func() {
+		gotCode <- "legacy_failed"
+	})
+	defer func() { close(stallFeed.done); <-dec.closed }()
+
+	select {
+	case code := <-gotCode:
+		if code != "stream_timeout" {
+			t.Fatalf("stall failure code = %q, want stream_timeout", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for stream_timeout stall failure")
+	}
+
+	logLine := logBuf.String()
+	for _, want := range []string{
+		"code=stream_timeout",
+		"rtpPackets=12",
+		"rtpBytes=14400",
+		"rtpDrops=3",
+		"assemblerPops=2",
+		"needKeyGated=1",
+		`trackReadErr="dtls closed"`,
+		"local=10.1.0.99:50000 remote=10.1.0.209:50001 pair=host/host proto=udp",
+	} {
+		if !strings.Contains(logLine, want) {
+			t.Fatalf("stall log missing %q:\n%s", want, logLine)
+		}
+	}
+
+	// Verify UI failure mapping reuses screen.unavailable copy.
+	v := render(t, nil)
+	v.remote.screenFailure("stream_timeout")
+	if v.remote.desktop.noticeCode != "stream_timeout" {
+		t.Fatalf("noticeCode = %q, want stream_timeout", v.remote.desktop.noticeCode)
+	}
+	if !strings.Contains(v.remote.desktop.notice, "桌面画面") {
+		t.Fatalf("stream_timeout should reuse screen.unavailable copy, got %q", v.remote.desktop.notice)
 	}
 }

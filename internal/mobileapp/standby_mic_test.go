@@ -4,6 +4,9 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 type fakeStandbyTimer struct {
@@ -353,5 +356,47 @@ func TestStandbyMicRealTimerShortDuration(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("real timer did not fire within timeout")
+	}
+}
+
+func TestStandbyMicHintTextLifecycle(t *testing.T) {
+	a, clock := newStandbyTestApp(t)
+	a.updateControl(event{Type: "control-state", IsController: false}, a.now())
+	drainPower(t, a)
+
+	if got := a.standbyMicHintText(domain.LanguageChinese); got != "" {
+		t.Fatalf("hint before standby timeout = %q, want empty", got)
+	}
+
+	// Expire standby mic: hint must become active for non-controller.
+	clock.last().fn()
+	drainPower(t, a)
+	if !a.isStandbyMicOff() {
+		t.Fatal("expected standbyMicOff == true")
+	}
+	if got, want := a.standbyMicHintText(domain.LanguageChinese), i18n.T(domain.LanguageChinese, "mobile.standby.micOff"); got != want || got == "" {
+		t.Fatalf("zh standby hint = %q, want %q", got, want)
+	}
+	if got, want := a.standbyMicHintText(domain.LanguageEnglish), i18n.T(domain.LanguageEnglish, "mobile.standby.micOff"); got != want || got == "" {
+		t.Fatalf("en standby hint = %q, want %q", got, want)
+	}
+
+	// Voice activity restores mic and clears hint.
+	a.noteVoiceActivity()
+	drainPower(t, a)
+	if got := a.standbyMicHintText(domain.LanguageChinese); got != "" {
+		t.Fatalf("hint after noteVoiceActivity = %q, want empty", got)
+	}
+
+	// Re-expire, then regain control: hint must clear.
+	clock.last().fn()
+	drainPower(t, a)
+	if got := a.standbyMicHintText(domain.LanguageChinese); got == "" {
+		t.Fatal("expected standby hint active after re-expiration")
+	}
+	a.updateControl(event{Type: "control-state", IsController: true}, a.now())
+	drainPower(t, a)
+	if got := a.standbyMicHintText(domain.LanguageChinese); got != "" {
+		t.Fatalf("hint after regaining control = %q, want empty", got)
 	}
 }
