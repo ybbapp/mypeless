@@ -29,7 +29,7 @@ func TestMobileCaptionTelemetryFormatting(t *testing.T) {
 		t.Fatalf("listening compact = %q", got)
 	}
 	mlx.STTLatencyMS = 320
-	if got := formatMobileTelemetryCompact("success", mlx); got != "Qwen3-ASR 1.7B · 320ms (0.11×) · 1.42 GB · ✦ 680ms" {
+	if got := formatMobileTelemetryCompact("success", mlx); got != "Qwen3-ASR 1.7B · 320ms · 1.42 GB · ✦ 680ms" {
 		t.Fatalf("success compact = %q", got)
 	}
 

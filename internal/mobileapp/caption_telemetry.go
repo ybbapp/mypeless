@@ -199,17 +199,10 @@ func formatMobileTelemetrySegments(phase string, tel *domain.CaptionTelemetry) [
 	}
 	if latMS > 0 {
 		warn := isMobileTelemetryWarn(latMS, tel.STTRTF)
-		if !isStreaming && tel.STTRTF > 0 {
-			segs = append(segs, mobileTelemetrySegment{
-				text: fmt.Sprintf("%dms (%.2f×)", latMS, tel.STTRTF),
-				warn: warn,
-			})
-		} else {
-			segs = append(segs, mobileTelemetrySegment{
-				text: fmt.Sprintf("%dms", latMS),
-				warn: warn,
-			})
-		}
+		segs = append(segs, mobileTelemetrySegment{
+			text: fmt.Sprintf("%dms", latMS),
+			warn: warn,
+		})
 	}
 
 	if tel.STTMemMB > 0 {

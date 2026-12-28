@@ -39,10 +39,10 @@ func TestCapsuleTelemetryFormatting(t *testing.T) {
 		t.Fatal("142ms must not warn")
 	}
 
-	// 2. Success state includes RTF and LLM latency.
+	// 2. Success state shows clean latency (no RTF multiplier) and LLM latency.
 	mlx.STTLatencyMS = 320
 	succSegs := formatTelemetrySegments(domain.CapsuleSuccess, mlx)
-	if len(succSegs) != 4 || succSegs[1].text != "320ms (0.11×)" || succSegs[3].text != "✦ 680ms" {
+	if len(succSegs) != 4 || succSegs[1].text != "320ms" || succSegs[3].text != "✦ 680ms" {
 		t.Fatalf("unexpected success segs: %+v", succSegs)
 	}
 
@@ -356,14 +356,17 @@ func TestCapsuleMicDeviceNameAndSanitizedHashModel(t *testing.T) {
 		}
 	})
 	waitUntil(t, tester, time.Second, func() bool {
-		return tester.HasText("Qwen3-ASR") && tester.HasText("鱼@iPhone")
+		return tester.HasText("Qwen3-ASR") && tester.HasText("1880ms") && tester.HasText("鱼@iPhone")
 	})
+	if tester.HasText("1880ms (0.11×)") {
+		t.Fatalf("debug bottom bar leaked RTF multiplier: %v", tester.Texts())
+	}
 
 	// Release mode hides debug bottom bar completely.
 	buildinfo.BuildMode = "release"
 	relTester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight, ui.TesterOptions{Dark: true})
 	relTester.Frame()
-	if relTester.HasText("261228-2025") || relTester.HasText("1880ms (0.11×)") || relTester.HasText("voxt-qwen3_asr-00fe8e3ae95c") {
+	if relTester.HasText("261228-2025") || relTester.HasText("1880ms") || relTester.HasText("1880ms (0.11×)") || relTester.HasText("voxt-qwen3_asr-00fe8e3ae95c") {
 		t.Fatalf("release mode leaked debug telemetry: %v", relTester.Texts())
 	}
 }
