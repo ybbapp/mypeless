@@ -141,17 +141,10 @@ func formatTelemetrySegments(phase domain.CapsulePhase, tel *domain.CaptionTelem
 	}
 	if latMS > 0 {
 		warn := latMS > telemetryWarnLatencyMS || tel.STTRTF > telemetryWarnRTF
-		if !isStreamingPhase && tel.STTRTF > 0 {
-			segs = append(segs, telemetrySegment{
-				text: fmt.Sprintf("%dms (%.2f×)", latMS, tel.STTRTF),
-				warn: warn,
-			})
-		} else {
-			segs = append(segs, telemetrySegment{
-				text: fmt.Sprintf("%dms", latMS),
-				warn: warn,
-			})
-		}
+		segs = append(segs, telemetrySegment{
+			text: fmt.Sprintf("%dms", latMS),
+			warn: warn,
+		})
 	}
 
 	if tel.STTMemMB > 0 {
