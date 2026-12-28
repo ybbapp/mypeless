@@ -40,19 +40,78 @@ func formatTelemetryMemMB(mb int) string {
 	return fmt.Sprintf("%d MB", mb)
 }
 
+func resolveCapsuleMicDevice(cs domain.CapsuleState) string {
+	if mic := domain.FormatMicDeviceName(cs.MicDeviceName); mic != "" {
+		return mic
+	}
+	if cs.Telemetry != nil {
+		return domain.FormatMicDeviceName(cs.Telemetry.MicDevice)
+	}
+	return ""
+}
+
+func truncateMicLabel(name string, maxCols int) string {
+	if maxCols <= 0 || name == "" {
+		return name
+	}
+	runes := []rune(name)
+	cols := 0
+	for i, r := range runes {
+		w := visualRuneWidth(r)
+		if cols+w > maxCols {
+			if i == 0 {
+				return string(runes[:1]) + "…"
+			}
+			return strings.TrimRight(string(runes[:i]), " ") + "…"
+		}
+		cols += w
+	}
+	return name
+}
+
+func formatCapsuleRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.AppSnapshot) (label string, localOnly bool) {
+	audioSrc := strings.ToLower(strings.TrimSpace(snap.Capsule.AudioSource))
+	sttRoute := strings.ToLower(strings.TrimSpace(snap.Capsule.STTRoute))
+
+	if audioSrc == "" {
+		audioSrc = "local"
+	}
+	if sttRoute == "" {
+		if snap.Settings.STT.Provider == "" || snap.Settings.STT.Provider == domain.STTAppleSpeech || snap.Settings.STT.Provider == domain.STTSGLangOmni || snap.Settings.STT.Provider == domain.STTOMLX {
+			sttRoute = "local"
+		} else {
+			sttRoute = "cloud"
+		}
+	}
+
+	micLabel := truncateMicLabel(resolveCapsuleMicDevice(snap.Capsule), 24)
+	if micLabel == "" {
+		micLabel = tr.T(uiLang, "capsule.route.localMic")
+		switch audioSrc {
+		case "lan":
+			micLabel = tr.T(uiLang, "capsule.route.lanMic")
+		case "watch":
+			micLabel = tr.T(uiLang, "capsule.route.watchMic")
+		}
+	}
+
+	sttLabel := tr.T(uiLang, "capsule.route.localSTT")
+	localOnly = true
+	if sttRoute == "cloud" {
+		sttLabel = tr.T(uiLang, "capsule.route.cloudSTT")
+		localOnly = false
+	}
+
+	return micLabel + " · " + sttLabel, localOnly
+}
+
 func formatTelemetryModelShort(tel *domain.CaptionTelemetry, includeBackend bool) string {
 	if tel == nil {
 		return ""
 	}
-	name := strings.TrimSpace(tel.STTModel)
-	if name != "" {
-		if size, ok := strings.CutPrefix(name, "Qwen3-ASR-"); ok {
-			size, _, _ = strings.Cut(size, "-")
-			name = "Qwen3-ASR " + size
-		}
-	}
+	name := domain.FormatDisplaySTTModel(tel.STTModel)
 	if name == "" {
-		name = strings.TrimSpace(tel.STTEngine)
+		name = domain.FormatDisplaySTTModel(tel.STTEngine)
 	}
 	if name == "" {
 		return ""
@@ -106,6 +165,12 @@ func formatTelemetrySegments(phase domain.CapsulePhase, tel *domain.CaptionTelem
 		})
 	}
 
+	if !isStreamingPhase {
+		if mic := truncateMicLabel(domain.FormatMicDeviceName(tel.MicDevice), 20); mic != "" {
+			segs = append(segs, telemetrySegment{text: mic})
+		}
+	}
+
 	if ver := strings.TrimLeft(strings.TrimSpace(buildinfo.Version), "vV"); ver != "" {
 		segs = append(segs, telemetrySegment{text: ver})
 	}
@@ -155,6 +220,9 @@ func formatTelemetryDetailLine(tel *domain.CaptionTelemetry) string {
 	}
 	if tel.LLMTokensPerSec > 0 {
 		parts = append(parts, fmt.Sprintf("%.0f tok/s", tel.LLMTokensPerSec))
+	}
+	if mic := domain.FormatMicDeviceName(tel.MicDevice); mic != "" {
+		parts = append(parts, "Mic "+mic)
 	}
 	return strings.Join(parts, " · ")
 }

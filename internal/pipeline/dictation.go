@@ -330,6 +330,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	}
 
 	metadata := c.dictationMetadata(ctx, settings)
+	applyCapsuleMicDevice(&metadata, c.resolveDictationMicDevice(ctx, settings))
 	var engine domain.STTEngine
 	if c.deps.STT != nil {
 		engine, _ = c.deps.STT.Engine(settings.STT.Provider)

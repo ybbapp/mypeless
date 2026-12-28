@@ -77,12 +77,51 @@ func cloneCaptionTelemetry(src *domain.CaptionTelemetry) *domain.CaptionTelemetr
 	return &cp
 }
 
+func (c *Controller) resolveDictationMicDevice(ctx context.Context, settings domain.Settings) string {
+	if c.deps.Audio == nil {
+		return ""
+	}
+	devices, err := c.deps.Audio.ListDevices(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, device := range devices {
+		selected := settings.AudioDeviceID != "" && settings.AudioDeviceID == device.ID
+		if selected || (settings.AudioDeviceID == "" && device.Default) {
+			return domain.FormatMicDeviceName(device.Name)
+		}
+	}
+	return ""
+}
+
+func applyCapsuleMicDevice(meta *domain.CapsuleState, rawDeviceName string) {
+	if meta == nil {
+		return
+	}
+	device := domain.FormatMicDeviceName(rawDeviceName)
+	if device == "" {
+		return
+	}
+	meta.MicDeviceName = device
+	if meta.Telemetry == nil {
+		meta.Telemetry = &domain.CaptionTelemetry{}
+	} else {
+		meta.Telemetry = cloneCaptionTelemetry(meta.Telemetry)
+	}
+	meta.Telemetry.MicDevice = device
+}
+
 func (c *Controller) ensureCapsuleTelemetryLocked(cfg domain.STTConfig, engine domain.STTEngine) *domain.CaptionTelemetry {
 	if c.snapshot.Capsule.Telemetry == nil {
 		c.snapshot.Capsule.Telemetry = baseCaptionTelemetry(cfg, engine)
 	}
 	if c.snapshot.Capsule.Telemetry == nil {
 		c.snapshot.Capsule.Telemetry = &domain.CaptionTelemetry{}
+	}
+	if c.snapshot.Capsule.Telemetry.MicDevice == "" && c.snapshot.Capsule.MicDeviceName != "" {
+		tel := cloneCaptionTelemetry(c.snapshot.Capsule.Telemetry)
+		tel.MicDevice = domain.FormatMicDeviceName(c.snapshot.Capsule.MicDeviceName)
+		c.snapshot.Capsule.Telemetry = tel
 	}
 	return c.snapshot.Capsule.Telemetry
 }

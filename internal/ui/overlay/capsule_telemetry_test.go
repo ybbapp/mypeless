@@ -250,3 +250,120 @@ func TestCapsuleDebugReleaseMode(t *testing.T) {
 		t.Fatalf("release codex HUD must hide turns/tokens/cache%%: %+v", hud)
 	}
 }
+
+func TestCapsuleMicDeviceNameAndSanitizedHashModel(t *testing.T) {
+	origMode, origTime, origVer := buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version = origMode, origTime, origVer
+	})
+	buildinfo.BuildMode = "debug"
+	buildinfo.Version = "0.3.104"
+	buildinfo.BuildTime = "261228-2025"
+
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	tel := &domain.CaptionTelemetry{
+		STTEngine:    "sglang-omni",
+		STTBackend:   "MLX",
+		STTModel:     "voxt-qwen3_asr-00fe8e3ae95c",
+		STTLatencyMS: 1880,
+		STTRTF:       0.11,
+		STTMemMB:     56,
+		LLMLatencyMS: 3502,
+		MicDevice:    "iPhone SE (3rd generation)",
+	}
+	segs := formatTelemetrySegments(domain.CapsuleSuccess, tel)
+	if len(segs) < 5 {
+		t.Fatalf("expected segments with cleaned model and mic device, got %+v", segs)
+	}
+	if segs[0].text != "Qwen3-ASR" {
+		t.Fatalf("model segment = %q, want Qwen3-ASR", segs[0].text)
+	}
+	if segs[4].text != "iPhone SE" {
+		t.Fatalf("mic segment = %q, want iPhone SE", segs[4].text)
+	}
+	if detail := formatTelemetryDetailLine(tel); !strings.Contains(detail, "Mic iPhone SE") {
+		t.Fatalf("detail %q missing Mic iPhone SE", detail)
+	}
+
+	// Top route pill shows concrete phone device name instead of generic "局域网".
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsuleListening,
+			Mode:          domain.HotkeyPTT,
+			Duration:      4 * time.Second,
+			PartialText:   "测试具体设备名展示",
+			AudioSource:   "lan",
+			MicDeviceName: "iPhone SE (3rd generation)",
+			STTRoute:      "local",
+			Telemetry:     tel,
+		},
+	})
+	tester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight, ui.TesterOptions{Dark: true})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("iPhone SE · 本地识别") && tester.HasText("Qwen3-ASR (MLX)")
+	})
+	if tester.HasText("voxt-qwen3_asr-00fe8e3ae95c") || tester.HasText("局域网 · 本地识别") {
+		t.Fatalf("capsule leaked raw hash model or generic LAN tag: %v", tester.Texts())
+	}
+
+	// Local Mac mic shows concrete local mic name.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.AudioSource = "local"
+		s.Capsule.MicDeviceName = "MacBook Pro 麦克风"
+		s.Capsule.Telemetry = &domain.CaptionTelemetry{
+			STTEngine:    "sglang-omni",
+			STTBackend:   "MLX",
+			STTModel:     "voxt-qwen3_asr-00fe8e3ae95c",
+			STTLatencyMS: 180,
+			MicDevice:    "MacBook Pro 麦克风",
+		}
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("MacBook Pro 麦克风 · 本地识别")
+	})
+
+	// Very long device name truncates gracefully while preserving route suffix.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.AudioSource = "lan"
+		s.Capsule.MicDeviceName = "Super Long Conference Room USB Condenser Microphone"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		for _, txt := range tester.Texts() {
+			if strings.Contains(txt, "… · 本地识别") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Success phase shows cleaned model and mic device in debug bottom bar.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.Phase = domain.CapsuleSuccess
+		s.Capsule.MicDeviceName = "鱼@iPhone"
+		s.Capsule.Telemetry = &domain.CaptionTelemetry{
+			STTEngine:    "sglang-omni",
+			STTBackend:   "MLX",
+			STTModel:     "voxt-qwen3_asr-00fe8e3ae95c",
+			STTLatencyMS: 1880,
+			STTRTF:       0.11,
+			STTMemMB:     56,
+			LLMLatencyMS: 3502,
+			MicDevice:    "鱼@iPhone",
+		}
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("Qwen3-ASR") && tester.HasText("鱼@iPhone")
+	})
+
+	// Release mode hides debug bottom bar completely.
+	buildinfo.BuildMode = "release"
+	relTester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight, ui.TesterOptions{Dark: true})
+	relTester.Frame()
+	if relTester.HasText("261228-2025") || relTester.HasText("1880ms (0.11×)") || relTester.HasText("voxt-qwen3_asr-00fe8e3ae95c") {
+		t.Fatalf("release mode leaked debug telemetry: %v", relTester.Texts())
+	}
+}
