@@ -725,6 +725,65 @@ private fun testLayoutSpec() {
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1363, keyboardMeasuredHeightPx = 777, expectedHeightPx = 777) == 1363)
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1489, keyboardMeasuredHeightPx = 651, expectedHeightPx = 651) == 1489)
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 2203, expectedHeightPx = 777) == 1426)
+
+    // Outer imeRoot holds navBottomPx padding so keyboard.height stays kbH and TopStrip is never clipped
+    val meizuKbH = IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.15f)
+    check(meizuKbH == 636)
+    val meizuGestureNav = 54
+    val meizuThreeBtnNav = 103
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = meizuKbH + meizuGestureNav, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = meizuKbH, expectedHeightPx = meizuKbH) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = meizuKbH + meizuThreeBtnNav, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = meizuKbH, expectedHeightPx = meizuKbH) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2128, keyboardTopInWindowPx = 2128 - meizuKbH - meizuThreeBtnNav, keyboardMeasuredHeightPx = meizuKbH, expectedHeightPx = meizuKbH) == 2128 - meizuKbH - meizuThreeBtnNav)
+    // Regression contrast: inflating keyboardMeasuredHeightPx with navBottomPx would shift inset down and clip TopStrip
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = meizuKbH + meizuThreeBtnNav, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = meizuKbH + meizuThreeBtnNav, expectedHeightPx = meizuKbH) == meizuThreeBtnNav)
+
+    // resolveImeInsets: gesture bar, 3-button bar, landscape side nav + cutout, zero, negative clamp
+    check(IMELayoutSpec.resolveImeInsets(0, 0, 0, 0, 0, 0) == ImeInsets(0, 0, 0))
+    check(IMELayoutSpec.resolveImeInsets(0, 0, 54, 0, 0, 0) == ImeInsets(0, 0, 54))
+    check(IMELayoutSpec.resolveImeInsets(0, 0, 126, 0, 0, 0) == ImeInsets(0, 0, 126))
+    check(IMELayoutSpec.resolveImeInsets(126, 0, 0, 92, 32, 24) == ImeInsets(126, 32, 24))
+    check(IMELayoutSpec.resolveImeInsets(0, 126, 0, 88, 60, 0) == ImeInsets(88, 126, 0))
+    check(IMELayoutSpec.resolveImeInsets(-5, -1, -10, -2, -3, -4) == ImeInsets(0, 0, 0))
+
+    // System gesture exclusion rects: strictly <= 200dp per edge, bottom-anchored covering rows 3/2/1
+    for (density in listOf(1.0f, 1.5f, 2.0f, 2.15f, 2.625f, 2.749f, 3.0f, 3.5f)) {
+        val w = IMELayoutSpec.dpToPx(424, density)
+        val portraitBodyH = IMELayoutSpec.bodyHeightPx(landscape = false, density = density, preset = KeyboardHeightPreset.STANDARD)
+        val pRects = IMELayoutSpec.computeSystemGestureExclusionRects(w, portraitBodyH, density)
+        check(pRects.size == 2)
+        val left = pRects[0]
+        val right = pRects[1]
+        check(left.left == 0 && left.right == IMELayoutSpec.dpToPx(48, density) && left.bottom == portraitBodyH)
+        check(right.right == w && right.left == w - IMELayoutSpec.dpToPx(48, density) && right.bottom == portraitBodyH)
+        check(left.top == right.top && left.top >= 0)
+        val maxAllowedPx = (IMELayoutSpec.SYSTEM_GESTURE_EXCLUSION_MAX_HEIGHT_DP * density).toInt()
+        check((left.bottom - left.top) <= maxAllowedPx) { "density=$density exceeded 200dp: ${left.bottom - left.top} > $maxAllowedPx" }
+        check((right.bottom - right.top) <= maxAllowedPx)
+        // Must cover rows 3, 2, and 1 (180dp + 8dp bottom pad = 188dp from bottom)
+        val row1Top = IMELayoutSpec.dpToPx(60, density)
+        check(left.top <= row1Top) { "density=$density top=${left.top} missed row 1 ($row1Top)" }
+
+        // Landscape body height (182dp < 200dp) covers full height without exceeding 200dp
+        val landBodyH = IMELayoutSpec.bodyHeightPx(landscape = true, density = density, preset = KeyboardHeightPreset.STANDARD)
+        val lRects = IMELayoutSpec.computeSystemGestureExclusionRects(w, landBodyH, density)
+        check(lRects.size == 2 && lRects[0].top == 0 && lRects[0].bottom == landBodyH)
+        check((lRects[0].bottom - lRects[0].top) <= maxAllowedPx)
+    }
+    // Narrow screen clamps edge width so left and right never overlap
+    val narrowRects = IMELayoutSpec.computeSystemGestureExclusionRects(widthPx = 120, heightPx = 300, density = 2.0f)
+    check(narrowRects.size == 2 && narrowRects[0].right <= narrowRects[1].left)
+    check(IMELayoutSpec.computeSystemGestureExclusionRects(0, 300, 2.0f).isEmpty())
+    check(IMELayoutSpec.computeSystemGestureExclusionRects(300, 0, 2.0f).isEmpty())
+
+    // Fast-typing switch guard: tightened window & thinner borders avoid swallowing deliberate taps
+    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(120L, composing = true, nx = 0.02f, ny = 0.02f))
+    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.50f, ny = 0.50f))
+    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.20f, ny = 0.25f))
+    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.04f, ny = 0.50f, isLeftEdgeKey = true))
+    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.95f, ny = 0.50f, isLeftEdgeKey = true))
+    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.50f, ny = 0.10f))
+    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = false, nx = 0.04f, ny = 0.50f, isLeftEdgeKey = false))
+    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = false, nx = 0.12f, ny = 0.20f))
 }
 
 private fun testInputFieldProfile() {

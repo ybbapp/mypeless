@@ -52,7 +52,7 @@ internal class EmbeddedKeyboardController(
     private var englishSuggestions: List<Candidate> = emptyList()
     private var englishGen = 0L
     private var candidateExpanded = false
-    private var navBottomPx = 0
+    private var imeInsets = ImeInsets(0, 0, 0)
     private var lastReportedHeightDp = -1.0
 
     private val decodeLock = Any()
@@ -232,25 +232,38 @@ internal class EmbeddedKeyboardController(
                 )
             )
         }
+        fun readInsets(insets: WindowInsetsCompat?): ImeInsets {
+            if (insets == null) return ImeInsets(0, 0, 0)
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            return IMELayoutSpec.resolveImeInsets(
+                navLeftPx = nav.left,
+                navRightPx = nav.right,
+                navBottomPx = nav.bottom,
+                cutoutLeftPx = cutout.left,
+                cutoutRightPx = cutout.right,
+                cutoutBottomPx = cutout.bottom
+            )
+        }
         ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
-            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            if (nav != navBottomPx) {
-                navBottomPx = nav
-                v.setPadding(0, 0, 0, navBottomPx)
+            val next = readInsets(insets)
+            if (next != imeInsets) {
+                imeInsets = next
+                v.setPadding(imeInsets.left, 0, imeInsets.right, imeInsets.bottom)
                 updateContainerLayout()
             }
             insets
         }
-        navBottomPx = ViewCompat.getRootWindowInsets(content)
-            ?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
-        container.setPadding(0, 0, 0, navBottomPx)
+        imeInsets = readInsets(ViewCompat.getRootWindowInsets(content))
+        container.setPadding(imeInsets.left, 0, imeInsets.right, imeInsets.bottom)
 
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            kb.currentHeightPx + navBottomPx,
+            kb.currentHeightPx + imeInsets.bottom,
             Gravity.BOTTOM
         )
         content.addView(container, lp)
+        ViewCompat.requestApplyInsets(container)
         hostActivity = activity
         wrapper = container
         keyboardView = kb
@@ -265,7 +278,7 @@ internal class EmbeddedKeyboardController(
             kb.layoutParams = kbLp
         }
         val lp = container.layoutParams as? FrameLayout.LayoutParams
-        val totalPx = kb.currentHeightPx + navBottomPx
+        val totalPx = kb.currentHeightPx + imeInsets.bottom
         if (lp != null && lp.height != totalPx) {
             lp.height = totalPx
             container.layoutParams = lp
