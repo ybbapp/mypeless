@@ -396,6 +396,9 @@ func TestNonEditableFieldBlockedBeforeKeyboardOrPaste(t *testing.T) {
 		{"editable web area", pasteTarget{bundleID: "com.apple.Safari", hasElement: true, role: "AXWebArea", editableRegion: true}, true},
 		{"terminal without AX element", pasteTarget{bundleID: "com.mitchellh.ghostty"}, true},
 		{"herdr terminal window", pasteTarget{bundleID: "dev.herdr.app", hasElement: true, role: "AXWindow"}, true},
+		{"wechat without AX element", pasteTarget{bundleID: "com.tencent.xinWeChat"}, true},
+		{"wechat window container", pasteTarget{bundleID: "com.tencent.xinWeChat", hasElement: true, role: "AXWindow"}, true},
+		{"wechat button still blocked", pasteTarget{bundleID: "com.tencent.xinWeChat", hasElement: true, role: "AXButton"}, false},
 		{"native text field", pasteTarget{bundleID: "com.apple.Notes", hasElement: true, role: "AXTextField"}, true},
 	}
 

@@ -86,6 +86,22 @@ func isTerminalAllowlistBundle(bundleID string) bool {
 	}
 }
 
+// isOpaqueInputAllowlistBundle matches apps whose native toolkit does not
+// expose AXFocusedUIElement for their real text input (e.g. WeChat 4.x / Qt
+// xwechat_mac on macOS).
+func isOpaqueInputAllowlistBundle(bundleID string) bool {
+	switch strings.ToLower(strings.TrimSpace(bundleID)) {
+	case "com.tencent.xinwechat":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBlindPasteAllowlistBundle(bundleID string) bool {
+	return isTerminalAllowlistBundle(bundleID) || isOpaqueInputAllowlistBundle(bundleID)
+}
+
 func isNonEditableControlRole(role string) bool {
 	switch role {
 	case "AXButton", "AXMenu", "AXMenuItem", "AXMenuBar", "AXMenuBarItem",
@@ -125,7 +141,7 @@ func isEditablePasteTarget(t pasteTarget) bool {
 
 	// No focused AX element exposed.
 	if !t.hasElement && t.element == 0 && t.role == "" {
-		return isTerminalAllowlistBundle(t.bundleID)
+		return isBlindPasteAllowlistBundle(t.bundleID)
 	}
 
 	switch t.role {
@@ -143,11 +159,11 @@ func isEditablePasteTarget(t pasteTarget) bool {
 		return false
 	}
 	if isNonEditableContainerOrStaticRole(t.role) {
-		return isTerminalAllowlistBundle(t.bundleID)
+		return isBlindPasteAllowlistBundle(t.bundleID)
 	}
 
-	// Unknown or custom element role: require an editable indicator or terminal allowlist.
-	return hasMarkerRange || isTerminalAllowlistBundle(t.bundleID)
+	// Unknown or custom element role: require an editable indicator or blind-paste allowlist.
+	return hasMarkerRange || isBlindPasteAllowlistBundle(t.bundleID)
 }
 
 type pasteVerifier interface {
