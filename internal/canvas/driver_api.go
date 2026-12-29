@@ -245,7 +245,7 @@ func hasRetryablePatchError(respJSON json.RawMessage) bool {
 		return false
 	}
 	for _, r := range parsed.Results {
-		if !r.Applied && (r.Error == ErrCodeRevisionConflict || r.Error == ErrCodeSegmentLiveLocked || r.Error == ErrCodeTruncatedDraft) {
+		if !r.Applied && (r.Error == ErrCodeRevisionConflict || r.Error == ErrCodeSegmentLiveLocked || r.Error == ErrCodeTruncatedDraft || r.Error == ErrCodeReplaceAllNotFinal) {
 			return true
 		}
 	}

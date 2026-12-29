@@ -2,10 +2,12 @@ package pipeline
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2394,4 +2396,61 @@ func TestLiveCanvasFinalSubsumedDedupAndReplaceAllPipeline(t *testing.T) {
 			awaitPhase(t, sub, domain.CapsuleIdle)
 		})
 	}
+}
+
+func TestLiveCanvasFinalShrinkWarningLog(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	const longRaw = "我希望正式版本打开设置页之后摇晃手机会出现一个隐藏选项点进去打开开发者模式菜单方便排查问题也可以自己装开发包只要正式版有个配置项控制即可"
+	const shortOut = "正式版留个配置项。"
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				if !turn.Final {
+					return canvas.TurnMeta{Driver: "codex", EarlyExit: true}, nil
+				}
+				args, _ := json.Marshal(map[string]any{
+					"ops": []map[string]any{
+						{"op": "replace_all", "display_text": shortOut, "kind": "self_edit"},
+					},
+				})
+				onTool(ctx, "subtitle_patch", args)
+				return canvas.TurnMeta{Driver: "codex", EarlyExit: true}, nil
+			},
+		}, nil
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, _ := canvasTestFixture(t, factory, nil, native, &fakePolishClient{}, func(s *domain.Settings) {
+		s.LiveCanvas = true
+		s.DisablePolishFastPath = true
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.canvasMu.Lock()
+	cs := ctrl.activeCanvas
+	ctrl.canvasMu.Unlock()
+	if cs == nil {
+		t.Fatal("expected active canvas session")
+	}
+	cs.doc.AddDraft(longRaw, false)
+	res := cs.flushAndCommit(t.Context(), longRaw)
+	if res.flushErr != nil || !res.finalApplied {
+		t.Fatalf("flushAndCommit failed: err=%v finalApplied=%v", res.flushErr, res.finalApplied)
+	}
+	// Explicit self_edit is preserved verbatim while still logging a diagnostic warning.
+	if res.text != shortOut {
+		t.Fatalf("expected explicit self_edit preserved, got %q want %q", res.text, shortOut)
+	}
+	if !strings.Contains(logBuf.String(), "final_output_shrunk") {
+		t.Fatalf("expected final_output_shrunk warning in log, got:\n%s", logBuf.String())
+	}
+	_ = ctrl.CancelRecording(t.Context())
+	awaitPhase(t, sub, domain.CapsuleIdle)
 }
