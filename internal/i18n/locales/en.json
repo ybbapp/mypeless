@@ -1248,6 +1248,7 @@
   "settings.polishStyleStructured": "Structured",
   "settings.pressKeyCombination": "Press a key combination...",
   "settings.provider": "Provider",
+  "settings.recordShortcut": "Record Shortcut",
   "settings.refreshDiagnostics": "Check again",
   "settings.removeCredential": "Remove API key",
   "settings.removeTranslationTarget": "Remove translation target",

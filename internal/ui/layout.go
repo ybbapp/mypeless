@@ -261,22 +261,12 @@ func renderWorkspace(s *appState) {
 						})
 					})
 
-					// Right: recording controls ONLY on Home or while actively recording/processing
+					// Right: recording status/stop control ONLY while actively recording/processing
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
 						isActiveDictation := func() bool {
 							ph := s.snap.Get().Capsule.Phase
 							return ph == domain.CapsuleListening || ph == domain.CapsuleTranscribing || ph == domain.CapsulePolishing || ph == domain.CapsuleInjecting
 						}
-						mygoui.Show(func() bool { return s.page.Get() == PageHome && !isActiveDictation() }, func() {
-							open := mygoui.NewSignal(false)
-							mygoui.Button(t(s.tr, lang, "intro.start")).OnClick(func() { open.Set(true) })
-							mygoui.Dialog(open, func(panel mygoui.Element) {
-								panel.Style(style.Width(512), style.Padding(24), style.Gap(18))
-								mygoui.Text(t(s.tr, lang, "trial.title")).Style(sectionTitleStyle)
-								renderTrial(s, lang, mygoui.NewSignal(false))
-								mygoui.Button(t(s.tr, lang, "common.close")).OnClick(func() { open.Set(false) })
-							})
-						})
 						mygoui.Show(isActiveDictation, func() {
 							mygoui.Show(func() bool { return s.snap.Get().Capsule.Phase == domain.CapsuleListening }, func() {
 								mygoui.Button(t(s.tr, lang, "home.stopRecording")).Style(

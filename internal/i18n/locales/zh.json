@@ -1248,6 +1248,7 @@
   "settings.polishStyleStructured": "结构化",
   "settings.pressKeyCombination": "按下组合键...",
   "settings.provider": "服务商",
+  "settings.recordShortcut": "录制快捷键",
   "settings.refreshDiagnostics": "重新检查",
   "settings.removeCredential": "移除 API 密钥",
   "settings.removeTranslationTarget": "删除翻译目标",

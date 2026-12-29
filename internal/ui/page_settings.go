@@ -2639,7 +2639,7 @@ func renderDictationHotkeyControls(s *appState, lang domain.Language) {
 	mygoui.Show(isCustom.Get, func() {
 		mygoui.Column().Style(subtleCardStyle, style.Gap(12), style.Padding(12, 14)).Children(func() {
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				mygoui.ShortcutRecorder(recSig).
+				rec := mygoui.ShortcutRecorder(recSig).
 					Label(pttLabel + " Shortcut").
 					Validate(func(ks mygoui.KeyShortcut) error {
 						cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
@@ -2650,8 +2650,9 @@ func renderDictationHotkeyControls(s *appState, lang domain.Language) {
 						cand.DoubleTap = cur.DoubleTap
 						cand.DoubleTapHold = cur.DoubleTapHold
 						return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
-					}).
-					Style(style.Width(210))
+					})
+				setShortcutPlaceholder(s, rec)
+				rec.Style(style.Width(210))
 
 				for _, preset := range singleKeyPresets {
 					pr := preset

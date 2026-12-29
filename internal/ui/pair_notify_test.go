@@ -271,7 +271,7 @@ func TestHandlePairNotificationClickRouting(t *testing.T) {
 
 	// Warm click from Home switches back to Config Center pairing card.
 	syncClick(t, tt, "首页")
-	waitFor(t, tt, "back home", func() bool { return tt.HasText("开始试说") })
+	waitFor(t, tt, "back home", func() bool { return tt.HasText("开始录音") && !tt.HasText("开始试说") })
 	if !HandlePairNotificationClick("pair-req:dev-iphone", nav, func() { showCount++ }) {
 		t.Fatal("expected warm click to be handled")
 	}

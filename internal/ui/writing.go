@@ -51,6 +51,14 @@ func renderWritingContextCard(s *appState, lang domain.Language) {
 	})
 }
 
+func setShortcutPlaceholder(s *appState, rec *mygoui.ShortcutRecorderElement) {
+	mygoui.Watch(func() string {
+		return t(s.tr, s.lang.Get(), "settings.recordShortcut")
+	}, func(v, _ string) {
+		rec.Placeholder(v)
+	})
+}
+
 func renderOutputOptions(s *appState, lang domain.Language) {
 	mygoui.Text(s.TPeek("settings.outputOptions")).Style(sectionTitleStyle)
 	cfg := s.settingsDraft.Peek()
@@ -66,13 +74,15 @@ func renderOutputOptions(s *appState, lang domain.Language) {
 	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
 		label := s.TPeek("settings.translateHotkey")
 		mygoui.Text(label).Style(style.FontSize(13), style.FontWeight(style.Medium))
-		mygoui.ShortcutRecorder(shortcut).Label(label).Validate(func(ks mygoui.KeyShortcut) error {
+		rec := mygoui.ShortcutRecorder(shortcut).Label(label).Validate(func(ks mygoui.KeyShortcut) error {
 			next, ok := keyShortcutToBinding(ks, domain.HotkeyTranslate, binding.Toggle)
 			if !ok {
 				return domain.ErrInvalidConfig
 			}
 			return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyTranslate, next, lang)
-		}).Style(style.Width(200))
+		})
+		setShortcutPlaceholder(s, rec)
+		rec.Style(style.Width(200))
 	})
 
 	opts := translationLanguageOptions(lang)

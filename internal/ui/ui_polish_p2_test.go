@@ -906,3 +906,43 @@ func TestPhase2Phase3VisualScreenshots(t *testing.T) {
 		saveUITestPNG(t, tt, dir, "05-vocab-blocked-light.png")
 	}
 }
+
+func TestHomeHeaderNoDuplicateRecordButtonAndLocalizedShortcutPlaceholder(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Hotkeys = domain.HotkeyConfig{
+		Bindings: []domain.HotkeyBinding{
+			{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTap: true},
+		},
+	}
+
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 1080, 760)
+	waitFor(t, tt, "home idle loaded", func() bool { return tt.HasText("开始录音") })
+	if tt.HasText("开始试说") {
+		t.Fatal("home idle header must not duplicate recording button with '开始试说'")
+	}
+
+	// While actively listening, the top bar shows the stop control.
+	ctrl.mu.Lock()
+	ctrl.snap.Capsule.Phase = domain.CapsuleListening
+	ctrl.publishLocked(false)
+	ctrl.mu.Unlock()
+	waitFor(t, tt, "listening shows stop button in header", func() bool { return tt.HasText("停止录音") })
+
+	ctrl.mu.Lock()
+	ctrl.snap.Capsule.Phase = domain.CapsuleIdle
+	ctrl.publishLocked(false)
+	ctrl.mu.Unlock()
+	waitFor(t, tt, "idle returns to start button", func() bool { return tt.HasText("开始录音") && !tt.HasText("停止录音") })
+
+	// Navigate to System & Devices -> Shortcuts & Output where translate shortcut recorder has no binding.
+	syncClick(t, tt, "系统与设备")
+	waitFor(t, tt, "translate shortcut recorder visible", func() bool { return tt.HasText("听写并翻译快捷键") })
+	if tt.HasText("Record Shortcut") {
+		t.Fatal("Chinese UI must not show English 'Record Shortcut' placeholder on shortcut recorder")
+	}
+	if !tt.HasText("录制快捷键") {
+		t.Fatal("Chinese UI must show localized '录制快捷键' placeholder on empty shortcut recorder")
+	}
+	assertNoReactiveBugs(t, tt)
+}
