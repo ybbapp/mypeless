@@ -66,7 +66,7 @@ func TestScreenSplit(t *testing.T) {
 	if !v.remote.desktop.open {
 		t.Fatal("expected availableScreen to auto-open pure screen mode")
 	}
-	if msg := v.last(); msg.Action != "start" || msg.Zoom != 2.2 || msg.Follow == nil || !*msg.Follow {
+	if msg := v.last(); msg.Action != "start" || msg.Zoom != 1 || msg.Follow == nil || *msg.Follow {
 		t.Fatal(msg)
 	}
 	v.bounds("桌面画面")
@@ -618,91 +618,6 @@ func TestZeroCopyResultZeroDoesNotFallbackToNV12OrFlickerTexture(t *testing.T) {
 	}
 	if f.textureDisabled {
 		t.Fatal("expected textureDisabled to remain false on result==0 frames")
-	}
-}
-
-func TestTwoFingerPinchPreviewThrottlesAndPersistsOnceOnEnd(t *testing.T) {
-	now := time.Unix(6000, 0)
-	v := render(t, func(a *app) {
-		a.now = func() time.Time { return now }
-	})
-	v.Resize(1180, 820)
-	v.Frame()
-	v.message(availableScreen)
-	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
-	v.Frame()
-
-	v.messages = nil
-	startRev := v.remote.revision.Peek()
-
-	// Begin two-finger gesture at spread=100pt, then pinch outward to 2.15x across multiple frames.
-	v.remote.handleTwoFingerGesture(now, "begin", 500, 400, 100, 0, 0, false)
-	now = now.Add(16 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "move", 500, 400, 130, 0, 0, false) // locked pinch (dSpread=30 >= 14)
-	if !v.remote.twoFinger.isPinching() || !v.remote.desktop.pinchPreviewActive {
-		t.Fatalf("expected PinchZoomLocked and active preview: state=%v preview=%v", v.remote.twoFinger.state, v.remote.desktop.pinchPreviewActive)
-	}
-	// Rapid 16ms frames within 120ms throttle window must NOT send extra remote zoom commands or refresh/persist prefs.
-	for i := 1; i <= 4; i++ {
-		now = now.Add(16 * time.Millisecond)
-		v.remote.handleTwoFingerGesture(now, "move", 500, 400, 130+float64(i)*21, 0, 0, false) // reaches 214pt -> 2.14x
-	}
-	if v.remote.revision.Peek() != startRev {
-		t.Fatalf("pinch preview must not trigger full UI refresh() mid-gesture: startRev=%d now=%d", startRev, v.remote.revision.Peek())
-	}
-	if v.remote.prefs.ScreenZoom != 0 && v.remote.prefs.ScreenZoom != 1 {
-		t.Fatalf("pinch preview must not persist ScreenZoom mid-gesture, got %v", v.remote.prefs.ScreenZoom)
-	}
-	zoomPreviewMsgs := 0
-	for _, m := range v.messages {
-		if m.Type == "screen" && m.Action == "zoom" {
-			zoomPreviewMsgs++
-		}
-	}
-	if zoomPreviewMsgs != 1 {
-		t.Fatalf("expected exactly 1 throttled preview zoom command within 120ms window, got %d (%+v)", zoomPreviewMsgs, v.messages)
-	}
-
-	// After 120ms, next move sends one more throttled preview sync.
-	now = now.Add(130 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "move", 500, 400, 215, 0, 0, false) // 2.15x (within ±0.08 of 2.2x)
-	zoomPreviewMsgs = 0
-	for _, m := range v.messages {
-		if m.Type == "screen" && m.Action == "zoom" {
-			zoomPreviewMsgs++
-		}
-	}
-	if zoomPreviewMsgs != 2 {
-		t.Fatalf("expected 2nd throttled preview zoom after 120ms, got %d", zoomPreviewMsgs)
-	}
-
-	// End pinch -> snaps 2.15x to 2.2x, clears preview, persists prefs ONCE, refreshes UI so dual buttons sync.
-	now = now.Add(16 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "end", 500, 400, 215, 0, 0, false)
-	v.Frame()
-	if v.remote.desktop.pinchPreviewActive {
-		t.Fatal("expected pinchPreviewActive cleared after end")
-	}
-	if v.remote.desktop.zoom != 2.2 || v.remote.prefs.ScreenZoom != 2.2 || v.remote.prefs.ScreenZoomLevel != 2.2 {
-		t.Fatalf("expected snapped & persisted zoom=2.2, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
-	}
-	if v.remote.revision.Peek() <= startRev {
-		t.Fatalf("expected UI refresh once on PinchEnd to sync dual zoom buttons: start=%d now=%d", startRev, v.remote.revision.Peek())
-	}
-	// Dual zoom controls remain intact and synchronized.
-	v.bounds("缩放")
-	v.bounds("2.2×")
-
-	// Pinching back down <= 1.12x auto-resets to 1.0x while preserving remembered ScreenZoomLevel (2.2x).
-	now = now.Add(200 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "begin", 500, 400, 220, 0, 0, false)
-	now = now.Add(20 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "move", 500, 400, 108, 0, 0, false) // 2.2 * 108/220 = 1.08 <= 1.12
-	now = now.Add(20 * time.Millisecond)
-	v.remote.handleTwoFingerGesture(now, "end", 500, 400, 108, 0, 0, false)
-	v.Frame()
-	if v.remote.desktop.zoom != 1.0 || v.remote.prefs.ScreenZoom != 1.0 || v.remote.prefs.ScreenZoomLevel != 2.2 {
-		t.Fatalf("expected <=1.12x pinch to reset to 1.0x while keeping remembered 2.2x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
 	}
 }
 

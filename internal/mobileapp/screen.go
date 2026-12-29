@@ -574,12 +574,12 @@ type desktopView struct {
 	toastCancel               func()
 	soloConfirmArmed          bool
 	soloConfirmCancel         func()
-	zoom                      float64
-	pinchPreviewActive        bool
-	pinchPreviewZoom          float64
-	pinchBaseZoom             float64
-	pinchLastSyncAt           time.Time
+	zoom                      float64 // Remote loupe, controlled by the fullscreen buttons.
+	viewScale                 float64
+	viewOffsetX, viewOffsetY  float32
+	viewportBadge             *ui.Signal[int]
 	pinchIdleCancel           func()
+	pinchCenter               ui.Point
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
 	texture                   *native.Texture
@@ -593,18 +593,6 @@ type desktopView struct {
 	lastScreenMetrics         screenLiveMetrics
 	debugDiagOpen             bool
 	debugDiag                 *debugDiagState
-}
-
-func (v *desktopView) pinchVisualScale() float32 {
-	if !v.pinchPreviewActive || v.pinchPreviewZoom <= 0 {
-		return 1
-	}
-	streamZoom := v.state.Zoom
-	if streamZoom < 1 {
-		streamZoom = max(1, v.zoom)
-	}
-	scale := v.pinchPreviewZoom / streamZoom
-	return float32(min(4.0, max(0.35, scale)))
 }
 
 func (v *desktopView) isLargeScreen() bool {
@@ -876,6 +864,9 @@ func (a *app) selectDisplay(id uint32) {
 		return
 	}
 	a.cancelSoloDisplayConfirm()
+	if id != a.activeDisplayID() {
+		a.resetDesktopViewport()
+	}
 	a.pad.send(command{Type: "screen", Action: "select-display", DisplayID: id})
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
@@ -910,13 +901,12 @@ func (v *desktopView) resetSession() {
 	if v.soloConfirmCancel != nil {
 		v.soloConfirmCancel()
 	}
-	if v.pinchIdleCancel != nil {
-		v.pinchIdleCancel()
-	}
+	v.cancelFallbackPinch()
 	if v.retryCancel != nil {
 		v.retryCancel()
 	}
 	*v = desktopView{
+		viewScale: 1,
 		tabletKnown:         v.tabletKnown,
 		tablet:              v.tablet,
 		physicalOrientation: v.physicalOrientation,
@@ -1030,22 +1020,7 @@ func (a *app) cycleScreenQuality() {
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
 	}
-	if a.desktop.open && a.desktop.notice == "" {
-		zoom := a.desktop.zoom
-		if zoom < 1 {
-			zoom = 1
-		}
-		follow := zoom > 1
-		manual := a.isManualScreenQuality()
-		a.pad.send(command{
-			Type:          "screen",
-			Action:        "zoom",
-			Zoom:          zoom,
-			Follow:        &follow,
-			MaxEdge:       a.preferredMaxEdge(),
-			ManualQuality: &manual,
-		})
-	}
+	a.sendScreenQuality(a.preferredMaxEdge())
 	a.refresh()
 }
 
@@ -1093,15 +1068,7 @@ func (a *app) cycleScreenZoomLevel() {
 }
 
 func (a *app) resolvedStartZoom() float64 {
-	if a.prefs.ScreenZoom >= 1 && a.prefs.ScreenZoom <= 4 {
-		return a.prefs.ScreenZoom
-	}
-	// Tablets / iPads / unfolded foldables default to 1x full Retina desktop;
-	// phones default to 2.2x cursor magnifier for legibility.
-	if a.desktop.isLargeScreen() {
 		return 1
-	}
-	return 2.2
 }
 
 func (v *desktopView) blockScroll(now time.Time) bool {
@@ -1139,13 +1106,10 @@ func (a *app) closeScreen() {
 		a.syncOrientation()
 		return
 	}
+	a.resetDesktopViewport()
 	a.stopFeed()
 	a.clearScreenToast()
 	a.cancelSoloDisplayConfirm()
-	if a.desktop.pinchIdleCancel != nil {
-		a.desktop.pinchIdleCancel()
-		a.desktop.pinchIdleCancel = nil
-	}
 	if a.desktop.retryCancel != nil {
 		a.desktop.retryCancel()
 		a.desktop.retryCancel = nil
@@ -1153,6 +1117,7 @@ func (a *app) closeScreen() {
 	keepExitLandscape := a.shouldKeepExitLandscape(a.desktop.isLandscape())
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
+		viewScale:           1,
 		state:               a.desktop.state,
 		autoOpened:          a.desktop.autoOpened,
 		userExitedToHome:    a.desktop.userExitedToHome,
@@ -1247,7 +1212,11 @@ func (a *app) updateScreen(state screenState) {
 	v := &a.desktop
 	wasActive := v.state.Active
 	prevW, prevH := v.state.Width, v.state.Height
+	prevDisplay := a.activeDisplayID()
 	v.state = state
+	if v.open && prevDisplay != 0 && a.activeDisplayID() != prevDisplay {
+		a.resetDesktopViewport()
+	}
 	a.bumpTouchBar()
 	if v.feed != nil && state.Active {
 		v.feed.dimensions.Store(&state)
@@ -1265,13 +1234,6 @@ func (a *app) updateScreen(state screenState) {
 		a.screenFailure("screen_unavailable")
 	case !state.Active && wasActive && v.notice == "":
 		a.closeScreen()
-	case state.Active && state.Zoom >= 1 && state.Zoom <= 4:
-		v.zoom = state.Zoom
-		if state.Active != wasActive || state.Width != prevW || state.Height != prevH {
-			a.refresh()
-		} else {
-			a.bumpTouchBar()
-		}
 	default:
 		if state.Active != wasActive || state.Width != prevW || state.Height != prevH {
 			a.refresh()
@@ -1281,98 +1243,8 @@ func (a *app) updateScreen(state screenState) {
 	}
 }
 
-func (a *app) screenZoomPreview(zoom float64) {
-	v := &a.desktop
-	z := min(4.0, max(1.0, zoom))
-	v.pinchPreviewActive = true
-	v.pinchPreviewZoom = z
-	if v.surface != nil {
-		v.surface.Repaint()
-	}
-	if v.notice != "" {
-		return
-	}
-	follow := z > 1.01
-	a.pad.send(command{Type: "screen", Action: "zoom", Zoom: z, Follow: &follow})
-}
-
-func (a *app) cancelPinchPreview() {
-	v := &a.desktop
-	if v.pinchIdleCancel != nil {
-		v.pinchIdleCancel()
-		v.pinchIdleCancel = nil
-	}
-	if v.pinchPreviewActive {
-		v.pinchPreviewActive = false
-		v.pinchPreviewZoom = 0
-		if v.surface != nil {
-			v.surface.Repaint()
-		}
-	}
-}
-
-func (a *app) commitPinchZoom(finalZoom float64) {
-	v := &a.desktop
-	if v.pinchIdleCancel != nil {
-		v.pinchIdleCancel()
-		v.pinchIdleCancel = nil
-	}
-	v.pinchPreviewActive = false
-	v.pinchPreviewZoom = 0
-	snapped := snapPinchZoom(finalZoom)
-	if snapped <= 1.01 && v.zoom > 1.01 && a.prefs.ScreenZoomLevel < 1.2 {
-		a.prefs.ScreenZoomLevel = v.zoom
-	}
-	a.screenZoom("zoom", snapped)
-}
-
-func (a *app) handlePinchFallback(scale float64, now time.Time) {
-	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
-		return
-	}
-	// If the native single-arbiter two-finger stream is actively driving this
-	// gesture, ignore competing raw mygo PointerZoom callbacks.
-	if a.twoFinger.isActive() {
-		return
-	}
-	v := &a.desktop
-	if !v.pinchPreviewActive {
-		base := v.zoom
-		if base < 1 {
-			base = 1
-		}
-		v.pinchBaseZoom = base
-		v.pinchPreviewZoom = base
-		v.pinchPreviewActive = true
-		v.pinchLastSyncAt = time.Time{}
-	}
-	next := min(4.0, max(1.0, v.pinchPreviewZoom*scale))
-	v.pinchPreviewZoom = next
-	if v.surface != nil {
-		v.surface.Repaint()
-	}
-	if v.pinchLastSyncAt.IsZero() || now.Sub(v.pinchLastSyncAt) >= pinchSyncThrottleInterval {
-		v.pinchLastSyncAt = now
-		a.screenZoomPreview(next)
-	}
-	if v.pinchIdleCancel != nil {
-		v.pinchIdleCancel()
-		v.pinchIdleCancel = nil
-	}
-	if schedule := a.blurAfterFn(nil); schedule != nil {
-		v.pinchIdleCancel = schedule(160*time.Millisecond, func() {
-			v.pinchIdleCancel = nil
-			if v.pinchPreviewActive {
-				a.commitPinchZoom(v.pinchPreviewZoom)
-			}
-		})
-	}
-}
-
 func (a *app) screenZoom(action string, zoom float64) {
 	v := &a.desktop
-	v.pinchPreviewActive = false
-	v.pinchPreviewZoom = 0
 	v.zoom = min(4, max(1, zoom))
 	if v.zoom <= 1.01 {
 		v.cursor.Lens = nil
@@ -1434,6 +1306,7 @@ func (a *app) startScreenAttempt(isRetry bool) {
 	if !isRetry {
 		v.startRetries = 0
 	}
+	a.resetDesktopViewport()
 	a.stopFeed()
 	v.vpad.beginSession(a.currentTime())
 	v.open, v.notice, v.noticeCode = true, "", ""
@@ -1503,20 +1376,7 @@ func (a *app) decodeScreen(peer *client, f *screenFeed) {
 		a.desktop.videoCapsLoaded = true
 		nextEdge := a.preferredMaxEdge()
 		if a.desktop.open && a.desktop.notice == "" && a.screenQualityPreset() == screenQualityAuto && nextEdge != prevEdge {
-			zoom := a.desktop.zoom
-			if zoom < 1 {
-				zoom = 1
-			}
-			follow := zoom > 1
-			manual := false
-			a.pad.send(command{
-				Type:          "screen",
-				Action:        "zoom",
-				Zoom:          zoom,
-				Follow:        &follow,
-				MaxEdge:       nextEdge,
-				ManualQuality: &manual,
-			})
+			a.sendScreenQuality(nextEdge)
 		}
 	})
 	if runtime.GOOS == "ios" {

@@ -471,22 +471,22 @@ func TestVirtualTrackpadTwoFingerGesturesAndNoFlashOnRightClick(t *testing.T) {
 		t.Fatalf("expected linger after scroll end, got %v", v.remote.desktop.vpad.phase)
 	}
 
-	// 3. Two-finger pinch shows pinch mode with live zoom and preserves dual zoom buttons.
+	// 3. Pinch dismisses the lingering overlay and moves only the local viewport.
 	v.remote.handleTwoFingerGesture(v.remote.now(), "begin", cx, cy, 100, 0, 0, false)
 	v.Advance(16 * time.Millisecond)
 	v.remote.handleTwoFingerGesture(v.remote.now(), "move", cx, cy, 180, 0, 0, false)
 	v.Advance(140 * time.Millisecond)
-	if v.remote.desktop.vpad.phase != vpadVisible || v.remote.desktop.vpad.mode != vpadModePinch || v.remote.desktop.vpad.pinchZoom <= 1.2 {
-		t.Fatalf("expected visible pinch vpad, got phase=%v mode=%v zoom=%v",
-			v.remote.desktop.vpad.phase, v.remote.desktop.vpad.mode, v.remote.desktop.vpad.pinchZoom)
+	if pad := v.remote.desktop.vpad; pad.phase != vpadIdle || pad.alpha != 0 {
+		t.Fatalf("local pinch must leave the stage clear: phase=%v alpha=%v", pad.phase, pad.alpha)
 	}
 	v.remote.handleTwoFingerGesture(v.remote.now(), "end", cx, cy, 180, 0, 0, false)
 	v.Frame()
-	// Both "缩放" toggle and zoom level button must remain intact on the side rail.
 	v.bounds("缩放")
-	if v.remote.desktop.zoom <= 1.01 {
-		t.Fatalf("expected committed pinch zoom > 1, got %v", v.remote.desktop.zoom)
+	v.bounds("2.2×")
+	if v.remote.desktop.viewScale != 1.8 || v.remote.desktop.zoom != 1 {
+		t.Fatalf("expected 1.8x local view and disabled loupe, got viewport=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.zoom)
 	}
+
 }
 
 func TestVirtualTrackpadDisabledAndHideGuards(t *testing.T) {
@@ -638,15 +638,12 @@ func TestVirtualTrackpadQuietAfterIntroAndSessionReset(t *testing.T) {
 		}
 		v.onPointerRelease(false, t3.Add(180*time.Millisecond))
 
-		// Two-finger scroll and pinch after intro stay silent too.
+		// Two-finger remote scrolling after intro stays silent too.
 		v.onTwoFingerScroll(ui.Point{X: 500, Y: 380}, 0, 24, stage, true, t3.Add(220*time.Millisecond))
 		if v.showPadChrome || v.phase != vpadIdle || v.alpha != 0 {
 			t.Fatalf("two-finger scroll after intro must stay silent: chrome=%v phase=%v alpha=%v", v.showPadChrome, v.phase, v.alpha)
 		}
-		v.onTwoFingerPinch(ui.Point{X: 500, Y: 380}, 1, 2.2, stage, true, t3.Add(260*time.Millisecond))
-		if v.showPadChrome || v.phase != vpadIdle || v.alpha != 0 {
-			t.Fatalf("two-finger pinch after intro must stay silent: chrome=%v phase=%v alpha=%v", v.showPadChrome, v.phase, v.alpha)
-		}
+
 
 		// Drag Edge-Glide STILL works after intro with showPadChrome=false (edge glow ONLY, no big pad box!).
 		t4 := t0.Add(7 * time.Second)

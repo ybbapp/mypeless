@@ -457,6 +457,13 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	remote.gestureGen++
 	remote.suppressUntil = now.Add(180 * time.Millisecond)
 	remote.pad.release(now, true)
+	if !tap && remote.desktop.open && remote.desktop.viewScale > viewportPanThreshold {
+		remote.pad.velocity, remote.pad.scrollVelocity = point{}, point{}
+		stage := remote.vpadStageRect()
+		remote.desktop.vpad.reset()
+		remote.desktop.panViewport(stage, delta.x, delta.y)
+		return
+	}
 	remote.pad.twoFingers(delta, tap)
 	if !tap {
 		remote.pad.coolArrows(now, scrollCooldown)
@@ -468,18 +475,18 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 }
 
 func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, spread, dx, dy float64, tap bool) {
+	v := &remote.desktop
 	if phase == "" {
-		if !remote.desktop.blockScroll(now) {
+		if !v.blockScroll(now) {
 			remote.twoFingers(now, point{dx, dy}, tap)
 		}
 		return
 	}
 	if phase == "cancel" {
-		remote.twoFinger.end(now, true)
-		remote.cancelPinchPreview()
-		remote.desktop.vpad.onTwoFingerEnd(true, now)
-		if remote.desktop.surface != nil {
-			remote.desktop.surface.Repaint()
+		remote.cancelTwoFingerGesture(now)
+		v.vpad.onTwoFingerEnd(true, now)
+		if v.surface != nil {
+			v.surface.Repaint()
 		}
 		if remote.padLoop != nil {
 			remote.padLoop.Start()
@@ -488,15 +495,13 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 	}
 	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() {
 		if phase == "end" {
-			remote.twoFinger.end(now, true)
-			remote.cancelPinchPreview()
-			remote.desktop.vpad.onTwoFingerEnd(true, now)
+			remote.cancelTwoFingerGesture(now)
+			v.vpad.onTwoFingerEnd(true, now)
 		}
 		return
 	}
 	if remote.pad.threeFingerDragging || now.Before(remote.pad.threeFingerCoolUntil) {
-		remote.twoFinger.end(now, true)
-		remote.cancelPinchPreview()
+		remote.cancelTwoFingerGesture(now)
 		return
 	}
 	remote.lastActivity = now
@@ -504,39 +509,44 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 	case "begin":
 		remote.gestureGen++
 		remote.pad.release(now, true)
-		allowPinch := remote.desktop.open && remote.desktop.notice == ""
-		baseZoom := remote.desktop.zoom
-		if baseZoom < 1 {
-			baseZoom = 1
+		allowPinch := v.open && v.notice == ""
+		if allowPinch {
+			v.cancelFallbackPinch()
+			remote.pad.velocity, remote.pad.scrollVelocity = point{}, point{}
 		}
-		remote.twoFinger.begin(cx, cy, spread, now, allowPinch, baseZoom)
+		remote.twoFinger.begin(cx, cy, spread, now, allowPinch, v.viewScale)
+		remote.twoFinger.localPan = allowPinch && v.viewScale > viewportPanThreshold
 	case "move":
+		previous := remote.twoFinger.lastCenter
+		arbitrating := remote.twoFinger.state == twoFingerArbitrating
 		action := remote.twoFinger.move(cx, cy, spread, now)
 		switch action.kind {
 		case twoFingerActionPinchPreview:
-			v := &remote.desktop
-			v.pinchPreviewActive = true
-			v.pinchPreviewZoom = action.previewZoom
-			if !remote.shouldHideVirtualTrackpad() {
-				v.vpad.onTwoFingerPinch(remote.vpadLocalFromWindow(cx, cy), remote.twoFinger.baseZoom, action.previewZoom, remote.vpadStageRect(), v.isTablet(), now)
-				if remote.padLoop != nil {
-					remote.padLoop.Start()
-				}
+			if arbitrating {
+				previous = remote.twoFinger.startCenter
 			}
-			if v.surface != nil {
-				v.surface.Repaint()
-			}
-			if action.syncRemote {
-				remote.screenZoomPreview(action.previewZoom)
-			}
+			stage := remote.vpadStageRect()
+			from := remote.vpadLocalFromWindow(previous.x, previous.y)
+			to := remote.vpadLocalFromWindow(cx, cy)
+			v.vpad.reset()
+			v.scaleViewport(stage, from, to, action.previewZoom)
 		case twoFingerActionScroll:
+			if remote.twoFinger.localPan {
+				if arbitrating {
+					previous = remote.twoFinger.startCenter
+				}
+				stage := remote.vpadStageRect()
+				v.vpad.reset()
+				v.panViewport(stage, cx-previous.x, cy-previous.y)
+				return
+			}
 			remote.pad.twoFingers(point{action.dx, action.dy}, false)
 			remote.pad.coolArrows(now, scrollCooldown)
 			remote.pad.twoFingerScrollUntil = now.Add(360 * time.Millisecond)
 			if !remote.shouldHideVirtualTrackpad() {
-				remote.desktop.vpad.onTwoFingerScroll(remote.vpadLocalFromWindow(cx, cy), action.dx, action.dy, remote.vpadStageRect(), remote.desktop.isTablet(), now)
-				if remote.desktop.surface != nil {
-					remote.desktop.surface.Repaint()
+				v.vpad.onTwoFingerScroll(remote.vpadLocalFromWindow(cx, cy), action.dx, action.dy, remote.vpadStageRect(), v.isTablet(), now)
+				if v.surface != nil {
+					v.surface.Repaint()
 				}
 			}
 			if remote.padLoop != nil {
@@ -545,10 +555,10 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 		}
 	case "end":
 		action := remote.twoFinger.end(now, false)
-		remote.desktop.vpad.onTwoFingerEnd(false, now)
-		if remote.desktop.vpad.phase == vpadLinger {
-			if remote.desktop.surface != nil {
-				remote.desktop.surface.Repaint()
+		v.vpad.onTwoFingerEnd(false, now)
+		if v.vpad.phase == vpadLinger {
+			if v.surface != nil {
+				v.surface.Repaint()
 			}
 			if remote.padLoop != nil {
 				remote.padLoop.Start()
@@ -558,8 +568,11 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 		case twoFingerActionTap:
 			remote.pad.twoFingers(point{}, true)
 		case twoFingerActionPinchEnd:
-			remote.commitPinchZoom(action.finalZoom)
+			v.finishViewportPinch()
 		case twoFingerActionScrollEnd:
+			if remote.twoFinger.localPan {
+				return
+			}
 			sign := remote.pad.scrollSign()
 			remote.pad.scrollVelocity = point{action.scrollVel.x * sign, action.scrollVel.y * sign}
 			remote.pad.ticked = now
@@ -570,10 +583,16 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 	}
 }
 
+func (remote *app) cancelTwoFingerGesture(now time.Time) {
+	if remote.twoFinger.isPinching() {
+		remote.desktop.finishViewportPinch()
+	}
+	remote.twoFinger.end(now, true)
+}
+
 func (remote *app) threeFingers(now time.Time, phase string, delta point) {
 	if phase == "begin" && remote.twoFinger.isActive() {
-		remote.twoFinger.end(now, true)
-		remote.cancelPinchPreview()
+		remote.cancelTwoFingerGesture(now)
 	}
 	if phase == "end" {
 		if remote.pad.threeFingerDragging {

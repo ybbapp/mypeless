@@ -167,7 +167,7 @@ func containImageRect(container ui.Rect, imgW, imgH int) ui.Rect {
 func projectCursorToFrame(nx, ny float64, lens *domain.ScreenCursorLens) (float64, float64) {
 	nx = min(1, max(0, nx))
 	ny = min(1, max(0, ny))
-	if lens == nil || lens.SrcW <= 0 || lens.SrcH <= 0 || lens.DstW <= 0 || lens.DstH <= 0 {
+	if !validCursorLens(lens) {
 		return nx, ny
 	}
 	u := (nx - lens.SrcX) / lens.SrcW
@@ -177,12 +177,69 @@ func projectCursorToFrame(nx, ny float64, lens *domain.ScreenCursorLens) (float6
 	return min(1, max(0, lens.DstX+u*lens.DstW)), min(1, max(0, lens.DstY+v*lens.DstH))
 }
 
+func validCursorLens(lens *domain.ScreenCursorLens) bool {
+	return lens != nil && lens.SrcW > 0 && lens.SrcH > 0 && lens.DstW > 0 && lens.DstH > 0
+}
+
+func (v *desktopView) activeLoupe() *domain.ScreenCursorLens {
+	if v.zoom > 1.01 && validCursorLens(v.cursor.Lens) {
+		return v.cursor.Lens
+	}
+	return nil
+}
+
+func (v *desktopView) frameSize() (int, int) {
+	if v.texture != nil {
+		if w, h := v.texture.Size(); w > 0 && h > 0 {
+			return int(w), int(h)
+		}
+	} else if v.bitmap != nil {
+		return v.bitmap.Size()
+	}
+	return v.state.Width, v.state.Height
+}
+
+// loupePointerDelta latches the lens geometry at press so movement of the
+// composited lens during a drag cannot change which gesture owns the finger.
+func (a *app) loupePointerDelta(stage ui.Rect, at point, lens *domain.ScreenCursorLens) func(point, point) point {
+	v := &a.desktop
+	frame := v.viewportFrameRect(stage)
+	if frame.W <= 0 || frame.H <= 0 {
+		return nil
+	}
+	normalized := func(p point) point {
+		return point{(p.x - float64(frame.X)) / float64(frame.W), (p.y - float64(frame.Y)) / float64(frame.H)}
+	}
+	inside := normalized(at)
+	if inside.x < lens.DstX || inside.x > lens.DstX+lens.DstW || inside.y < lens.DstY || inside.y > lens.DstY+lens.DstH {
+		return nil
+	}
+	clampToLens := func(p point) point {
+		n := normalized(p)
+		return point{
+			min(lens.DstX+lens.DstW, max(lens.DstX, n.x)),
+			min(lens.DstY+lens.DstH, max(lens.DstY, n.y)),
+		}
+	}
+	displayW, displayH := a.activeDisplayLogicalSize()
+	return func(from, to point) point {
+		delta := clampToLens(to).sub(clampToLens(from))
+		dx, dy := delta.x*lens.SrcW/lens.DstW, delta.y*lens.SrcH/lens.DstH
+		if live := v.activeLoupe(); live != nil && v.cursor.HasRemote {
+			// Limit motion to the visible source without pulling a predicted cursor
+			// back into an older frame when the Mac's cursor update is still in flight.
+			dx = min(max(0, live.SrcX+live.SrcW-v.cursor.PredX), max(min(0, live.SrcX-v.cursor.PredX), dx))
+			dy = min(max(0, live.SrcY+live.SrcH-v.cursor.PredY), max(min(0, live.SrcY-v.cursor.PredY), dy))
+		}
+		return point{dx * displayW, dy * displayH}
+	}
+}
+
 // cursorScreenPoint converts a normalized display cursor coordinate to exact
-// UI coordinates inside the container hosting a ui.Contain video bitmap.
-func cursorScreenPoint(container ui.Rect, imgW, imgH int, nx, ny float64, lens *domain.ScreenCursorLens) (float32, float32) {
-	imgRect := containImageRect(container, imgW, imgH)
+// UI coordinates in the fitted and transformed video frame.
+func cursorScreenPoint(frame ui.Rect, nx, ny float64, lens *domain.ScreenCursorLens) (float32, float32) {
 	fx, fy := projectCursorToFrame(nx, ny, lens)
-	return imgRect.X + float32(fx)*imgRect.W, imgRect.Y + float32(fy)*imgRect.H
+	return frame.X + float32(fx)*frame.W, frame.Y + float32(fy)*frame.H
 }
 
 func (a *app) activeDisplayLogicalSize() (float64, float64) {
@@ -245,7 +302,7 @@ func (v *desktopView) canDrawLocalCursor() bool {
 	return (v.state.CursorSep || v.cursor.HasRemote) && (v.bitmap != nil || v.texture != nil) && v.notice == ""
 }
 
-func (a *app) drawLocalCursor(p *ui.Painter, container ui.Rect) bool {
+func (a *app) drawLocalCursor(p *ui.Painter, frame ui.Rect) bool {
 	v := &a.desktop
 	if !v.canDrawLocalCursor() {
 		return false
@@ -254,11 +311,7 @@ func (a *app) drawLocalCursor(p *ui.Painter, container ui.Rect) bool {
 	if !visible {
 		return false
 	}
-	imgW, imgH := v.state.Width, v.state.Height
-	if imgW <= 0 || imgH <= 0 {
-		imgW, imgH = int(container.W), int(container.H)
-	}
-	x, y := cursorScreenPoint(container, imgW, imgH, nx, ny, v.cursor.Lens)
+	x, y := cursorScreenPoint(frame, nx, ny, v.activeLoupe())
 	if !v.cursor.ClickAt.IsZero() {
 		now := p.Now()
 		if now.IsZero() && a.now != nil {

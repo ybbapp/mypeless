@@ -305,11 +305,16 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 		t.Fatal("manual exit to home must not be overridden by auto-open in same connection")
 	}
 
-	// Manually reopening desktop uses the remembered 4x zoom!
+	// Each desktop session opens at 1x; the loupe button remembers 4x.
 	v.click("进入桌面模式")
 	reopenMsg := v.last()
-	if reopenMsg.Action != "start" || reopenMsg.Zoom != 4 || reopenMsg.MaxEdge != 3200 {
-		t.Fatalf("expected reopened desktop to restore remembered zoom=4 maxEdge=3200, got %+v", reopenMsg)
+	if reopenMsg.Action != "start" || reopenMsg.Zoom != 1 || reopenMsg.MaxEdge != 3200 {
+		t.Fatalf("expected reopened desktop at 1x with maxEdge=3200, got %+v", reopenMsg)
+	}
+	v.bounds("4×")
+	v.click("缩放")
+	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 4 {
+		t.Fatalf("expected explicit loupe enable at remembered 4x, got %+v", msg)
 	}
 }
 

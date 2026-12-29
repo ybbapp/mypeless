@@ -144,39 +144,70 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			if a.pad.size == (point{}) && r.W > 0 && r.H > 0 {
 				a.pad.size = point{float64(r.W), float64(r.H)}
 			}
-			z := v.pinchVisualScale()
-			img := r
-			if z != 1 {
-				img.X -= img.W * (z - 1) / 2
-				img.Y -= img.H * (z - 1) / 2
-				img.W *= z
-				img.H *= z
-			}
+			img := v.viewportFrameRect(r)
 			if v.texture != nil {
-				p.Image(v.texture, img, ui.Contain)
+				p.Image(v.texture, img, ui.FillBox)
 				a.drawLocalCursor(p, img)
 			} else if v.bitmap != nil {
-				p.Image(v.bitmap, img, ui.Contain)
+				p.Image(v.bitmap, img, ui.FillBox)
 				a.drawLocalCursor(p, img)
 			}
 			a.drawVirtualTrackpadOverlay(p, ctx, r)
 			a.drawFullscreenEdgeScrollIndicator(p, ctx, r)
 			a.drawPadAppSwitcherOverlay(p, ctx, r)
 		})
-		area.OnPinch(func(p ui.Pinch) {
-			if a.twoFinger.isActive() {
-				return
-			}
-			a.pad.release(ctx.Now(), true)
-			a.handlePinchFallback(float64(p.Scale), ctx.Now())
-		})
+		area.OnPinch(func(p ui.Pinch) { a.handlePinchFallback(p, ctx.Now()) })
 		a.fullscreenPad(area)
+		a.renderViewportReset(ctx)
 		a.renderScreenNotice()
 		a.renderScreenToast()
 		a.screenMetricsHUDOverlay()
 		a.fullscreenFocusBanner()
 		a.renderFullscreenCmdSubbar()
 		a.captionSlot(nil)
+	})
+}
+
+func (a *app) renderViewportReset(ctx *ui.Context) {
+	v := &a.desktop
+	if v.viewportBadge == nil {
+		v.viewportBadge = ui.NewSignal(v.viewportBadgeLevel())
+	}
+	level := v.viewportBadge
+	ui.DynamicOn(func() string {
+		a.revision.Get()
+		if a.fullscreenKeyboardOpen() {
+			return ""
+		}
+		lang := a.resolveLocale(ctx)
+		switch tenths := level.Get(); tenths {
+		case 0:
+			return ""
+		case 10:
+			return i18n.T(lang, "screen.viewport.reset")
+		default:
+			return i18n.T(lang, "screen.viewport.resetScale", float64(tenths)/10)
+		}
+	}, func(label string) {
+		if label == "" {
+			return
+		}
+		ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Top(8), s.Left(10)).Children(func() {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				a.lastActivity = ctx.Now()
+				a.resetDesktopViewport()
+				if a.pad.haptic != nil {
+					a.pad.haptic.Selection()
+				}
+			}).Style(
+				s.Height(28), s.Padding(0, 10), s.Radius(radiusPill),
+				s.Background(s.Hex("#0F172A").Alpha(0.88)),
+				s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.36)),
+				s.Align(s.Center), s.Justify(s.Center), s.Pressed(s.Scale(.96)),
+			).Children(func() {
+				ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#F8FAFC")), s.SingleLine(true))
+			})
+		})
 	})
 }
 
