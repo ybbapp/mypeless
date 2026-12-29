@@ -120,3 +120,23 @@ func TestFeedbackArrivesBeforeMarkdown(t *testing.T) {
 		t.Fatal(b.ExportSnapshot())
 	}
 }
+
+func TestFeedbackPreservesPreviousGroup(t *testing.T) {
+	store, words := cardStore(t)
+	path := filepath.Join(store.dir, "vocabulary.md")
+	at := time.Now().UTC()
+	check(t, store.WriteVocabFeedback(VocabFeedback{RedCards: []RedCard{
+		{Word: "API", RejectedAt: at, RejectedBy: "agent", PrevGroup: "learned"},
+	}}))
+	check(t, os.WriteFile(path, []byte("## 屏蔽词\n- API\n"), 0600))
+	check(t, words.SyncFromMarkdown())
+	if got := words.ListBlocked(); len(got) != 1 || got[0].PrevGroup != "learned" || got[0].RejectedBy != "agent" || got[0].RejectedAt != at.UnixNano() {
+		t.Fatal(got)
+	}
+	check(t, words.UpdateWordMeta("API", nil, "开发"))
+	data, err := store.ReadVocabFeedback()
+	check(t, err)
+	if len(data.RedCards) != 1 || data.RedCards[0].PrevGroup != "learned" || !data.RedCards[0].RejectedAt.Equal(at) {
+		t.Fatal(data)
+	}
+}
