@@ -147,3 +147,51 @@ func TestEventTapPassesSelfInjectedMarker(t *testing.T) {
 		t.Fatalf("foreign event = %+v, want skip_polish", seen)
 	}
 }
+
+func TestEventTapConsumesVisualSelectCancellation(t *testing.T) {
+	active, cancellations, recordingKeys := true, 0, 0
+	SetVisualSelectEscInterceptor(func() bool {
+		if !active {
+			return false
+		}
+		active = false
+		cancellations++
+		return true
+	})
+	t.Cleanup(func() { SetVisualSelectEscInterceptor(nil) })
+	tap := &macTap{
+		api: &tapAPI{
+			field: func(_ uintptr, field uint32) int64 {
+				if field == cgKeyCode {
+					return escape
+				}
+				return 0
+			},
+			flags: func(uintptr) uint64 { return 0 },
+		},
+		handle: func(keyEvent) bool { recordingKeys++; return false },
+	}
+	id := tapIDs.Add(1)
+	taps.Store(id, tap)
+	t.Cleanup(func() { taps.Delete(id) })
+	const event uintptr = 12345
+	for _, kind := range []uint32{cgRightMouseDown, cgRightMouseDrag, cgRightMouseUp} {
+		if onCGEvent(0, kind, event, id) != 0 {
+			t.Fatalf("cancelling right mouse event %d reached the target app", kind)
+		}
+	}
+	for _, kind := range []uint32{cgRightMouseDown, cgRightMouseUp} {
+		if onCGEvent(0, kind, event, id) != event {
+			t.Fatalf("ordinary right mouse event %d was consumed", kind)
+		}
+	}
+	active = true
+	for _, kind := range []uint32{cgKeyDown, cgKeyDown, cgKeyUp} {
+		if onCGEvent(0, kind, event, id) != 0 {
+			t.Fatalf("cancelling Escape event %d reached the hotkey matcher", kind)
+		}
+	}
+	if cancellations != 2 || recordingKeys != 0 {
+		t.Fatalf("selection cancels=%d, recording keys=%d", cancellations, recordingKeys)
+	}
+}

@@ -96,6 +96,8 @@ type historyPruner interface {
 // Controller owns application state and coordinates audio, STT, LLM, storage,
 // and native platform adapters.
 type Controller struct {
+	exitVisualSelect func()
+
 	syncEngine           SyncEngine
 	deps                 Deps
 	now                  func() time.Time
@@ -1710,6 +1712,10 @@ func cloneSettings(s domain.Settings) domain.Settings {
 }
 
 func cloneCapsuleState(cs domain.CapsuleState) domain.CapsuleState {
+	if cs.VisualSelect != nil {
+		banner := *cs.VisualSelect
+		cs.VisualSelect = &banner
+	}
 	if cs.LiveRevision != nil {
 		revision := *cs.LiveRevision
 		cs.LiveRevision = &revision

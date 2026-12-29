@@ -537,6 +537,8 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 	rec.stopping = true
 	rec.levelsStop()
 	c.snapshot.Capsule.LiveRevision = nil
+	c.snapshot.Capsule.VisualSelect = nil
+	c.snapshot.Capsule.VisualNotice = domain.Message{}
 	c.setCapsuleStageLocked(domain.StageStoppingAudio, "")
 	c.publishLocked()
 	c.workersWg.Add(1)

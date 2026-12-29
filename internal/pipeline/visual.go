@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bytes"
+	"context"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
@@ -63,7 +64,7 @@ func (c *VisualCaptureCollector) AddWithAnchor(data []byte, mime string, width, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.images) >= 3 {
+	if len(c.images) >= domain.MaxVisualCaptures {
 		return domain.ImageAttachment{}, false
 	}
 	used := 0
@@ -629,9 +630,13 @@ var _ domain.VisualCaptureController = (*Controller)(nil)
 // SnapshotVisualAnchor captures the current pure-speech transcript and elapsed
 // recording timestamp so a box selection pins its [img_N] marker at MouseDown.
 func (c *Controller) SnapshotVisualAnchor() domain.VisualAnchor {
+	return c.snapshotVisualAnchor(nil)
+}
+
+func (c *Controller) snapshotVisualAnchor(expected *recordingSession) domain.VisualAnchor {
 	c.mu.Lock()
 	rec := c.rec
-	if rec == nil || rec.stopping || rec.cancelled || rec.visual == nil {
+	if rec == nil || rec.stopping || rec.cancelled || rec.visual == nil || (expected != nil && rec != expected) {
 		c.mu.Unlock()
 		return domain.VisualAnchor{}
 	}
@@ -660,9 +665,13 @@ func (c *Controller) AddVisualCapture(data []byte, mime string, width, height in
 // AddVisualCaptureWithAnchor attaches a captured image together with a locked
 // speech anchor, pinning [img_N] into the live canvas or non-canvas subtitle stream.
 func (c *Controller) AddVisualCaptureWithAnchor(data []byte, mime string, width, height int, anchor domain.VisualAnchor) bool {
+	return c.addVisualCaptureWithAnchor(context.Background(), nil, data, mime, width, height, anchor)
+}
+
+func (c *Controller) addVisualCaptureWithAnchor(ctx context.Context, expected *recordingSession, data []byte, mime string, width, height int, anchor domain.VisualAnchor) bool {
 	c.mu.Lock()
 	rec := c.rec
-	if rec == nil || rec.stopping || rec.cancelled || rec.visual == nil {
+	if rec == nil || rec.stopping || rec.cancelled || rec.visual == nil || (expected != nil && rec != expected) || ctx.Err() != nil {
 		c.mu.Unlock()
 		return false
 	}
@@ -730,14 +739,78 @@ func (c *Controller) RemoveVisualCapture(seq int) bool {
 	return true
 }
 
-// LastVisualCaptureSeq returns the seq of the most recently attached capture.
-func (c *Controller) LastVisualCaptureSeq() int {
+// VisualSelection keeps asynchronous selection work tied to its original recording.
+type VisualSelection struct {
+	ctrl *Controller
+	rec  *recordingSession
+}
+
+func (c *Controller) VisualSelection() *VisualSelection {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.rec == nil || c.rec.stopping || c.rec.cancelled || c.rec.visual == nil {
-		return 0
+		return nil
 	}
-	return c.rec.visual.LastSeq()
+	return &VisualSelection{ctrl: c, rec: c.rec}
+}
+
+func (s *VisualSelection) Progress() (captured, nextSeq int) {
+	s.ctrl.mu.Lock()
+	defer s.ctrl.mu.Unlock()
+	if s.ctrl.rec != s.rec || s.rec.stopping || s.rec.cancelled {
+		return 0, 0
+	}
+	v := s.rec.visual
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.images), v.nextSeq
+}
+
+func (s *VisualSelection) Anchor() domain.VisualAnchor {
+	return s.ctrl.snapshotVisualAnchor(s.rec)
+}
+
+func (s *VisualSelection) Attach(ctx context.Context, data []byte, width, height int, anchor domain.VisualAnchor) bool {
+	return s.ctrl.addVisualCaptureWithAnchor(ctx, s.rec, data, "image/jpeg", width, height, anchor)
+}
+
+func (s *VisualSelection) Notify(msg domain.Message) {
+	s.ctrl.notifyVisualNotice(s.rec, msg)
+}
+
+func (s *VisualSelection) SetBanner(banner *domain.VisualSelectBanner) bool {
+	c := s.ctrl
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rec != s.rec || s.rec.stopping || s.rec.cancelled {
+		return false
+	}
+	current := c.snapshot.Capsule.VisualSelect
+	if (current != nil && banner != nil && *current == *banner) || (current == nil && banner == nil) {
+		return true
+	}
+	if banner != nil {
+		copy := *banner
+		banner = &copy
+	}
+	c.snapshot.Capsule.VisualSelect = banner
+	c.publishLocked()
+	return true
+}
+
+func (c *Controller) SetVisualSelectExit(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.exitVisualSelect = fn
+}
+
+func (c *Controller) ExitVisualSelect() {
+	c.mu.Lock()
+	fn := c.exitVisualSelect
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // VisualCaptureCount returns the number of screenshots attached to the active
@@ -754,15 +827,19 @@ func (c *Controller) VisualCaptureCount() int {
 // VisualCaptureFull reports whether the active recording session has already
 // reached the per-dictation screenshot limit (3 captures).
 func (c *Controller) VisualCaptureFull() bool {
-	return c.VisualCaptureCount() >= 3
+	return c.VisualCaptureCount() >= domain.MaxVisualCaptures
 }
 
 // NotifyVisualNotice displays a transient visual-capture notice (such as limit
 // reached or Screen Recording permission failure) on the Capsule during an
 // active recording session without interrupting audio capture.
 func (c *Controller) NotifyVisualNotice(msg domain.Message) {
+	c.notifyVisualNotice(nil, msg)
+}
+
+func (c *Controller) notifyVisualNotice(expected *recordingSession, msg domain.Message) {
 	c.mu.Lock()
-	if c.rec == nil || c.rec.stopping || c.rec.cancelled {
+	if c.rec == nil || c.rec.stopping || c.rec.cancelled || (expected != nil && c.rec != expected) {
 		c.mu.Unlock()
 		return
 	}

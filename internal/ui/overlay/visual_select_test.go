@@ -2,7 +2,6 @@ package overlay
 
 import (
 	"context"
-	"encoding/json"
 	"image"
 	"image/color"
 	"math"
@@ -19,41 +18,33 @@ import (
 	"github.com/ybbapp/mypeless/internal/screen"
 )
 
-func TestVisualSelect1AClickAndSmallDragCancel(t *testing.T) {
-	t0 := time.Unix(2000, 0)
-	var dragStarts, cancels, selects int
-	state := NewVisualSelectState(VisualSelectConfig{
-		Bounds:      screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800},
-		Cursor:      screen.Point{X: 300, Y: 250},
-		HasCursor:   true,
-		NextSeq:     1,
-		ArmedAt:     t0,
-		OnDragStart: func() { dragStarts++ },
-		OnCancel:    func() { cancels++ },
-		OnSelect:    func(screen.Rect) { selects++ },
-	})
-
-	// Single click (0px drag) silently cancels.
-	state.PointerDown(200, 200)
-	state.PointerUp(200, 200)
-	if state.Phase() != VisualSelectCancelled || dragStarts != 1 || cancels != 1 || selects != 0 {
-		t.Fatalf("single click should cancel: phase=%v drag=%d cancel=%d select=%d", state.Phase(), dragStarts, cancels, selects)
+func TestVisualSelectArmDuration(t *testing.T) {
+	for count, want := range []time.Duration{6, 10, 15, 15, 15} {
+		if got := visualSelectArmDuration(count); got != want*time.Second {
+			t.Errorf("%d captures: got %v, want %v", count, got, want*time.Second)
+		}
 	}
+}
 
-	// Small drag (<12px) silently cancels.
-	cancels, selects, dragStarts = 0, 0, 0
-	state = NewVisualSelectState(VisualSelectConfig{
-		Bounds:      screen.Rect{X: 0, Y: 0, Width: 1200, Height: 800},
-		ArmedAt:     t0,
-		OnDragStart: func() { dragStarts++ },
-		OnCancel:    func() { cancels++ },
-		OnSelect:    func(screen.Rect) { selects++ },
-	})
-	state.PointerDown(100, 100)
-	state.PointerMove(108, 109)
-	state.PointerUp(108, 109)
-	if state.Phase() != VisualSelectCancelled || cancels != 1 || selects != 0 {
-		t.Fatalf("<12px drag should cancel: phase=%v cancel=%d select=%d", state.Phase(), cancels, selects)
+func TestVisualSelectSmallDragPausesAndResumesCountdown(t *testing.T) {
+	for _, size := range []float64{0, 11} {
+		t0 := time.Unix(2000, 0)
+		state := NewVisualSelectState(VisualSelectConfig{
+			ArmedAt:  t0,
+			OnSelect: func(screen.Rect, domain.VisualAnchor) { t.Error("small drag captured an image") },
+		})
+		state.pointerDown(100, 100, t0.Add(2*time.Second))
+		released := t0.Add(20 * time.Second)
+		if banner := state.banner(released, 0); !banner.Dragging || banner.RemainingMS != 4000 || state.Expire(released) {
+			t.Fatalf("drag did not pause the countdown: %+v", banner)
+		}
+		state.pointerUp(100+size, 100+size, released)
+		if banner := state.banner(released, 0); state.Phase() != VisualSelectArmed || banner.RemainingMS != 4000 {
+			t.Fatalf("small drag did not restore remaining time: %+v", banner)
+		}
+		if state.Expire(released.Add(3999*time.Millisecond)) || !state.Expire(released.Add(4*time.Second)) {
+			t.Fatal("resumed countdown expired at the wrong time")
+		}
 	}
 }
 
@@ -65,12 +56,11 @@ func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) 
 		Cursor:    screen.Point{X: 300, Y: 200},
 		HasCursor: true,
 		NextSeq:   1,
-		HintSeen:  true,
 		ArmedAt:   t0,
 	})
 	state.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
 
-	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+	tester := ui.NewTester(NewVisualSelectView(state), 600, 400)
 
 	// Advance into the steady breathing contour glow phase (~400ms after wake).
 	tester.Advance(400 * time.Millisecond)
@@ -124,7 +114,7 @@ func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) 
 	}
 
 	// While dragging, exterior pixels outside the box must also remain 100% transparent.
-	state.PointerDown(120, 90)
+	state.pointerDown(120, 90, t0.Add(time.Second))
 	state.PointerMove(280, 210)
 	tester.Advance(16 * time.Millisecond)
 	dragImg := tester.Image()
@@ -135,84 +125,6 @@ func TestVisualSelectZeroGreyTransparentBackdropAndContinuousHalo(t *testing.T) 
 	}
 	if inside := dragImg.RGBAAt(200, 150); inside.A == 0 {
 		t.Fatalf("expected faint sky-blue wash inside selection box, got %+v", inside)
-	}
-}
-
-func TestVisualSelectHintShownOnceThenHiddenForever(t *testing.T) {
-	t0 := time.Unix(2000, 0)
-
-	// 1. First use (HintSeen=false): compact hint is shown in Armed state and hides on PointerDown.
-	firstState := NewVisualSelectState(VisualSelectConfig{
-		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
-		Cursor:    screen.Point{X: 200, Y: 200},
-		HasCursor: true,
-		HintSeen:  false,
-		ArmedAt:   t0,
-	})
-	firstEN := ui.NewTester(NewVisualSelectView(firstState, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 800, 600)
-	if _, ok := firstEN.Find("visual-select-hint"); !ok {
-		t.Fatal("expected first-time visual-select-hint when HintSeen=false")
-	}
-	if !firstEN.HasText("Drag to capture") {
-		t.Fatalf("expected concise first-time hint 'Drag to capture', got texts=%v", firstEN.Texts())
-	}
-	if firstEN.HasText("Right-click/Esc") {
-		t.Fatalf("first-time hint should stay concise without verbose suffix, got texts=%v", firstEN.Texts())
-	}
-	firstState.PointerDown(200, 200)
-	firstEN.Advance(16 * time.Millisecond)
-	if _, ok := firstEN.Find("visual-select-hint"); ok {
-		t.Fatal("expected first-time hint to hide immediately on PointerDown")
-	}
-
-	// Chinese locale concise hint.
-	zhState := NewVisualSelectState(VisualSelectConfig{
-		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
-		Cursor:    screen.Point{X: 200, Y: 200},
-		HasCursor: true,
-		HintSeen:  false,
-		ArmedAt:   t0,
-	})
-	firstZH := ui.NewTester(NewVisualSelectView(zhState, &i18n.Translator{}, func() domain.Language { return domain.LanguageChinese }), 800, 600)
-	if !firstZH.HasText("拖选截图") {
-		t.Fatalf("expected concise Chinese hint '拖选截图', got texts=%v", firstZH.Texts())
-	}
-
-	// 2. Subsequent use (HintSeen=true): hint never appears.
-	seenState := NewVisualSelectState(VisualSelectConfig{
-		Bounds:    screen.Rect{X: 0, Y: 0, Width: 800, Height: 600},
-		Cursor:    screen.Point{X: 200, Y: 200},
-		HasCursor: true,
-		HintSeen:  true,
-		ArmedAt:   t0,
-	})
-	afterTester := ui.NewTester(NewVisualSelectView(seenState, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 800, 600)
-	if _, ok := afterTester.Find("visual-select-hint"); ok {
-		t.Fatalf("expected no hint once HintSeen=true, got texts=%v", afterTester.Texts())
-	}
-
-	// 3. Overlay provider + MarkHintSeen transition & Settings JSON round-trip.
-	persisted := false
-	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, nil, nil)
-	ov.SetHintSeenProvider(func() bool { return persisted })
-	if ov.isHintSeen() {
-		t.Fatal("expected isHintSeen=false before first capture")
-	}
-	ov.MarkHintSeen()
-	if !ov.isHintSeen() {
-		t.Fatal("expected isHintSeen=true immediately after MarkHintSeen")
-	}
-
-	raw, err := json.Marshal(domain.Settings{VisualSelectHintSeen: true})
-	if err != nil {
-		t.Fatalf("marshal settings: %v", err)
-	}
-	var decoded domain.Settings
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal settings: %v", err)
-	}
-	if !decoded.VisualSelectHintSeen {
-		t.Fatalf("expected VisualSelectHintSeen to round-trip via JSON, raw=%s", string(raw))
 	}
 }
 
@@ -227,8 +139,8 @@ func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
 		HasCursor:   true,
 		NextSeq:     2,
 		ArmedAt:     t0,
-		OnDragStart: func() { dragStarted = true },
-		OnSelect: func(r screen.Rect) {
+		OnDragStart: func() domain.VisualAnchor { dragStarted = true; return domain.VisualAnchor{} },
+		OnSelect: func(r screen.Rect, _ domain.VisualAnchor) {
 			closeBeforeCapture(func(after func()) {
 				events = append(events, "close-window")
 				if after != nil {
@@ -241,18 +153,18 @@ func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
 		},
 	})
 
-	opts := VisualSelectWindowOptions(screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800}, state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish })
+	opts := VisualSelectWindowOptions(screen.Rect{X: 100, Y: 50, Width: 1200, Height: 800}, state)
 	if !opts.Transparent || !opts.Frameless || !opts.AlwaysOnTop || !opts.Panel || !opts.Hidden {
 		t.Fatalf("unexpected zero-dim select window options: %+v", opts)
 	}
 
-	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 1200, 800)
-	if _, ok := tester.Find("visual-select-hint"); !ok {
-		t.Fatal("expected cursor hint pill in armed state")
+	tester := ui.NewTester(NewVisualSelectView(state), 1200, 800)
+	if _, ok := tester.Find("visual-select-hint"); ok {
+		t.Fatal("cursor hint pill should be replaced by the capsule banner")
 	}
 
-	// Drag >= 12px selects global rect, closes overlay BEFORE capture, and hides hint pill.
-	state.PointerDown(50, 60)
+	// Drag >= 12px selects global rect, closes overlay BEFORE capture, and passes the global bounds.
+	state.pointerDown(50, 60, t0.Add(time.Second))
 	if !dragStarted {
 		t.Fatal("expected OnDragStart on PointerDown")
 	}
@@ -261,7 +173,7 @@ func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
 	if !tester.HasText("[img_2] · 200×120") {
 		t.Fatalf("expected live marker+size badge while dragging, got texts=%v", tester.Texts())
 	}
-	state.PointerUp(250, 180)
+	state.pointerUp(250, 180, t0.Add(2*time.Second))
 	want := screen.Rect{X: 150, Y: 110, Width: 200, Height: 120}
 	if state.Phase() != VisualSelectCompleted || gotRect != want {
 		t.Fatalf("unexpected select result: phase=%v got=%+v want=%+v", state.Phase(), gotRect, want)
@@ -270,7 +182,7 @@ func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
 		t.Fatalf("expected close before capture ordering %v, got %v", wantOrder, events)
 	}
 
-	// 4.5s arm timeout cancels cleanly.
+	// 6s arm timeout cancels cleanly.
 	var timedOut bool
 	timeoutState := NewVisualSelectState(VisualSelectConfig{
 		Bounds:   screen.Rect{Width: 1200, Height: 800},
@@ -278,10 +190,10 @@ func TestVisualSelectDragTimeoutAndCloseBeforeCapture(t *testing.T) {
 		OnCancel: func() { timedOut = true },
 	})
 	if timeoutState.Expire(t0.Add(4 * time.Second)) {
-		t.Fatal("should not expire before 4.5s")
+		t.Fatal("should not expire before 6s")
 	}
-	if !timeoutState.Expire(t0.Add(visualSelectArmTimeout)) || !timedOut {
-		t.Fatal("expected 4.5s arm timeout to cancel")
+	if !timeoutState.Expire(t0.Add(visualSelectArmDuration(0))) || !timedOut {
+		t.Fatal("expected 6s arm timeout to cancel")
 	}
 }
 
@@ -336,12 +248,26 @@ func TestVisualPulseWindowOptionsAndAnimation(t *testing.T) {
 	tester.Advance(visualPulseDuration / 2)
 	tester.Advance(visualPulseDuration)
 
-	shimmer := ui.NewTester(VisualRectShimmerView(NewVisualPulseState(t0, visualShimmerDuration), 3), 240, 140)
-	if !shimmer.HasText("[img_3]") {
-		t.Fatalf("expected [img_3] badge on shimmer view, got %v", shimmer.Texts())
+}
+
+func TestVisualSelectConfirmationFadesWhileArmed(t *testing.T) {
+	var state *VisualSelectState
+	tester := ui.NewTester(func() {
+		state = NewVisualSelectState(VisualSelectConfig{
+			Bounds:  screen.Rect{Width: 300, Height: 200},
+			Cursor:  screen.Point{X: 100, Y: 100},
+			ArmedAt: ui.Current().Now(),
+		})
+		state.confirmedRect = screen.Rect{X: 160, Y: 40, Width: 100, Height: 80}
+		state.cursorMaskFn = func() (cursorAlphaMask, bool) { return fallbackArrowCursorMask(), true }
+		NewVisualSelectView(state)()
+	}, 300, 200)
+	if pixel := tester.Image().RGBAAt(160, 75); pixel.A == 0 {
+		t.Fatal("expected a confirmation outline over the captured rectangle")
 	}
-	if corner := shimmer.Image().RGBAAt(1, 1); corner != (color.RGBA{0, 0, 0, 0}) {
-		t.Fatalf("shimmer window corner must be transparent, got %+v", corner)
+	tester.Advance(visualShimmerDuration + time.Millisecond)
+	if pixel := tester.Image().RGBAAt(160, 75); pixel.A != 0 || state.Phase() != VisualSelectArmed {
+		t.Fatalf("confirmation did not fade into the next selection: pixel=%+v phase=%v", pixel, state.Phase())
 	}
 }
 
@@ -350,7 +276,9 @@ type fakeVisualController struct {
 	removedSeqs []int
 }
 
-func (f *fakeVisualController) SnapshotVisualAnchor() domain.VisualAnchor { return domain.VisualAnchor{} }
+func (f *fakeVisualController) SnapshotVisualAnchor() domain.VisualAnchor {
+	return domain.VisualAnchor{}
+}
 func (f *fakeVisualController) AddVisualCaptureWithAnchor([]byte, string, int, int, domain.VisualAnchor) bool {
 	return true
 }
@@ -490,13 +418,12 @@ func TestVisualSelectLiveCursorFollowWithoutPointerMove(t *testing.T) {
 			}
 			return screen.Rect{}, false
 		},
-		NextSeq:  1,
-		HintSeen: true,
-		ArmedAt:  t0,
+		NextSeq: 1,
+		ArmedAt: t0,
 	})
 	state.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
 
-	tester := ui.NewTester(NewVisualSelectView(state, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+	tester := ui.NewTester(NewVisualSelectView(state), 600, 400)
 	zero := color.RGBA{0, 0, 0, 0}
 	checkCornersTransparent := func(label string, img *image.RGBA) {
 		t.Helper()
@@ -570,6 +497,8 @@ type fakeOverlayWindow struct {
 	shown         int
 	destroyed     bool
 }
+
+func (w *fakeOverlayWindow) SetAlwaysOnTop(bool) {}
 
 func (w *fakeOverlayWindow) SetBounds(r mygo.Rectangle) {
 	w.mu.Lock()
@@ -653,182 +582,104 @@ func (w *fakeOverlayWindow) IsDestroyed() bool {
 	return w.destroyed
 }
 
-func TestVisualSelectAntiDisturbanceAfterThreeUnconsumedShakes(t *testing.T) {
-	var mu sync.Mutex
-	curPos := screen.Point{X: 300, Y: 250}
-	display1 := screen.Rect{X: 0, Y: 0, Width: 1440, Height: 900}
-	display2 := screen.Rect{X: 1440, Y: 0, Width: 1920, Height: 1080}
-
-	var selectWins []*fakeOverlayWindow
-	var shimmerWins []*fakeOverlayWindow
-
-	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }, nil)
-	ov.cursorPosFn = func() (screen.Point, bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		return curPos, true
-	}
-	ov.displayBoundsFn = func(p screen.Point) screen.Rect {
-		if rectContainsPoint(display2, p) {
-			return display2
-		}
-		return display1
-	}
-	ov.newWindowFn = func(opts mygo.WindowOptions) overlayWindow {
-		w := &fakeOverlayWindow{opts: opts}
-		mu.Lock()
-		if opts.Title == "Mypeless Visual Select" {
-			selectWins = append(selectWins, w)
-		} else {
-			shimmerWins = append(shimmerWins, w)
-		}
-		mu.Unlock()
-		return w
-	}
+func TestVisualSelectRepeatedTimeoutsAndContinuousCapture(t *testing.T) {
+	ov := NewVisualSelectOverlay()
+	ov.cursorPosFn = func() (screen.Point, bool) { return screen.Point{X: 300, Y: 250}, true }
+	ov.displayBoundsFn = func(screen.Point) screen.Rect { return screen.Rect{Width: 1440, Height: 900} }
 	ov.runOnMainFn = func(fn func()) { fn() }
-	ov.armTimeout = time.Hour // drive expiration deterministically in test
-	ov.captureSettle = 0
 	defer ov.Close()
 
-	selectWinCount := func() int {
+	var mu sync.Mutex
+	var windows []*fakeOverlayWindow
+	ov.newWindowFn = func(opts mygo.WindowOptions) overlayWindow {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(selectWins)
+		w := &fakeOverlayWindow{opts: opts}
+		windows = append(windows, w)
+		return w
 	}
-	shimmerWinCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(shimmerWins)
-	}
-	activeState := func() *VisualSelectState {
+	current := func() *VisualSelectState {
 		ov.mu.Lock()
 		defer ov.mu.Unlock()
 		return ov.selectState
 	}
-
-	// Shake 1: arm timeout (4.5s equivalent) -> unconsumedShakes = 1.
-	ov.BeginSelect(1, nil, nil)
-	if !ov.IsOpen() || selectWinCount() != 1 {
-		t.Fatalf("shake 1 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
-	}
-	st := activeState()
-	// Also verify cross-display SetBounds follow on the real overlay callback.
-	mu.Lock()
-	curPos = screen.Point{X: 1700, Y: 320}
-	mu.Unlock()
-	st.PollCursor()
-	mu.Lock()
-	gotBounds := slices.Clone(selectWins[0].bounds)
-	mu.Unlock()
-	wantDisplay2 := mygo.Rectangle{X: 1440, Y: 0, Width: 1920, Height: 1080}
-	if len(gotBounds) == 0 || gotBounds[len(gotBounds)-1] != wantDisplay2 {
-		t.Fatalf("expected overlay window to follow cursor to display2 %+v, got %+v", wantDisplay2, gotBounds)
-	}
-	mu.Lock()
-	curPos = screen.Point{X: 300, Y: 250}
-	mu.Unlock()
-
-	if !st.Expire(time.Now().Add(2 * time.Hour)) {
-		t.Fatal("expected shake 1 to expire")
-	}
-	if ov.IsOpen() || ov.UnconsumedShakes() != 1 || ov.IsShakeSuppressed() {
-		t.Fatalf("after shake 1 timeout: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	for i := range 5 {
+		ov.BeginSelect(VisualSelectSession{NextSeq: 1})
+		state := current()
+		if state == nil || !state.Expire(time.Now().Add(6*time.Second)) || current() != nil {
+			t.Fatalf("shake %d did not arm and expire", i+1)
+		}
 	}
 
-	// Shake 2: single click cancel -> unconsumedShakes = 2.
-	ov.BeginSelect(1, nil, nil)
-	if !ov.IsOpen() || selectWinCount() != 2 {
-		t.Fatalf("shake 2 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
-	}
-	st = activeState()
-	st.PointerDown(120, 120)
-	st.PointerUp(120, 120)
-	if ov.IsOpen() || ov.UnconsumedShakes() != 2 || ov.IsShakeSuppressed() {
-		t.Fatalf("after shake 2 click-cancel: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
-	}
-
-	// Shake 3: Esc cancel -> unconsumedShakes = 3 -> muted for rest of recording.
-	ov.BeginSelect(1, nil, nil)
-	if !ov.IsOpen() || selectWinCount() != 3 {
-		t.Fatalf("shake 3 should open overlay: open=%v wins=%d", ov.IsOpen(), selectWinCount())
-	}
-	if !ov.HandleEsc() {
-		t.Fatal("expected HandleEsc to cancel shake 3")
-	}
-	if ov.IsOpen() || ov.UnconsumedShakes() != 3 || !ov.IsShakeSuppressed() {
-		t.Fatalf("after shake 3 Esc: open=%v count=%d suppressed=%v", ov.IsOpen(), ov.UnconsumedShakes(), ov.IsShakeSuppressed())
-	}
-
-	// Shake 4 in the same recording: silently ignored!
-	ov.BeginSelect(1, nil, nil)
-	if ov.IsOpen() || selectWinCount() != 3 {
-		t.Fatalf("shake 4 must be silently suppressed: open=%v wins=%d", ov.IsOpen(), selectWinCount())
-	}
-
-	// Option+double-tap quick capture confirmation pulse (Show) must stay unaffected!
-	ov.Show()
-	if shimmerWinCount() != 1 {
-		t.Fatalf("quick capture Show() must not be blocked by shake suppression, shimmerWins=%d", shimmerWinCount())
-	}
-
-	// Recording ends via Close(): counter resets and next recording wakes normally.
-	ov.Close()
-	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
-		t.Fatalf("Close() must reset unconsumedShakes: count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
-	}
-	ov.BeginSelect(1, nil, nil)
-	if !ov.IsOpen() || selectWinCount() != 4 {
-		t.Fatalf("shake after Close() should open normally: open=%v wins=%d", ov.IsOpen(), selectWinCount())
-	}
-
-	// Accumulate 2 unconsumed shakes, then succeed on a valid drag capture -> counter resets to 0!
-	ov.HandleEsc() // count = 1
-	ov.BeginSelect(1, nil, nil)
-	ov.HandleEsc() // count = 2
-	if ov.UnconsumedShakes() != 2 {
-		t.Fatalf("expected unconsumedShakes=2 before capture, got %d", ov.UnconsumedShakes())
-	}
-
-	captured := make(chan screen.Rect, 1)
-	ov.BeginSelect(1, nil, func(r screen.Rect) {
-		captured <- r
+	var count int
+	var anchorSeq int
+	ov.BeginSelect(VisualSelectSession{
+		NextSeq: 1,
+		Anchor: func() domain.VisualAnchor {
+			anchorSeq++
+			return domain.VisualAnchor{AnchorAtMS: int64(anchorSeq), Captured: true}
+		},
+		Capture: func(_ context.Context, rect screen.Rect, anchor domain.VisualAnchor) (int, int) {
+			count++
+			mu.Lock()
+			win := windows[len(windows)-1]
+			mu.Unlock()
+			if !win.IsDestroyed() || rect.Width != 160 || anchor.AnchorAtMS != int64(count) {
+				t.Errorf("capture %d got window destroyed=%v, rect=%+v, anchor=%+v", count, win.IsDestroyed(), rect, anchor)
+			}
+			return count, count + 1
+		},
 	})
-	st = activeState()
-	st.PointerDown(100, 100)
-	st.PointerMove(260, 220)
-	st.PointerUp(260, 220)
-	select {
-	case got := <-captured:
-		want := screen.Rect{X: 100, Y: 100, Width: 160, Height: 120}
-		if got != want {
-			t.Fatalf("captured rect = %+v, want %+v", got, want)
+	for i, duration := range []time.Duration{6 * time.Second, 10 * time.Second, 15 * time.Second} {
+		var state *VisualSelectState
+		waitCond(t, time.Second, func() bool {
+			ov.mu.Lock()
+			defer ov.mu.Unlock()
+			state = ov.selectState
+			return ov.selectWin != nil && state != nil && state.nextSeq == i+1
+		})
+		if state.timeout != duration || state.Phase() != VisualSelectArmed {
+			t.Fatalf("capture %d armed for %v, phase=%v", i+1, state.timeout, state.Phase())
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for capture callback")
+		state.PointerDown(100, 100)
+		state.PointerUp(260, 240)
 	}
-	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
-		t.Fatalf("successful capture must reset unconsumedShakes to 0, got count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
+	waitCond(t, time.Second, func() bool { return current() == nil })
+	if count != 3 || ov.HandleCancel() {
+		t.Fatalf("expected selection to close at the limit, got %d captures", count)
 	}
+}
 
-	// Trigger 3 more unconsumed shakes -> suppressed again -> ResetSession() restores immediately.
-	for i := range 3 {
-		ov.BeginSelect(2, nil, nil)
-		if !ov.IsOpen() {
-			t.Fatalf("shake %d after capture reset should open", i+1)
-		}
-		ov.HandleEsc()
-	}
-	if !ov.IsShakeSuppressed() {
-		t.Fatal("expected suppression after 3 new consecutive unconsumed shakes")
-	}
-	ov.ResetSession()
-	if ov.UnconsumedShakes() != 0 || ov.IsShakeSuppressed() {
-		t.Fatalf("ResetSession() must clear unconsumedShakes: count=%d suppressed=%v", ov.UnconsumedShakes(), ov.IsShakeSuppressed())
-	}
-	before := selectWinCount()
-	ov.BeginSelect(2, nil, nil)
-	if !ov.IsOpen() || selectWinCount() != before+1 {
-		t.Fatalf("shake after ResetSession() should open: open=%v wins=%d (before=%d)", ov.IsOpen(), selectWinCount(), before)
+func TestVisualSelectRightClickAndEscape(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		drag bool
+		exit func(*ui.Tester)
+	}{
+		{"right click armed", false, func(tt *ui.Tester) { tt.RightClickAt(ui.Point{X: 80, Y: 70}) }},
+		{"right click dragging", true, func(tt *ui.Tester) { tt.RightClickAt(ui.Point{X: 80, Y: 70}) }},
+		{"escape", false, func(tt *ui.Tester) {
+			if err := tt.Focus("visual-select-overlay"); err != nil {
+				t.Fatal(err)
+			}
+			tt.KeyPress(0, ui.KeyEscape)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cancels := 0
+			st := NewVisualSelectState(VisualSelectConfig{OnCancel: func() { cancels++ }})
+			tt := ui.NewTester(NewVisualSelectView(st), 200, 150)
+			if tc.drag {
+				tt.PressButton(ui.Point{X: 30, Y: 40}, 0, 1)
+				if st.Phase() != VisualSelectDragging {
+					t.Fatal("left press did not start dragging")
+				}
+			}
+			tc.exit(tt)
+			if st.Phase() != VisualSelectCancelled || cancels != 1 {
+				t.Fatalf("exit got phase=%v, cancels=%d", st.Phase(), cancels)
+			}
+		})
 	}
 }
 
@@ -1150,7 +1001,7 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 	curPos := screen.Point{X: 300, Y: 200}
 	var lastWin *fakeOverlayWindow
 
-	ov := NewVisualSelectOverlay(nil, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }, nil)
+	ov := NewVisualSelectOverlay()
 	ov.cursorPosFn = func() (screen.Point, bool) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1186,9 +1037,10 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 	defer ov.Close()
 
 	captured := make(chan screen.Rect, 2)
-	ov.BeginSelect(1, nil, func(r screen.Rect) {
+	ov.BeginSelect(VisualSelectSession{NextSeq: 1, Capture: func(_ context.Context, r screen.Rect, _ domain.VisualAnchor) (int, int) {
 		captured <- r
-	})
+		return 0, 0
+	}})
 
 	ov.mu.Lock()
 	st := ov.selectState
@@ -1199,7 +1051,7 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 
 	// 1. Primary display: requested Y=0, OS clamped window top to Y=38.
 	// Local cursor must be (300, 200-38) = (300, 162) so screenY = 38 + 162 = 200 (0pt error).
-	_, localCur, hasCur, _, _, _, _, _ := st.renderSnapshot()
+	_, localCur, hasCur, _, _, _, _ := st.renderSnapshot()
 	if !hasCur || localCur.X != 300 || localCur.Y != 200-primaryMenuBarH {
 		t.Fatalf("primary clamped localCur = (%.1f,%.1f) hasCur=%v, want (300, %d)",
 			localCur.X, localCur.Y, hasCur, 200-primaryMenuBarH)
@@ -1210,7 +1062,7 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 	st.mu.Lock()
 	st.cursorMaskFn = func() (cursorAlphaMask, bool) { return arrowMask, true }
 	st.mu.Unlock()
-	tester := ui.NewTester(NewVisualSelectView(st, &i18n.Translator{}, func() domain.Language { return domain.LanguageEnglish }), 600, 400)
+	tester := ui.NewTester(NewVisualSelectView(st), 600, 400)
 	tester.Advance(300 * time.Millisecond)
 	img := tester.Image()
 	if edge := img.RGBAAt(298, 200-primaryMenuBarH+6); edge.A == 0 {
@@ -1226,7 +1078,7 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 	curPos = screen.Point{X: -800, Y: -100}
 	mu.Unlock()
 	st.PollCursor()
-	_, localSec, _, _, _, _, _, _ := st.renderSnapshot()
+	_, localSec, _, _, _, _, _ := st.renderSnapshot()
 	wantSecX := -800.0 - secondaryDisplay.X
 	wantSecY := -100.0 - (secondaryDisplay.Y + secondaryMenuBarH)
 	if localSec.X != wantSecX || localSec.Y != wantSecY {
@@ -1239,7 +1091,7 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 	win := lastWin
 	mu.Unlock()
 	win.triggerMove(mygo.Rectangle{X: -1080, Y: -290, Width: 600, Height: 400})
-	_, localMoved, _, _, _, _, _, _ := st.renderSnapshot()
+	_, localMoved, _, _, _, _, _ := st.renderSnapshot()
 	if localMoved.X != 280 || localMoved.Y != 190 {
 		t.Fatalf("after OnMove localCur = (%.1f,%.1f), want (280, 190)", localMoved.X, localMoved.Y)
 	}
@@ -1256,5 +1108,118 @@ func TestVisualSelectWindowOriginClampAlignment(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for clamped drag capture callback")
+	}
+}
+
+func TestCapsuleVisualSelectBanner(t *testing.T) {
+	initial := domain.AppSnapshot{
+		Settings: domain.Settings{Language: domain.LanguageChinese, Theme: domain.ThemeDark},
+		Capsule:  domain.CapsuleState{Phase: domain.CapsuleListening, Mode: domain.HotkeyPTT},
+	}
+	w, closedHeight := desiredCapsuleSize(initial.Capsule)
+	initial.Capsule.VisualSelect = &domain.VisualSelectBanner{Max: 3, RemainingMS: 6000, TotalMS: 6000}
+	_, h := desiredCapsuleSize(initial.Capsule)
+	if h-closedHeight != capsuleVisualSelectHeight {
+		t.Fatalf("active window height %d, closed height %d", h, closedHeight)
+	}
+	ctrl := newFakeController(initial)
+	tt := ui.NewTester(NewCapsuleView(ctrl, nil), float32(w), float32(h))
+	assertBanner := func(text, seconds, button string) {
+		t.Helper()
+		waitUntil(t, tt, time.Second, func() bool { return tt.HasText(text) })
+		tt.Advance(capsuleVisualSelectMotion + time.Millisecond)
+		row, ok := tt.Find("visual-select-banner")
+		action, foundAction := tt.Find(button)
+		if !ok || row.Y < 0 || row.H != capsuleVisualSelectHeight || row.Y+row.H > float32(h) ||
+			!foundAction || action.Y < row.Y || action.Y+action.H > row.Y+row.H {
+			t.Fatalf("banner or action clipped: row=%+v action=%+v", row, action)
+		}
+		if seconds != "" && !tt.HasText(seconds) {
+			t.Fatalf("expected %q, got %q", seconds, tt.Texts())
+		}
+	}
+	assertBanner("框选截图 · 右键退出", "6s", "退出")
+	if err := tt.Click("退出"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, time.Second, func() bool {
+		tt.Advance(30 * time.Millisecond)
+		_, visible := tt.Find("visual-select-banner")
+		return !visible
+	})
+
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.VisualSelect = &domain.VisualSelectBanner{Captured: 1, Max: 3, RemainingMS: 10000, TotalMS: 10000}
+		s.Capsule.VisualCount = 1
+		s.Capsule.VisualThumbs = []domain.VisualThumb{{Seq: 1, Marker: "[img_1]"}}
+		s.Capsule.PartialText = "测试正文"
+	})
+	w, h = desiredCapsuleSize(ctrl.Snapshot().Capsule)
+	tt.Resize(float32(w), float32(h))
+	assertBanner("继续框选 · 1/3 · 右键结束", "10s", "完成")
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		b := *s.Capsule.VisualSelect
+		b.Dragging = true
+		s.Capsule.VisualSelect = &b
+	})
+	assertBanner("松手截图", "", "完成")
+	if tt.HasText("10s") {
+		t.Fatal("dragging should hide the paused countdown")
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, time.Second, func() bool {
+		tt.Advance(30 * time.Millisecond)
+		_, visible := tt.Find("visual-select-banner")
+		return !visible
+	})
+	final := ctrl.Snapshot().Capsule
+	_, finalHeight := desiredCapsuleSize(final)
+	if finalHeight != h-capsuleVisualSelectHeight || final.Phase != domain.CapsuleListening || final.PartialText != "测试正文" || len(final.VisualThumbs) != 1 {
+		t.Fatalf("exit changed recording content or left extra height: %+v height=%d", final, finalHeight)
+	}
+	assertCleanReactivity(t, tt)
+	if ctrl.visualSelectExits != 2 || ctrl.CancelCalls() != 0 {
+		t.Fatalf("exit calls=%d recording cancels=%d", ctrl.visualSelectExits, ctrl.CancelCalls())
+	}
+}
+
+func TestVisualSelectCountdownClearsBannerAndStopsPublishing(t *testing.T) {
+	ov := NewVisualSelectOverlay()
+	ov.cursorPosFn = func() (screen.Point, bool) { return screen.Point{}, true }
+	ov.displayBoundsFn = func(screen.Point) screen.Rect { return screen.Rect{Width: 400, Height: 300} }
+	ov.newWindowFn = func(opts mygo.WindowOptions) overlayWindow { return &fakeOverlayWindow{opts: opts} }
+	ov.runOnMainFn = func(fn func()) { fn() }
+	ov.armTimeout = 260 * time.Millisecond
+	defer ov.Close()
+
+	updates := make(chan *domain.VisualSelectBanner, 16)
+	ov.BeginSelect(VisualSelectSession{NextSeq: 1, SetBanner: func(b *domain.VisualSelectBanner) bool {
+		updates <- b
+		return true
+	}})
+	ov.mu.Lock()
+	ctx := ov.session.ctx
+	ov.mu.Unlock()
+	var previous int64 = 261
+	var ticks int
+	for {
+		select {
+		case next := <-updates:
+			if next == nil {
+				if ctx.Err() == nil || ticks < 2 {
+					t.Fatalf("expected countdown updates followed by cancellation, ticks=%d", ticks)
+				}
+				return
+			}
+			if next.RemainingMS >= previous || next.TotalMS != 260 {
+				t.Fatalf("unexpected countdown update: %+v (previous=%d)", next, previous)
+			}
+			previous = next.RemainingMS
+			ticks++
+		case <-time.After(time.Second):
+			t.Fatal("countdown did not close")
+		}
 	}
 }

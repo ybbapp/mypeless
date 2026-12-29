@@ -353,6 +353,92 @@ func renderCapsuleIdle(
 		})
 }
 
+const (
+	capsuleVisualSelectHeight = 34
+	capsuleVisualSelectMotion = 120 * time.Millisecond
+)
+
+var capsuleVisualSelectAccent = style.LightDark(style.Hex("#036D85"), style.Hex("#83DCED"))
+
+func capsuleVisualSelectBanner(ctrl domain.Controller, tr *i18n.Translator, snap *ui.Signal[domain.AppSnapshot], lang func() domain.Language) {
+	active := func() *domain.VisualSelectBanner { return snap.Get().Capsule.VisualSelect }
+	shown := ui.NewSignal(ui.Untrack(active))
+	ui.Watch(active, func(next, _ *domain.VisualSelectBanner) {
+		if next != nil {
+			shown.Set(next)
+		}
+	})
+	height := ui.AnimateTo(func() float32 {
+		if active() != nil {
+			return capsuleVisualSelectHeight
+		}
+		return 0
+	}, ui.Animation{Duration: capsuleVisualSelectMotion})
+	ui.Show(func() bool {
+		return snap.Get().Capsule.Stage != domain.StageStoppingAudio && height.Get() > 0 && shown.Get() != nil
+	}, func() {
+		ui.Column().
+			PassThrough(true).
+			Style(style.Overflow(style.Clip), style.NoShrink(true), style.Justify(style.End), style.Dynamic(func() style.Attr {
+				return style.Height(height.Get())
+			})).Children(func() {
+			progress := ui.AnimateTo(func() float32 {
+				b := shown.Get()
+				return clampFloat32(float32(b.RemainingMS)/float32(max(b.TotalMS, 1)), 0, 1)
+			}, ui.Animation{Duration: 100 * time.Millisecond, Ease: ui.Linear})
+			ui.Row().Label("visual-select-banner").Style(
+				style.Height(capsuleVisualSelectHeight), style.NoShrink(true), style.Align(style.Center),
+				style.Padding(0, 13), style.Gap(10),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				b := shown.Get()
+				if !b.Dragging && !b.Capturing {
+					x, y := r.X+13, r.Y+r.H-1
+					w := max(0, r.W-26)
+					p.Line(x, y, x+w, y, 1, colorDivider)
+					p.Line(x, y, x+w*progress.Get(), y, 1, capsuleVisualSelectAccent)
+				}
+			}).Children(func() {
+				ui.Text(func() string {
+					b := shown.Get()
+					switch {
+					case b.Dragging:
+						return tr.T(lang(), "screen.select.dragging")
+					case b.Capturing:
+						return tr.T(lang(), "screen.select.capturing")
+					case b.Captured > 0:
+						return tr.T(lang(), "screen.select.continue", b.Captured, b.Max)
+					default:
+						return tr.T(lang(), "screen.select.armed")
+					}
+				}).Style(style.Width(style.Fill), style.FontSize(12), style.FontWeight(style.Medium),
+					style.TextColor(capsuleVisualSelectAccent), style.SingleLine(true), style.Ellipsis("…"))
+				ui.Show(func() bool { b := shown.Get(); return !b.Dragging && !b.Capturing }, func() {
+					ui.Text(func() string {
+						return tr.T(lang(), "screen.select.seconds", (shown.Get().RemainingMS+999)/1000)
+					}).Style(style.NoShrink(true), style.MinWidth(29), style.TextAlign(style.End),
+						style.FontSize(12), style.FontFeatures("tnum"), style.TextColor(capsuleVisualSelectAccent))
+				})
+				label := func() string {
+					if shown.Get().Captured > 0 {
+						return tr.T(lang(), "screen.select.done")
+					}
+					return tr.T(lang(), "screen.select.exit")
+				}
+				ui.ButtonBase().Label(label).OnClick(func() {
+					if exit, ok := ctrl.(interface{ ExitVisualSelect() }); ok && active() != nil {
+						exit.ExitVisualSelect()
+					}
+				}).Style(style.Height(24), style.NoShrink(true), style.Padding(0, 9), style.Align(style.Center),
+					style.Justify(style.Center), style.Radius(8), style.Cursor(style.CursorPointer),
+					style.Hover(style.Background(colorChipHover)), style.Pressed(style.Background(colorChipPressed)),
+				).Children(func() {
+					ui.Text(label).Style(style.FontSize(12), style.FontWeight(style.Medium), style.TextColor(style.Palette.Text))
+				})
+			})
+		})
+	})
+}
+
 func renderCapsuleListening(
 	ctrl domain.Controller,
 	tr *i18n.Translator,
@@ -389,6 +475,8 @@ func renderCapsuleListening(
 	isWatchListening := func() bool {
 		return snapSig.Get().Capsule.Message.Key == "capsule.watchListening"
 	}
+
+	capsuleVisualSelectBanner(ctrl, tr, snapSig, lang)
 
 	// Main control row.
 	ui.Row().Style(
@@ -523,14 +611,21 @@ func renderCapsuleListening(
 				style.BorderColor(colorDivider),
 			).
 			Children(func() {
-				drawIcon(iconAlert, 12, colorStageAmberFg)
+				ui.Show(func() bool { return snapSig.Get().Capsule.VisualNotice.Key != "screen.select.attached" }, func() {
+					drawIcon(iconAlert, 12, colorStageAmberFg)
+				})
 				ui.Text(func() string {
 					cs := snapSig.Get().Capsule
 					return translateMessage(tr, lang(), cs.VisualNotice, "")
 				}).Style(
 					style.FontSize(11.5),
 					style.FontWeight(style.Medium),
-					style.TextColor(colorStageAmberFg),
+					style.Dynamic(func() style.Attr {
+						if snapSig.Get().Capsule.VisualNotice.Key == "screen.select.attached" {
+							return style.TextColor(capsuleVisualSelectAccent)
+						}
+						return style.TextColor(colorStageAmberFg)
+					}),
 					style.SingleLine(true),
 					style.MaxLines(1),
 					style.Ellipsis("…"),
@@ -566,10 +661,10 @@ func renderCapsuleListening(
 				}
 			})
 			renderCapsuleTranscriptPane(transcriptPaneSpec{
-				tr:              tr,
-				lang:            lang,
-				paperState:      paperState,
-				paperEditable:   func() bool { return canEditCapsulePaper(snapSig.Get().Capsule) },
+				tr:            tr,
+				lang:          lang,
+				paperState:    paperState,
+				paperEditable: func() bool { return canEditCapsulePaper(snapSig.Get().Capsule) },
 				revisionLabel: func() string {
 					revision := active.Get()
 					if revision.Revision == 0 || fade.Get() <= 0 {
