@@ -249,6 +249,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		clipTick:             ui.NewSignal(0),
 		updateTick:           ui.NewSignal(0),
 		modLease:             new(modifierLease),
+		desktop:              desktopView{viewScale: 1},
 		pad:                  pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 	if send != nil {

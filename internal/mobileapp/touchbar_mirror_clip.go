@@ -2025,6 +2025,14 @@ func (a *app) inputMirrorKeyboardBar() {
 	})
 }
 
+func (a *app) fullscreenKeyboardOpen() bool {
+	if a.builtinKbdHeight != nil {
+		a.builtinKbdHeight.Get()
+	}
+	return (a.keyboardOpen != nil && a.keyboardOpen.Get()) ||
+		a.builtinKeyboardVisible || a.composerModeValue() == "keyboard"
+}
+
 func (a *app) fullscreenFocusBanner() {
 	ctx := ui.Current()
 	type focusKey struct {
@@ -2041,17 +2049,12 @@ func (a *app) fullscreenFocusBanner() {
 		if a.mirrorTick != nil {
 			a.mirrorTick.Get()
 		}
-		if a.builtinKbdHeight != nil {
-			a.builtinKbdHeight.Get()
-		}
-		kbdOpen := (a.keyboardOpen != nil && a.keyboardOpen.Get()) ||
-			a.builtinKeyboardVisible ||
-			a.composerModeValue() == "keyboard"
+
 		return focusKey{
 			locked:   a.mirror.screenLocked,
 			active:   a.isMirrorActive(),
 			secure:   a.mirror.state.Secure,
-			kbdOpen:  kbdOpen,
+			kbdOpen:  a.fullscreenKeyboardOpen(),
 			lang:     a.resolveLocale(ctx),
 			appName:  a.mirror.state.AppName,
 			revision: a.mirror.state.Revision,

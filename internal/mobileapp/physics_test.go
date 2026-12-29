@@ -97,8 +97,8 @@ func TestTwoFingerArbiterIntentLockingAndHysteresis(t *testing.T) {
 			t.Fatalf("pinch lock must never switch to scroll mid-gesture, got state=%v act=%+v", arb.state, act2)
 		}
 		endAct := arb.end(t0.Add(48*time.Millisecond), false)
-		if endAct.kind != twoFingerActionPinchEnd || endAct.finalZoom != 1.6 {
-			t.Fatalf("expected PinchEnd snapped to 1.6x, got %+v", endAct)
+		if endAct.kind != twoFingerActionPinchEnd || act2.previewZoom != 1.62 {
+			t.Fatalf("expected continuous 1.62x followed by PinchEnd, got %+v and %+v", act2, endAct)
 		}
 	})
 

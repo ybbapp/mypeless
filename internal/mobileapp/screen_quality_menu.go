@@ -221,24 +221,23 @@ func (a *app) setScreenQuality(preset string) {
 	if a.pad.haptic != nil {
 		a.pad.haptic.Selection()
 	}
-	if a.desktop.open && a.desktop.notice == "" {
-		zoom := a.desktop.zoom
-		if zoom < 1 {
-			zoom = 1
-		}
-		follow := zoom > 1
-		manual := a.isManualScreenQuality()
-		a.pad.send(command{
-			Type:          "screen",
-			Action:        "zoom",
-			Zoom:          zoom,
-			Follow:        &follow,
-			MaxEdge:       a.preferredMaxEdge(),
-			ManualQuality: &manual,
-		})
-	}
+	a.sendScreenQuality(a.preferredMaxEdge())
 	a.bumpQualityMenu()
 	a.refresh()
+}
+
+func (a *app) sendScreenQuality(maxEdge int) {
+	if !a.desktop.open || a.desktop.notice != "" {
+		return
+	}
+	// The host applies Zoom and Follow on every quality command.
+	zoom := max(1, a.desktop.zoom)
+	follow := zoom > 1.01
+	manual := a.isManualScreenQuality()
+	a.pad.send(command{
+		Type: "screen", Action: "zoom", MaxEdge: maxEdge, ManualQuality: &manual,
+		Zoom: zoom, Follow: &follow,
+	})
 }
 
 // readScreenMetricsForHUD adapts live screen telemetry from u47's

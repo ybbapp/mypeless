@@ -41,12 +41,12 @@ func TestCursorProjectionNormalAndZoom(t *testing.T) {
 	}
 
 	// Normal 1x mode: center (0.5, 0.5) maps to (200, 200).
-	sx, sy := cursorScreenPoint(container, 1600, 1000, 0.5, 0.5, nil)
+	sx, sy := cursorScreenPoint(imgRect, 0.5, 0.5, nil)
 	if math.Abs(float64(sx-200)) > 0.1 || math.Abs(float64(sy-200)) > 0.1 {
 		t.Fatalf("normal mode center got (%.2f, %.2f), want (200, 200)", sx, sy)
 	}
 	// Normal 1x mode: top-left (0, 0) maps to fitted image top-left (0, 75), NOT (0, 0).
-	sx, sy = cursorScreenPoint(container, 1600, 1000, 0, 0, nil)
+	sx, sy = cursorScreenPoint(imgRect, 0, 0, nil)
 	if math.Abs(float64(sx-0)) > 0.1 || math.Abs(float64(sy-75)) > 0.1 {
 		t.Fatalf("normal mode origin got (%.2f, %.2f), want (0, 75)", sx, sy)
 	}
@@ -58,12 +58,12 @@ func TestCursorProjectionNormalAndZoom(t *testing.T) {
 		DstX: 0.2, DstY: 0.1, DstW: 0.6, DstH: 0.8,
 	}
 	// Cursor at source center (0.5, 0.45) -> frame (0.5, 0.5) -> screen (200, 200).
-	sx, sy = cursorScreenPoint(container, 1600, 1000, 0.5, 0.45, lens)
+	sx, sy = cursorScreenPoint(imgRect, 0.5, 0.45, lens)
 	if math.Abs(float64(sx-200)) > 0.1 || math.Abs(float64(sy-200)) > 0.1 {
 		t.Fatalf("zoom mode center got (%.2f, %.2f), want (200, 200)", sx, sy)
 	}
 	// Cursor at source top-left (0.25, 0.2) -> frame (0.2, 0.1) -> screen (80, 75 + 25 = 100).
-	sx, sy = cursorScreenPoint(container, 1600, 1000, 0.25, 0.2, lens)
+	sx, sy = cursorScreenPoint(imgRect, 0.25, 0.2, lens)
 	if math.Abs(float64(sx-80)) > 0.1 || math.Abs(float64(sy-100)) > 0.1 {
 		t.Fatalf("zoom mode top-left got (%.2f, %.2f), want (80, 100)", sx, sy)
 	}
@@ -141,7 +141,8 @@ func TestZeroCopyTextureLocalCursorRendersAndAligns(t *testing.T) {
 	}
 
 	// Zero-copy iOS mode: v.texture != nil && v.bitmap == nil -> MUST draw cursor!
-	a.desktop.texture = &native.Texture{}
+	a.desktop.texture = native.NewTexture()
+	a.desktop.zoom = 2.2
 	a.desktop.bitmap = nil
 	if !a.desktop.canDrawLocalCursor() {
 		t.Fatal("expected canDrawLocalCursor=true when v.texture != nil && v.bitmap == nil")
@@ -218,15 +219,15 @@ func TestCursorProjectionAsymmetricDynamicIslandLandscape(t *testing.T) {
 		imgRect := containImageRect(stage, 1280, 800)
 
 		// 1. Center cursor (0.5, 0.5) in 1x mode must align with exact stage center.
-		cx, cy := cursorScreenPoint(stage, 1280, 800, 0.5, 0.5, nil)
+		cx, cy := cursorScreenPoint(imgRect, 0.5, 0.5, nil)
 		wantCX, wantCY := stage.X+stage.W/2, stage.Y+stage.H/2
 		if math.Abs(float64(cx-wantCX)) > 0.1 || math.Abs(float64(cy-wantCY)) > 0.1 {
 			t.Fatalf("%s: 1x center cursor=(%.2f, %.2f), want stage center=(%.2f, %.2f) stage=%+v", name, cx, cy, wantCX, wantCY, stage)
 		}
 
 		// 2. Origin (0,0) and far corner (1,1) map exactly to containImageRect bounds.
-		ox, oy := cursorScreenPoint(stage, 1280, 800, 0, 0, nil)
-		fx, fy := cursorScreenPoint(stage, 1280, 800, 1, 1, nil)
+		ox, oy := cursorScreenPoint(imgRect, 0, 0, nil)
+		fx, fy := cursorScreenPoint(imgRect, 1, 1, nil)
 		if math.Abs(float64(ox-imgRect.X)) > 0.1 || math.Abs(float64(oy-imgRect.Y)) > 0.1 ||
 			math.Abs(float64(fx-(imgRect.X+imgRect.W))) > 0.1 || math.Abs(float64(fy-(imgRect.Y+imgRect.H))) > 0.1 {
 			t.Fatalf("%s: 1x corners=(%.2f,%.2f)-(%.2f,%.2f), want imgRect=%+v", name, ox, oy, fx, fy, imgRect)
@@ -234,11 +235,11 @@ func TestCursorProjectionAsymmetricDynamicIslandLandscape(t *testing.T) {
 
 		// 3. Magnifier lens mode: source center (0.5, 0.45) maps to frame center (0.5, 0.5) -> stage center;
 		// source top-left (0.25, 0.20) maps to dst top-left (0.20, 0.10) inside imgRect.
-		lcx, lcy := cursorScreenPoint(stage, 1280, 800, 0.5, 0.45, lens)
+		lcx, lcy := cursorScreenPoint(imgRect, 0.5, 0.45, lens)
 		if math.Abs(float64(lcx-wantCX)) > 0.1 || math.Abs(float64(lcy-wantCY)) > 0.1 {
 			t.Fatalf("%s: lens center cursor=(%.2f, %.2f), want (%.2f, %.2f)", name, lcx, lcy, wantCX, wantCY)
 		}
-		lox, loy := cursorScreenPoint(stage, 1280, 800, 0.25, 0.20, lens)
+		lox, loy := cursorScreenPoint(imgRect, 0.25, 0.20, lens)
 		wantLOX := imgRect.X + 0.20*imgRect.W
 		wantLOY := imgRect.Y + 0.10*imgRect.H
 		if math.Abs(float64(lox-wantLOX)) > 0.1 || math.Abs(float64(loy-wantLOY)) > 0.1 {
@@ -272,7 +273,7 @@ func TestLocalCursorFallbackAgainstStaleScreenState(t *testing.T) {
 	a := newApp(nil, func(command) bool { return true })
 	a.now = func() time.Time { return now }
 	a.desktop.open = true
-	a.desktop.texture = &native.Texture{}
+	a.desktop.texture = native.NewTexture()
 
 	// Legacy host: cursorSep=false and no screen-cursor received -> must NOT draw.
 	a.desktop.state = screenState{Available: true, Permission: true, Active: true, CursorSep: false, Width: 1280, Height: 720}

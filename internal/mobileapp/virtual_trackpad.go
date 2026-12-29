@@ -1,7 +1,6 @@
 package mobileapp
 
 import (
-	"fmt"
 	"math"
 	"time"
 
@@ -47,7 +46,6 @@ const (
 	vpadModePointer virtualTrackpadMode = iota
 	vpadModeDrag
 	vpadModeScroll
-	vpadModePinch
 )
 
 // virtualTrackpadState manages the ephemeral full-screen virtual trackpad
@@ -77,8 +75,6 @@ type virtualTrackpadState struct {
 	isTablet   bool
 
 	scrollOffset float32
-	pinchBase    float64
-	pinchZoom    float64
 
 	// Edge-Glide intensities [0, 1] for left(0), right(1), top(2), bottom(3).
 	edgeGlide [4]float32
@@ -498,30 +494,8 @@ func (v *virtualTrackpadState) onTwoFingerScroll(localCenter ui.Point, _, dy flo
 	v.scrollOffset = clampFloat32(v.scrollOffset*0.82+float32(dy)*0.025, -1, 1)
 }
 
-func (v *virtualTrackpadState) onTwoFingerPinch(localCenter ui.Point, baseZoom, previewZoom float64, stage ui.Rect, isTablet bool, now time.Time) {
-	if !v.canShowIntro(now) {
-		return
-	}
-	if v.phase != vpadVisible || v.mode != vpadModePinch || !v.hasAnchor || !v.showPadChrome {
-		v.activateWithAnchor(localCenter, stage, isTablet, vpadModePinch, true, now)
-	} else {
-		v.recordStage(stage, isTablet)
-		v.finger = localCenter
-		v.fingerDown = true
-		v.edgeGlide = [4]float32{}
-	}
-	if baseZoom < 1 {
-		baseZoom = 1
-	}
-	if previewZoom < 1 {
-		previewZoom = 1
-	}
-	v.pinchBase = baseZoom
-	v.pinchZoom = previewZoom
-}
-
 func (v *virtualTrackpadState) onTwoFingerEnd(cancel bool, now time.Time) {
-	if v.mode != vpadModeScroll && v.mode != vpadModePinch {
+	if v.mode != vpadModeScroll {
 		return
 	}
 	v.fingerDown = false
@@ -858,20 +832,6 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 		H: localPad.H,
 	}
 
-	// Subtle pinch breathing (±10% max, strictly clamped within stage r).
-	if v.mode == vpadModePinch && v.pinchBase > 0 && v.pinchZoom > 0 {
-		ratio := float32(v.pinchZoom / v.pinchBase)
-		scale := clampFloat32(1+(ratio-1)*0.18, 0.90, 1.10)
-		newW := min(r.W-12, padRect.W*scale)
-		newH := min(r.H-12, padRect.H*scale)
-		cx := padRect.X + padRect.W/2
-		cy := padRect.Y + padRect.H/2
-		padRect.X = clampFloat32(cx-newW/2, r.X+6, r.X+r.W-6-newW)
-		padRect.Y = clampFloat32(cy-newH/2, r.Y+6, r.Y+r.H-6-newH)
-		padRect.W = newW
-		padRect.H = newH
-	}
-
 	radius := float32(18)
 	if !isTablet || r.W < 680 {
 		radius = 14
@@ -925,7 +885,7 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 	if v.mode == vpadModeDrag {
 		borderCol = s.Hex("#60A5FA").Alpha(0.46 * alpha)
 		cornerCol = s.Hex("#93C5FD").Alpha(0.50 * alpha)
-	} else if v.mode == vpadModeScroll || v.mode == vpadModePinch {
+	} else if v.mode == vpadModeScroll {
 		borderCol = s.Hex("#93C5FD").Alpha(0.32 * alpha)
 		cornerCol = s.Hex("#BFDBFE").Alpha(0.42 * alpha)
 	}
@@ -989,7 +949,7 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 		}
 	}
 
-	// 4. Gesture state micro-feedback (drag / two-finger scroll / pinch zoom).
+	// 4. Gesture state micro-feedback (drag / two-finger scroll).
 	if v.mode == vpadModeScroll && padRect.H >= 80 {
 		trackH := min(float32(48), padRect.H-36)
 		trackX := padRect.X + padRect.W - 11
@@ -1009,15 +969,6 @@ func (a *app) drawVirtualTrackpadOverlay(p *ui.Painter, ctx *ui.Context, r ui.Re
 			badge = i18n.T(lang, "mobile.vtrackpad.dragging")
 		case vpadModeScroll:
 			badge = i18n.T(lang, "mobile.vtrackpad.scrolling")
-		case vpadModePinch:
-			z := a.desktop.pinchPreviewZoom
-			if z <= 0 {
-				z = v.pinchZoom
-			}
-			if z <= 0 {
-				z = a.displayZoomLevel()
-			}
-			badge = i18n.T(lang, "mobile.vtrackpad.zoom", fmt.Sprintf("%.2g", z))
 		}
 		if badge != "" && padRect.W > 60 {
 			layout := ctx.ShapeText(badge, s.Of(s.FontSize(10.5), s.FontWeight(s.Semibold), s.MaxLines(1)), padRect.W-36)

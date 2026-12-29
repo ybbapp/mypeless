@@ -3252,12 +3252,27 @@ func (a *app) fullscreenPad(area ui.Element) {
 			}
 			pad.fullscreenCanvas = true
 			pad.fullscreenEdgeScroll = a.isPortraitDesktopEdgeScrollEnabled(bounds)
+			if lens := a.desktop.activeLoupe(); lens != nil {
+				stage := ui.Rect{W: bounds.W, H: bounds.H}
+				if precise := a.loupePointerDelta(stage, pos, lens); precise != nil {
+					pad.loupeDelta = precise
+					pad.residual = point{}
+				} else if a.desktop.viewScale > viewportPanThreshold {
+					pad.panViewport = func(delta point) {
+						a.desktop.panViewport(a.vpadStageRect(), delta.x, delta.y)
+					}
+				}
+			}
 			pad.fullscreenEdgeLeft = a.prefs.FullscreenMirrorHand
 			pad.disallowHoldSwitcher = true
 			pad.zoomScale = max(1, a.desktop.zoom)
+			direct := pad.loupeDelta != nil || pad.panViewport != nil
+			if direct {
+				pad.fullscreenEdgeScroll = false
+			}
 			pad.press(pos, now)
 			pad.activeDir = ""
-			if pad.edge {
+			if pad.edge || direct {
 				// Dismiss any lingering virtual trackpad immediately so it never
 				// competes visually or logically with edge scrolling.
 				if a.desktop.vpad.phase != vpadIdle || a.desktop.vpad.alpha > 0 {
@@ -3287,7 +3302,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 				pad.zoomScale = max(1, a.desktop.zoom)
 				wasEdge := pad.edge
 				pad.move(pos, now)
-				if !pad.edge && !a.shouldHideVirtualTrackpad() {
+				if !pad.edge && pad.loupeDelta == nil && pad.panViewport == nil && !a.shouldHideVirtualTrackpad() {
 					if wasEdge {
 						// Clean horizontal escape from edge zone: seed vpad from
 						// the original press anchor before delivering move events.

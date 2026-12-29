@@ -73,27 +73,7 @@ const (
 	twoFingerTapMaxDuration      = 220 * time.Millisecond
 	twoFingerTapMaxTravel        = 10.0
 	twoFingerAxisLockTan         = 0.26794919 // tan(15 deg)
-	pinchSyncThrottleInterval    = 120 * time.Millisecond
-	pinchSnapTolerance           = 0.08
-	pinchResetToOneLimit         = 1.12
 )
-
-var pinchSnapPresets = [...]float64{1.0, 1.6, 2.2, 3.0, 4.0}
-
-// snapPinchZoom snaps a final pinch zoom level to nearby clean presets and
-// resets subtle zoom-out (< 1.12) back to 1.0x.
-func snapPinchZoom(z float64) float64 {
-	z = min(4.0, max(1.0, z))
-	if z <= pinchResetToOneLimit {
-		return 1.0
-	}
-	for _, preset := range pinchSnapPresets {
-		if math.Abs(z-preset) <= pinchSnapTolerance {
-			return preset
-		}
-	}
-	return math.Round(z*100) / 100
-}
 
 type twoFingerLockState int
 
@@ -119,8 +99,6 @@ type twoFingerAction struct {
 	kind        twoFingerActionKind
 	dx, dy      float64
 	previewZoom float64
-	syncRemote  bool
-	finalZoom   float64
 	scrollVel   point
 }
 
@@ -130,8 +108,8 @@ type twoFingerAction struct {
 type twoFingerArbiter struct {
 	state        twoFingerLockState
 	allowPinch   bool
+	localPan     bool
 	baseZoom     float64
-	previewZoom  float64
 	startCenter  point
 	lastCenter   point
 	startSpread  float64
@@ -139,7 +117,6 @@ type twoFingerArbiter struct {
 	maxTravel    float64
 	startTime    time.Time
 	lastMoveTime time.Time
-	lastSyncAt   time.Time
 	scrollVel    point
 }
 
@@ -158,7 +135,6 @@ func (a *twoFingerArbiter) begin(cx, cy, spread float64, now time.Time, allowPin
 	a.state = twoFingerArbitrating
 	a.allowPinch = allowPinch
 	a.baseZoom = min(4.0, max(1.0, baseZoom))
-	a.previewZoom = a.baseZoom
 	a.startCenter = point{cx, cy}
 	a.lastCenter = point{cx, cy}
 	a.startSpread = max(0, spread)
@@ -166,7 +142,6 @@ func (a *twoFingerArbiter) begin(cx, cy, spread float64, now time.Time, allowPin
 	a.maxTravel = 0
 	a.startTime = now
 	a.lastMoveTime = now
-	a.lastSyncAt = time.Time{}
 	a.scrollVel = point{}
 }
 
@@ -230,16 +205,7 @@ func (a *twoFingerArbiter) move(cx, cy, spread float64, now time.Time) twoFinger
 		if a.startSpread > 1 && a.lastSpread > 1 {
 			scale = a.lastSpread / a.startSpread
 		}
-		a.previewZoom = min(4.0, max(1.0, a.baseZoom*scale))
-		syncRemote := a.lastSyncAt.IsZero() || now.Sub(a.lastSyncAt) >= pinchSyncThrottleInterval
-		if syncRemote {
-			a.lastSyncAt = now
-		}
-		return twoFingerAction{
-			kind:        twoFingerActionPinchPreview,
-			previewZoom: a.previewZoom,
-			syncRemote:  syncRemote,
-		}
+		return twoFingerAction{kind: twoFingerActionPinchPreview, previewZoom: a.baseZoom * scale}
 	case twoFingerScrollLocked:
 		dx, dy := applyTwoFingerAxisLock(step.x, step.y)
 		if dx == 0 && dy == 0 {
@@ -254,7 +220,6 @@ func (a *twoFingerArbiter) move(cx, cy, spread float64, now time.Time) twoFinger
 
 func (a *twoFingerArbiter) end(now time.Time, cancel bool) twoFingerAction {
 	prev := a.state
-	previewZoom := a.previewZoom
 	maxTravel := a.maxTravel
 	startTime := a.startTime
 	lastMove := a.lastMoveTime
@@ -270,10 +235,7 @@ func (a *twoFingerArbiter) end(now time.Time, cancel bool) twoFingerAction {
 			return twoFingerAction{kind: twoFingerActionTap}
 		}
 	case twoFingerPinchLocked:
-		return twoFingerAction{
-			kind:      twoFingerActionPinchEnd,
-			finalZoom: snapPinchZoom(previewZoom),
-		}
+		return twoFingerAction{kind: twoFingerActionPinchEnd}
 	case twoFingerScrollLocked:
 		if now.Sub(lastMove) < 70*time.Millisecond && vel.length() > 180 {
 			return twoFingerAction{kind: twoFingerActionScrollEnd, scrollVel: vel}
@@ -622,6 +584,8 @@ type pad struct {
 	directions, invertScroll                                bool
 	fullscreenCanvas, disallowHoldSwitcher                  bool
 	fullscreenEdgeScroll, fullscreenEdgeLeft                bool
+	loupeDelta                                              func(from, to point) point
+	panViewport                                             func(point)
 	zoomScale                                               float64
 	threeFingerDragDisabled, doubleTapDragDisabled          bool
 	threeFingerDragging, threeFingerMoved                   bool
@@ -923,7 +887,7 @@ func systemSwitchInitialIndex(apps []application) int {
 }
 
 func (pad *pad) hold(now time.Time) {
-	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
+	if !pad.down || pad.panViewport != nil || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
 		return
 	}
 	dragHoldDelay := 140 * time.Millisecond
@@ -1032,6 +996,13 @@ func (pad *pad) move(pos point, now time.Time) {
 		pad.last = pos
 		return
 	}
+	if pad.panViewport != nil {
+		if pad.moved || pos.sub(pad.start).length() >= fullscreenDeadzonePt {
+			pad.panViewport(pos.sub(pad.last))
+			pad.last, pad.movedAt, pad.moved = pos, now, true
+		}
+		return
+	}
 	pad.hold(now)
 	travel := pos.sub(pad.start)
 	if pad.switching {
@@ -1123,6 +1094,11 @@ func (pad *pad) move(pos point, now time.Time) {
 		excess := max(0, distance-fullscreenDeadzonePt)
 		scale := excess / distance
 		delta = point{travel.x * scale, travel.y * scale}
+	}
+	if pad.loupeDelta != nil {
+		pad.movePixels(pad.loupeDelta(pos.sub(delta), pos))
+		pad.last, pad.movedAt, pad.moved = pos, now, true
+		return
 	}
 	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 	pad.last, pad.movedAt, pad.moved = pos, now, true
@@ -1276,6 +1252,11 @@ func (pad *pad) direction(pos point) string {
 }
 
 func (pad *pad) release(now time.Time, cancel bool) {
+	if pad.loupeDelta != nil {
+		pad.residual = point{}
+		pad.loupeDelta = nil
+	}
+	pad.panViewport = nil
 	if !pad.down {
 		if cancel && pad.threeFingerDragging {
 			if pad.threeFingerExpectCancel && now.Sub(pad.threeFingerBeganAt) <= threeFingerCancelGrace {
