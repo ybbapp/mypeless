@@ -129,6 +129,18 @@ func maintenanceWeekdays(s *appState, lang domain.Language) []string {
 	return strings.Split(t(s.tr, lang, "settings.profile.weekdays"), "|")
 }
 
+func formatNextScheduleText(s *appState, lang domain.Language, cfg domain.ProfileMaintenanceConfig, now time.Time) string {
+	next := agentcli.NextRunAt(cfg, now)
+	day := maintenanceWeekdays(s, lang)[(int(next.Weekday())+6)%7]
+	switch next.Format(time.DateOnly) {
+	case now.Format(time.DateOnly):
+		day = t(s.tr, lang, "history.today")
+	case now.AddDate(0, 0, 1).Format(time.DateOnly):
+		day = t(s.tr, lang, "settings.profile.tomorrow")
+	}
+	return t(s.tr, lang, "settings.profile.next", day, next.Format("15:04"))
+}
+
 func renderNextSchedule(s *appState, lang domain.Language) {
 	clock := mygoui.NewSignal(s.opts.Now())
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -150,16 +162,7 @@ func renderNextSchedule(s *appState, lang domain.Language) {
 		}
 	}()
 	reactiveStatusBadge(func() string {
-		now := clock.Get()
-		next := agentcli.NextRunAt(s.settingsDraft.Get().ProfileMaintenance, now)
-		day := maintenanceWeekdays(s, lang)[(int(next.Weekday())+6)%7]
-		switch next.Format(time.DateOnly) {
-		case now.Format(time.DateOnly):
-			day = t(s.tr, lang, "history.today")
-		case now.AddDate(0, 0, 1).Format(time.DateOnly):
-			day = t(s.tr, lang, "settings.profile.tomorrow")
-		}
-		return t(s.tr, lang, "settings.profile.next", day, next.Format("15:04"))
+		return formatNextScheduleText(s, lang, s.settingsDraft.Get().ProfileMaintenance, clock.Get())
 	}, func() badgeTone { return toneInfo })
 }
 
@@ -243,7 +246,13 @@ func maintenanceOutcome(s *appState, lang domain.Language, record agentcli.Maint
 		}
 	}
 	add("ruleDelta", record.RulesAdded, record.RulesRemoved)
+	if record.RulesAdded == 0 && record.RulesRemoved == 0 && record.RulesChanged > 0 {
+		parts = append(parts, t(s.tr, lang, "agent.lastChange.rulesUpdated", record.RulesChanged))
+	}
 	add("wordDelta", record.WordsAdded, record.WordsRemoved)
+	if record.WordsAdded == 0 && record.WordsRemoved == 0 && record.WordsChanged > 0 {
+		parts = append(parts, t(s.tr, lang, "agent.lastChange.wordsUpdated", record.WordsChanged))
+	}
 	if len(parts) > 0 {
 		return strings.Join(parts, " · "), toneSuccess
 	}
@@ -251,6 +260,74 @@ func maintenanceOutcome(s *appState, lang domain.Language, record agentcli.Maint
 		return t(s.tr, lang, "settings.profile.fileCount", len(record.Diffs)), toneSuccess
 	}
 	return base, toneNeutral
+}
+
+func maintenanceHasChanges(rec agentcli.MaintenanceRecord) bool {
+	return rec.RulesAdded > 0 || rec.RulesRemoved > 0 ||
+		rec.WordsAdded > 0 || rec.WordsRemoved > 0 ||
+		rec.RulesChanged > 0 || rec.WordsChanged > 0 ||
+		len(rec.Diffs) > 0 || len(rec.ChangedFiles) > 0
+}
+
+func maintenanceRowStatus(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord) (statusLabel string, statusTone badgeTone, detail string) {
+	switch rec.Status {
+	case "failed":
+		return t(s.tr, lang, "agent.lastChange.failed"), toneDanger, ""
+	case "cancelled":
+		return t(s.tr, lang, "agent.lastChange.cancelled"), toneWarning, ""
+	case "skipped":
+		outcome, tone := maintenanceOutcome(s, lang, rec)
+		return outcome, tone, ""
+	default:
+		if maintenanceHasChanges(rec) {
+			outcome, _ := maintenanceOutcome(s, lang, rec)
+			return t(s.tr, lang, "agent.lastChange.changed"), toneSuccess, outcome
+		}
+		return t(s.tr, lang, "agent.lastChange.unchanged"), toneNeutral, ""
+	}
+}
+
+func formatLastChangeSummary(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord) string {
+	if !maintenanceHasChanges(rec) {
+		return t(s.tr, lang, "agent.lastChange.noChangesDetail")
+	}
+	var wordParts []string
+	if rec.WordsAdded > 0 {
+		wordParts = append(wordParts, t(s.tr, lang, "agent.lastChange.wordsAdded", rec.WordsAdded))
+	}
+	if rec.WordsRemoved > 0 {
+		wordParts = append(wordParts, t(s.tr, lang, "agent.lastChange.wordsRemoved", rec.WordsRemoved))
+	}
+	if len(wordParts) == 0 && rec.WordsChanged > 0 {
+		wordParts = append(wordParts, t(s.tr, lang, "agent.lastChange.wordsUpdated", rec.WordsChanged))
+	}
+	var parts []string
+	if len(wordParts) > 0 {
+		sep := ", "
+		if lang == domain.LanguageChinese {
+			sep = "、"
+		}
+		parts = append(parts, strings.Join(wordParts, sep))
+	}
+	ruleCount := rec.RulesAdded + rec.RulesRemoved
+	if ruleCount == 0 {
+		ruleCount = rec.RulesChanged
+	}
+	if ruleCount > 0 {
+		parts = append(parts, t(s.tr, lang, "agent.lastChange.rulesUpdated", ruleCount))
+	}
+	if len(parts) > 0 {
+		sep := ", "
+		if lang == domain.LanguageChinese {
+			sep = "，"
+		}
+		return strings.Join(parts, sep)
+	}
+	fileCount := max(len(rec.Diffs), len(rec.ChangedFiles))
+	if fileCount > 0 {
+		return t(s.tr, lang, "agent.lastChange.filesUpdated", fileCount)
+	}
+	return t(s.tr, lang, "agent.lastChange.noChangesDetail")
 }
 
 func renderFileDiffs(s *appState, lang domain.Language, files []agentcli.FileDiff) {

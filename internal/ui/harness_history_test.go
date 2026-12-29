@@ -891,7 +891,7 @@ func TestHarnessHistoryEmptyStateAndTabRegression(t *testing.T) {
 
 	tt := mygoui.NewTester(newHarnessShellView(ctrl, &i18n.Translator{}, opts, 1, &st), 980, 680)
 	waitFor(t, tt, "empty state rendered", func() bool {
-		return tt.HasText("还没有 Agent 会话记录") && tt.HasText("前往配置中心")
+		return tt.HasText("还没有润色调用记录") && tt.HasText("前往语音与模型")
 	})
 
 	// Verify no AI-speak words leaked.
@@ -901,32 +901,32 @@ func TestHarnessHistoryEmptyStateAndTabRegression(t *testing.T) {
 		}
 	}
 
-	// Verify zero regression switching to Tab 0 (转写记录) and Tab 2 (用量与费用) and back.
+	// Verify zero regression switching to Tab 0 (转写记录) and Tab 2 (用量统计) and back.
 	if err := tt.Click("转写记录"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "tab 0 dictation records", func() bool {
 		return tt.HasText("Hey team, let's ship the release today.")
 	})
-	if err := tt.Click("用量与费用"); err != nil {
+	if err := tt.Click("用量统计"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "tab 2 usage", func() bool {
 		return !tt.HasText("Hey team, let's ship the release today.")
 	})
-	if err := tt.Click("Agent 会话"); err != nil {
+	if err := tt.Click("润色调用链路"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "back to tab 1 empty state", func() bool {
-		return tt.HasText("还没有 Agent 会话记录")
+		return tt.HasText("还没有润色调用记录")
 	})
 
-	// Clicking "前往配置中心" navigates to PageSettings Tab 0.
-	if err := tt.Click("前往配置中心"); err != nil {
+	// Clicking "前往语音与模型" navigates to PageSettings Tab 0.
+	if err := tt.Click("前往语音与模型"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "navigated to settings", func() bool {
-		return st != nil && st.page.Peek() == PageSettings && st.settingsTab.Peek() == 0
+		return st != nil && st.page.Peek() == PageSettings && st.configTab.Peek() == 0
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1056,12 +1056,12 @@ func TestHarnessHistoryScreenshots(t *testing.T) {
 
 		tt := mygoui.NewTester(newHarnessShellView(ctrl, &i18n.Translator{}, opts, 1, nil), 980, 680)
 		waitFor(t, tt, "empty state ready", func() bool {
-			return tt.HasText("还没有 Agent 会话记录") && tt.HasText("前往配置中心")
+			return tt.HasText("还没有润色调用记录") && tt.HasText("前往语音与模型")
 		})
 		saveShot(t, "05-empty-light-980.png", tt, 980, 680)
 	})
 
-	// 6. Real PageHistory 3-tab shell switched to Agent Sessions tab (end-to-end hook check)
+	// 6. Real PageHistory 3-tab shell switched to Polish Traces tab (end-to-end hook check)
 	t.Run("06-real-page-history-3tab-light-1040", func(t *testing.T) {
 		sessions, turns := sampleHarnessFixtures(now)
 		ctrl := newFakeHarnessController(sessions, turns)
@@ -1070,9 +1070,9 @@ func TestHarnessHistoryScreenshots(t *testing.T) {
 
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 760)
 		waitFor(t, tt, "real page history tab 0 ready", func() bool {
-			return tt.HasText("转写记录") && tt.HasText("Agent 会话") && tt.HasText("用量与费用")
+			return tt.HasText("转写记录") && tt.HasText("润色调用链路") && tt.HasText("用量统计")
 		})
-		syncClick(t, tt, "Agent 会话")
+		syncClick(t, tt, "润色调用链路")
 		waitFor(t, tt, "real page history tab 1 harness ready", func() bool {
 			return tt.HasText("GPT-6 Luna") && tt.HasText("4.8k tok") && tt.HasText("多轮上下文时间轴")
 		})
@@ -1095,13 +1095,13 @@ func TestPageHistoryRealThreeTabEndToEnd(t *testing.T) {
 	// Tab 0 (转写记录): dictation history loads cleanly.
 	waitFor(t, tt, "tab 0 dictation history loaded", func() bool {
 		return tt.HasText("转写记录") &&
-			tt.HasText("Agent 会话") &&
-			tt.HasText("用量与费用") &&
+			tt.HasText("润色调用链路") &&
+			tt.HasText("用量统计") &&
 			tt.HasText("Hey team, let's ship the release today.")
 	})
 
-	// Switch to Tab 1 (Agent 会话): real renderHarnessHistoryPage renders sessions and turns.
-	syncClick(t, tt, "Agent 会话")
+	// Switch to Tab 1 (润色调用链路): real renderHarnessHistoryPage renders sessions and turns.
+	syncClick(t, tt, "润色调用链路")
 	waitFor(t, tt, "tab 1 real harness sessions and details rendered", func() bool {
 		return tt.HasText("GPT-6 Luna") &&
 			tt.HasText("GPT-5.4") &&
@@ -1119,8 +1119,8 @@ func TestPageHistoryRealThreeTabEndToEnd(t *testing.T) {
 			tt.HasText("发版前检查清单：已确认代码签名证书与更新日志全部核对完成。")
 	})
 
-	// Switch to Tab 2 (用量与费用): renders cleanly with zero regression.
-	syncClick(t, tt, "用量与费用")
+	// Switch to Tab 2 (用量统计): renders cleanly with zero regression.
+	syncClick(t, tt, "用量统计")
 	waitFor(t, tt, "tab 2 usage rendered", func() bool {
 		return tt.HasText("还没有用量记录。") && !tt.HasText("多轮上下文时间轴")
 	})

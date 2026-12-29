@@ -484,21 +484,8 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 
 		mygoui.Divider()
 
-		// Language & Models section (flat inside card, zero box-in-box)
-		langOpts := omniLanguageOptions(s.tr, lang)
-		curLang := s.settingsDraft.Peek().STT.Language
-		langSel := mygoui.NewSignal(labelForOption(langOpts, curLang))
-		watchChange(langSel.Get, func(lbl string) {
-			if val, ok := valueForOption(langOpts, lbl); ok {
-				s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
-				s.settingsDirty.Set(true)
-			}
-		})
-
-		hRow(func() {
-			mygoui.Text(t(s.tr, lang, "settings.omni.modelSection")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
-			mygoui.Select(langSel, optionLabels(langOpts)).Label(t(s.tr, lang, "settings.sttLanguage"))
-		}, style.Justify(style.SpaceBetween), style.Wrap(true))
+		// Models section (STT recognition language lives once in Voice & Polish tab)
+		mygoui.Text(t(s.tr, lang, "settings.omni.modelSection")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 
 		p.renderModelCards()
 

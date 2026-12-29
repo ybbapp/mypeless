@@ -284,9 +284,8 @@ func SetQuickCaptureHandler(fn func()) {
 	mouseShakeMu.Unlock()
 }
 
-// SetVisualSelectEscInterceptor registers a highest-priority callback invoked
-// when Escape is pressed at the OS event tap. If the callback returns true,
-// the Escape key event is swallowed and will NOT cancel an active recording.
+// SetVisualSelectEscInterceptor registers the visual-select cancellation callback
+// used by the macOS event tap for Escape and right-click.
 func SetVisualSelectEscInterceptor(fn func() bool) {
 	escInterceptorMu.Lock()
 	visualSelectEscFn = fn
@@ -296,26 +295,25 @@ func SetVisualSelectEscInterceptor(fn func() bool) {
 	escInterceptorMu.Unlock()
 }
 
-// handleVisualSelectEsc checks the highest-priority visual selection Escape
-// interceptor before the normal hotkey matcher runs. It returns true when the
-// key event must be swallowed.
+func cancelVisualSelect() bool {
+	escInterceptorMu.RLock()
+	fn := visualSelectEscFn
+	escInterceptorMu.RUnlock()
+	return fn != nil && fn()
+}
+
+// handleVisualSelectEsc runs before the normal hotkey matcher.
 func handleVisualSelectEsc(keyCode uint16, action keyAction) bool {
 	if keyCode != escape {
 		return false
 	}
 	if action == keyUp {
-		return swallowVisualEscUp.CompareAndSwap(true, false)
+		return swallowVisualEscUp.Swap(false)
 	}
 	if action != keyDown {
 		return false
 	}
-	escInterceptorMu.RLock()
-	fn := visualSelectEscFn
-	escInterceptorMu.RUnlock()
-	if fn == nil {
-		return false
-	}
-	if fn() {
+	if swallowVisualEscUp.Load() || cancelVisualSelect() {
 		swallowVisualEscUp.Store(true)
 		return true
 	}

@@ -311,7 +311,7 @@ func TestLANPairingSendAndReceiveUI(t *testing.T) {
 
 	opts := newTestOptions(base, PageSystem, nil)
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 760, 960)
-	syncClick(t, tt, "同步与多设备")
+	syncClick(t, tt, "多设备与同步")
 
 	// 1. Send mode -> displays 6-digit spaced Menlo code and countdown.
 	waitFor(t, tt, "lan pairing card visible", func() bool {
@@ -448,7 +448,7 @@ func TestW2OnboardingHomeAndSyncScreenshots(t *testing.T) {
 		opts.CodexAvailable = func() bool { return false }
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, &i18n.Translator{}, opts), tc.w, tc.h, mygoui.TesterOptions{Dark: tc.dark})
 		waitFor(t, tt, tc.name, func() bool {
-			return tt.HasText("本机能力状态") && tt.HasText("本机还缺 2 项本地组件")
+			return tt.HasText("语音与润色") && tt.HasText("本机还缺 2 项本地组件")
 		})
 		tt.Advance(150 * time.Millisecond)
 		saveUITestPNG(t, tt, dir, tc.name)
@@ -482,7 +482,7 @@ func TestW2OnboardingHomeAndSyncScreenshots(t *testing.T) {
 		}
 		opts := newTestOptions(base, PageSystem, nil)
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 760, 820)
-		syncClick(t, tt, "同步与多设备")
+		syncClick(t, tt, "多设备与同步")
 		syncClick(t, tt, "发送本机配置")
 		waitFor(t, tt, "shot 9a lan send", func() bool { return tt.HasText("482 917") })
 		tt.Scroll(mygoui.Point{X: 500, Y: 480}, 0, 260)

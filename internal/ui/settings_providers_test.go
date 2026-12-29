@@ -147,9 +147,9 @@ func TestHistoryThreeTabHarnessHook(t *testing.T) {
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHistory, nil)), 980, 680)
 	waitFor(t, tt, "3 history tabs visible", func() bool {
-		return tt.HasText("转写记录") && tt.HasText("Agent 会话") && tt.HasText("用量与费用")
+		return tt.HasText("转写记录") && tt.HasText("润色调用链路") && tt.HasText("用量统计")
 	})
-	syncClick(t, tt, "Agent 会话")
+	syncClick(t, tt, "润色调用链路")
 	waitFor(t, tt, "harness history hook rendered", func() bool {
 		return hookCalled && tt.HasText("Custom Harness History View")
 	})
@@ -232,7 +232,7 @@ func TestW2ConfigCenterScreenshots(t *testing.T) {
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
 		waitFor(t, tt, "shot 4 ready", func() bool {
-			return tt.HasText("能力选择") && tt.HasText("备选模型与故障切换") && tt.HasText("API 限流")
+			return tt.HasText("语音与润色") && tt.HasText("备选模型与故障切换") && tt.HasText("API 限流")
 		})
 		if tt.HasText("+ 添加 API 供应商 ›") {
 			t.Fatalf("Tab 0 AI Polish card should not duplicate add-provider button alongside '+ 添加'")
@@ -269,7 +269,7 @@ func TestW2ConfigCenterScreenshots(t *testing.T) {
 		opts.CodexAvailable = func() bool { return true }
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 980, mygoui.TesterOptions{Dark: true})
-		syncClick(t, tt, "本地与引擎")
+		syncClick(t, tt, "本地引擎与 Agent")
 		waitFor(t, tt, "shot 5 ready", func() bool {
 			return tt.HasText("Qwen3-ASR 1.7B · 4-bit") && tt.HasText("Codex CLI 已就绪")
 		})
@@ -291,7 +291,7 @@ func TestW2ConfigCenterScreenshots(t *testing.T) {
 		opts.CodexAvailable = func() bool { return false }
 		opts.OpenExternalURL = func(string) {}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 760, 900)
-		syncClick(t, tt, "本地与引擎")
+		syncClick(t, tt, "本地引擎与 Agent")
 		waitFor(t, tt, "shot 6 ready", func() bool {
 			return tt.HasText("本机尚未安装 Codex") && tt.HasText(codexInstallCommand)
 		})

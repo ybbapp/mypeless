@@ -49,7 +49,6 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 				Style(style.NoShrink(true)).
 				OnClick(func() { s.openConfigCenter(1, "") })
 		}, cardStyle, style.Width(style.Fill), style.Justify(style.SpaceBetween))
-		renderSettingsProfileAndVocabCard(s, lang)
 		return
 	}
 	cardCtx, cardCancel := context.WithCancel(s.ctx)
@@ -62,6 +61,39 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 	historySig := mygoui.NewSignalFunc([]agentcli.MaintenanceRecord(nil), nil)
 	consoleExpanded := mygoui.NewSignal(true)
 	diffExpanded := mygoui.NewSignal(false)
+	lastDiffExpanded := mygoui.NewSignal(false)
+
+	initSum := profile.Summary{}
+	profileSumSig := mygoui.NewSignal(&initSum)
+	initDet := agentcli.Detection{}
+	detSig := mygoui.NewSignal(&initDet)
+
+	loadOverview := func() {
+		if s.opts.Profile != nil {
+			s.runAsync(func() {
+				sum := s.opts.Profile.Summary()
+				s.post(func() {
+					if cardCtx.Err() == nil {
+						cp := sum
+						profileSumSig.Set(&cp)
+					}
+				})
+			})
+		}
+		if s.opts.AgentCLI != nil {
+			cfg := s.settingsDraft.Peek().AgentCLI
+			s.runAsync(func() {
+				det := s.opts.AgentCLI.Detect(cfg)
+				s.post(func() {
+					if cardCtx.Err() == nil {
+						cp := det
+						detSig.Set(&cp)
+					}
+				})
+			})
+		}
+	}
+
 	if s.opts.AgentCLI != nil {
 		subscribeAgentRun(s, cardCtx, runStateSig)
 		mygoui.Watch(func() time.Time { return runStateSig.Get().FinishedAt }, func(at, _ time.Time) {
@@ -73,25 +105,38 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 					}
 				})
 			})
+			loadOverview()
 		})
 	}
+	mygoui.Watch(s.vocabRevision.Get, func(_, _ int) { loadOverview() })
+	mygoui.Watch(s.settingsRevision.Get, func(_, _ int) { loadOverview() })
 
+	// 1. Top "Guard Overview" — 3 compact sibling info tiles (zero nested boxes)
+	renderAgentOverviewGrid(s, lang, profileSumSig, detSig)
+
+	// 2. Primary Action Bar + In-place Streaming Console
 	p := s.opts.AgentPresenter
 	active := func() bool { status := runStateSig.Get().Status; return status != "" && status != "idle" }
 	mygoui.Show(s.floating, func() {
-		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+		mygoui.Row().Style(cardStyle, style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(s.TPeek("agent.floating")).Style(mutedTextStyle)
 			mygoui.Button(s.TPeek("agent.float.dockToApp")).OnClick(p.Dock)
 		})
 	}, func() {
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-			mygoui.PrimaryButton(s.TPeek("agent.maintain.button")).Disabled(func() bool {
+			mygoui.PrimaryButton(func() string {
+				_, pending := s.vocabCounts()
+				if pending > 0 {
+					return t(s.tr, lang, "agent.maintain.buttonPending", pending)
+				}
+				return s.TPeek("agent.maintain.button")
+			}).Disabled(func() bool {
 				state := runStateSig.Get()
 				return state.Status == "running" && state.Source == agentcli.SourceMaintenance
 			}).OnClick(func() { s.startMaintenance(lang) })
 			if s.opts.CLIExecutable != "" {
 				label := s.TPeek("agent.diagnose")
-				mygoui.Button(label).OnClick(func() {
+				mygoui.Button(label).Label(label).OnClick(func() {
 					s.launchAgentOrFallback(lang, agentcli.LaunchRequest{Title: label, Prompt: s.TPeek("cli.agent.prompt", agentcli.ShellQuote(s.opts.CLIExecutable)), Source: agentcli.SourceDiagnosis}, false)
 				})
 			}
@@ -118,8 +163,40 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 			}
 		})
 	})
+
+	// 3. "Latest Update" summary card (expanded core conclusion, never buried in folds)
+	latestSucceeded := func(recs []agentcli.MaintenanceRecord) *agentcli.MaintenanceRecord {
+		for i := range recs {
+			if recs[i].Status == "succeeded" {
+				cp := recs[i]
+				return &cp
+			}
+		}
+		return nil
+	}
+	mygoui.DynamicOn(func() string {
+		rec := latestSucceeded(historySig.Get())
+		if rec == nil {
+			return ""
+		}
+		return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%s|%d",
+			rec.ID, rec.WordsAdded, rec.WordsRemoved, rec.WordsChanged,
+			rec.RulesAdded, rec.RulesRemoved, rec.RulesChanged,
+			strings.Join(rec.ChangedFiles, ","), len(rec.Diffs))
+	}, func(sig string) {
+		if sig == "" {
+			return
+		}
+		rec := latestSucceeded(historySig.Peek())
+		if rec == nil {
+			return
+		}
+		renderAgentLastChangeCard(s, lang, *rec, runStateSig, lastDiffExpanded)
+	})
+
+	// 4. Execution History list
 	mygoui.Show(func() bool { return len(historySig.Get()) > 0 }, func() {
-		mygoui.Column().Style(style.Gap(6)).Children(func() {
+		mygoui.Column().Style(style.Gap(8)).Children(func() {
 			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 				mygoui.Text(t(s.tr, lang, "settings.profile.historyTitle")).Style(smallLabelStyle)
 				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
@@ -136,9 +213,11 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 							statusBadge(t(s.tr, lang, "settings.profile.totalCost", usd(total)), toneNeutral)
 						}
 					})
-					mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
-						Label(t(s.tr, lang, "scenes.rules.viewRules")).
-						OnClick(func() { s.page.Set(PageScenes) })
+					mygoui.Show(func() bool { return latestSucceeded(historySig.Get()) == nil }, func() {
+						mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
+							Label(t(s.tr, lang, "scenes.rules.viewRules")).
+							OnClick(func() { s.openScenes(2) })
+					})
 				})
 			})
 			mygoui.DynamicOn(func() string {
@@ -156,7 +235,7 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 				recs := historySig.Peek()
 				now := s.opts.Now()
 				limit := min(len(recs), 5)
-				mygoui.Column().Style(style.Gap(4)).Children(func() {
+				mygoui.Column().Style(style.Gap(6)).Children(func() {
 					for _, rec := range recs[:limit] {
 						renderMaintenanceHistoryRow(s, lang, rec, now)
 					}
@@ -165,6 +244,383 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 		})
 	})
 
+}
+
+func agentShortDisplayName(provider, name string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "agy":
+		return "Antigravity"
+	case "codex":
+		return "Codex"
+	case "claude":
+		return "Claude Code"
+	case "pi":
+		return "Pi"
+	case "opencode":
+		return "OpenCode"
+	case "gemini":
+		return "Gemini CLI"
+	default:
+		if strings.TrimSpace(name) != "" {
+			return strings.TrimSpace(name)
+		}
+		return agentCLIProviderShortName(provider)
+	}
+}
+
+func renderAgentOverviewGrid(
+	s *appState,
+	lang domain.Language,
+	profileSumSig *mygoui.Signal[*profile.Summary],
+	detSig *mygoui.Signal[*agentcli.Detection],
+) {
+	renderScopeTile := func(grow bool) {
+		attrs := []style.Attr{cardStyle, style.Padding(14, 16), style.Gap(8)}
+		if grow {
+			attrs = append(attrs, style.Grow(1), style.Width(0))
+		} else {
+			attrs = append(attrs, style.Width(style.Fill))
+		}
+		mygoui.Column().Style(attrs...).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "agent.overview.scope")).Style(smallLabelStyle)
+				reactiveStatusBadge(func() string {
+					if sum := profileSumSig.Get(); sum != nil && sum.PolishActive {
+						return t(s.tr, lang, "agent.overview.globalActive")
+					}
+					return t(s.tr, lang, "agent.overview.globalInactive")
+				}, func() badgeTone {
+					if sum := profileSumSig.Get(); sum != nil && sum.PolishActive {
+						return toneSuccess
+					}
+					return toneNeutral
+				})
+			})
+
+			mygoui.Text(func() string {
+				activeWords, _ := s.vocabCounts()
+				corrCount := s.vocabCorrectionCount()
+				sceneCount := 0
+				for _, r := range s.appStyles.Get() {
+					if r.Enabled {
+						sceneCount++
+					}
+				}
+				if sum := profileSumSig.Get(); sum != nil {
+					if len(sum.SceneRules) > 0 {
+						for _, r := range sum.SceneRules {
+							if r.Enabled {
+								sceneCount++
+							}
+						}
+					} else {
+						sceneCount += len(sum.SceneFiles)
+					}
+					if sum.PinnedCount+sum.LearnedCount > activeWords {
+						activeWords = sum.PinnedCount + sum.LearnedCount
+					}
+					if corrCount == 0 && sum.CorrectionCount > 0 {
+						corrCount = sum.CorrectionCount
+					}
+				}
+				return t(s.tr, lang, "agent.overview.scopeCounts", sceneCount, activeWords, corrCount)
+			}).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.TextColor(style.Palette.Text), style.FontFeatures("tnum"))
+
+			mygoui.DynamicOn(func() int {
+				_, pending := s.vocabCounts()
+				return pending
+			}, func(pending int) {
+				if pending > 0 {
+					label := t(s.tr, lang, "agent.overview.pendingBadge", pending)
+					mygoui.Row().Style(style.Align(style.Center)).Children(func() {
+						mygoui.ButtonBase().
+							Label(label).
+							OnClick(s.openVocabPending).
+							Style(
+								style.Padding(3, 9),
+								style.Radius(999),
+								style.BorderWidth(1),
+								style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									tk := currentTokens()
+									return style.Of(
+										style.Background(tk.WarningSoft),
+										style.BorderColor(tk.WarningBorder),
+										style.TextColor(tk.Warning),
+									)
+								}),
+								style.Hover(style.Opacity(0.85)),
+							).
+							Children(func() {
+								mygoui.Text(label).Style(style.FontSize(11.5), style.FontWeight(style.Semibold), style.NoWrap(true))
+							})
+					})
+					return
+				}
+				mygoui.Text(t(s.tr, lang, "agent.overview.scopeHealthy")).Style(mutedTextStyle)
+			})
+		})
+	}
+
+	renderScheduleTile := func(grow bool) {
+		attrs := []style.Attr{cardStyle, style.Padding(14, 16), style.Gap(8)}
+		if grow {
+			attrs = append(attrs, style.Grow(1), style.Width(0))
+		} else {
+			attrs = append(attrs, style.Width(style.Fill))
+		}
+		mygoui.Column().Style(attrs...).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "agent.overview.schedule")).Style(smallLabelStyle)
+				reactiveStatusBadge(func() string {
+					if s.settingsDraft.Get().ProfileMaintenance.Enabled {
+						return t(s.tr, lang, "agent.overview.scheduleOn")
+					}
+					return t(s.tr, lang, "agent.overview.scheduleOff")
+				}, func() badgeTone {
+					if s.settingsDraft.Get().ProfileMaintenance.Enabled {
+						return toneSuccess
+					}
+					return toneNeutral
+				})
+			})
+
+			mygoui.Text(func() string {
+				cfg := s.settingsDraft.Get().ProfileMaintenance
+				if !cfg.Enabled {
+					return t(s.tr, lang, "agent.overview.scheduleOffHint")
+				}
+				interval := labelForOption(profileMaintenanceIntervalOptions(lang), strings.TrimSpace(cfg.Interval))
+				if interval == "" {
+					interval = labelForOption(profileMaintenanceIntervalOptions(lang), "daily")
+				}
+				if strings.EqualFold(strings.TrimSpace(cfg.Interval), "weekly") {
+					days := maintenanceWeekdays(s, lang)
+					day := days[(max(0, cfg.Weekday)%7+6)%7]
+					interval = interval + " " + day
+				}
+				hour, minute := agentcli.ParseScheduleTime(cfg.ScheduleTime)
+				return fmt.Sprintf("%s %02d:%02d", interval, hour, minute)
+			}).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.TextColor(style.Palette.Text), style.FontFeatures("tnum"))
+
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6), style.Wrap(true)).Children(func() {
+				mygoui.Text(func() string {
+					cfg := s.settingsDraft.Get().ProfileMaintenance
+					if !cfg.Enabled {
+						return ""
+					}
+					return formatNextScheduleText(s, lang, cfg, s.opts.Now())
+				}).Style(mutedTextStyle)
+
+				mygoui.ButtonBase().
+					Label(t(s.tr, lang, "agent.overview.openSchedule")).
+					OnClick(func() { s.agentTab.Set(1) }).
+					Style(
+						style.Padding(2, 4),
+						style.Radius(5),
+						style.Background(style.Transparent),
+						style.TextColor(style.Palette.Accent),
+						style.Cursor(style.CursorPointer),
+						style.Hover(style.Background(style.Palette.SurfaceHover)),
+					).
+					Children(func() {
+						mygoui.Text(func() string {
+							if s.settingsDraft.Get().ProfileMaintenance.Enabled {
+								return t(s.tr, lang, "agent.overview.openSchedule")
+							}
+							return t(s.tr, lang, "agent.overview.enableSchedule")
+						}).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+					})
+			})
+		})
+	}
+
+	renderEngineTile := func(grow bool) {
+		attrs := []style.Attr{cardStyle, style.Padding(14, 16), style.Gap(8)}
+		if grow {
+			attrs = append(attrs, style.Grow(1), style.Width(0))
+		} else {
+			attrs = append(attrs, style.Width(style.Fill))
+		}
+		mygoui.Column().Style(attrs...).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "agent.overview.engine")).Style(smallLabelStyle)
+				mygoui.ButtonBase().
+					Label(t(s.tr, lang, "agent.overview.adjustPriority")).
+					OnClick(func() { s.openConfigCenter(1, "") }).
+					Style(
+						style.Padding(2, 4),
+						style.Radius(5),
+						style.Background(style.Transparent),
+						style.TextColor(style.Palette.Accent),
+						style.Cursor(style.CursorPointer),
+						style.Hover(style.Background(style.Palette.SurfaceHover)),
+					).
+					Children(func() {
+						mygoui.Text(t(s.tr, lang, "agent.overview.adjustPriority")).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+					})
+			})
+
+			mygoui.Text(func() string {
+				det := detSig.Get()
+				if det != nil && det.Active != nil {
+					if strings.TrimSpace(det.Active.Name) != "" {
+						return det.Active.Name
+					}
+					return agentCLIProviderShortName(det.Active.Provider)
+				}
+				if det != nil && len(det.Available) > 0 {
+					if strings.TrimSpace(det.Available[0].Name) != "" {
+						return det.Available[0].Name
+					}
+					return agentCLIProviderShortName(det.Available[0].Provider)
+				}
+				return t(s.tr, lang, "agent.overview.engineMissing")
+			}).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.TextColor(style.Palette.Text), style.MaxLines(1), style.Ellipsis("…"))
+
+			mygoui.Text(func() string {
+				cfg := s.settingsDraft.Get().AgentCLI
+				det := detSig.Get()
+				if det == nil || (det.Active == nil && len(det.Available) == 0) {
+					return t(s.tr, lang, "agent.missing")
+				}
+				if !cfg.AutoFallback() {
+					return t(s.tr, lang, "agent.overview.noFallback")
+				}
+				activeProvider := ""
+				if det.Active != nil {
+					activeProvider = strings.ToLower(strings.TrimSpace(det.Active.Provider))
+				} else if len(det.Available) > 0 {
+					activeProvider = strings.ToLower(strings.TrimSpace(det.Available[0].Provider))
+				}
+				availMap := make(map[string]agentcli.DetectedAgent, len(det.Available))
+				for _, a := range det.Available {
+					availMap[strings.ToLower(strings.TrimSpace(a.Provider))] = a
+				}
+				var fallbacks []string
+				for _, p := range agentcli.NormalizePriorityOrder(cfg.PriorityOrder) {
+					if p == activeProvider {
+						continue
+					}
+					if a, ok := availMap[p]; ok {
+						fallbacks = append(fallbacks, agentShortDisplayName(a.Provider, a.Name))
+					}
+				}
+				if len(fallbacks) == 0 {
+					return t(s.tr, lang, "agent.overview.singleEngine")
+				}
+				sep := " / "
+				if len(fallbacks) > 2 {
+					fallbacks = fallbacks[:2]
+				}
+				return t(s.tr, lang, "agent.overview.fallbackChain", strings.Join(fallbacks, sep))
+			}).Style(mutedTextStyle, style.MaxLines(1), style.Ellipsis("…"))
+		})
+	}
+
+	mygoui.DynamicOn(func() bool {
+		return contentWidth(s) >= 660
+	}, func(wide bool) {
+		if wide {
+			mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(10)).Children(func() {
+				renderScopeTile(true)
+				renderScheduleTile(true)
+				renderEngineTile(true)
+			})
+			return
+		}
+		mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+			renderScopeTile(false)
+			renderScheduleTile(false)
+			renderEngineTile(false)
+		})
+	})
+}
+
+func renderAgentLastChangeCard(
+	s *appState,
+	lang domain.Language,
+	rec agentcli.MaintenanceRecord,
+	runStateSig *mygoui.Signal[*agentcli.RunState],
+	diffExpanded *mygoui.Signal[bool],
+) {
+	now := s.opts.Now()
+	at := rec.FinishedAt
+	if at.IsZero() {
+		at = rec.StartedAt
+	}
+	timeText := formatTimestamp(s.tr, lang, at, now)
+	hasChanges := maintenanceHasChanges(rec)
+	badgeLabel := t(s.tr, lang, "agent.lastChange.unchanged")
+	badgeT := toneNeutral
+	if hasChanges {
+		badgeLabel = t(s.tr, lang, "agent.lastChange.changed")
+		badgeT = toneSuccess
+	}
+	summaryLine := formatLastChangeSummary(s, lang, rec)
+	p := s.opts.AgentPresenter
+
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(10)).Children(func() {
+		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.Wrap(true)).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "agent.lastChange.title")).Style(sectionTitleStyle)
+				statusBadge(badgeLabel, badgeT)
+				if timeText != "" {
+					mygoui.Text(timeText).Style(mutedTextStyle, style.FontFeatures("tnum"))
+				}
+			})
+
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+				if len(rec.Diffs) > 0 {
+					mygoui.Button(func() string {
+						if diffExpanded.Get() {
+							return t(s.tr, lang, "agent.lastChange.hideDiff")
+						}
+						return t(s.tr, lang, "agent.lastChange.viewDiff")
+					}).Label(t(s.tr, lang, "agent.lastChange.viewDiff")).
+						OnClick(func() { diffExpanded.Set(!diffExpanded.Peek()) })
+				}
+				mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
+					Label(t(s.tr, lang, "scenes.rules.viewRules")).
+					OnClick(func() { s.openScenes(2) })
+				if p != nil {
+					mygoui.Show(func() bool { return runStateSig.Get().CanRevert }, func() {
+						mygoui.Button(t(s.tr, lang, "agent.lastChange.undo")).
+							Label(t(s.tr, lang, "agent.lastChange.undo")).
+							OnClick(p.Revert)
+					})
+				}
+			})
+		})
+
+		mygoui.Text(summaryLine).Style(style.FontSize(13.5), style.TextColor(style.Palette.Text), style.LineHeight(1.45), style.Width(style.Fill))
+
+		if len(rec.ChangedFiles) > 0 {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+				for _, file := range rec.ChangedFiles {
+					f := strings.TrimSpace(file)
+					if f == "" {
+						continue
+					}
+					mygoui.Box().Style(
+						style.Padding(2, 8),
+						style.Radius(6),
+						style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+						style.BorderWidth(1),
+						style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+					).Children(func() {
+						mygoui.Text(f).Style(style.Font("Menlo"), style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+					})
+				}
+			})
+		}
+
+		if len(rec.Diffs) > 0 {
+			mygoui.Show(diffExpanded, func() {
+				renderFileDiffs(s, lang, rec.Diffs)
+			})
+		}
+	})
 }
 
 func renderSchedule(s *appState, lang domain.Language) {
@@ -330,50 +786,7 @@ func (s *appState) startMaintenanceWithPrompt(lang domain.Language, title, promp
 	})
 }
 
-func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
-	cardCtx, cardCancel := context.WithCancel(s.ctx)
-	mygoui.OnCleanup(cardCancel)
-
-	initSum := profile.Summary{}
-	summarySig := mygoui.NewSignal(&initSum)
-	summaryLoaded := mygoui.NewSignal(s.opts.Profile == nil)
-
-	loadSummary := func(reload bool) {
-		if s.opts.Profile == nil {
-			return
-		}
-		s.runAsync(func() {
-			var sum profile.Summary
-			var err error
-			if reload {
-				sum, err = s.opts.Profile.Reload()
-			} else {
-				sum = s.opts.Profile.Summary()
-			}
-			s.post(func() {
-				if cardCtx.Err() != nil {
-					return
-				}
-				cp := sum
-				summarySig.Set(&cp)
-				summaryLoaded.Set(true)
-				if reload {
-					if err != nil {
-						s.toastError(s.TPeek("vocab.failed"))
-						return
-					}
-					s.refreshVocabulary()
-					s.toast(s.TPeek("settings.profile.reloaded"))
-				}
-			})
-		})
-	}
-	mygoui.Watch(s.vocabRevision.Get, func(_, _ int) { loadSummary(false) })
-	renderProfileAndVocabCard(s, lang, summarySig, summaryLoaded, loadSummary)
-}
-
-func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *mygoui.Signal[*profile.Summary], summaryLoaded *mygoui.Signal[bool], loadSummary func(bool)) {
-
+func renderProfileDirCard(s *appState, lang domain.Language, summarySig *mygoui.Signal[*profile.Summary], summaryLoaded *mygoui.Signal[bool], loadSummary func(bool)) {
 	dirBadgeText := "~/.mypeless/"
 	if d := s.profileDir(); d != "" {
 		dirBadgeText = shortenHomeDir(d)
@@ -382,15 +795,7 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 		}
 	}
 
-	var vocabEditor domain.VocabularyEditor
-	if provider, ok := s.ctrl.(interface {
-		Vocabulary() domain.VocabularyEditor
-	}); ok && provider.Vocabulary() != nil {
-		vocabEditor = provider.Vocabulary()
-	}
-
-	mygoui.Column().Style(cardStyle, style.Gap(10)).Children(func() {
-
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(10)).Children(func() {
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -432,14 +837,6 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 			if s.opts.Profile == nil {
 				openBtn.Disabled(true)
 			}
-			if s.page.Peek() == PageAgent {
-				mygoui.Button(t(s.tr, lang, "settings.profile.copyPrompt")).
-					Label(t(s.tr, lang, "settings.profile.copyPrompt")).
-					OnClick(func() {
-						s.writeClipboard(s.maintenancePrompt(lang))
-						s.toast(t(s.tr, lang, "settings.profile.promptCopied"))
-					})
-			}
 			reloadBtn := mygoui.Button(t(s.tr, lang, "settings.profile.reload")).
 				Label(t(s.tr, lang, "settings.profile.reload")).
 				OnClick(func() { loadSummary(true) })
@@ -447,14 +844,5 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 				reloadBtn.Disabled(true)
 			}
 		})
-
-		if s.page.Peek() == PageScenes {
-			// Compact quick-add vocabulary section (synced bidirectionally with vocabulary.md)
-			if vocabEditor != nil {
-				mygoui.Divider()
-				renderVocabularyPanel(s, lang, vocabEditor)
-			}
-			return
-		}
 	})
 }

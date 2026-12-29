@@ -19,6 +19,7 @@ type fakeController struct {
 	nextSub int
 
 	startCalls           []domain.HotkeyMode
+	visualSelectExits    int
 	stopCalls            int
 	cancelCalls          int
 	skipPolishCall       int
@@ -119,6 +120,13 @@ func (f *fakeController) StartRecording(_ context.Context, mode domain.HotkeyMod
 	f.startCalls = append(f.startCalls, mode)
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeController) ExitVisualSelect() {
+	f.Publish(func(snap *domain.AppSnapshot) {
+		f.visualSelectExits++
+		snap.Capsule.VisualSelect = nil
+	})
 }
 
 func (f *fakeController) StopRecording(_ context.Context) error {

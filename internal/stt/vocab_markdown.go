@@ -1,13 +1,16 @@
 package stt
 
 import (
+	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var sections = []string{"固定词表", "纠错映射", "待排查", "屏蔽词", "自动学习"}
@@ -15,6 +18,7 @@ var sections = []string{"固定词表", "纠错映射", "待排查", "屏蔽词"
 type MarkdownVocabulary struct {
 	Pinned, Flagged, Blocked, Learned []string
 	Corrections                       map[string]string
+	Categories                        map[string]string
 }
 
 func markdownItem(section int, line string) (string, string) {
@@ -24,7 +28,7 @@ func markdownItem(section int, line string) (string, string) {
 	}
 	word = strings.TrimSpace(word)
 	if section == 1 {
-		for _, sep := range []string{"->", "=>", "→"} {
+		for _, sep := range correctionSeparators {
 			from, to, found := strings.Cut(word, sep)
 			from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 			if found && validWord(from) && validWord(to) && from != to {
@@ -37,6 +41,26 @@ func markdownItem(section int, line string) (string, string) {
 	return "", ""
 }
 
+const categoryPrefix = "<!-- category: "
+
+func markdownCategory(line string) (string, bool) {
+	value, ok := strings.CutPrefix(strings.TrimSpace(line), categoryPrefix)
+	if !ok || !strings.HasSuffix(value, " -->") {
+		return "", false
+	}
+	var category string
+	if json.Unmarshal([]byte(strings.TrimSuffix(value, " -->")), &category) != nil ||
+		category == "" || strings.TrimSpace(category) != category || strings.ContainsFunc(category, unicode.IsControl) {
+		return "", false
+	}
+	return category, true
+}
+
+func categoryLine(category string) string {
+	value, _ := json.Marshal(category)
+	return categoryPrefix + string(value) + " -->"
+}
+
 func sectionIndex(line string) int {
 	if !strings.HasPrefix(line, "## ") {
 		return -1
@@ -45,10 +69,17 @@ func sectionIndex(line string) int {
 }
 
 func ParseVocabularyMarkdown(text string) MarkdownVocabulary {
-	result := MarkdownVocabulary{Corrections: map[string]string{}}
+	result := MarkdownVocabulary{Corrections: map[string]string{}, Categories: map[string]string{}}
 	section := -1
+	var category string
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
+		if label, ok := markdownCategory(line); ok && section >= 0 && section != 1 {
+			category = label
+			continue
+		}
+		label := category
+		category = ""
 		if strings.HasPrefix(line, "#") {
 			section = sectionIndex(line)
 			continue
@@ -56,6 +87,9 @@ func ParseVocabularyMarkdown(text string) MarkdownVocabulary {
 		word, to := markdownItem(section, line)
 		if word == "" {
 			continue
+		}
+		if section != 1 {
+			result.Categories[strings.ToLower(word)] = label
 		}
 		switch section {
 		case 0:
@@ -90,7 +124,7 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 		} else if item.Pinned {
 			index = 0
 		}
-		pending[index][item.Text] = ""
+		pending[index][item.Text] = item.Category
 	}
 	for _, entry := range snap.Corrections {
 		if !entry.Blocked {
@@ -102,31 +136,56 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 		if index < 0 || pending[index] == nil {
 			return
 		}
-		var added []string
-		for word, to := range pending[index] {
-			if to != "" {
-				word += " -> " + to
+		for _, word := range slices.Sorted(maps.Keys(pending[index])) {
+			value := pending[index][word]
+			if index == 1 {
+				word += " -> " + value
+			} else if value != "" {
+				out = append(out, categoryLine(value))
 			}
-			added = append(added, "- "+word)
+			out = append(out, "- "+word)
 		}
-		slices.Sort(added)
-		out = append(out, added...)
 		pending[index] = nil
 	}
 	section := -1
+	var annotation, category string
 	for line := range strings.SplitSeq(strings.TrimSuffix(original, "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
+		word, to := markdownItem(section, line)
+		if word != "" {
+			value, ok := pending[section][word]
+			if ok {
+				if section == 1 && value != to {
+					line = "- " + word + " -> " + value
+				} else if section != 1 && value != "" {
+					if value == category {
+						out = append(out, annotation)
+					} else {
+						out = append(out, categoryLine(value))
+					}
+				}
+				out = append(out, line)
+				delete(pending[section], word)
+			}
+			annotation, category = "", ""
+			continue
+		}
+		if annotation != "" {
+			out = append(out, annotation)
+			annotation, category = "", ""
+		}
+		if label, ok := markdownCategory(line); ok && section >= 0 && section != 1 {
+			annotation, category = line, label
+			continue
+		}
 		if strings.HasPrefix(trimmed, "#") {
 			flush(section)
 			section = sectionIndex(trimmed)
 		}
-		if word, to := markdownItem(section, line); word != "" {
-			if target, ok := pending[section][word]; !ok || target != to {
-				continue
-			}
-			delete(pending[section], word)
-		}
 		out = append(out, line)
+	}
+	if annotation != "" {
+		out = append(out, annotation)
 	}
 	flush(section)
 	for index, name := range sections {
@@ -135,7 +194,11 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 			flush(index)
 		}
 	}
-	return strings.Join(out, "\n") + "\n"
+	text := strings.Join(out, "\n")
+	if strings.HasSuffix(original, "\n") || text != original {
+		text += "\n"
+	}
+	return text
 }
 
 type markdownFile struct {
@@ -223,15 +286,30 @@ func (v *Vocabulary) syncMarkdown() error {
 			if card.RejectedBy == "user" && card.RejectedAt > item.RestoredAt && (item.RejectedBy != "user" || item.RejectedAt < card.RejectedAt) {
 				item.Text, item.Blocked, item.Flagged, item.Pinned = card.Text, true, false, false
 				item.RejectedBy, item.RejectedAt, item.FlagPrevPinned = "user", card.RejectedAt, card.Pinned
-				item.UpdatedAt = card.RejectedAt
+				item.UpdatedAt = max(item.UpdatedAt, card.RejectedAt)
 			} else if card.FlaggedAt > item.ClearedAt && !item.Blocked && (!item.Flagged || item.FlagContext == "" || card.FlaggedAt > item.FlaggedAt) {
 				item.Text, item.Flagged, item.FlaggedAt, item.FlagPrevPinned = card.Text, true, card.FlaggedAt, card.Pinned
 				item.FlagContext, item.FlagHistoryIDs = card.FlagContext, card.FlagHistoryIDs
-				item.Pinned, item.UpdatedAt = false, card.FlaggedAt
+				item.Pinned, item.UpdatedAt = false, max(item.UpdatedAt, card.FlaggedAt)
+			}
+			if item.Blocked && item.RejectedBy == "" && card.RejectedBy == "agent" && card.RejectedAt == item.UpdatedAt {
+				// Older builds mirrored generic blocks as agent cards without changing the term.
+				item.PrevGroup = card.PrevGroup
+			} else if card.RejectedBy != "" && item.RejectedBy != "user" && containsFold(words.Blocked, card.Text) &&
+				card.RejectedAt > item.RestoredAt && (!item.Blocked || card.RejectedAt >= item.RejectedAt || item.RejectedBy == "") {
+				item.Text, item.Blocked, item.Flagged, item.Pinned = card.Text, true, false, false
+				item.UpdatedAt = max(item.UpdatedAt, card.RejectedAt)
+				item.RejectedBy, item.RejectedAt = card.RejectedBy, card.RejectedAt
+				item.FlagPrevPinned, item.PrevGroup = card.Pinned, card.PrevGroup
+			} else if item.Blocked && item.RejectedBy == card.RejectedBy && card.RejectedAt == item.RejectedAt && card.PrevGroup != "" {
+				item.FlagPrevPinned, item.PrevGroup = card.Pinned, card.PrevGroup
+			} else if item.Flagged && card.FlaggedAt != 0 && card.FlaggedAt >= item.FlaggedAt && card.PrevGroup != "" {
+				item.PrevGroup = card.PrevGroup
 			}
 			previous.Terms[key] = item
 			if !markdownChanged && item.Flagged && !containsFold(words.Flagged, item.Text) {
 				words.Flagged = append(words.Flagged, item.Text)
+				words.Categories[key] = item.Category
 				repair = true
 			}
 		}
@@ -245,8 +323,11 @@ func (v *Vocabulary) syncMarkdown() error {
 			}
 			if item.Text != word || item.Pinned != pinned || item.Blocked != blocked || item.Flagged != flagged {
 				item.UpdatedAt, item.DeviceID = max(now, item.UpdatedAt+1), v.deviceID
-				if !item.inactive() {
-					item.FlagPrevPinned = item.Pinned && (flagged || blocked)
+				if !item.inactive() && (flagged || blocked) {
+					prior := item
+					prior.Text = word
+					item.PrevGroup = prior.group()
+					item.FlagPrevPinned = item.Pinned
 				}
 				switch {
 				case flagged:
@@ -259,6 +340,7 @@ func (v *Vocabulary) syncMarkdown() error {
 				}
 				item.Text, item.Pinned, item.Blocked, item.Flagged = word, pinned, blocked, flagged
 			}
+			item.setMarkdownCategory(words.Categories[key], now)
 			next.Terms[key] = item
 		}
 	}
@@ -268,18 +350,24 @@ func (v *Vocabulary) syncMarkdown() error {
 	add(words.Blocked, false, false, true)
 	for key, item := range previous.Terms {
 		if item.RejectedBy == "user" {
+			if containsFold(words.Blocked, item.Text) {
+				item.setMarkdownCategory(words.Categories[key], now)
+			}
 			next.Terms[key] = item
 		}
 	}
 	for from, entry := range v.state.Corrections {
-		if entry.Blocked {
+		if _, present := words.Corrections[from]; !present {
+			if !entry.Blocked {
+				entry = entry.deleted(now, v.deviceID)
+			}
 			next.Corrections[from] = entry
 		}
 	}
 	for from, to := range words.Corrections {
 		entry := v.state.Corrections[from]
 		if entry.To != to || entry.Blocked {
-			entry = CorrectionEntry{From: from, To: to, Pinned: true, UpdatedAt: max(now, entry.UpdatedAt+1), DeviceID: v.deviceID}
+			entry = entry.manual(from, to, now, v.deviceID)
 		}
 		next.Corrections[from] = entry
 	}
@@ -308,6 +396,12 @@ func (v *Vocabulary) syncMarkdown() error {
 	}
 	v.refreshGlossaryLocked()
 	return nil
+}
+
+func (item *term) setMarkdownCategory(category string, now int64) {
+	if item.Category != category {
+		item.Category, item.CategoryUpdatedAt = category, max(now, item.CategoryUpdatedAt+1)
+	}
 }
 
 func containsFold(words []string, word string) bool {

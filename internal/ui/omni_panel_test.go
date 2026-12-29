@@ -330,7 +330,7 @@ func TestSettingsOmniCalloutInstallProgressCancelAndSwitch(t *testing.T) {
 	if err := tt.Click("切换"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("本地与引擎"); err != nil {
+	if err := tt.Click("本地引擎与 Agent"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -413,7 +413,7 @@ func TestSettingsOmniCircuitBreakerRecovery(t *testing.T) {
 	opts.Omni = omni
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
 	tt.SetDark(false)
-	syncClick(t, tt, "本地与引擎")
+	syncClick(t, tt, "本地引擎与 Agent")
 
 	waitFor(t, tt, "circuit breaker warning shown", func() bool {
 		return tt.HasText("● 已暂停") &&
@@ -481,7 +481,7 @@ func TestOmniUIScreenshots(t *testing.T) {
 		opts.Omni = omni
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 980)
 		tt.SetDark(dark)
-		syncClick(t, tt, "本地与引擎")
+		syncClick(t, tt, "本地引擎与 Agent")
 		// Scroll down so the sglang-omni card fills the frame.
 		tt.Scroll(mygoui.Point{X: 600, Y: 480}, 0, 200)
 		return tt

@@ -51,7 +51,7 @@ func TestPhoneMicScreenSharingBannerAndStop(t *testing.T) {
 			ScreenWidth:   1280,
 			ScreenHeight:  800,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -98,7 +98,7 @@ func TestPhoneMicScreenSharingBannerAndStop(t *testing.T) {
 			Control:       true,
 			ScreenSharing: false,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -140,8 +140,8 @@ func TestSettingsScreenRecordingPermissionEntry(t *testing.T) {
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 900)
 
-		syncClick(t, tt, "快捷键与系统")
-		if err := tt.Click("权限管理"); err != nil {
+		syncClick(t, tt, "系统与设备")
+		if err := tt.Click("常规与权限"); err != nil {
 			t.Fatal(err)
 		}
 

@@ -30,7 +30,7 @@ func TestPermissionGuideOpensManually(t *testing.T) {
 			tt.HasText("Required") &&
 			tt.HasText("Not granted") &&
 			tt.HasText("Denied") &&
-			!tt.HasText("Local & Cloud Status") &&
+			!tt.HasText("Voice & Polish") &&
 			!tt.HasText("Screen Recording")
 	})
 
@@ -61,7 +61,7 @@ func TestPermissionGuideOpensManually(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "workspace after later, with sidebar reminder", func() bool {
-		return tt.HasText("Local & Cloud Status") &&
+		return tt.HasText("Voice & Polish") &&
 			tt.HasText("Dictation in other apps is off") &&
 			tt.HasText("Fix permissions") &&
 
@@ -80,7 +80,7 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 
 		waitFor(t, tt, "workspace without permission guide", func() bool {
-			return tt.HasText("Local & Cloud Status") &&
+			return tt.HasText("Voice & Polish") &&
 				tt.HasText("v9.9.9") &&
 				!tt.HasText("Permission setup") &&
 				!tt.HasText("Dictation in other apps is off") &&
@@ -100,7 +100,7 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 				tt.HasText("Speech Recognition") &&
 				tt.HasText("Required") &&
 				tt.HasText("Not granted") &&
-				!tt.HasText("Local & Cloud Status")
+				!tt.HasText("Voice & Polish")
 		})
 		assertNoReactiveBugs(t, tt)
 	})
@@ -112,7 +112,7 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 
 		waitFor(t, tt, "workspace when only recommended speech permission is missing", func() bool {
-			return tt.HasText("Local & Cloud Status") &&
+			return tt.HasText("Voice & Polish") &&
 				!tt.HasText("Permission setup") &&
 				!tt.HasText("Dictation in other apps is off") &&
 				!tt.HasText("Fix permissions")
@@ -128,7 +128,7 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 
 	waitFor(t, tt, "quiet home before a permission loss", func() bool {
-		return tt.HasText("Local & Cloud Status") &&
+		return tt.HasText("Voice & Polish") &&
 			tt.HasText("v9.9.9") &&
 			!tt.HasText("Fix permissions")
 	})
@@ -140,7 +140,7 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 	ctrl.setPermissions(missing)
 
 	waitFor(t, tt, "sidebar reminder without leaving the workspace", func() bool {
-		return tt.HasText("Local & Cloud Status") &&
+		return tt.HasText("Voice & Polish") &&
 			tt.HasText("Dictation in other apps is off") &&
 			tt.HasText("Fix permissions") &&
 
@@ -154,14 +154,14 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 	waitFor(t, tt, "sidebar opens the permission guide", func() bool {
 		return tt.HasText("Permission setup") &&
 			tt.HasText("Accessibility") &&
-			!tt.HasText("Local & Cloud Status")
+			!tt.HasText("Voice & Polish")
 	})
 
 	if err := tt.Click("Open in Settings"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "guide jumps to basics and permissions", func() bool {
-		return tt.HasText("Shortcuts & General") &&
+		return tt.HasText("General & Permissions") &&
 			tt.HasText("Fix permissions") &&
 			!tt.HasText("Permission setup")
 	})
@@ -299,11 +299,13 @@ func TestDragGuideCallbackAndFallback(t *testing.T) {
 
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 		waitFor(t, tt, "settings basics page", func() bool {
-			return tt.HasText("Shortcuts & General") && tt.HasText("Permissions")
+			return tt.HasText("Shortcuts & Output") && tt.HasText("General & Permissions")
 		})
-		if err := tt.Click("Permissions"); err != nil {
+		if err := tt.Click("General & Permissions"); err != nil {
 			t.Fatal(err)
 		}
+		tt.Scroll(mygoui.Point{X: 600, Y: 400}, 0, 800)
+		tt.Frame()
 		waitFor(t, tt, "settings permissions section", func() bool {
 			return tt.HasText("System Permissions")
 		})

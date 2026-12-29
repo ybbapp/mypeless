@@ -53,7 +53,7 @@ func TestPhoneDeviceActions(t *testing.T) {
 		fakePhoneMicService: newFakePhoneMicService(domain.PhoneMicState{}),
 		device:              phonemic.Device{DeviceID: "test-phone", Status: phonemic.Approved, Connected: true},
 	}
-	opts := newTestOptions(ctrl, PageHome, nil)
+	opts := newTestOptions(ctrl, PagePhonePairing, nil)
 	opts.PhoneMic = phone
 	tester := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 880)
 

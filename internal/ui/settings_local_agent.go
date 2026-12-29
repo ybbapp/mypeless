@@ -2,56 +2,30 @@ package ui
 
 import (
 	"context"
-	"log"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
-	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-// renderLocalAgentCard renders Tab 1's Local Agent card, unifying Codex model &
-// reasoning effort controls with local CLI Agent detection and priority order.
+// renderLocalAgentCard renders Local Engine & Agent's Local Agent card:
+// Codex CLI readiness + local maintenance CLI detection and priority order.
 func renderLocalAgentCard(s *appState, lang domain.Language) {
 	cardCtx, cardCancel := context.WithCancel(s.ctx)
 	mygoui.OnCleanup(cardCancel)
 
 	codexInstalled := mygoui.NewSignal(s.opts.CodexAvailable != nil && s.opts.CodexAvailable())
-	codexCatalog := mygoui.NewSignalFunc(codexrpc.ModelCatalog{}, func(a, b codexrpc.ModelCatalog) bool { return false })
-	codexCatalogRev := mygoui.NewSignal(0)
 	codexTestMsg := mygoui.NewSignal("")
 	codexTestOk := mygoui.NewSignal(false)
 	codexTesting := mygoui.NewSignal(false)
 
 	probeCodex := func(updateInstalled bool) {
-		avail := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
 		if updateInstalled {
-			codexInstalled.Set(avail)
+			codexInstalled.Set(s.opts.CodexAvailable != nil && s.opts.CodexAvailable())
 		}
-		if !avail || s.opts.CodexCatalog == nil {
-			return
-		}
-		s.runAsync(func() {
-			ctx, cancel := context.WithTimeout(cardCtx, 5*time.Second)
-			defer cancel()
-			cat, err := s.opts.CodexCatalog(ctx)
-			if err != nil {
-				log.Printf("local agent codex catalog: %v", err)
-				return
-			}
-			s.post(func() {
-				if cardCtx.Err() != nil {
-					return
-				}
-				codexCatalog.Set(cat)
-				codexCatalogRev.Set(codexCatalogRev.Peek() + 1)
-			})
-		})
 	}
-	probeCodex(false)
 
 	draft := s.settingsDraft.Peek().AgentCLI
 	launchModeOpts := agentCLILaunchModeOptions(lang)
@@ -293,56 +267,6 @@ func renderLocalAgentCard(s *appState, lang domain.Language) {
 							})
 					}, style.NoShrink(true))
 				}, style.Justify(style.SpaceBetween), style.Wrap(true))
-
-				// Codex Default Model & Reasoning Effort selectors
-				mygoui.DynamicOn(codexCatalogRev.Get, func(int) {
-					cat := codexCatalog.Peek()
-					curDraft := s.settingsDraft.Peek()
-					curModelVal := strings.TrimSpace(curDraft.LLM.Model)
-					if !curDraft.LLM.IsCodex() || strings.EqualFold(curModelVal, string(domain.LLMCodex)) {
-						curModelVal = ""
-					}
-					modelOpts := codexModelSelectOptions(s.tr, lang, cat, curModelVal)
-					modelSel := mygoui.NewSignal(labelForOption(modelOpts, curModelVal))
-					watchChange(modelSel.Get, func(lbl string) {
-						if val, ok := valueForOption(modelOpts, lbl); ok {
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-								if c.LLM.IsCodex() {
-									c.LLM.Model = val
-								}
-								return c
-							})
-							s.settingsDirty.Set(true)
-							codexCatalogRev.Set(codexCatalogRev.Peek() + 1)
-						}
-					})
-
-					effortOpts := codexEffortSelectOptions(s.tr, lang, cat, curModelVal)
-					curEffortVal := strings.ToLower(strings.TrimSpace(curDraft.LLM.ReasoningEffort))
-					if curEffortVal == "auto" {
-						curEffortVal = ""
-					}
-					effortSel := mygoui.NewSignal(labelForOption(effortOpts, curEffortVal))
-					watchChange(effortSel.Get, func(lbl string) {
-						if val, ok := valueForOption(effortOpts, lbl); ok {
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-								c.LLM.ReasoningEffort = val
-								return c
-							})
-							s.settingsDirty.Set(true)
-						}
-					})
-
-					hRow(func() {
-						mygoui.Text(t(s.tr, lang, "settings.llmCodexModel")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-						mygoui.Select(modelSel, optionLabels(modelOpts)).Label("Local Codex " + t(s.tr, lang, "settings.llmCodexModel"))
-					}, style.Justify(style.SpaceBetween), style.Wrap(true))
-
-					hRow(func() {
-						mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-						mygoui.Select(effortSel, optionLabels(effortOpts)).Label("Local Codex " + t(s.tr, lang, "settings.llmCodexEffort"))
-					}, style.Justify(style.SpaceBetween), style.Wrap(true))
-				})
 			})
 		}, func() {
 			// Gentle missing-Codex installation guide card (non-error subtleCardStyle)
@@ -482,12 +406,6 @@ func renderLocalAgentCard(s *appState, lang domain.Language) {
 					mygoui.Divider()
 					mygoui.Text(t(s.tr, lang, "cli.agent.hint")).Style(smallLabelStyle, style.Width(style.Fill))
 					hRow(func() {
-						label := t(s.tr, lang, "cli.agent.launch")
-						mygoui.Button(label).Label(label).OnClick(func() {
-							s.launchAgentOrFallback(lang, agentcli.LaunchRequest{
-								Title: label, Prompt: prompt, Source: agentcli.SourceDiagnosis,
-							}, false)
-						})
 						copyLabel := t(s.tr, lang, "cli.agent.copy")
 						mygoui.Button(copyLabel).Label(copyLabel).OnClick(func() {
 							s.writeClipboard(prompt)
@@ -512,7 +430,6 @@ func renderLocalAgentCard(s *appState, lang domain.Language) {
 							})
 						}
 					}, style.Gap(8), style.Wrap(true))
-					renderAnchoredConsole(s, lang, runSig, agentcli.SourceDiagnosis, consoleExpanded, diffExpanded)
 				}
 			})
 		})

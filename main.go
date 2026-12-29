@@ -220,7 +220,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	codexPool := codexrpc.NewCodexPool(codexrpc.CodexConfig{FindBinary: agentcli.FindBinary})
 	codexClient := llm.NewCodexClient(codexPool)
 	llmClient := llm.NewRouterClient(openaiClient, codexClient)
-	var visualSelect *overlay.VisualSelectOverlay
+	var recordingVisualSelect atomic.Pointer[overlay.VisualSelectOverlay]
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Usage:          store,
 		Pricing:        agentRunner.PricingCatalog(),
@@ -269,8 +269,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 		OnRecordingActive: func(active bool) {
 			hotkey.SetMouseShakeActive(active)
-			if !active && visualSelect != nil {
-				visualSelect.Close()
+			if sel := recordingVisualSelect.Load(); !active && sel != nil {
+				sel.Close()
 			}
 		},
 		OnOpenAtLoginChanged: func(enabled bool) error {
@@ -358,61 +358,48 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { recoveryWindow.Close() })
 	recoveryWindow.Start(ctx)
 
-	visualSelect = overlay.NewVisualSelectOverlay(app, tr, func() domain.Language {
-		lang := ctrl.Snapshot().Settings.Language
-		if lang == "" {
-			return i18n.DetectUILanguage()
-		}
-		return lang
-	}, nil)
-	visualSelect.SetHintSeenProvider(func() bool {
-		return ctrl.Snapshot().Settings.VisualSelectHintSeen
-	})
-	hotkey.SetVisualSelectEscInterceptor(visualSelect.HandleEsc)
+	visualSelect := overlay.NewVisualSelectOverlay()
+	recordingVisualSelect.Store(visualSelect)
+	ctrl.SetVisualSelectExit(func() { visualSelect.HandleCancel() })
+	hotkey.SetVisualSelectEscInterceptor(visualSelect.HandleCancel)
 	hotkey.SetMouseShakeHandler(func() {
-		if !ctrl.HasActiveRecording() {
+		selection := ctrl.VisualSelection()
+		if selection == nil {
 			return
 		}
-		if ctrl.VisualCaptureFull() {
-			ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
+		captured, nextSeq := selection.Progress()
+		if nextSeq == 0 {
 			return
 		}
-		var anchor domain.VisualAnchor
-		nextSeq := ctrl.VisualCaptureCount() + 1
-		visualSelect.BeginSelect(nextSeq, func() {
-			anchor = ctrl.SnapshotVisualAnchor()
-		}, func(rect screen.Rect) {
-			if !ctrl.HasActiveRecording() {
+		if captured >= domain.MaxVisualCaptures {
+			selection.Notify(domain.Message{Key: "screen.select.limitReached"})
 				return
 			}
-			if ctrl.VisualCaptureFull() {
-				ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
-				return
+		visualSelect.BeginSelect(overlay.VisualSelectSession{
+			Captured: captured, NextSeq: nextSeq, Anchor: selection.Anchor,
+			SetBanner: selection.SetBanner, RaiseCapsule: capsule.RaiseForVisualSelect,
+			Capture: func(captureCtx context.Context, rect screen.Rect, anchor domain.VisualAnchor) (int, int) {
+				data, w, h, err := screen.CaptureRect(rect)
+				if captureCtx.Err() != nil {
+					return 0, 0
 			}
-			data, w, h, err := screen.CaptureRect(rect)
 			if err != nil {
 				log.Printf("visual capture failed: %v", err)
-				ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.captureFailed"})
-				return
+					selection.Notify(domain.Message{Key: "screen.select.captureFailed"})
+					return 0, 0
 			}
-			if !ctrl.AddVisualCaptureWithAnchor(data, "image/jpeg", w, h, anchor) {
-				ctrl.NotifyVisualNotice(domain.Message{Key: "screen.select.limitReached"})
-				return
+				if !selection.Attach(captureCtx, data, w, h, anchor) {
+					if captureCtx.Err() == nil {
+						selection.Notify(domain.Message{Key: "screen.select.limitReached"})
 			}
-			visualSelect.MarkHintSeen()
-			if !ctrl.Snapshot().Settings.VisualSelectHintSeen {
-				go func() {
-					settings := ctrl.Snapshot().Settings
-					if settings.VisualSelectHintSeen {
-						return
+					return 0, 0
 					}
-					settings.VisualSelectHintSeen = true
-					if err := ctrl.UpdateSettings(ctx, settings); err != nil {
-						log.Printf("persist visualSelectHintSeen: %v", err)
+				count, next := selection.Progress()
+				if count >= domain.MaxVisualCaptures {
+					selection.Notify(domain.Message{Key: "screen.select.attached", Args: []any{count}})
 					}
-				}()
-			}
-			visualSelect.ShowRect(rect, ctrl.LastVisualCaptureSeq())
+				return count, next
+			},
 		})
 	})
 	hotkey.SetQuickCaptureHandler(func() {

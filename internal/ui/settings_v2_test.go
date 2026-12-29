@@ -65,7 +65,7 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 	waitFor(test, view, "transcript cost", func() bool {
 		return view.HasText("Slack") && view.HasText("代码注释") && view.HasText("$0.000026")
 	})
-	syncClick(test, view, "用量与费用")
+	syncClick(test, view, "用量统计")
 	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天 API 预估费用 $0.91") })
 	return view, ctrl
 }
@@ -75,26 +75,42 @@ func TestHistoryUsage(test *testing.T) {
 	if view.HasText("已为你省下") || view.HasText("缓存省") || view.HasText("Polish") {
 		test.Fatal(view.Texts())
 	}
-	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "Agent 文档与笔记整理", "$0.0700", "$0.5600", "$1.00"} {
+	for _, text := range []string{"用量统计", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "Agent 文档与笔记整理", "$0.0700", "$0.5600", "未开启每日云端费用上限", "在「语音与模型」中调整 ›"} {
 		if !view.HasText(text) {
 			test.Fatal(text, view.Texts())
 		}
 	}
+	if err := view.Click("最近 20 条消耗明细"); err != nil {
+		test.Fatal(err)
+	}
+	waitFor(test, view, "details visible", func() bool {
+		return view.HasText("example-local") && view.HasText("750 ms")
+	})
+	// Budget controls live uniquely in Voice & Models -> Voice & Polish.
+	if err := view.Click("在「语音与模型」中调整 ›"); err != nil {
+		test.Fatal(err)
+	}
+	waitFor(test, view, "jumped to budget card in Voice & Models", func() bool {
+		return view.HasText("每日云端费用上限") && view.HasText("$1.00")
+	})
 	if err := view.Click("每日云端费用上限"); err != nil {
 		test.Fatal(err)
 	}
 	waitFor(test, view, "switch persisted", func() bool { return ctrl.Snapshot().Settings.CostSafety.DailyBudgetEnabled })
-	for _, name := range []string{"每日预算", "$0.50", "最近 20 条消耗明细"} {
+	for _, name := range []string{"每日预算", "$0.50"} {
 		if err := view.Click(name); err != nil {
 			test.Fatalf("%s: %v", name, err)
 		}
 	}
-	waitFor(test, view, "details and warning", func() bool {
-		return view.HasText("example-local") && view.HasText("750 ms") && view.HasText("今日已达预算上限")
-	})
 	waitFor(test, view, "budget persisted", func() bool {
 		cfg := ctrl.Snapshot().Settings.CostSafety
 		return cfg.DailyBudgetEnabled && cfg.DailyBudgetUSD == 0.5
+	})
+	syncClick(test, view, "首页")
+	syncClick(test, view, "查看全部历史 & 用量 ›")
+	syncClick(test, view, "用量统计")
+	waitFor(test, view, "budget progress and reached badge shown in usage", func() bool {
+		return view.HasText("今日云端费用 $0.5100 / 上限 $0.50") && view.HasText("今日已达预算上限")
 	})
 	assertNoReactiveBugs(test, view)
 }
@@ -108,7 +124,7 @@ func TestHistoryUsageInteractions(test *testing.T) {
 		}
 	}
 	click("收起")
-	if !view.HasText("近 30 天 $0.91 · 1.0M tok · 42.5 tok/s") || view.HasText("每日预算") {
+	if !view.HasText("近 30 天 $0.91 · 1.0M tok · 42.5 tok/s") || view.HasText("在「语音与模型」中调整 ›") {
 		test.Fatal(view.Texts())
 	}
 	click("展开")
@@ -116,9 +132,9 @@ func TestHistoryUsageInteractions(test *testing.T) {
 	click("搜索历史记录...")
 	view.Type("middleware")
 	waitFor(test, view, "compact search results", func() bool {
-		return !view.HasText("每日预算") && !view.HasText("Slack") && view.HasText("代码注释")
+		return !view.HasText("在「语音与模型」中调整 ›") && !view.HasText("Slack") && view.HasText("代码注释")
 	})
-	click("用量与费用")
+	click("用量统计")
 	ctrl.mu.Lock()
 	ctrl.publishLocked(true)
 	ctrl.updateSettingsErr = context.Canceled
@@ -126,12 +142,15 @@ func TestHistoryUsageInteractions(test *testing.T) {
 	waitFor(test, view, "refreshed cost", func() bool { return view.HasText("近 30 天 $1.25") })
 	click("展开")
 	waitFor(test, view, "expanded", func() bool { return view.HasText("近 30 天 API 预估费用 $1.25") })
+	click("在「语音与模型」中调整 ›")
+	waitFor(test, view, "budget card visible", func() bool { return view.HasText("每日预算") })
 	click("每日预算")
 	click("$2.00")
 	waitFor(test, view, "budget rollback", func() bool { return view.HasText("设置保存失败") && view.HasText("$1.00") })
 
+	click("首页")
 	click("AI 助手")
-	if view.HasText("用量与费用") || view.HasText("每日云端费用上限") {
+	if view.HasText("用量统计") || view.HasText("每日云端费用上限") {
 		test.Fatal(view.Texts())
 	}
 	assertNoReactiveBugs(test, view)
@@ -238,11 +257,11 @@ func agentCardTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *appS
 	view := mygoui.NewTester(func() {
 		state = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
 		applyWindowTheme(mygoui.Current(), theme)
-		mygoui.Column().Style(style.Padding(16), style.Background(style.Palette.Background), style.Height(style.Fill)).Children(func() { renderSettingsAgentCLICard(state, domain.LanguageChinese) })
-	}, 740, 642)
+		mygoui.Column().Style(style.Padding(16), style.Background(style.Palette.Background), style.Height(style.Fill)).Children(func() { renderLocalAgentCard(state, domain.LanguageChinese) })
+	}, 740, 840)
 	test.Cleanup(state.cancel)
 	waitFor(test, view, "available agents", func() bool {
-		return view.HasText("已检测到可用") && view.HasText("3 个可用") && view.HasText("Antigravity → Codex → Pi") && !view.HasText("支持但未安装") && !view.HasText("Claude Code (claude)") && !view.HasText("Gemini CLI")
+		return view.HasText("3 个可用") && view.HasText("Antigravity → Codex → Pi") && !view.HasText("支持但未安装") && !view.HasText("Claude Code (claude)") && !view.HasText("Gemini CLI")
 	})
 	return view, state
 }
@@ -258,9 +277,11 @@ func TestAgentDiagnostics(t *testing.T) {
 	svc := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"}}
 	opts.AgentCLI = svc
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 2200)
-	syncClick(t, view, "本地与引擎")
+	syncClick(t, view, "本地引擎与 Agent")
 	syncClick(t, view, "Agent CLI 高级参数")
-	waitFor(t, view, "diagnostics available", func() bool { return view.HasText("让 AI 检查配置") })
+	waitFor(t, view, "diagnostic copy tools available without duplicate AI launch button", func() bool {
+		return view.HasText("复制脱敏报告") && view.HasText("复制排查指令") && !view.HasText("让 AI 检查配置")
+	})
 	if err := view.Click("复制脱敏报告"); err != nil {
 		t.Fatal(err)
 	}
@@ -280,10 +301,13 @@ func TestAgentDiagnostics(t *testing.T) {
 	if strings.Contains(copied[0], "private instructions") || !strings.Contains(copied[0], "--dry-run") {
 		t.Fatal(copied)
 	}
-	if err := view.Click("让 AI 检查配置"); err != nil {
+	// Diagnostics launch button lives uniquely on AI Assistant subpage.
+	syncClick(t, view, "首页")
+	syncClick(t, view, "AI 助手")
+	if err := view.Click("配置体检"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, view, "launch diagnostics only", func() bool {
+	waitFor(t, view, "launch diagnostics from AI Assistant", func() bool {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
 		return len(svc.launchCalls) == 1 && svc.launchCalls[0].req.Source == agentcli.SourceDiagnosis && svc.launchCalls[0].req.WorkDir == "" && svc.launchCalls[0].req.Prompt == copied[0]
@@ -314,11 +338,11 @@ func TestAgentCardPriority(t *testing.T) {
 	waitFor(t, view, "move down", func() bool { return view.HasText("Codex → Pi → Antigravity") })
 	click("Pi (pi)")
 	waitFor(t, view, "lock", func() bool {
-		return state.settingsDraft.Peek().AgentCLI.Provider == "pi" && view.HasText("将使用 Pi (pi)")
+		return state.settingsDraft.Peek().AgentCLI.Provider == "pi" && view.HasText("当前使用")
 	})
 	click("✦ 自动按优先级（推荐）")
 	waitFor(t, view, "auto", func() bool {
-		return state.settingsDraft.Peek().AgentCLI.Provider == "auto" && view.HasText("将使用 Codex (codex)")
+		return state.settingsDraft.Peek().AgentCLI.Provider == "auto" && view.HasText("当前使用")
 	})
 	click("自动回退")
 	waitFor(t, view, "disable fallback", func() bool { return !state.settingsDraft.Peek().AgentCLI.AutoFallback() })
@@ -538,8 +562,8 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			return copied && opened && tt.HasText("已复制维护指令并打开词库目录。")
 		})
 
-		// Switch to Config Center -> Local Engines -> neutral "未检测到" badge, never an error.
-		syncClick(t, tt, "定时与助手")
+		// Switch to Voice & Models -> Local Engine & Agent -> neutral "未检测到" badge, never an error.
+		syncClick(t, tt, "定时设置")
 		syncClick(t, tt, "管理本地 Agent ›")
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
 			return tt.HasText("本地 Agent") && tt.HasText("未检测到") && tt.HasText("未找到本机助手。") && !tt.HasText("支持但未安装")
@@ -571,7 +595,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
-		syncClick(t, tt, "本地与引擎")
+		syncClick(t, tt, "本地引擎与 Agent")
 		waitFor(t, tt, "missing configured shows gentle fallback notice", func() bool {
 			return tt.HasText("本地 Agent") && tt.HasText("测试启动")
 		})
@@ -628,7 +652,7 @@ func TestSettingsV2PricingSource(t *testing.T) {
 	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.AgentCLI = &fakeAgentCLIService{}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	for _, label := range []string{"本地与引擎", "Agent CLI 高级参数"} {
+	for _, label := range []string{"本地引擎与 Agent", "Agent CLI 高级参数"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -924,7 +948,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	opts.AgentCLI = agentSvc
 
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	syncClick(t, tt, "定时与助手")
+	syncClick(t, tt, "定时设置")
 
 	// 1. Tab 0: Scheduled maintenance switch starts OFF and interval dropdown is hidden.
 	waitFor(t, tt, "scheduled maintenance switch visible", func() bool {
@@ -1048,7 +1072,7 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	syncClick(t, tt, "本地与引擎")
+	syncClick(t, tt, "本地引擎与 Agent")
 	waitFor(t, tt, "test launch button", func() bool { return tt.HasText("测试启动") && !tt.HasText("支持但未安装") })
 	if err := tt.Click("测试启动"); err != nil {
 		t.Fatal(err)
@@ -1074,12 +1098,14 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 		defer agentSvc.mu.Unlock()
 		return agentSvc.cancelCalls == 1
 	})
-	if err := tt.Click("词库与场景"); err != nil {
+	if err := tt.Click("词库与规则"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, tt, "写作规则")
 	waitFor(t, tt, "test output does not jump to rules card", func() bool {
 		return tt.HasText("规则与词库") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
 	})
+	syncClick(t, tt, "首页")
 	syncClick(t, tt, "AI 助手")
 	syncClick(t, tt, "立即整理词库与规则")
 	waitFor(t, tt, "maintenance run started in rules card", func() bool {
@@ -1092,8 +1118,8 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
 		return tt.HasText("maintenance-anchor-ready") && tt.HasText("立即整理词库与规则")
 	})
-	syncClick(t, tt, "配置中心")
-	syncClick(t, tt, "本地与引擎")
+	syncClick(t, tt, "语音与模型")
+	syncClick(t, tt, "本地引擎与 Agent")
 	waitFor(t, tt, "maintenance console does not jump to agent card", func() bool {
 		return tt.HasText("测试启动") && !tt.HasText("maintenance-anchor-ready")
 	})
@@ -1104,9 +1130,10 @@ func TestSettingsLaunchHidesWindowAndTrayRecovery(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 1040, 1400)
-	if err := tt.Click("快捷键与系统"); err != nil {
+	if err := tt.Click("系统与设备"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, tt, "常规与权限")
 	waitFor(t, tt, "launch controls expanded", func() bool {
 		return tt.HasText("外观与启动") &&
 			tt.HasText("开机自启") &&

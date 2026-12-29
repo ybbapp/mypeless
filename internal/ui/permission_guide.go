@@ -48,7 +48,7 @@ func (s *appState) dismissPermissionGuide() {
 
 func (s *appState) openPermissionSettingsPage() {
 	s.dismissPermissionGuide()
-	s.openSystem(1)
+	s.openSystem(2)
 }
 
 func capsuleSuggestsPermissionIssue(cs domain.CapsuleState) bool {

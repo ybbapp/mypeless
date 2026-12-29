@@ -25,7 +25,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 			Invite:   "http://192.168.1.10:54810/mic?t=remote-invite",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -95,8 +95,8 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 				!tt.HasText("打开权限设置")
 		})
 
-		// Navigating to Setup should show clean state (no false unsaved changes badge).
-		if err := tt.Click("配置中心"); err != nil {
+		// Navigating to Voice & Models should show clean state (no false unsaved changes badge).
+		if err := tt.Click("语音与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings page is clean after immediate remote toggles", func() bool {
@@ -122,7 +122,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 			Level:     0.25,
 			Control:   true,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -224,11 +224,12 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 			return settings.AudioDeviceID == phonemic.DeviceID && settings.AutoPolish && tt.HasText("你有未保存的更改")
 		})
 
-		// Switch to Home and toggle phone remote OFF.
-		if err := tt.Click("首页"); err != nil {
+		// Switch to System -> Devices & Sync and toggle phone remote OFF.
+		if err := tt.Click("系统与设备"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "remote switch visible on home", func() bool {
+		syncClick(t, tt, "多设备与同步")
+		waitFor(t, tt, "remote switch visible on devices tab", func() bool {
 			return tt.HasText("允许局域网手机遥控")
 		})
 		if err := tt.Click("允许局域网手机遥控"); err != nil {
@@ -239,8 +240,8 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 			return snap.Settings.DisablePhoneRemote && snap.Settings.AutoPolish
 		})
 
-		// Returning to Setup still preserves dirty state and unsaved AutoPolish draft.
-		if err := tt.Click("配置中心"); err != nil {
+		// Returning to Voice & Models still preserves dirty state and unsaved AutoPolish draft.
+		if err := tt.Click("语音与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {
@@ -275,7 +276,7 @@ func TestPhoneMicTrackpadDragToggles(t *testing.T) {
 			PeerIP:    "192.168.1.88",
 			Control:   true,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -389,11 +390,12 @@ func TestPhoneMicTrackpadDragToggles(t *testing.T) {
 			return tt.HasText("你有未保存的更改")
 		})
 
-		// Switch to Home and turn OFF Three-finger drag.
-		if err := tt.Click("首页"); err != nil {
+		// Switch to System -> Devices & Sync and turn OFF Three-finger drag.
+		if err := tt.Click("系统与设备"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "three-finger drag switch visible on home", func() bool {
+		syncClick(t, tt, "多设备与同步")
+		waitFor(t, tt, "three-finger drag switch visible on devices tab", func() bool {
 			return tt.HasText("三指拖拽")
 		})
 		if err := tt.Click("三指拖拽"); err != nil {
@@ -404,8 +406,8 @@ func TestPhoneMicTrackpadDragToggles(t *testing.T) {
 			return snap.Settings.PhoneTrackpad.DragMode == domain.TrackpadDragDoubleTap && snap.Settings.AutoPolish
 		})
 
-		// Returning to Setup still preserves unsaved changes banner.
-		if err := tt.Click("配置中心"); err != nil {
+		// Returning to Voice & Models still preserves unsaved changes banner.
+		if err := tt.Click("语音与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {
@@ -442,7 +444,7 @@ func TestPhoneMicTouchBarAndClipboardSyncControls(t *testing.T) {
 			PeerIP:    "192.168.1.88",
 			Control:   true,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -567,11 +569,12 @@ func TestPhoneMicTouchBarAndClipboardSyncControls(t *testing.T) {
 			return tt.HasText("你有未保存的更改")
 		})
 
-		// Switch to Home and toggle Touch Bar OFF + Clipboard Sync to Auto.
-		if err := tt.Click("首页"); err != nil {
+		// Switch to System -> Devices & Sync and toggle Touch Bar OFF + Clipboard Sync to Auto.
+		if err := tt.Click("系统与设备"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "Touch Bar and Clipboard Sync visible on home", func() bool {
+		syncClick(t, tt, "多设备与同步")
+		waitFor(t, tt, "Touch Bar and Clipboard Sync visible on devices tab", func() bool {
 			return tt.HasText("动态 Touch Bar") && tt.HasText("全自动")
 		})
 		if err := tt.Click("动态 Touch Bar"); err != nil {
@@ -591,8 +594,8 @@ func TestPhoneMicTouchBarAndClipboardSyncControls(t *testing.T) {
 				snap.Settings.AutoPolish
 		})
 
-		// Returning to Setup still preserves unsaved changes banner.
-		if err := tt.Click("配置中心"); err != nil {
+		// Returning to Voice & Models still preserves unsaved changes banner.
+		if err := tt.Click("语音与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {

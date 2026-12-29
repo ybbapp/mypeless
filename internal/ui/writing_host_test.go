@@ -10,7 +10,8 @@ import (
 func TestAppStyleHostRulesCreateAndDisplay(t *testing.T) {
 	ctrl := newFakeController(true)
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PagePolish, nil)), 1060, 1400)
-	syncClick(t, tt, "Vocabulary & Scenes")
+	syncClick(t, tt, "Words & Rules")
+	syncClick(t, tt, "Writing Rules")
 	waitFor(t, tt, "existing app rule", func() bool { return tt.HasText("Slack") })
 
 	// 1. Live validation & preview + draft reset on Cancel.

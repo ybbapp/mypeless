@@ -938,14 +938,13 @@ func renderHarnessEmptyState(s *appState, lang domain.Language, icons appIcons) 
 			mygoui.Box().Style(style.Height(4))
 
 			mygoui.PrimaryButton(harnessT(s.tr, lang, "history.harness.goSettings",
-				"前往配置中心",
-				"Open Setup",
+				"前往语音与模型",
+				"Open Voice & Models",
 			)).Label(harnessT(s.tr, lang, "history.harness.goSettings",
-				"前往配置中心",
-				"Open Setup",
+				"前往语音与模型",
+				"Open Voice & Models",
 			)).OnClick(func() {
-				s.settingsTab.Set(0)
-				s.page.Set(PageSettings)
+				s.openConfigCenter(0, "")
 			})
 		})
 	})

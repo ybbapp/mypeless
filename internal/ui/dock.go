@@ -21,28 +21,26 @@ func pulseMark(width, height float32, color style.Color, pulse bool) {
 	})
 }
 
-func renderAgentItem(s *appState, item mygoui.Element) {
-	item.Children(func() {
-		mygoui.Show(s.floating, func() { mygoui.Text("↗").Style(mutedTextStyle) })
-		mygoui.DynamicOn(func() string {
-			st := s.session.Get()
-			if st.Task.Status == "running" || st.Task.Status == "failed" {
-				return st.Task.Status
-			}
-			if st.Unread {
-				return "unread"
-			}
-			return ""
-		}, func(status string) {
-			if status == "" {
-				return
-			}
-			color := currentTokens().Accent
-			if status == "failed" {
-				color = currentTokens().Warning
-			}
-			pulseMark(7, 7, color, status == "running")
-		})
+func renderAgentStatusHint(s *appState) {
+	mygoui.Show(s.floating, func() { mygoui.Text("↗").Style(mutedTextStyle) })
+	mygoui.DynamicOn(func() string {
+		st := s.session.Get()
+		if st.Task.Status == "running" || st.Task.Status == "failed" {
+			return st.Task.Status
+		}
+		if st.Unread {
+			return "unread"
+		}
+		return ""
+	}, func(status string) {
+		if status == "" {
+			return
+		}
+		color := currentTokens().Accent
+		if status == "failed" {
+			color = currentTokens().Warning
+		}
+		pulseMark(7, 7, color, status == "running")
 	})
 }
 
@@ -101,7 +99,7 @@ func dockNotices(s *appState, lang domain.Language) []notice {
 		items = append(items, notice{label("dock.global"), toneWarning, label("permissions.sidebar.action"), s.openPermissionGuide, "", nil})
 	}
 	if snap.Sync.EndpointPending {
-		items = append(items, notice{label("dock.pending"), toneInfo, label("dock.review"), func() { s.openSystem(2) }, "", nil})
+		items = append(items, notice{label("dock.pending"), toneInfo, label("dock.review"), func() { s.openSystem(1) }, "", nil})
 	}
 	if up.Phase == updater.PhaseReadyToRestart && dismissed != "ready:"+up.TargetVersion {
 		items = append(items, notice{label("update.ready", updateVersion(up.TargetVersion)), toneSuccess, label("update.restart"), func() {

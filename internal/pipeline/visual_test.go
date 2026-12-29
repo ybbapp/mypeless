@@ -267,3 +267,87 @@ func TestControllerVisualCaptureFullRemoveAndNotice(t *testing.T) {
 		t.Fatalf("expected limitReached visual notice in snapshot, got %+v", snap.Capsule.VisualNotice)
 	}
 }
+
+func TestVisualSelectionStaysWithOriginalRecording(t *testing.T) {
+	c := NewController(Deps{})
+	first := &recordingSession{visual: NewVisualCaptureCollector(time.Now()), partial: domain.PartialTranscript{Text: "keep this"}}
+	c.rec = first
+	c.snapshot.Capsule.Phase = domain.CapsuleListening
+	selection := c.VisualSelection()
+	banner := &domain.VisualSelectBanner{Max: domain.MaxVisualCaptures, RemainingMS: 6000, TotalMS: 6000}
+	if !selection.SetBanner(banner) {
+		t.Fatal("active recording rejected the banner")
+	}
+	snapshot := c.Snapshot()
+	snapshot.Capsule.VisualSelect.RemainingMS = 1
+	if got := c.Snapshot().Capsule.VisualSelect.RemainingMS; got != 6000 {
+		t.Fatalf("snapshot mutated published banner: %d", got)
+	}
+	anchor := selection.Anchor()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if selection.Attach(ctx, []byte{1}, 12, 12, anchor) {
+		t.Fatal("cancelled capture attached")
+	}
+	for i := range domain.MaxVisualCaptures {
+		if count, seq := selection.Progress(); count != i || seq != i+1 {
+			t.Fatalf("capture progress = %d, next marker = %d", count, seq)
+		}
+		if !selection.Attach(context.Background(), []byte{1}, 24, 24, anchor) {
+			t.Fatalf("capture %d failed", i+1)
+		}
+	}
+	if got := c.Snapshot().Capsule; len(got.VisualThumbs) != 3 || !strings.Contains(got.PartialText, "keep this") {
+		t.Fatalf("capture did not retain text and thumbnails: %+v", got)
+	}
+	c.rec = &recordingSession{visual: NewVisualCaptureCollector(time.Now())}
+	c.snapshot.Capsule.VisualSelect = nil
+	if selection.SetBanner(banner) || selection.Attach(context.Background(), []byte{1}, 24, 24, anchor) || selection.Anchor().Captured {
+		t.Fatal("ended selection affected a new recording")
+	}
+}
+
+func TestRecordingEndClearsVisualSelectBeforeProcessing(t *testing.T) {
+	for _, stop := range []bool{true, false} {
+		name := "cancel"
+		if stop {
+			name = "stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			var ctrl *Controller
+			ended := false
+			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "keep this"}, nil
+			}}
+			ctrl, _ = dictationFixture(t, Deps{
+				Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{0.1}}},
+				OnRecordingActive: func(active bool) {
+					if !active {
+						ended = true
+						capsule := ctrl.Snapshot().Capsule
+						if capsule.VisualSelect != nil || capsule.VisualNotice.Key != "" {
+							t.Errorf("selection UI survived recording end: %+v", capsule)
+						}
+					}
+				},
+			}, engine, func(*domain.Settings) {})
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			selection := ctrl.VisualSelection()
+			selection.SetBanner(&domain.VisualSelectBanner{Dragging: true, Max: domain.MaxVisualCaptures})
+			selection.Notify(domain.Message{Key: "screen.select.captureFailed"})
+			end := ctrl.CancelRecording
+			if stop {
+				end = ctrl.StopRecording
+			}
+			if err := end(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !ended || selection.SetBanner(&domain.VisualSelectBanner{Max: domain.MaxVisualCaptures}) {
+				t.Fatal("selection remained active after recording ended")
+			}
+		})
+	}
+}

@@ -53,6 +53,10 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 	tab := mygoui.NewSignal(0)
 	qrExpanded := mygoui.NewSignal(false)
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		if page == PageScenes {
+			tab = s.scenesTab
+			renderScenesTabs(s, lang, tab)
+		}
 		if page == PageSettings {
 			tab = s.configTab
 			mygoui.Tabs(tab, label("settings.tab.capabilities"), label("settings.tab.local"), label("settings.tab.providers")).Style(style.Padding(8, 24))
@@ -63,7 +67,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 		}
 		if page == PageSystem {
 			tab = s.settingsTab
-			mygoui.Tabs(tab, label("nav.general"), label("nav.permissions"), label("nav.sync")).Style(style.Padding(8, 24))
+			mygoui.Tabs(tab, label("nav.general"), label("nav.sync"), label("nav.permissions")).Style(style.Padding(8, 24))
 		}
 		if page == PageHistory {
 			mygoui.Tabs(tab, label("nav.records"), label("nav.harnessHistory"), label("usage.title")).Style(style.Padding(8, 24))
@@ -79,7 +83,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 			}
 			mygoui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 				mygoui.Column().Style(style.Width(style.Fill), style.Padding(20, 24, 84, 24), style.Gap(16)).Children(func() {
-					if page == PageSystem && index == 2 {
+					if page == PageSystem && index == 1 {
 						mygoui.Show(func() bool { return s.snap.Get().Sync.EndpointPending }, func() {
 							mygoui.Text(func() string {
 								settings := s.snap.Get().Settings
@@ -94,9 +98,12 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 								}
 							})
 						})
+						if s.opts.PhoneMic != nil {
+							renderPhoneMicSection(s, lang, qrExpanded)
+						}
 						renderSyncCard(s, lang)
 						renderLANPairingCard(s, lang)
-						renderSettingsAboutCard(s, lang)
+						renderAdvancedSystemServicesSection(s, lang)
 						return
 					}
 					if page == PageHistory {
@@ -110,18 +117,18 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 					mygoui.DynamicOn(s.settingsRevision.Get, func(int) {
 						switch page {
 						case PageSystem:
-							if index == 1 {
+							if index == 2 {
+								renderSettingsAppearanceCard(s, lang)
 								renderSettingsPermissions(s, lang)
+								renderSettingsAboutCard(s, lang)
 							} else {
 								renderSettingsPrimaryHotkeyCard(s, lang)
-								renderSettingsAppearanceCard(s, lang)
 								mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() { renderOutputOptions(s, lang) })
-								renderUnattendedCard(s, lang)
 							}
 						case PageAgent:
 							renderAgentPage(s, lang, index)
 						case PageScenes:
-							renderScenesPage(s, lang)
+							renderScenesPage(s, lang, index)
 						default:
 							renderMigrationNoticeBanner(s, lang)
 							renderSyncMissingBanner(s, lang)
@@ -134,14 +141,41 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 							case 2:
 								renderConfigProvidersTab(s, lang)
 							default:
-								renderSettingsSpeech(s, lang, qrExpanded)
+								renderSettingsSpeech(s, lang)
 								renderSettingsAIPolishCard(s, lang)
+								renderCostBudgetCard(s, lang)
 							}
 						}
 					})
 				})
 			})
 		})
+	})
+}
+
+func renderPhoneMicSection(s *appState, lang domain.Language, qrExpanded *mygoui.Signal[bool]) {
+	if s.opts.PhoneMic == nil {
+		return
+	}
+	wrap := mygoui.Column().Style(style.Width(style.Fill))
+	if s.soundTarget == "phoneMic" {
+		s.soundTarget = ""
+		wrap.ScrollIntoView(mygoui.ScrollIntoViewOptions{Align: style.Start})
+		highlight := mygoui.NewSignal(true)
+		mygoui.OnCleanup(s.uiCtx.After(1100*time.Millisecond, func() { highlight.Set(false) }))
+		wrap.Style(
+			style.Radius(14),
+			style.BorderWidth(2),
+			style.Dynamic(func() style.Attr {
+				if highlight.Get() {
+					return style.BorderColor(style.Palette.Accent)
+				}
+				return style.BorderColor(style.Transparent)
+			}),
+		)
+	}
+	wrap.Children(func() {
+		renderPhoneMicPanel(s, lang, true, qrExpanded)
 	})
 }
 
@@ -276,7 +310,7 @@ func sttEngineRouteBadge(s *appState, lang domain.Language, cfg domain.STTConfig
 	}
 }
 
-func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.Signal[bool]) {
+func renderSettingsSpeech(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 
 	mygoui.OnCleanup(func() {
@@ -325,92 +359,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		s.settingsDirty.Set(true)
 	})
 
-	renderPhoneSection := func() {
-		if s.opts.PhoneMic == nil {
-			return
-		}
-		wrap := mygoui.Column().Style(style.Width(style.Fill))
-		if s.soundTarget == "phoneMic" {
-			s.soundTarget = ""
-			wrap.ScrollIntoView(mygoui.ScrollIntoViewOptions{Align: style.Start})
-			highlight := mygoui.NewSignal(true)
-			mygoui.OnCleanup(s.uiCtx.After(1100*time.Millisecond, func() { highlight.Set(false) }))
-			wrap.Style(
-				style.Radius(14),
-				style.BorderWidth(2),
-				style.Dynamic(func() style.Attr {
-					if highlight.Get() {
-						return style.BorderColor(style.Palette.Accent)
-					}
-					return style.BorderColor(style.Transparent)
-				}),
-			)
-		}
-		wrap.Children(func() {
-			renderPhoneMicPanel(s, lang, true, qrExpanded)
-		})
-	}
-
-	hoistPhone := s.opts.PhoneMic != nil && len(s.pendingPairItems.Peek()) > 0
-	if s.opts.PhoneMic != nil && !hoistPhone {
-		mygoui.DynamicOn(func() int {
-			return len(s.pendingPairItems.Get())
-		}, func(count int) {
-			icons := getIcons()
-			if count > 0 {
-				mygoui.Row().Style(
-					style.Width(style.Fill),
-					style.Align(style.Center),
-					style.Justify(style.SpaceBetween),
-					style.Padding(10, 14),
-					style.Radius(12),
-					style.BorderWidth(1),
-					style.Gap(10),
-					style.Dynamic(func() style.Attr {
-						fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
-						return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(.38)))
-					}),
-				).Children(func() {
-					mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0)).Children(func() {
-						mygoui.Icon(icons.phone).Style(style.Width(15), style.Height(15), style.NoShrink(true))
-						mygoui.Text(t(s.tr, lang, "pair.notify.entryTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
-						mygoui.Text(t(s.tr, lang, "pair.notify.entryPending", count)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-					})
-					mygoui.PrimaryButton(t(s.tr, lang, "dock.review")).
-						Label(t(s.tr, lang, "dock.review")).
-						Style(style.Padding(4, 12), style.NoShrink(true)).
-						OnClick(s.openPhonePairing)
-				})
-				return
-			}
-			mygoui.Row().Style(
-				style.Width(style.Fill),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Padding(8, 12),
-				style.Radius(10),
-				style.BorderWidth(1),
-				style.BorderColor(style.Palette.Border),
-				style.Background(style.Palette.Surface),
-				style.Gap(10),
-			).Children(func() {
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0)).Children(func() {
-					mygoui.Icon(icons.phone).Style(style.Width(14), style.Height(14), style.NoShrink(true))
-					mygoui.Text(t(s.tr, lang, "pair.notify.entryTitle")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-					mygoui.Text(t(s.tr, lang, "pair.notify.entryHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-				})
-				mygoui.Button(t(s.tr, lang, "dock.review")).
-					Label(t(s.tr, lang, "pair.notify.entryTitle")).
-					Style(style.Padding(3, 10), style.NoShrink(true)).
-					OnClick(s.openPhonePairing)
-			})
-		})
-	}
-	if hoistPhone {
-		renderPhoneSection()
-	}
-
-	// Card 1: Minimal Microphone Card
+	// Card 1: Minimal Microphone Card (silence auto-stop lives once in System -> Shortcuts & Output; phone mic lives once in System -> Devices & Sync)
 	soundCard(s, "mic").Children(func() {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.audioInput")).Style(sectionTitleStyle)
@@ -441,12 +390,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		})
 
 		renderMicLevelMeter(s, lang)
-		draftSwitch(s, "settings.autoStopOnSilence", draft.AutoStopOnSilence, func(c *domain.Settings, v bool) { c.AutoStopOnSilence = v })
 	})
-
-	if !hoistPhone {
-		renderPhoneSection()
-	}
 
 	// Card 2: Speech Recognition (pure selector: zero API Key inputs, zero BaseURL inputs)
 	sttOnDeviceSig := mygoui.NewSignal(draft.STT.RequireOnDevice)
@@ -1660,9 +1604,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 							})
 						})
 					})
-
-					mygoui.Divider()
-					renderWritingOptions(s, lang)
 				})
 			})
 		}, func() {
@@ -2304,8 +2245,8 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 	if strings.EqualFold(strings.TrimSpace(rec.Trigger), "scheduled") {
 		triggerText = t(s.tr, lang, "settings.profile.triggerScheduled")
 	}
-	outcome, tone := maintenanceOutcome(s, lang, rec)
-	parts := make([]string, 0, 3)
+	statusLabel, statusTone, deltaDetail := maintenanceRowStatus(s, lang, rec)
+	parts := make([]string, 0, 4)
 	if timeText != "" {
 		parts = append(parts, timeText)
 	}
@@ -2323,43 +2264,59 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 	summary := strings.Join(parts, " · ")
 	expanded := mygoui.NewSignal(false)
 
-	mygoui.Row().Style(
-		style.Direction(style.Horizontal),
-		style.Align(style.Center),
-		style.Justify(style.SpaceBetween),
-		style.Gap(8),
-		style.Padding(5, 8),
-		style.Radius(6),
+	mygoui.Column().Style(
+		style.Radius(8),
+		style.BorderWidth(1),
+		style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
 		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
-		style.Wrap(true),
-	).Label(summary).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
-		mygoui.Text(func() string {
-			if expanded.Get() {
-				return "▾"
+		style.Gap(0),
+	).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(8),
+			style.Padding(8, 12),
+			style.Cursor(style.CursorPointer),
+			style.Wrap(true),
+		).Label(summary).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
+			mygoui.Text(func() string {
+				if expanded.Get() {
+					return "▾"
+				}
+				return "▸"
+			}).Style(mutedTextStyle, style.FontSize(12), style.NoShrink(true))
+			mygoui.Text(summary).Style(style.FontSize(12.5), style.Grow(1), style.FontFeatures("tnum"))
+			if deltaDetail != "" {
+				mygoui.Text(deltaDetail).Style(mutedTextStyle, style.FontSize(12))
 			}
-			return "▸"
+			if label := maintenancePrice(s, lang, rec); label != "" {
+				statusBadge(label, toneNeutral)
+			}
+			statusBadge(statusLabel, statusTone)
 		})
-		mygoui.Text(summary).Style(style.FontSize(12), style.Grow(1))
-		if label := maintenancePrice(s, lang, rec); label != "" {
-			statusBadge(label, toneNeutral)
-		}
-		statusBadge(outcome, tone)
-	})
-	mygoui.Show(expanded, func() {
-		if detail := maintenanceCostDetail(s, lang, rec); detail != "" {
-			mygoui.Text(detail).Style(mutedTextStyle)
-		}
-		renderFileDiffs(s, lang, rec.Diffs)
-		if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
-			detail := rec.Summary
-			if rec.Status == "skipped" || detail == "" {
-				detail = outcome
-			}
-			mygoui.Text(detail).Style(mutedTextStyle)
-			for _, line := range rec.LogTail {
-				mygoui.Text(line).Style(mutedTextStyle)
-			}
-		}
+		mygoui.Show(expanded, func() {
+			mygoui.Column().Style(
+				style.Padding(0, 12, 10, 26),
+				style.Gap(6),
+				style.Width(style.Fill),
+			).Children(func() {
+				if detail := maintenanceCostDetail(s, lang, rec); detail != "" {
+					mygoui.Text(detail).Style(mutedTextStyle)
+				}
+				renderFileDiffs(s, lang, rec.Diffs)
+				if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
+					detail := rec.Summary
+					if rec.Status == "skipped" || detail == "" {
+						detail = statusLabel
+					}
+					mygoui.Text(detail).Style(mutedTextStyle)
+					for _, line := range rec.LogTail {
+						mygoui.Text(line).Style(mutedTextStyle)
+					}
+				}
+			})
+		})
 	})
 }
 
@@ -2682,7 +2639,7 @@ func renderDictationHotkeyControls(s *appState, lang domain.Language) {
 	mygoui.Show(isCustom.Get, func() {
 		mygoui.Column().Style(subtleCardStyle, style.Gap(12), style.Padding(12, 14)).Children(func() {
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				mygoui.ShortcutRecorder(recSig).
+				rec := mygoui.ShortcutRecorder(recSig).
 					Label(pttLabel + " Shortcut").
 					Validate(func(ks mygoui.KeyShortcut) error {
 						cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
@@ -2693,8 +2650,9 @@ func renderDictationHotkeyControls(s *appState, lang domain.Language) {
 						cand.DoubleTap = cur.DoubleTap
 						cand.DoubleTapHold = cur.DoubleTapHold
 						return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
-					}).
-					Style(style.Width(210))
+					})
+				setShortcutPlaceholder(s, rec)
+				rec.Style(style.Width(210))
 
 				for _, preset := range singleKeyPresets {
 					pr := preset

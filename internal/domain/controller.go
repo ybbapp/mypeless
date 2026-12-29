@@ -236,15 +236,25 @@ type CapsuleState struct {
 	CopiedToClipboard bool
 	FocusDrifted      bool
 	ReturnAppName     string
-	CanSkipPolish     bool   // true during CapsulePolishing
-	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
-	AudioSource       string // "local" or "lan"
-	MicDeviceName     string `json:"micDeviceName,omitempty"`
-	STTRoute          string // "local" or "cloud"
-	VisualCount       int           `json:"visualCount,omitempty"`
-	VisualThumbs      []VisualThumb `json:"visualThumbs,omitempty"`
-	VisualNotice      Message       `json:"visualNotice,omitempty"`
-	OCRContextReady   bool          `json:"ocrContextReady,omitempty"`
+	CanSkipPolish     bool                // true during CapsulePolishing
+	Language          string              // effective recognition language (e.g. "auto", "zh-CN", "en-US")
+	AudioSource       string              // "local" or "lan"
+	MicDeviceName     string              `json:"micDeviceName,omitempty"`
+	STTRoute          string              // "local" or "cloud"
+	VisualCount       int                 `json:"visualCount,omitempty"`
+	VisualThumbs      []VisualThumb       `json:"visualThumbs,omitempty"`
+	VisualSelect      *VisualSelectBanner `json:"visualSelect,omitempty"`
+	VisualNotice      Message             `json:"visualNotice,omitempty"`
+	OCRContextReady   bool                `json:"ocrContextReady,omitempty"`
+}
+
+const MaxVisualCaptures = 3
+
+// VisualSelectBanner is present while a screenshot selection session is active.
+type VisualSelectBanner struct {
+	Captured, Max        int
+	Dragging, Capturing  bool
+	RemainingMS, TotalMS int64
 }
 
 type RecoveryReason string
@@ -298,6 +308,10 @@ func (s AppSnapshot) Clone() AppSnapshot {
 	}
 	if s.Capsule.Message.Args != nil {
 		s.Capsule.Message.Args = slices.Clone(s.Capsule.Message.Args)
+	}
+	if s.Capsule.VisualSelect != nil {
+		banner := *s.Capsule.VisualSelect
+		s.Capsule.VisualSelect = &banner
 	}
 	if s.Capsule.VisualNotice.Args != nil {
 		s.Capsule.VisualNotice.Args = slices.Clone(s.Capsule.VisualNotice.Args)

@@ -66,7 +66,7 @@ func TestMainWindowDebugFooterVisibility(t *testing.T) {
 			STTMemMB:     1454,
 			STTLatencyMS: 142,
 		}
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.AppVersion = "0.3.104"
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
 		waitFor(t, tt, "debug footer visible", func() bool {
@@ -101,7 +101,7 @@ func TestMainWindowDebugFooterVisibility(t *testing.T) {
 			ScreenWidth:   1280,
 			ScreenHeight:  800,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.AppVersion = "0.3.104"
 		opts.PhoneMic = phone
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)

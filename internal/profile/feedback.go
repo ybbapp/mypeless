@@ -135,14 +135,14 @@ func (store *Store) ReadCards() ([]domain.VocabularyWord, error) {
 	var words []domain.VocabularyWord
 	for _, card := range data.YellowCards {
 		words = append(words, domain.VocabularyWord{
-			Text: card.Word, Pinned: card.PrevGroup == "pinned", FlaggedAt: card.FlaggedAt.UnixNano(),
+			Text: card.Word, Pinned: card.PrevGroup == "pinned", FlaggedAt: card.FlaggedAt.UnixNano(), PrevGroup: card.PrevGroup,
 			FlagHistoryIDs: card.HistoryIDs[:min(3, len(card.HistoryIDs))], FlagContext: shortContext(card.Snippets),
 		})
 	}
 	for _, card := range data.RedCards {
 		words = append(words, domain.VocabularyWord{
 			Text: card.Word, Pinned: card.PrevGroup == "pinned",
-			RejectedAt: card.RejectedAt.UnixNano(), RejectedBy: card.RejectedBy,
+			RejectedAt: card.RejectedAt.UnixNano(), RejectedBy: card.RejectedBy, PrevGroup: card.PrevGroup,
 		})
 	}
 	return words, nil
@@ -156,19 +156,9 @@ func (store *Store) WriteCards(snap stt.VocabularySnapshot, before string) error
 	}
 	data := VocabFeedback{Version: 1, YellowCards: []YellowCard{}, RedCards: []RedCard{}, LastResolution: old.LastResolution}
 	for _, word := range snap.Cards() {
-		group := "learned"
-		if word.Pinned {
-			group = "pinned"
-		} else if word.Seed {
-			group = "seed"
-		}
+		group := word.PrevGroup
 		if word.Card == domain.VocabCardRed {
-			at, by := word.RejectedAt, word.RejectedBy
-			if by == "" {
-				at = snap.Terms[strings.ToLower(word.Text)].UpdatedAt
-				by = "agent"
-			}
-			data.RedCards = append(data.RedCards, RedCard{word.Text, time.Unix(0, at).UTC(), by, group})
+			data.RedCards = append(data.RedCards, RedCard{word.Text, time.Unix(0, word.RejectedAt).UTC(), word.RejectedBy, group})
 			continue
 		}
 		card := YellowCard{Word: word.Text, FlaggedAt: time.Unix(0, word.FlaggedAt).UTC(), PrevGroup: group, HistoryIDs: word.FlagHistoryIDs}

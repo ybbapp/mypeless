@@ -266,7 +266,7 @@ func renderConsoleResult(s *appState, lang domain.Language, state *agentcli.RunS
 		if state.Status == "succeeded" && (state.Source == "" || state.Source == agentcli.SourceMaintenance) {
 			mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
 				Label(t(s.tr, lang, "scenes.rules.viewRules")).
-				OnClick(func() { s.page.Set(PageScenes) })
+				OnClick(func() { s.openScenes(2) })
 		}
 	})
 	if len(state.ChangedFiles) > 0 {
