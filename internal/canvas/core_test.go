@@ -2510,3 +2510,124 @@ func TestOrchestratorFinalCleanNoOpWhenAlreadyEdited(t *testing.T) {
 		t.Fatalf("unexpected text: %q", got)
 	}
 }
+
+func TestFinalPromptSeamPassAndReplaceAll(t *testing.T) {
+	// 1. BaseInstructions must gate tail-only finish behind full-draft seam checks.
+	inst := BaseInstructions()
+	for _, want := range []string{
+		`Tail-only finish`,
+		`ONLY when earlier segments`,
+		`cross-segment seam repeats`,
+		`去掉掉`,
+		`前缀缀`,
+		`做一些做一些`,
+		`其实它其实`,
+		`homophone errors or missing words`,
+		`long unpunctuated run-on sentences`,
+		`一/二/三/四`,
+		`首先/其次`,
+		`第一种/另一种`,
+		`no AI filler or unrequested expansion`,
+		`NEVER use op: "replace_all" when final="false"`,
+	} {
+		if !strings.Contains(inst, want) {
+			t.Fatalf("BaseInstructions missing %q:\n%s", want, inst)
+		}
+	}
+
+	// 2. FormatDeltaEnvelope detects cross-segment seam repeats on final=true only.
+	seamTurn := DeltaTurn{
+		Epoch:      1,
+		DocVersion: 10,
+		Final:      true,
+		Segments: []domain.SubtitleSegment{
+			{ID: "s3", Revision: 2, State: domain.SegmentEdited, DisplayText: "你可以让"},
+			{ID: "s4", Revision: 2, State: domain.SegmentEdited, DisplayText: "让一个 AI 去做并去掉"},
+			{ID: "s5", Revision: 2, State: domain.SegmentEdited, DisplayText: "掉多余前缀"},
+			{ID: "s6", Revision: 2, State: domain.SegmentEdited, DisplayText: "缀，做一些"},
+			{ID: "s7", Revision: 2, State: domain.SegmentEdited, DisplayText: "做一些我了解的"},
+			{ID: "s8", Revision: 2, State: domain.SegmentEdited, DisplayText: "了解的领域，这是决策"},
+			{ID: "s9", Revision: 2, State: domain.SegmentEdited, DisplayText: "策的事情。"},
+		},
+	}
+	finalEnv := FormatDeltaEnvelope(seamTurn)
+	for _, want := range []string{
+		`s3|s4 (让)`,
+		`s4|s5 (掉)`,
+		`s5|s6 (缀)`,
+		`s6|s7 (做一些)`,
+		`s7|s8 (了解的)`,
+		`s8|s9 (策)`,
+	} {
+		if !strings.Contains(finalEnv, want) {
+			t.Fatalf("final envelope missing seam hint %q:\n%s", want, finalEnv)
+		}
+	}
+
+	// Live (final=false) turns must NOT emit final seam hints.
+	liveTurn := seamTurn
+	liveTurn.Final = false
+	if liveEnv := FormatDeltaEnvelope(liveTurn); strings.Contains(liveEnv, "seam repeats") {
+		t.Fatalf("live envelope should not emit seam hints:\n%s", liveEnv)
+	}
+
+	// Clean turns, intra-segment reduplication, punctuated seams, and ASCII substrings stay quiet.
+	cleanTurn := DeltaTurn{
+		Epoch:      1,
+		DocVersion: 5,
+		Final:      true,
+		Segments: []domain.SubtitleSegment{
+			{ID: "s1", Revision: 2, State: domain.SegmentEdited, DisplayText: "刚刚看看效果。"},
+			{ID: "s2", Revision: 2, State: domain.SegmentEdited, DisplayText: "谢谢，慢慢来。"},
+			{ID: "s3", Revision: 2, State: domain.SegmentEdited, DisplayText: "check data"},
+			{ID: "s4", Revision: 2, State: domain.SegmentEdited, DisplayText: "and folder"},
+			{ID: "s5", Revision: 2, State: domain.SegmentEdited, DisplayText: "error log"},
+		},
+	}
+	if cleanEnv := FormatDeltaEnvelope(cleanTurn); strings.Contains(cleanEnv, "seam repeats") {
+		t.Fatalf("clean envelope should not emit false-positive seam hints:\n%s", cleanEnv)
+	}
+
+	// Whole-word ASCII overlap across segments is still flagged.
+	asciiOverlapTurn := DeltaTurn{
+		Epoch:      1,
+		DocVersion: 6,
+		Final:      true,
+		Segments: []domain.SubtitleSegment{
+			{ID: "s1", Revision: 2, State: domain.SegmentEdited, DisplayText: "call API"},
+			{ID: "s2", Revision: 2, State: domain.SegmentEdited, DisplayText: "API now"},
+		},
+	}
+	if env := FormatDeltaEnvelope(asciiOverlapTurn); !strings.Contains(env, `s1|s2 (API)`) {
+		t.Fatalf("expected whole-word ASCII seam hint:\n%s", env)
+	}
+
+	// 3. final=true replace_all allows cross-segment seam cleanup and numbered structuring.
+	doc := NewSubtitleDocument("seam-cleanup", nil)
+	for _, raw := range []string{
+		"这个需求主要分两类，",
+		"第一个是我比较了解的",
+		"了解的领域，",
+		"第二种就是让",
+		"让一个 AI 去做并去掉",
+		"掉多余前缀",
+		"缀。",
+	} {
+		seg := doc.AddDraft(raw, false)
+		if r := doc.ApplyPatch(PatchRequest{
+			Epoch: doc.Epoch(),
+			Ops:   []PatchOp{{SegID: seg.ID, Op: "replace", DisplayText: strPtr(raw), Kind: "polish"}},
+		}); !r.OK {
+			t.Fatalf("seed edit failed: %+v", r)
+		}
+	}
+	cleaned := "这个需求主要分两类：\n1. 第一个是我比较了解的领域。\n2. 第二种是让一个 AI 去做，并去掉多余前缀。"
+	resp := doc.ApplyPatch(PatchRequest{
+		Epoch:   doc.Epoch(),
+		IsFinal: true,
+		Ops:     []PatchOp{{Op: "replace_all", DisplayText: strPtr(cleaned), Kind: "polish"}},
+	})
+	if !resp.OK || doc.CommitText() != cleaned {
+		t.Fatalf("final=true seam dedup replace_all failed: resp=%+v text=%q", resp, doc.CommitText())
+	}
+}

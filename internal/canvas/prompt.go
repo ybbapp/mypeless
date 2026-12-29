@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -68,9 +70,9 @@ Rules:
 2. Spoken self-edits (口头自纠、回溯编辑) apply ONLY to the current draft: “把前面那个 X 去掉/删掉/改成 Y”, “前面那句不算”, “撤销上一句”, “重新整理成列表”. Final intent wins: apply across segments and strip the editing words themselves. For repeated requests, delete the target once and remove ALL repeated commands and echoes. Keep unrelated text with kind: "self_edit"; use op: "delete" only if nothing remains. Ignore quoted examples.
 3. Live vs. final passes:
    - final="false" (live): light and fast—fix homophones, restore misheard/spaced English terms (e.g. a p i -> API), strip obvious fillers/stutters on new segments. Do NOT reflow structure. Use only replace/merge/delete on the shown <seg> items; NEVER use op: "replace_all" when final="false".
-   - final="true" (whole-draft): apply Active Scene Guidance across all <seg> items using the fastest safe mode:
-     * Tail-only finish (preferred & fastest): if earlier segments (s1..s(N-1), state="edited") are already clean, ONLY patch the unedited tail segment(s)—or return ops: [] if nothing needs changing. Do NOT re-emit already-polished earlier segments.
-     * Whole-draft rewrite (zero duplication): ONLY when final="true" and genuinely reorganizing, merging across multiple segments, or rewriting the whole draft (including multi-point paragraph breaks (\n\n), bullets (- ), or numbered lists (1. )), use a single op: "replace_all" (no seg_id needed; atomically replaces all editable segments while preserving any locked <recent_context> prefix). For local edits/merges, always use op: "replace", op: "merge" (with merge_into_seg_id), or op: "delete". NEVER put the full draft into op: "replace" on s1 while leaving s2..sN behind.
+   - final="true" (whole-draft): apply Active Scene Guidance across all <seg> items—tail-first, but scan the full draft for seams and clarity:
+     * Tail-only finish (preferred & fastest): ONLY when earlier segments (s1..s(N-1), state="edited") are already clean—no cross-segment repeats/fragments, no obvious homophone errors or missing words, no long unpunctuated run-ons, and no spoken points needing structure—patch ONLY the unedited tail segment(s), or return ops: [] if nothing needs changing. Do NOT re-emit already-clean earlier segments.
+     * Full-draft seam & structure pass (zero duplication): if ANY segment or seam has (1) cross-segment seam repeats, echoes, or fragments (e.g. 去掉掉, 前缀缀, 做一些做一些, 其实它其实), (2) obvious homophone errors or missing words, (3) long unpunctuated run-on sentences, or (4) explicit spoken points/numbering (一/二/三/四, 首先/其次, 第一种/另一种), fix them across the affected segments with local op: "replace", op: "merge" (with merge_into_seg_id), or op: "delete"—or, when reorganizing, merging across multiple segments, or rewriting the whole draft (including multi-point paragraph breaks (\n\n), bullets (- ), or numbered lists (1. )), use a single op: "replace_all" (no seg_id needed; atomically replaces all editable segments while preserving any locked <recent_context> prefix). Keep facts faithful—no AI filler or unrequested expansion. NEVER put the full draft into op: "replace" on s1 while leaving s2..sN behind.
 4. Call subtitle_patch directly with one batched ops[] array covering all needed edits (no preamble; reply ok after success). Choose kind from: correction, term_fix, polish, delete, self_edit. On revision_conflict, retry once using current_rev.
 5. Use only the current <context> for app, vocabulary and scene guidance, superseding earlier contexts.
 6. Keep natural tone, intent, and punctuation (自然标点断句). Strictly preserve the speaker's original language (never translate Chinese into English because an utterance opens with "OK").`)
@@ -193,6 +195,16 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 			ctxText = replayHint
 		}
 	}
+	if turn.Final && len(turn.Segments) > 1 {
+		if seams := detectCrossSegmentSeamRepeats(turn.Segments); len(seams) > 0 {
+			seamHint := "Possible cross-segment seam repeats (verify and fix accidental echoes; keep intentional reduplication): " + strings.Join(seams, ", ")
+			if ctxText != "" {
+				ctxText += "\n" + seamHint
+			} else {
+				ctxText = seamHint
+			}
+		}
+	}
 	if ctxText != "" {
 		fmt.Fprintf(&b, "<context>\n%s\n</context>\n", html.EscapeString(ctxText))
 	}
@@ -222,4 +234,101 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 	}
 	b.WriteString("</canvas_delta>")
 	return b.String()
+}
+
+const (
+	maxSeamRepeatHints = 6
+	maxSeamRepeatRunes = 8
+)
+
+// detectCrossSegmentSeamRepeats emits read-only boundary hints for exact
+// suffix/prefix overlaps between consecutive editable segments on final turns.
+// It never mutates user text, avoiding accidental destruction of natural
+// Chinese reduplication (e.g. 看看, 刚刚, 谢谢, 慢慢).
+func detectCrossSegmentSeamRepeats(segs []domain.SubtitleSegment) []string {
+	active := make([]domain.SubtitleSegment, 0, len(segs))
+	for _, s := range segs {
+		if s.State == domain.SegmentDeleted || s.Kind == "visual_marker" {
+			continue
+		}
+		text := s.DisplayText
+		if text == "" {
+			text = s.RawText
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		active = append(active, s)
+	}
+	if len(active) < 2 {
+		return nil
+	}
+	var hints []string
+	for i := 0; i < len(active)-1 && len(hints) < maxSeamRepeatHints; i++ {
+		leftText := active[i].DisplayText
+		if leftText == "" {
+			leftText = active[i].RawText
+		}
+		rightText := active[i+1].DisplayText
+		if rightText == "" {
+			rightText = active[i+1].RawText
+		}
+		if overlap := seamBoundaryOverlap(leftText, rightText); overlap != "" {
+			hints = append(hints, fmt.Sprintf("%s|%s (%s)", active[i].ID, active[i+1].ID, overlap))
+		}
+	}
+	return hints
+}
+
+func seamBoundaryOverlap(leftText, rightText string) string {
+	leftStr := strings.TrimRightFunc(leftText, unicode.IsSpace)
+	rightStr := strings.TrimLeftFunc(rightText, unicode.IsSpace)
+	if leftStr == "" || rightStr == "" {
+		return ""
+	}
+	left := []rune(leftStr)
+	right := []rune(rightStr)
+	if unicode.IsPunct(left[len(left)-1]) || unicode.IsPunct(right[0]) {
+		return ""
+	}
+	limit := min(len(left), len(right), maxSeamRepeatRunes)
+	for k := limit; k >= 1; k-- {
+		if slices.Equal(left[len(left)-k:], right[:k]) && isSuspiciousSeamOverlap(left, right, k) {
+			return string(right[:k])
+		}
+	}
+	return ""
+}
+
+func isSuspiciousSeamOverlap(left, right []rune, k int) bool {
+	sub := right[:k]
+	hasHan := false
+	hasAlnum := false
+	for _, r := range sub {
+		if unicode.Is(unicode.Han, r) {
+			hasHan = true
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlnum = true
+		}
+	}
+	if k == 1 {
+		return hasHan
+	}
+	if !hasHan && !hasAlnum {
+		return false
+	}
+	if !hasHan {
+		leftStart := len(left) - k
+		if leftStart > 0 && isASCIITokenRune(left[leftStart-1]) {
+			return false
+		}
+		if k < len(right) && isASCIITokenRune(right[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIITokenRune(r rune) bool {
+	return r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_')
 }
