@@ -121,8 +121,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 						case PageAgent:
 							renderAgentPage(s, lang, index)
 						case PageScenes:
-							renderSettingsProfileAndVocabCard(s, lang)
-							renderSceneRules(s, lang)
+							renderScenesPage(s, lang)
 						default:
 							renderMigrationNoticeBanner(s, lang)
 							renderSyncMissingBanner(s, lang)

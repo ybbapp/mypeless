@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,7 +85,7 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 		})
 	}, func() {
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-			mygoui.PrimaryButton(s.TPeek("settings.profile.launchAgent")).Disabled(func() bool {
+			mygoui.PrimaryButton(s.TPeek("agent.maintain.button")).Disabled(func() bool {
 				state := runStateSig.Get()
 				return state.Status == "running" && state.Source == agentcli.SourceMaintenance
 			}).OnClick(func() { s.startMaintenance(lang) })
@@ -121,18 +122,23 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 		mygoui.Column().Style(style.Gap(6)).Children(func() {
 			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 				mygoui.Text(t(s.tr, lang, "settings.profile.historyTitle")).Style(smallLabelStyle)
-				mygoui.DynamicOn(func() float64 {
-					var total float64
-					for _, record := range historySig.Get() {
-						if record.Cost != nil {
-							total += record.Cost.TotalUSD
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+					mygoui.DynamicOn(func() float64 {
+						var total float64
+						for _, record := range historySig.Get() {
+							if record.Cost != nil {
+								total += record.Cost.TotalUSD
+							}
 						}
-					}
-					return total
-				}, func(total float64) {
-					if total > 0 {
-						statusBadge(t(s.tr, lang, "settings.profile.totalCost", usd(total)), toneNeutral)
-					}
+						return total
+					}, func(total float64) {
+						if total > 0 {
+							statusBadge(t(s.tr, lang, "settings.profile.totalCost", usd(total)), toneNeutral)
+						}
+					})
+					mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
+						Label(t(s.tr, lang, "scenes.rules.viewRules")).
+						OnClick(func() { s.page.Set(PageScenes) })
 				})
 			})
 			mygoui.DynamicOn(func() string {
@@ -236,16 +242,23 @@ func (s *appState) maintenancePrompt(lang domain.Language) string {
 }
 
 func (s *appState) startMaintenance(lang domain.Language) {
+	s.startMaintenanceWithPrompt(lang, t(s.tr, lang, "settings.profile.agentTitle"), s.maintenancePrompt(lang), nil)
+}
+
+func (s *appState) startMaintenanceWithPrompt(lang domain.Language, title, prompt string, onStarted func()) {
 	req := agentcli.LaunchRequest{
-		Title:   t(s.tr, lang, "settings.profile.agentTitle"),
+		Title:   title,
 		WorkDir: s.profileDir(),
-		Prompt:  s.maintenancePrompt(lang),
+		Prompt:  prompt,
 		Source:  agentcli.SourceMaintenance,
 	}
 	cfg := s.settingsDraft.Peek().AgentCLI
 	mode := strings.ToLower(strings.TrimSpace(cfg.LaunchMode))
 	if mode != "" && mode != "app" {
 		s.launchAgentOrFallback(lang, req, true)
+		if onStarted != nil {
+			onStarted()
+		}
 		return
 	}
 	fallback := func() {
@@ -273,6 +286,10 @@ func (s *appState) startMaintenance(lang domain.Language) {
 				}
 				s.post(fallback)
 			}
+			if final.Status == "succeeded" {
+				changed := slices.Clone(final.ChangedFiles)
+				s.post(func() { s.agentLastChanged.Set(changed) })
+			}
 			if s.opts.Profile != nil {
 				_, _ = s.opts.Profile.Reload()
 			}
@@ -290,22 +307,26 @@ func (s *appState) startMaintenance(lang domain.Language) {
 			s.post(fallback)
 			return
 		}
-		if !started {
-			state := s.opts.AgentCLI.RunState()
-			s.post(func() {
-				if state.Status == "running" && state.Source == req.Source {
-					if s.opts.AgentPresenter != nil && s.floating() {
-						s.opts.AgentPresenter.Float()
-					}
-					return
-				}
-				if state.QueuedRequest != nil {
-					s.toast(s.TPeek("agent.queueFull"))
-					return
-				}
-				s.toast(t(s.tr, lang, "settings.profile.agentBusy"))
-			})
+		if started {
+			if onStarted != nil {
+				s.post(onStarted)
+			}
+			return
 		}
+		state := s.opts.AgentCLI.RunState()
+		s.post(func() {
+			if state.Status == "running" && state.Source == req.Source {
+				if s.opts.AgentPresenter != nil && s.floating() {
+					s.opts.AgentPresenter.Float()
+				}
+				return
+			}
+			if state.QueuedRequest != nil {
+				s.toast(s.TPeek("agent.queueFull"))
+				return
+			}
+			s.toast(t(s.tr, lang, "settings.profile.agentBusy"))
+		})
 	})
 }
 
@@ -348,6 +369,10 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		})
 	}
 	mygoui.Watch(s.vocabRevision.Get, func(_, _ int) { loadSummary(false) })
+	renderProfileAndVocabCard(s, lang, summarySig, summaryLoaded, loadSummary)
+}
+
+func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *mygoui.Signal[*profile.Summary], summaryLoaded *mygoui.Signal[bool], loadSummary func(bool)) {
 
 	dirBadgeText := "~/.mypeless/"
 	if d := s.profileDir(); d != "" {

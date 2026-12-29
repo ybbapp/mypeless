@@ -681,7 +681,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		{"History", "Clear All History"},
 		{"Setup", "On-device offline only"},
 		{"Vocabulary & Scenes", "Rules & Vocabulary"},
-		{"AI Assistant", "Review vocabulary"},
+		{"AI Assistant", "Review words & rules"},
 		{"Shortcuts & System", "Launch at Startup"},
 		{"Home", "Local & Cloud Status"},
 	} {

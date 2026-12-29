@@ -63,8 +63,8 @@ func TestAppStyleHostRulesCreateAndDisplay(t *testing.T) {
 		return len(rules) == 3 && rules[2].AppName == "Google Chrome" && rules[2].Host == "*.feishu.cn" && tt.HasText("*.feishu.cn") && tt.HasText("Google Chrome")
 	})
 
-	// 4. Delete all rules via Edit -> Delete -> Confirm and verify empty state is rendered.
-	for i, target := range []string{"Slack", "github.com", "*.feishu.cn"} {
+	// 4. Delete all rules in match-priority order (exact Host > app+wildcard Host > app only) via Edit -> Delete -> Confirm and verify empty state is rendered.
+	for i, target := range []string{"github.com", "*.feishu.cn", "Slack"} {
 		syncClick(t, tt, "Edit")
 		syncClick(t, tt, "Delete")
 		if !tt.HasText("Delete this app style?") {

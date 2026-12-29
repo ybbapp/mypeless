@@ -92,58 +92,6 @@ func renderOutputOptions(s *appState, lang domain.Language) {
 	})
 }
 
-func renderSceneRules(s *appState, lang domain.Language) {
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Text(s.TPeek("scenes.appWritingModes")).Style(sectionTitleStyle)
-		mygoui.Dynamic(func() {
-			scenes := s.scenes.Get()
-			rules := s.appStyles.Get()
-			opts := []selectOption{{Label: s.TPeek("settings.mappingNoScene")}}
-			for _, sc := range scenes {
-				opts = append(opts, selectOption{Label: localizedSceneName(s.tr, lang, sc.ID, sc.Name), Value: sc.ID})
-			}
-			defaultScene := mygoui.NewSignal(labelForOption(opts, s.settingsDraft.Peek().DefaultSceneID))
-			watchChange(defaultScene.Get, func(label string) {
-				if id, ok := valueForOption(opts, label); ok {
-					s.editDraft(func(c *domain.Settings) { c.DefaultSceneID = id })
-				}
-			})
-			mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
-				title := s.TPeek("settings.defaultScene")
-				mygoui.Text(title)
-				mygoui.Select(defaultScene, optionLabels(opts)).Label(title)
-			})
-			if len(rules) == 0 {
-				mygoui.Text(s.TPeek("appStyles.empty")).Style(mutedTextStyle, style.FontSize(13))
-			}
-			for _, rule := range rules {
-				name := strings.TrimSpace(rule.AppName)
-				if name == "" {
-					name = strings.TrimSpace(rule.BundleID)
-				}
-				host := strings.TrimSpace(rule.Host)
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
-					mygoui.Row().Style(style.Grow(1), style.Align(style.Center), style.Gap(6)).Children(func() {
-						switch {
-						case host != "" && name != "":
-							mygoui.Text(host).Style(style.FontWeight(style.Medium))
-							renderRuleBadge(name)
-						case host != "":
-							mygoui.Text(host).Style(style.FontWeight(style.Medium))
-							renderRuleBadge(s.TPeek("appStyles.allBrowsers"))
-						default:
-							mygoui.Text(name)
-						}
-					})
-					mygoui.Text(labelForOption(opts, rule.SceneID)).Style(mutedTextStyle)
-					renderRuleEditor(s, opts, rule, name)
-				})
-			}
-			renderRuleEditor(s, opts, domain.AppStyleRule{Enabled: true}, "")
-		})
-	})
-}
-
 func renderRuleBadge(text string) {
 	mygoui.Box().Style(
 		style.Padding(2, 7),
