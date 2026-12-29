@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -92,8 +93,13 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 	if len(cs.VisualThumbs) > 0 {
 		h += capsuleThumbStripHeight
 	}
-	if cs.Phase == domain.CapsuleListening && cs.VisualNotice.Key != "" {
-		h += 30
+	if cs.Phase == domain.CapsuleListening {
+		if cs.VisualSelect != nil {
+			h += capsuleVisualSelectHeight
+		}
+		if cs.VisualNotice.Key != "" {
+			h += 30
+		}
 	}
 	if capsuleShowsTelemetryBar(cs) {
 		h += capsuleTelemetryBarH
@@ -152,6 +158,8 @@ type CapsuleWindow struct {
 	mu           sync.Mutex
 	win          *mygo.Window
 	placement    capsulePlacement // accessed on the MyGo main thread
+	bannerShown  bool             // accessed on the MyGo main thread
+	bannerClose  *time.Timer      // accessed on the MyGo main thread
 	paperEditing bool
 	cancel       context.CancelFunc
 	offDisplays  func()
@@ -362,9 +370,37 @@ func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
 	if snap.Capsule.Phase != domain.CapsuleListening {
 		cw.setPaperEditing(false)
 	}
-	shouldShow := shouldShowCapsuleWindow(snap)
+	show := shouldShowCapsuleWindow(snap)
 	width, height := desiredCapsuleSizeForSnapshot(snap)
-	cw.present(shouldShow, width, height)
+	mygo.RunOnMain(func() {
+		if cw.window() == nil {
+			return
+		}
+		listening := show && snap.Capsule.Phase == domain.CapsuleListening && snap.Capsule.Stage != domain.StageStoppingAudio
+		active := listening && snap.Capsule.VisualSelect != nil
+		if listening && !active && cw.bannerShown {
+			var closing *time.Timer
+			closing = time.AfterFunc(capsuleVisualSelectMotion+32*time.Millisecond, func() {
+				mygo.RunOnMain(func() {
+					if cw.bannerClose == closing {
+						cw.bannerClose = nil
+						cw.syncVisibility(cw.ctrl.Snapshot())
+					}
+				})
+			})
+			cw.bannerClose = closing
+		}
+		if cw.bannerClose != nil {
+			if active || !listening {
+				cw.bannerClose.Stop()
+				cw.bannerClose = nil
+			} else {
+				height += capsuleVisualSelectHeight
+			}
+		}
+		cw.bannerShown = active
+		cw.present(show, width, height)
+	})
 }
 
 func (cw *CapsuleWindow) present(show bool, width, height int) {
@@ -382,6 +418,15 @@ func (cw *CapsuleWindow) present(show bool, width, height int) {
 			return
 		}
 		p.apply(w, show, width, height, primaryScreenWorkArea)
+	})
+}
+
+// RaiseForVisualSelect keeps the visible capsule above the selection panel.
+func (cw *CapsuleWindow) RaiseForVisualSelect() {
+	mygo.RunOnMain(func() {
+		if w := cw.window(); w != nil && cw.placement.visible && !w.IsDestroyed() {
+			w.ShowInactive()
+		}
 	})
 }
 

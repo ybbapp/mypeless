@@ -15,6 +15,9 @@ import (
 
 const (
 	cgLeftMouseDown   = 1
+	cgRightMouseDown  = 3
+	cgRightMouseUp    = 4
+	cgRightMouseDrag  = 7
 	cgMouseMoved      = 5
 	cgKeyDown         = 10
 	cgKeyUp           = 11
@@ -98,6 +101,8 @@ type macTap struct {
 	mu   sync.Mutex
 	port uintptr
 	loop uintptr
+
+	swallowRight bool // accessed on the tap thread
 }
 
 var (
@@ -137,7 +142,7 @@ func (t *macTap) run(ready chan<- error) {
 	taps.Store(id, t)
 	defer taps.Delete(id)
 
-	const eventMask = 1<<cgLeftMouseDown | 1<<cgMouseMoved | 1<<cgKeyDown | 1<<cgKeyUp | 1<<cgFlagsChanged
+	const eventMask = 1<<cgLeftMouseDown | 1<<cgRightMouseDown | 1<<cgRightMouseUp | 1<<cgRightMouseDrag | 1<<cgMouseMoved | 1<<cgKeyDown | 1<<cgKeyUp | 1<<cgFlagsChanged
 	const session = 1
 	port := a.create(session, 0, 0, eventMask, tapHandler(), id)
 	if port == 0 {
@@ -225,6 +230,20 @@ func isSelfInjectedEvent(a *tapAPI, event uintptr) bool {
 		a.field(event, cgSourcePID) == ownPID
 }
 
+// If the press exited selection, consume the rest of that same click even
+// after the panel goes away. A later right-click belongs to the target app.
+func (t *macTap) handleVisualSelectRightClick(kind uint32) bool {
+	switch kind {
+	case cgRightMouseDown:
+		t.swallowRight = cancelVisualSelect()
+	case cgRightMouseUp:
+		swallow := t.swallowRight
+		t.swallowRight = false
+		return swallow
+	}
+	return t.swallowRight
+}
+
 func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 	value, ok := taps.Load(id)
 	if !ok {
@@ -253,6 +272,11 @@ func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 			if flags&cgMaskAlternate != 0 && t.api.field(event, cgMouseClickState) == 2 {
 				ProcessOptionDoubleClick(2, true)
 			}
+		}
+		return event
+	case cgRightMouseDown, cgRightMouseUp, cgRightMouseDrag:
+		if !isSelfInjectedEvent(t.api, event) && t.handleVisualSelectRightClick(kind) {
+			return 0
 		}
 		return event
 	case cgKeyDown:
