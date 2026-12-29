@@ -47,24 +47,41 @@ func (c *Controller) styleExamples(ctx context.Context, app domain.ActiveAppCont
 	if err != nil {
 		return nil
 	}
-	var same, other []string
+	var samePreferred, sameFallback, otherPreferred, otherFallback []string
 	chatApp := scenes.Classify(domain.ActiveAppContext{BundleID: app.BundleID, AppName: app.AppName}) == domain.SceneSocialReply
 	for _, entry := range page.Entries {
 		text := strings.TrimSpace(entry.ProcessedText)
-		if entry.Mode == domain.HotkeyTranslate || (entry.SceneID != "" && entry.SceneID != string(domain.SceneSocialReply) && entry.SceneID != string(domain.ScenePolish)) || text == "" || utf8.RuneCountInString(text) > 100 || codeLike.MatchString(text) {
+		if entry.Mode == domain.HotkeyTranslate || (entry.SceneID != "" && entry.SceneID != string(domain.SceneSocialReply) && entry.SceneID != string(domain.ScenePolish)) || text == "" || codeLike.MatchString(text) {
 			continue
 		}
+		if !isCleanStyleExample(entry, text) {
+			continue
+		}
+		preferred := isPreferredStyleExample(text)
 		sameApp := app.BundleID != "" && entry.BundleID == app.BundleID || app.AppName != "" && strings.EqualFold(entry.AppName, app.AppName)
 		if sameApp && (chatApp || entry.SceneID == string(domain.SceneSocialReply)) {
-			same = append(same, text)
+			if preferred {
+				samePreferred = append(samePreferred, text)
+			} else {
+				sameFallback = append(sameFallback, text)
+			}
 		} else if entry.SceneID == string(domain.SceneSocialReply) || scenes.Classify(domain.ActiveAppContext{AppName: entry.AppName, BundleID: entry.BundleID}) == domain.SceneSocialReply {
-			other = append(other, text)
+			if preferred {
+				otherPreferred = append(otherPreferred, text)
+			} else {
+				otherFallback = append(otherFallback, text)
+			}
 		}
 	}
 	var examples []string
 	seen := map[string]bool{}
 	remaining := 300
-	for _, text := range append(same, other...) {
+	candidates := make([]string, 0, len(samePreferred)+len(sameFallback)+len(otherPreferred)+len(otherFallback))
+	candidates = append(candidates, samePreferred...)
+	candidates = append(candidates, sameFallback...)
+	candidates = append(candidates, otherPreferred...)
+	candidates = append(candidates, otherFallback...)
+	for _, text := range candidates {
 		length := utf8.RuneCountInString(text)
 		if seen[text] || length > remaining {
 			continue
@@ -77,6 +94,175 @@ func (c *Controller) styleExamples(ctx context.Context, app domain.ActiveAppCont
 		}
 	}
 	return examples
+}
+
+var fillerOnlyStyleExamples = map[string]bool{
+	"嗯": true, "嗯嗯": true, "啊": true, "啊啊": true,
+	"呃": true, "呃呃": true, "哦": true, "哦哦": true,
+	"那个": true, "就是": true, "然后": true,
+}
+
+var repeatedFillerStutters = []string{
+	"那个那个", "就是就是", "这个这个", "然后然后",
+	"其实其实", "因为因为", "所以所以", "但是但是",
+	"而且而且", "或者或者", "如果如果", "不是不是",
+}
+
+func isCleanStyleExample(entry domain.HistoryEntry, text string) bool {
+	if entry.PolishStatus == domain.PolishFailed || entry.PolishStatus == domain.PolishSkipped || entry.OutputStatus == domain.OutputFailed {
+		return false
+	}
+	runeLen := utf8.RuneCountInString(text)
+	if runeLen < 2 || runeLen > 100 {
+		return false
+	}
+	meaningful := 0
+	hanCount := 0
+	uniqHan := make(map[rune]struct{}, runeLen)
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			meaningful++
+		}
+		if unicode.Is(unicode.Han, r) {
+			hanCount++
+			uniqHan[r] = struct{}{}
+		}
+	}
+	if meaningful == 0 {
+		return false
+	}
+	core := strings.TrimFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
+	if core == "" || fillerOnlyStyleExamples[core] {
+		return false
+	}
+	if hasUnpunctuatedRunOn(text) {
+		return false
+	}
+	if hasRepeatedSeamOrStutter(text) {
+		return false
+	}
+	// Check low unique-character ratio on Han text only; Latin alphabets have
+	// only 26 letters so normal English sentences legitimately fall below 0.45.
+	if hanCount >= 16 && float64(len(uniqHan))/float64(hanCount) < 0.45 {
+		return false
+	}
+	if raw := strings.TrimSpace(entry.RawText); raw != "" {
+		rawRunes := utf8.RuneCountInString(raw)
+		if rawRunes >= 10 && runeLen >= rawRunes*2 {
+			return false
+		}
+		if runeLen >= 12 && countClausePunct(text) == 0 && countClauseSeparators(raw) >= 2 {
+			return false
+		}
+	}
+	return true
+}
+
+func isPreferredStyleExample(text string) bool {
+	return utf8.RuneCountInString(text) < 12 || countClausePunct(text) > 0
+}
+
+func isClausePunct(r rune) bool {
+	switch r {
+	case '，', '。', '？', '！', '；', '：', ',', '.', '?', '!', ';', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func countClausePunct(text string) int {
+	n := 0
+	for _, r := range text {
+		if isClausePunct(r) {
+			n++
+		}
+	}
+	return n
+}
+
+func countClauseSeparators(text string) int {
+	n := 0
+	prevSep := false
+	for _, r := range text {
+		sep := isClausePunct(r) || r == '\n' || r == '\r'
+		if sep && !prevSep {
+			n++
+		}
+		prevSep = sep
+	}
+	return n
+}
+
+func hasUnpunctuatedRunOn(text string) bool {
+	spanNonSpace := 0
+	spanHan := 0
+	spanWords := 0
+	inWord := false
+	flush := func() bool {
+		if spanHan >= 30 || (spanHan >= 15 && spanNonSpace >= 30) || spanWords >= 14 {
+			return true
+		}
+		spanNonSpace = 0
+		spanHan = 0
+		spanWords = 0
+		inWord = false
+		return false
+	}
+	for _, r := range text {
+		if isClausePunct(r) || r == '\n' {
+			if flush() {
+				return true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			inWord = false
+			continue
+		}
+		spanNonSpace++
+		if unicode.Is(unicode.Han, r) {
+			spanHan++
+			inWord = false
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if !inWord {
+				spanWords++
+				inWord = true
+			}
+		}
+	}
+	return flush()
+}
+
+func hasRepeatedSeamOrStutter(text string) bool {
+	for _, stutter := range repeatedFillerStutters {
+		if strings.Contains(text, stutter) {
+			return true
+		}
+	}
+	runes := []rune(text)
+	for i := 0; i < len(runes); i++ {
+		maxK := min(8, (len(runes)-i)/2)
+		for k := 3; k <= maxK; k++ {
+			match := true
+			hasHan := false
+			for j := 0; j < k; j++ {
+				if runes[i+j] != runes[i+k+j] {
+					match = false
+					break
+				}
+				if unicode.Is(unicode.Han, runes[i+j]) {
+					hasHan = true
+				}
+			}
+			if match && hasHan {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func shouldFastPathPolish(rawText string, mode domain.HotkeyMode, scene domain.Scene, instructions string, settings domain.Settings, target domain.ActiveAppContext) bool {
