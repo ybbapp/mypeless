@@ -65,17 +65,21 @@ func recoveryCanExpand(text string) bool {
 }
 
 func desiredRecoveryWindowSize(rec domain.RecoveryState, expanded bool) (width, height int) {
+	extraH := 0
+	if strings.TrimSpace(rec.Message.Key) != "" {
+		extraH = 22
+	}
 	if expanded && recoveryCanExpand(rec.Text) {
-		return recoveryWindowWidth, recoveryExpandedHeight
+		return recoveryWindowWidth, recoveryExpandedHeight + extraH
 	}
 	lines := recoveryWrappedLineCount(rec.Text)
 	switch {
 	case lines <= 1:
-		return recoveryWindowWidth, recoveryCompact1LineHeight
+		return recoveryWindowWidth, recoveryCompact1LineHeight + extraH
 	case lines == 2:
-		return recoveryWindowWidth, recoveryCompact2LineHeight
+		return recoveryWindowWidth, recoveryCompact2LineHeight + extraH
 	default:
-		return recoveryWindowWidth, recoveryCompact3LineHeight
+		return recoveryWindowWidth, recoveryCompact3LineHeight + extraH
 	}
 }
 

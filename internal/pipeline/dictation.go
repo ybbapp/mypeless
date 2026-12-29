@@ -450,6 +450,11 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	}
 	c.resetGen++
 	c.capsuleTarget = domain.ActiveAppContext{}
+	if c.recoveryTarget != (domain.ActiveAppContext{}) || c.snapshot.Recovery.CanInsertBack || c.snapshot.Recovery.OriginFocused {
+		// Starting a new recording drops the stale recovery target while preserving
+		// any unhandled recovery text on screen so it is never lost.
+		c.clearRecoveryTargetLocked()
+	}
 	metadata.Phase = domain.CapsuleListening
 	metadata.Mode = mode
 	metadata.Message = domain.Message{Key: "capsule.listening"}
@@ -1641,14 +1646,26 @@ func (c *Controller) runDictationPipeline(
 			}
 			var result domain.InjectionResult
 			var err error
-			if len(retainedVisual) > 0 {
-				if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
-					result, err = mm.InjectMultimodal(procCtx, req, retainedVisual)
-				} else {
-					result, err = c.injectCapsuleText(procCtx, req)
+			runInject := func(injectCtx context.Context, r domain.InjectionRequest) (domain.InjectionResult, error) {
+				if len(retainedVisual) > 0 {
+					if mm, ok := c.deps.Native.(domain.MultimodalInjector); ok {
+						return mm.InjectMultimodal(injectCtx, r, retainedVisual)
+					}
 				}
-			} else {
-				result, err = c.injectCapsuleText(procCtx, req)
+				return c.injectCapsuleText(injectCtx, r)
+			}
+			result, err = runInject(procCtx, req)
+			if errors.Is(err, domain.ErrTargetChanged) {
+				rebound, retryRes, retryErr, attempted, obs, hasObs := c.tryRebindSameAppInject(procCtx, req, result, runInject)
+				if hasObs {
+					observedFrontmost = obs
+					hasObservedFrontmost = true
+				}
+				if attempted {
+					injectTarget = rebound
+					result = retryRes
+					err = retryErr
+				}
 			}
 			outputStatus, outputMessage, outputErr = result.Status, result.Message, err
 			if len(retainedVisual) > 0 && errors.Is(outputErr, domain.ErrSecureField) {
@@ -1661,7 +1678,7 @@ func (c *Controller) runDictationPipeline(
 
 	var recoveryReason domain.RecoveryReason
 	if outputErr != nil && strings.TrimSpace(processedText) != "" {
-		if !errors.Is(outputErr, domain.ErrTargetChanged) {
+		if !errors.Is(outputErr, domain.ErrTargetChanged) && !hasObservedFrontmost {
 			if front, ok := c.tryPeekActiveApp(procCtx); ok {
 				observedFrontmost = front
 				hasObservedFrontmost = true
@@ -1714,7 +1731,7 @@ func (c *Controller) runDictationPipeline(
 	c.procCancel = nil
 	if outputErr != nil {
 		if strings.TrimSpace(processedText) != "" {
-			c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, targetAppDisplayName(target), visualCount)
+			c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, target, visualCount)
 			c.mu.Unlock()
 			return
 		}

@@ -30,6 +30,7 @@ type fakeController struct {
 	insertOriginalCall   int
 	copyRecoveryCalls    int
 	dismissRecoveryCalls int
+	insertRecoveryCalls  int
 	copiedRecoveryText   string
 }
 
@@ -191,6 +192,13 @@ func (f *fakeController) DismissRecovery(context.Context) error {
 	f.Publish(func(s *domain.AppSnapshot) {
 		s.Recovery = domain.RecoveryState{}
 	})
+	return nil
+}
+
+func (f *fakeController) InsertRecoveryIntoOrigin(context.Context) error {
+	f.mu.Lock()
+	f.insertRecoveryCalls++
+	f.mu.Unlock()
 	return nil
 }
 

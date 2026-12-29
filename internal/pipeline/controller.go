@@ -25,15 +25,19 @@ const (
 	defaultCancelResetDelay       = 1200 * time.Millisecond
 	defaultSilenceAutoStopDelay   = 1600 * time.Millisecond
 	defaultSilenceKeyGuardDelay   = 350 * time.Millisecond
-	defaultFocusDriftPollInterval = 400 * time.Millisecond
-	defaultRemoteCapsuleTTL       = 65 * time.Second
-	maxWaveformLevels             = 40
-	levelPublishInterval          = 50 * time.Millisecond
+	defaultFocusDriftPollInterval  = 400 * time.Millisecond
+	defaultFocusRebindWaitTimeout  = 300 * time.Millisecond
+	defaultFocusRebindPollInterval = 50 * time.Millisecond
+	defaultRemoteCapsuleTTL        = 65 * time.Second
+	maxWaveformLevels              = 40
+	levelPublishInterval           = 50 * time.Millisecond
 )
 
 var (
-	_ domain.Controller            = (*Controller)(nil)
-	_ domain.FocusReturnController = (*Controller)(nil)
+	_ domain.Controller               = (*Controller)(nil)
+	_ domain.FocusReturnController    = (*Controller)(nil)
+	_ domain.RecoveryController       = (*Controller)(nil)
+	_ domain.RecoveryInsertController = (*Controller)(nil)
 )
 
 // Deps injects external ports and optional runtime hooks into Controller.
@@ -75,8 +79,10 @@ type Deps struct {
 	CancelResetDelay       time.Duration
 	SilenceAutoStopDelay   time.Duration
 	SilenceKeyGuardDelay   time.Duration
-	FocusDriftPollInterval time.Duration
-	RemoteCapsuleTTL       time.Duration
+	FocusDriftPollInterval  time.Duration
+	FocusRebindWaitTimeout  time.Duration
+	FocusRebindPollInterval time.Duration
+	RemoteCapsuleTTL        time.Duration
 }
 
 type subscriber struct {
@@ -98,8 +104,10 @@ type Controller struct {
 	cancelResetDelay     time.Duration
 	silenceAutoStopDelay   time.Duration
 	silenceKeyGuardDelay   time.Duration
-	focusDriftPollInterval time.Duration
-	remoteCapsuleTTL       time.Duration
+	focusDriftPollInterval  time.Duration
+	focusRebindWaitTimeout  time.Duration
+	focusRebindPollInterval time.Duration
+	remoteCapsuleTTL        time.Duration
 	livePolishMinRecording time.Duration
 	livePolishMinRunes     int
 	livePolishMinInterval  time.Duration
@@ -117,17 +125,20 @@ type Controller struct {
 	models     modelCache
 	capsuleLLM domain.LLMConfig
 
-	trial              *trialSession
-	trialID            uint64
-	rec                *recordingSession
-	lastVisual         []domain.ImageAttachment
-	trialPage          bool
-	recStarting        *recordingStart
-	procActive         bool
-	procGen            uint64
-	procCancel         context.CancelFunc
-	procTarget         domain.ActiveAppContext
-	capsuleTarget      domain.ActiveAppContext
+	trial                *trialSession
+	trialID              uint64
+	rec                  *recordingSession
+	lastVisual           []domain.ImageAttachment
+	trialPage            bool
+	recStarting          *recordingStart
+	procActive           bool
+	procGen              uint64
+	procCancel           context.CancelFunc
+	procTarget           domain.ActiveAppContext
+	capsuleTarget        domain.ActiveAppContext
+	recoveryTarget       domain.ActiveAppContext
+	recoveryWatchCancel  context.CancelFunc
+	recoveryInsertActive bool
 	polish             *polishAttempt
 	lastDictation        recentDictation
 	resultActionActive   bool
@@ -200,6 +211,14 @@ func NewController(deps Deps, options ...Option) *Controller {
 	if focusDriftInterval <= 0 {
 		focusDriftInterval = defaultFocusDriftPollInterval
 	}
+	focusRebindWait := deps.FocusRebindWaitTimeout
+	if focusRebindWait <= 0 {
+		focusRebindWait = defaultFocusRebindWaitTimeout
+	}
+	focusRebindPoll := deps.FocusRebindPollInterval
+	if focusRebindPoll <= 0 {
+		focusRebindPoll = defaultFocusRebindPollInterval
+	}
 	remoteCapsuleTTL := deps.RemoteCapsuleTTL
 	if remoteCapsuleTTL <= 0 {
 		remoteCapsuleTTL = defaultRemoteCapsuleTTL
@@ -232,8 +251,10 @@ func NewController(deps Deps, options ...Option) *Controller {
 		cancelResetDelay:     cancelDelay,
 		silenceAutoStopDelay:   silenceDelay,
 		silenceKeyGuardDelay:   keyGuardDelay,
-		focusDriftPollInterval: focusDriftInterval,
-		remoteCapsuleTTL:       remoteCapsuleTTL,
+		focusDriftPollInterval:  focusDriftInterval,
+		focusRebindWaitTimeout:  focusRebindWait,
+		focusRebindPollInterval: focusRebindPoll,
+		remoteCapsuleTTL:        remoteCapsuleTTL,
 		livePolishMinRecording: defaultLivePolishMinRecording,
 		livePolishMinRunes:     defaultLivePolishMinRunes,
 		livePolishMinInterval:  defaultLivePolishMinInterval,
@@ -432,6 +453,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.stopped = true
 	c.cancelTrialLocked()
 	c.clearRemoteCapsuleLocked()
+	c.stopRecoveryWatchLocked()
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
 
@@ -763,27 +785,152 @@ func (c *Controller) DismissRecovery(_ context.Context) error {
 	if c.stopped {
 		return context.Canceled
 	}
-	if !c.snapshot.Recovery.Visible && c.snapshot.Recovery.Text == "" {
+	if !c.snapshot.Recovery.Visible && c.snapshot.Recovery.Text == "" && c.recoveryTarget == (domain.ActiveAppContext{}) {
 		return nil
 	}
+	c.clearRecoveryTargetLocked()
 	c.snapshot.Recovery = domain.RecoveryState{}
 	c.publishLocked()
+	return nil
+}
+
+// InsertRecoveryIntoOrigin verifies that the foreground app matches the
+// retained original target app, refreshes its AX focus token, and safely
+// injects the recovered text at the cursor. On success the recovery dock is
+// cleared; on mismatch or failure the card is preserved with a clear message.
+func (c *Controller) InsertRecoveryIntoOrigin(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	rec := c.snapshot.Recovery
+	if !rec.Visible || strings.TrimSpace(rec.Text) == "" {
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if c.recoveryInsertActive {
+		c.mu.Unlock()
+		return domain.ErrBusy
+	}
+	target := c.recoveryTarget
+	recID := rec.ID
+	text := rec.Text
+	settings := cloneSettings(c.snapshot.Settings)
+	selfPID := c.bufferSelfPID()
+	if !hasRecoveryTarget(target, selfPID) {
+		c.snapshot.Recovery.CanInsertBack = false
+		c.snapshot.Recovery.OriginFocused = false
+		c.snapshot.Recovery.Message = domain.Message{Key: "recovery.insertNoTarget"}
+		c.publishLocked()
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if c.deps.Native == nil {
+		c.mu.Unlock()
+		return domain.ErrInvalidConfig
+	}
+	c.recoveryInsertActive = true
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		c.recoveryInsertActive = false
+		c.mu.Unlock()
+	}()
+
+	originName := targetAppDisplayName(target)
+	if originName == "" {
+		originName = rec.OriginApp
+	}
+	setRecoveryErr := func(focused bool, msg domain.Message) {
+		c.mu.Lock()
+		if !c.stopped && c.snapshot.Recovery.Visible && c.snapshot.Recovery.ID == recID {
+			c.snapshot.Recovery.OriginFocused = focused
+			c.snapshot.Recovery.Message = msg
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+	}
+	notOriginMsg := func() domain.Message {
+		return domain.Message{Key: "recovery.insertNotOrigin", Args: []any{originName}}
+	}
+
+	if peeker, ok := c.deps.Native.(domain.ActiveAppPeeker); ok {
+		peeked, err := peeker.PeekActiveApp(ctx)
+		if err != nil || !matchesRecoveryOrigin(target, peeked, selfPID) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			setRecoveryErr(false, notOriginMsg())
+			return domain.ErrTargetChanged
+		}
+	}
+
+	fresh, err := c.deps.Native.ActiveApp(ctx)
+	if err != nil || !matchesRecoveryOrigin(target, fresh, selfPID) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		setRecoveryErr(false, notOriginMsg())
+		return domain.ErrTargetChanged
+	}
+
+	_, injectErr := c.injectCapsuleText(ctx, domain.InjectionRequest{
+		Target:           fresh,
+		Text:             text,
+		Mode:             domain.InjectAtCursor,
+		Method:           settings.OutputMethod,
+		ProtectClipboard: settings.ProtectClipboard,
+	})
+	if injectErr != nil {
+		if errors.Is(injectErr, domain.ErrTargetChanged) {
+			setRecoveryErr(false, notOriginMsg())
+		} else {
+			setRecoveryErr(true, domain.Message{Key: mapOutputErrorKey(injectErr)})
+		}
+		return injectErr
+	}
+
+	c.mu.Lock()
+	if !c.stopped && c.snapshot.Recovery.ID == recID {
+		c.clearRecoveryTargetLocked()
+		c.snapshot.Recovery = domain.RecoveryState{}
+		c.publishLocked()
+	}
+	c.mu.Unlock()
 	return nil
 }
 
 // setRecoveryAndIdleCapsuleLocked moves unsent dictation output into the
 // independent bottom-left recovery dock and resets the center capsule to idle.
 // Caller must hold c.mu.
-func (c *Controller) setRecoveryAndIdleCapsuleLocked(reason domain.RecoveryReason, text, originApp string, visualCount int) {
+func (c *Controller) setRecoveryAndIdleCapsuleLocked(reason domain.RecoveryReason, text string, target domain.ActiveAppContext, visualCount int) {
+	c.stopRecoveryWatchLocked()
 	c.recoveryID++
+	recID := c.recoveryID
+	canInsert := hasRecoveryTarget(target, c.bufferSelfPID())
+	originApp := targetAppDisplayName(target)
+	originBundle := strings.TrimSpace(target.BundleID)
+	if canInsert {
+		c.recoveryTarget = target
+	} else {
+		c.recoveryTarget = domain.ActiveAppContext{}
+	}
 	c.snapshot.Recovery = domain.RecoveryState{
-		ID:          c.recoveryID,
-		Visible:     true,
-		Reason:      reason,
-		Text:        text,
-		OriginApp:   originApp,
-		VisualCount: visualCount,
-		CreatedAt:   c.now(),
+		ID:             recID,
+		Visible:        true,
+		Reason:         reason,
+		Text:           text,
+		OriginApp:      originApp,
+		OriginBundleID: originBundle,
+		CanInsertBack:  canInsert,
+		OriginFocused:  false,
+		VisualCount:    visualCount,
+		CreatedAt:      c.now(),
 	}
 	c.resetGen++
 	c.capsuleTarget = domain.ActiveAppContext{}
@@ -792,6 +939,189 @@ func (c *Controller) setRecoveryAndIdleCapsuleLocked(reason domain.RecoveryReaso
 		Message: domain.Message{Key: "capsule.idle"},
 	}
 	c.publishLocked()
+	if canInsert {
+		c.startRecoveryFocusWatchLocked(recID, target)
+	}
+}
+
+func (c *Controller) stopRecoveryWatchLocked() {
+	if c.recoveryWatchCancel != nil {
+		c.recoveryWatchCancel()
+		c.recoveryWatchCancel = nil
+	}
+}
+
+func (c *Controller) clearRecoveryTargetLocked() {
+	c.stopRecoveryWatchLocked()
+	c.recoveryTarget = domain.ActiveAppContext{}
+	c.snapshot.Recovery.CanInsertBack = false
+	c.snapshot.Recovery.OriginFocused = false
+}
+
+func (c *Controller) startRecoveryFocusWatchLocked(recID uint64, target domain.ActiveAppContext) {
+	if c.stopped || c.deps.Native == nil {
+		return
+	}
+	peeker, ok := c.deps.Native.(domain.ActiveAppPeeker)
+	if !ok {
+		return
+	}
+	baseCtx := context.Background()
+	c.lifeMu.Lock()
+	if c.lifeCtx != nil {
+		baseCtx = c.lifeCtx
+	}
+	c.lifeMu.Unlock()
+	watchCtx, cancel := context.WithCancel(baseCtx)
+	c.recoveryWatchCancel = cancel
+	pollInterval := c.focusDriftPollInterval
+	selfPID := c.bufferSelfPID()
+	c.workersWg.Add(1)
+	go func() {
+		defer c.workersWg.Done()
+		defer cancel()
+		check := func() bool {
+			actual, err := peeker.PeekActiveApp(watchCtx)
+			if watchCtx.Err() != nil {
+				return false
+			}
+			focused := err == nil && matchesRecoveryOrigin(target, actual, selfPID)
+			c.mu.Lock()
+			if c.stopped || !c.snapshot.Recovery.Visible || c.snapshot.Recovery.ID != recID {
+				c.mu.Unlock()
+				return false
+			}
+			changed := false
+			if c.snapshot.Recovery.OriginFocused != focused {
+				c.snapshot.Recovery.OriginFocused = focused
+				if focused && c.snapshot.Recovery.Message.Key == "recovery.insertNotOrigin" {
+					c.snapshot.Recovery.Message = domain.Message{}
+				}
+				changed = true
+			}
+			if changed {
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+			return true
+		}
+		if !check() {
+			return
+		}
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if !check() {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func sameExactProcessAndBundle(a, b domain.ActiveAppContext) bool {
+	if a.ProcessID <= 0 || b.ProcessID <= 0 || a.ProcessID != b.ProcessID {
+		return false
+	}
+	ba := strings.TrimSpace(a.BundleID)
+	bb := strings.TrimSpace(b.BundleID)
+	return ba != "" && bb != "" && ba == bb
+}
+
+func sameWindowForRebind(origin, current domain.ActiveAppContext) bool {
+	if !sameExactProcessAndBundle(origin, current) {
+		return false
+	}
+	return strings.TrimSpace(origin.WindowTitle) == strings.TrimSpace(current.WindowTitle)
+}
+
+func hasRecoveryTarget(target domain.ActiveAppContext, selfPID int) bool {
+	return isValidExternalApp(target, selfPID)
+}
+
+func matchesRecoveryOrigin(origin, current domain.ActiveAppContext, selfPID int) bool {
+	if !hasRecoveryTarget(origin, selfPID) || isSelfApp(current, selfPID) {
+		return false
+	}
+	if origin.ProcessID > 0 && strings.TrimSpace(origin.BundleID) != "" {
+		return sameExactProcessAndBundle(origin, current)
+	}
+	return sameAppContext(origin, current)
+}
+
+// tryRebindSameAppInject handles transient focus loss / AX node recreation
+// when an injection returns ErrTargetChanged. It polls briefly for the exact
+// original app and window title to return (never for InjectReplaceSelection or
+// OutputPartial), refreshes the AX token via ActiveApp, and retries injection
+// through the strict native validator.
+func (c *Controller) tryRebindSameAppInject(
+	ctx context.Context,
+	req domain.InjectionRequest,
+	lastResult domain.InjectionResult,
+	injectFn func(context.Context, domain.InjectionRequest) (domain.InjectionResult, error),
+) (reboundTarget domain.ActiveAppContext, result domain.InjectionResult, err error, attempted bool, observed domain.ActiveAppContext, hasObserved bool) {
+	if req.Mode == domain.InjectReplaceSelection || lastResult.Status == domain.OutputPartial {
+		return req.Target, lastResult, nil, false, domain.ActiveAppContext{}, false
+	}
+	selfPID := c.bufferSelfPID()
+	if !sameExactProcessAndBundle(req.Target, req.Target) || isSelfApp(req.Target, selfPID) {
+		return req.Target, lastResult, nil, false, domain.ActiveAppContext{}, false
+	}
+	peeker, ok := c.deps.Native.(domain.ActiveAppPeeker)
+	if !ok {
+		return req.Target, lastResult, nil, false, domain.ActiveAppContext{}, false
+	}
+	waitTimeout := c.focusRebindWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultFocusRebindWaitTimeout
+	}
+	pollInterval := c.focusRebindPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultFocusRebindPollInterval
+	}
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		if ctx.Err() != nil {
+			return req.Target, lastResult, nil, false, observed, hasObserved
+		}
+		peeked, peekErr := peeker.PeekActiveApp(ctx)
+		if peekErr == nil {
+			observed = peeked
+			hasObserved = true
+			if !isSelfApp(peeked, selfPID) && sameWindowForRebind(req.Target, peeked) {
+				fresh, activeErr := c.deps.Native.ActiveApp(ctx)
+				if activeErr == nil {
+					observed = fresh
+					hasObserved = true
+					if !isSelfApp(fresh, selfPID) && sameWindowForRebind(req.Target, fresh) {
+						retryReq := req
+						retryReq.Target = fresh
+						retryRes, retryErr := injectFn(ctx, retryReq)
+						return fresh, retryRes, retryErr, true, observed, hasObserved
+					}
+				}
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return req.Target, lastResult, nil, false, observed, hasObserved
+		}
+		sleepDur := pollInterval
+		if sleepDur > remaining {
+			sleepDur = remaining
+		}
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return req.Target, lastResult, nil, false, observed, hasObserved
+		}
+	}
 }
 
 func (c *Controller) InsertCapsuleResultHere(ctx context.Context) error {
