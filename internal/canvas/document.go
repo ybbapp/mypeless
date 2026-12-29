@@ -27,6 +27,7 @@ const (
 	ErrCodeMergeTargetMissing = "merge_target_not_found"
 	ErrCodeEmptyReplacement   = "empty_replacement"
 	ErrCodeInvalidOp          = "invalid_op"
+	ErrCodeReplaceAllNotFinal = "replace_all_requires_final"
 )
 
 var (
@@ -631,7 +632,7 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 
 		if op.Op == "replace_all" {
 			hasCrossSegOp = true
-			res, opOK, opMutated := d.applyReplaceAllLocked(op, kind, nowMS)
+			res, opOK, opMutated := d.applyReplaceAllLocked(op, kind, req.IsFinal, nowMS)
 			results = append(results, res...)
 			if !opOK {
 				allOK = false
@@ -945,9 +946,10 @@ type appliedReplaceRecord struct {
 // applyReplaceAllLocked atomically merges and replaces all editable segments
 // (SegmentDraft / SegmentEdited) into a single edited segment while leaving any
 // locked user paper-edit (SegmentCommitted) or active listening (SegmentListening)
-// segments strictly untouched.
-func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, nowMS int64) ([]PatchResult, bool, bool) {
+// segments strictly untouched. It is only allowed on final=true whole-draft passes.
+func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, isFinal bool, nowMS int64) ([]PatchResult, bool, bool) {
 	var editable []*docEntry
+	editedCount := 0
 	var lockedPrefix strings.Builder
 	hasLocked := false
 	seenEditable := false
@@ -957,6 +959,9 @@ func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, nowMS 
 		case domain.SegmentDraft, domain.SegmentEdited:
 			seenEditable = true
 			editable = append(editable, e)
+			if e.seg.State == domain.SegmentEdited {
+				editedCount++
+			}
 		case domain.SegmentCommitted:
 			hasLocked = true
 			if !seenEditable {
@@ -976,6 +981,14 @@ func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, nowMS 
 			errCode = ErrCodeSegmentLiveLocked
 		}
 		return []PatchResult{{SegID: op.SegID, Applied: false, Error: errCode}}, false, false
+	}
+	if !isFinal {
+		log.Printf("live canvas rejected replace_all: reason=not_final editable=%d edited=%d", len(editable), editedCount)
+		return []PatchResult{{
+			SegID:   op.SegID,
+			Applied: false,
+			Error:   ErrCodeReplaceAllNotFinal,
+		}}, false, false
 	}
 
 	var oldCombinedBuf, oldRawBuf strings.Builder
@@ -1015,7 +1028,15 @@ func (d *SubtitleDocument) applyReplaceAllLocked(op PatchOp, kind string, nowMS 
 			CurrentText: oldCombined,
 		}}, false, false
 	}
-	if isTruncatedDraft(oldCombined, newText, kind, op.Reason) {
+	var truncated bool
+	if len(editable) > 1 {
+		truncated = isTruncatedReplaceAll(oldCombined, newText, kind, op.Reason, len(editable), editedCount)
+	} else {
+		truncated = isTruncatedDraft(oldCombined, newText, kind, op.Reason)
+	}
+	if truncated {
+		log.Printf("live canvas rejected replace_all: reason=truncated_draft editable=%d edited=%d prev_runes=%d next_runes=%d kind=%s",
+			len(editable), editedCount, utf8.RuneCountInString(strings.TrimSpace(oldCombined)), utf8.RuneCountInString(strings.TrimSpace(newText)), kind)
 		return []PatchResult{{
 			SegID:       target.seg.ID,
 			Applied:     false,
@@ -1303,6 +1324,40 @@ func isTruncatedDraft(prev, next, kind, reason string) bool {
 	}
 	// Allow cleaning heavy stutter/duplication when the shortened text still covers
 	// most of the original draft's 2-gram content.
+	prevNorm := normalizeForAnchor([]rune(prev)).norm
+	nextNorm := normalizeForAnchor([]rune(next)).norm
+	if len(prevNorm) >= 12 && len(nextNorm) >= 4 && ngramOverlapRatio(nextNorm, prevNorm, 2) >= 0.60 {
+		return false
+	}
+	return true
+}
+
+// isTruncatedReplaceAll guards multi-segment replace_all operations against
+// catastrophic loss of earlier segments. Unlike single-segment replacement,
+// kind="correction" alone never bypasses the length guard when multiple
+// editable segments would be collapsed to less than one third of the text.
+func isTruncatedReplaceAll(prev, next, kind, reason string, editableCount, editedCount int) bool {
+	prevRunes := utf8.RuneCountInString(strings.TrimSpace(prev))
+	nextRunes := utf8.RuneCountInString(strings.TrimSpace(next))
+	if prevRunes < 9 || 3*nextRunes >= prevRunes {
+		return false
+	}
+	if editableCount <= 1 && editedCount <= 1 {
+		return isTruncatedDraft(prev, next, kind, reason)
+	}
+	if kind == "delete" || kind == "self_edit" {
+		return false
+	}
+	lowerReason := strings.ToLower(reason)
+	for _, marker := range []string{
+		"重说", "改口", "重复", "去重", "口吃", "冗余", "精简", "删除", "删掉", "去掉", "清除", "撤销", "自纠",
+		"scratch that", "self-correct", "remove", "delete", "drop", "self_edit", "self-edit", "undo",
+		"dedup", "stutter", "repeat",
+	} {
+		if strings.Contains(lowerReason, marker) {
+			return false
+		}
+	}
 	prevNorm := normalizeForAnchor([]rune(prev)).norm
 	nextNorm := normalizeForAnchor([]rune(next)).norm
 	if len(prevNorm) >= 12 && len(nextNorm) >= 4 && ngramOverlapRatio(nextNorm, prevNorm, 2) >= 0.60 {

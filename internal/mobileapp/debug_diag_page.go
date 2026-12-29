@@ -1055,6 +1055,10 @@ func diagnoseLinkBottleneck(ice icePairInfo, res speedTestResult, lang domain.La
 	localType := strings.ToLower(strings.TrimSpace(ice.LocalType))
 	remoteType := strings.ToLower(strings.TrimSpace(ice.RemoteType))
 	if ice.Available && (localType == "relay" || remoteType == "relay" || localType == "prflx" || remoteType == "prflx") {
+		if ice.LocalIP != "" && ice.RemoteIP != "" {
+			endpoint := fmt.Sprintf("%s ↔ %s (%s/%s)", ice.LocalIP, ice.RemoteIP, localType, remoteType)
+			return i18n.T(lang, "mobile.diag.bottleneckNATDetail", endpoint)
+		}
 		return i18n.T(lang, "mobile.diag.bottleneckNAT")
 	}
 	if res.Channel == diagChannelHTTP && res.DownMbps > 0 {

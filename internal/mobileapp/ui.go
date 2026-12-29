@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -592,11 +593,9 @@ func (remote *app) content() {
 }
 
 func (remote *app) debugFooter() {
-	if buildinfo.IsRelease() {
-		return
-	}
 	ui.Show(func() bool {
-		return !remote.keyboardOpen.Get()
+		remote.revision.Get()
+		return remote.screenDiagnosticsAllowed() && !remote.keyboardOpen.Get()
 	}, func() {
 		text := func() string {
 			remote.captionTick.Get()
@@ -1232,15 +1231,229 @@ func (remote *app) debugDiagnosticsSettingsCard(th remoteTheme, lang domain.Lang
 			ui.Text("›").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.NoShrink(true))
 		})
 		ui.Text("页面最底显示轻量引擎、延迟与内存微指标，全屏远控字幕可轻点展开详情。"+i18n.T(lang, "mobile.debug.screenMetricsHint")).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+		if !buildinfo.IsDebug() && !isMobileBetaChannel() && remote.prefs.DebugModeUnlocked {
+			disableLabel := i18n.T(lang, "mobile.debug.disable")
+			button(disableLabel, func() {
+				if remote.prefs.DebugModeUnlocked {
+					remote.toggleDebugMode(lang)
+				}
+			}).Label(disableLabel).Style(
+				s.Width(s.Fill), s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.TextMuted),
+			)
+		}
+	})
+}
+
+const (
+	mobileDebugLogoSilent   = 2 * time.Second
+	mobileDebugLogoDuration = 10 * time.Second
+	mobileDebugLogoSlop     = 12.0
+	mobileDebugLogoTick     = 100 * time.Millisecond
+	mobileDebugRingStrokeW  = float32(1.75)
+)
+
+var (
+	mobileBrandSVGOnce sync.Once
+	mobileBrandSVG     *ui.SVG
+)
+
+func getMobileBrandSVG() *ui.SVG {
+	mobileBrandSVGOnce.Do(func() {
+		mobileBrandSVG = ui.MustParseSVG([]byte(
+			`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">` +
+				`<path d="M6.5 7.8 10.1 15.4" stroke="#7E8BA0" stroke-width="2.15" stroke-linecap="round"/>` +
+				`<path d="M13.7 7.8 16.7 15.8" stroke="#748297" stroke-width="2.15" stroke-linecap="round"/>` +
+				`<path d="M4.6 12.6 C6.6 9.3 8.9 9.4 11.4 12.8 C13.8 16.1 15.8 15.6 18.2 13.7" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round"/>` +
+				`<path d="M3.4 16.0 6.5 7.8" stroke="#F8FAFC" stroke-width="2.15" stroke-linecap="round"/>` +
+				`<path d="M10.1 15.4 13.7 7.8" stroke="#F8FAFC" stroke-width="2.15" stroke-linecap="round"/>` +
+				`<path d="M19.75 8.35 C19.75 7.55 21.45 7.55 21.45 8.35 L21.15 11.2 C21.1 11.7 20.1 11.7 20.05 11.2 Z" fill="#6EE7B7"/>` +
+				`<circle cx="20.6" cy="13.3" r="0.98" fill="#4ADEBD"/>` +
+				`</svg>`,
+		))
+	})
+	return mobileBrandSVG
+}
+
+func mobileBrandBadge(boxSize, iconSize, radius float32) {
+	ui.Box().Style(
+		s.Width(boxSize),
+		s.Height(boxSize),
+		s.Radius(radius),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Background(s.Hex("#12151C")),
+		s.BorderWidth(1),
+		s.BorderColor(s.LightDark(s.RGBA(15, 23, 42, 0.14), s.RGBA(255, 255, 255, 0.12))),
+	).Children(func() {
+		ui.Image(getMobileBrandSVG()).Style(s.Width(iconSize), s.Height(iconSize))
+	})
+}
+
+type mobileLogoHoldState struct {
+	progress  *ui.Signal[float32]
+	gen       uint64
+	holding   bool
+	startX    float32
+	startY    float32
+	startTime time.Time
+	cancel    func()
+	onTrigger func()
+}
+
+func (h *mobileLogoHoldState) reset() {
+	h.gen++
+	h.holding = false
+	if h.cancel != nil {
+		cancel := h.cancel
+		h.cancel = nil
+		cancel()
+	}
+	if h.progress.Peek() != 0 {
+		h.progress.Set(0)
+	}
+}
+
+func (h *mobileLogoHoldState) handlePointer(ctx *ui.Context, ev ui.PointerEvent) {
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button != 0 {
+			return
+		}
+		h.reset()
+		h.holding = true
+		h.startX = ev.X
+		h.startY = ev.Y
+		h.startTime = ctx.Now()
+		g := h.gen
+		h.cancel = ctx.After(mobileDebugLogoSilent, func() {
+			h.tick(ctx, g)
+		})
+	case ui.PointerMove:
+		if !h.holding {
+			return
+		}
+		if math.Hypot(float64(ev.X-h.startX), float64(ev.Y-h.startY)) > mobileDebugLogoSlop {
+			h.reset()
+		}
+	case ui.PointerRelease, ui.PointerCancel:
+		h.reset()
+	}
+}
+
+func (h *mobileLogoHoldState) tick(ctx *ui.Context, g uint64) {
+	if !h.holding || h.gen != g {
+		return
+	}
+	h.cancel = nil
+	elapsed := ctx.Now().Sub(h.startTime)
+	if elapsed >= mobileDebugLogoDuration {
+		trigger := h.onTrigger
+		h.reset()
+		if trigger != nil {
+			trigger()
+		}
+		return
+	}
+	if elapsed >= mobileDebugLogoSilent {
+		raw := float32(elapsed-mobileDebugLogoSilent) / float32(mobileDebugLogoDuration-mobileDebugLogoSilent)
+		if raw < 0.01 {
+			raw = 0.01
+		}
+		if raw > 1 {
+			raw = 1
+		}
+		h.progress.Set(raw)
+	}
+	next := min(mobileDebugLogoTick, mobileDebugLogoDuration-elapsed)
+	h.cancel = ctx.After(next, func() {
+		h.tick(ctx, g)
+	})
+}
+
+func drawMobileProgressRing(p *ui.Painter, r ui.Rect, progress float32, color s.Color) {
+	if progress <= 0 || r.W <= 0 || r.H <= 0 {
+		return
+	}
+	if progress > 1 {
+		progress = 1
+	}
+	cx := r.X + r.W/2
+	cy := r.Y + r.H/2
+	radius := min(r.W, r.H)/2 - mobileDebugRingStrokeW/2
+	if radius <= 1 {
+		return
+	}
+	const segments = 64
+	var path ui.Path
+	for i := 0; i <= segments; i++ {
+		angle := -math.Pi/2 + (2*math.Pi*float64(i))/segments
+		x := cx + radius*float32(math.Cos(angle))
+		y := cy + radius*float32(math.Sin(angle))
+		if i == 0 {
+			path.MoveTo(x, y)
+		} else {
+			path.LineTo(x, y)
+		}
+	}
+	path.Close().Cap(ui.RoundCap).Trim(0, progress)
+	p.StrokePath(&path, mobileDebugRingStrokeW, color)
+}
+
+func (remote *app) settingsBrandHeader(th remoteTheme, lang domain.Language) {
+	ctx := ui.Current()
+	hold := &mobileLogoHoldState{
+		progress: ui.NewSignal(float32(0)),
+		onTrigger: func() {
+			remote.toggleDebugMode(lang)
+		},
+	}
+	ui.OnCleanup(hold.reset)
+	ui.Row().Style(
+		s.Width(s.Fill), s.Padding(2, 4), s.Gap(10), s.Align(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Box().
+			Label("Mypeless Logo").
+			OnPointer(func(ev ui.PointerEvent) {
+				hold.handlePointer(ctx, ev)
+			}).
+			Style(
+				s.Width(48),
+				s.Height(48),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+			).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				prog := hold.progress.Get()
+				if prog <= 0 {
+					return
+				}
+				ringColor := s.RGBA(15, 23, 42, 0.34)
+				if ctx.Theme().Dark {
+					ringColor = s.RGBA(248, 250, 252, 0.42)
+				}
+				drawMobileProgressRing(p, r, prog, ringColor)
+			}).
+			Children(func() {
+				mobileBrandBadge(40, 26, 11)
+			})
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text("Mypeless").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text), s.MaxLines(1))
+			ui.Text("Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+		})
 	})
 }
 
 func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
 	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
-	ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
-		remote.handleVersionTap(lang)
-	}).Style(s.Width(s.Fill), s.Padding(6, 0, 2, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(versionLabel).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 0, 4, 0), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
+			remote.handleVersionTap(lang)
+		}).Style(s.Padding(2, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Text(versionLabel).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
+		})
 	})
 }
 
@@ -1248,6 +1461,7 @@ func (remote *app) preferences() {
 	context := ui.Current()
 	th := remotePalette(context.Theme().Dark)
 	lang := mobileLocale(context)
+	remote.settingsBrandHeader(th, lang)
 	remote.themePicker()
 	if !remote.connected {
 		remote.imeSettings()

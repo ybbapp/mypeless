@@ -2070,6 +2070,150 @@ func TestReplaceAllAtomicAndPreservesPaperEditAndListening(t *testing.T) {
 	}
 }
 
+func TestReplaceAllGuardsIssue1822(t *testing.T) {
+	// Prompt and schema contract: replace_all is restricted to final=true.
+	schemaStr := string(DefaultTools()[0].InputSchema)
+	if !strings.Contains(schemaStr, "ONLY allowed on final=true") {
+		t.Fatalf("DefaultTools schema missing final=true constraint for replace_all: %s", schemaStr)
+	}
+	inst := BaseInstructions()
+	if !strings.Contains(inst, `NEVER use op: "replace_all" when final="false"`) {
+		t.Fatalf("BaseInstructions missing final=false replace_all prohibition:\n%s", inst)
+	}
+
+	buildDoc := func(id string) (*SubtitleDocument, []string, []string) {
+		doc := NewSubtitleDocument(id, nil)
+		earlier := []string{
+			"我希望在正式版本里面打开设置页面之后",
+			"可以通过摇晃手机出现一个隐藏选项",
+			"点击进去以后能够打开开发者模式菜单",
+			"方便我们排查线上遇到的一些问题",
+			"同时也可以在菜单里查看当前的日志状态",
+			"另外如果用户不想使用摇晃触发的话",
+			"也可以考虑在关于页面连续点击版本号",
+			"作为备用入口来打开这个隐藏的配置项",
+			"不过这个入口默认必须是完全关闭的",
+			"只有触发隐藏手势后才会显示出来",
+			"这样既安全又不影响普通用户的体验。",
+		}
+		var editedIDs []string
+		for _, raw := range earlier {
+			seg := doc.AddDraft(raw, false)
+			r := doc.ApplyPatch(PatchRequest{
+				Epoch: doc.Epoch(),
+				Ops:   []PatchOp{{SegID: seg.ID, Op: "replace", DisplayText: strPtr(raw), Kind: "polish"}},
+			})
+			if !r.OK {
+				t.Fatalf("seed edit failed for %s: %+v", seg.ID, r)
+			}
+			editedIDs = append(editedIDs, seg.ID)
+		}
+		drafts := []string{
+			"装吧。",
+			"就是你，你可以进。",
+			"量去给给我的设备去装那个开发。",
+		}
+		var draftIDs []string
+		for _, raw := range drafts {
+			seg := doc.AddDraft(raw, false)
+			draftIDs = append(draftIDs, seg.ID)
+		}
+		return doc, editedIDs, draftIDs
+	}
+
+	const shortCorrection = "你可以量力在我的设备上安装那个开发者模式"
+
+	// 1. Exact #1822 failure: final=false with s1..s11 edited and s12..s14 draft.
+	// replace_all + kind="correction" must be rejected as retryable and preserve all segments.
+	doc, editedIDs, draftIDs := buildDoc("issue-1822-live")
+	before := doc.Snapshot()
+	exec := NewToolExecutor(doc, "codex")
+	exec.WithBatch(doc.Epoch(), draftIDs)
+	exec.WithFinal(false)
+	rawArgs, _ := json.Marshal(map[string]any{
+		"ops": []map[string]any{
+			{"op": "replace_all", "display_text": shortCorrection, "kind": "correction"},
+		},
+	})
+	respJSON, ok := exec.Execute(t.Context(), "subtitle_patch", rawArgs)
+	if ok {
+		t.Fatalf("expected final=false replace_all to be rejected, got: %s", string(respJSON))
+	}
+	var resp PatchResponse
+	if err := json.Unmarshal(respJSON, &resp); err != nil || resp.OK || len(resp.Results) != 1 || resp.Results[0].Error != ErrCodeReplaceAllNotFinal {
+		t.Fatalf("unexpected rejection response: err=%v resp=%+v", err, resp)
+	}
+	if !hasRetryablePatchError(respJSON) {
+		t.Fatalf("expected %s to be retryable for API driver", ErrCodeReplaceAllNotFinal)
+	}
+	after := doc.Snapshot()
+	if len(after.Segments) != len(before.Segments) {
+		t.Fatalf("segment count changed after rejected replace_all: got %d want %d", len(after.Segments), len(before.Segments))
+	}
+	for i, seg := range after.Segments {
+		if seg.State != before.Segments[i].State || seg.DisplayText != before.Segments[i].DisplayText {
+			t.Fatalf("segment %s mutated after rejected replace_all: got %+v want %+v", seg.ID, seg, before.Segments[i])
+		}
+	}
+
+	// 2. Even on final=true, multi-segment replace_all + kind="correction" shrinking < 1/3
+	// must be rejected with ErrCodeTruncatedDraft and preserve s1..s11 + s12..s14.
+	finalResp := doc.ApplyPatch(PatchRequest{
+		Epoch:       doc.Epoch(),
+		IsFinal:     true,
+		BatchSegIDs: append(append([]string(nil), editedIDs...), draftIDs...),
+		Ops:         []PatchOp{{Op: "replace_all", DisplayText: strPtr(shortCorrection), Kind: "correction"}},
+	})
+	if finalResp.OK || len(finalResp.Results) != 1 || finalResp.Results[0].Error != ErrCodeTruncatedDraft {
+		t.Fatalf("expected final=true multi-segment truncated correction replace_all rejected, got %+v", finalResp)
+	}
+	for _, id := range editedIDs {
+		seg, exists := doc.Segment(id)
+		if !exists || seg.State != domain.SegmentEdited {
+			t.Fatalf("edited segment %s lost after rejected final replace_all: exists=%v seg=%+v", id, exists, seg)
+		}
+	}
+
+	// 3. Explicit multi-segment self_edit on final=true remains allowed.
+	selfEditDoc, _, _ := buildDoc("issue-1822-self-edit")
+	if r := selfEditDoc.ApplyPatch(PatchRequest{
+		Epoch:   selfEditDoc.Epoch(),
+		IsFinal: true,
+		Ops:     []PatchOp{{Op: "replace_all", DisplayText: strPtr(shortCorrection), Kind: "self_edit"}},
+	}); !r.OK {
+		t.Fatalf("expected explicit final=true self_edit replace_all allowed, got %+v", r)
+	}
+	if !selfEditDoc.HasSelfEdit() || selfEditDoc.CommitText() != shortCorrection {
+		t.Fatalf("unexpected self_edit result: hasSelfEdit=%v text=%q", selfEditDoc.HasSelfEdit(), selfEditDoc.CommitText())
+	}
+
+	// 4. Local single-segment correction and explicit delete during final=false still work.
+	localResp := doc.ApplyPatch(PatchRequest{
+		Epoch:       doc.Epoch(),
+		IsFinal:     false,
+		BatchSegIDs: draftIDs,
+		Ops: []PatchOp{
+			{SegID: draftIDs[0], Op: "delete"},
+			{SegID: draftIDs[2], Op: "replace", DisplayText: strPtr("安装开发包"), Kind: "correction"},
+		},
+	})
+	if !localResp.OK {
+		t.Fatalf("expected local delete + single-segment correction to succeed during final=false, got %+v", localResp)
+	}
+
+	// 5. Single-segment replace_all + kind="correction" on final=true still allows real self-correction.
+	singleDoc := NewSubtitleDocument("single-replace-all", nil)
+	singleDoc.AddDraft("今天下午我们要把整个实时字幕画布的内核还有单元测试全部重写一遍", false)
+	singleResp := singleDoc.ApplyPatch(PatchRequest{
+		Epoch:   singleDoc.Epoch(),
+		IsFinal: true,
+		Ops:     []PatchOp{{Op: "replace_all", DisplayText: strPtr("今天下午重写单测"), Kind: "correction"}},
+	})
+	if !singleResp.OK || singleDoc.CommitText() != "今天下午重写单测" {
+		t.Fatalf("expected single-segment correction replace_all allowed, got resp=%+v text=%q", singleResp, singleDoc.CommitText())
+	}
+}
+
 func TestFinalSubsumedTrailingDeduplication_Issue817AndPartial(t *testing.T) {
 	var logBuf bytes.Buffer
 	origOut := log.Writer()

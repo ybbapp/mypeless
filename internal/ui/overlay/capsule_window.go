@@ -103,8 +103,11 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 
 func desiredCapsuleSizeForSnapshot(snap domain.AppSnapshot) (width, height int) {
 	w, h := desiredCapsuleSize(snap.Capsule)
-	if !snap.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBar(snap.Capsule) {
+	if capsuleShowsTelemetryBar(snap.Capsule) {
 		h -= capsuleTelemetryBarH
+	}
+	if snap.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBarForSettings(snap.Settings, snap.Capsule) {
+		h += capsuleTelemetryBarH
 	}
 	return w, h
 }

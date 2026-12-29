@@ -492,3 +492,77 @@ func TestPrioritizerConcurrentObserveAndScore(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestShouldDeferLocalCandidateEloDualNIC(t *testing.T) {
+	ifaces, addrs := eloTestInterfaces(t)
+	candEN0 := "candidate:1 1 UDP 2130706431 192.168.50.50 64200 typ host"
+	candEN1 := "candidate:2 1 UDP 2130706431 10.1.0.99 50505 typ host"
+	candVLAN := "candidate:3 1 UDP 2130706431 192.168.52.75 60000 typ host"
+	candUTUN := "candidate:4 1 UDP 2130706431 100.64.0.251 60001 typ host"
+
+	t.Run("DirectSameSubnetSignalingDefersOtherNICs", func(t *testing.T) {
+		// Signaling connected over 10.1.0.99 <-> 10.1.0.209 before remote candidates arrive.
+		p := newCandidatePrioritizerFromInterfaces(
+			netip.MustParseAddr("10.1.0.99"),
+			netip.MustParseAddr("10.1.0.209"),
+			ifaces,
+			addrs,
+		)
+		if p.shouldDeferLocalCandidate(candEN1) {
+			t.Fatal("same-subnet en1 (10.1.0.99) must NOT be deferred")
+		}
+		if !p.shouldDeferLocalCandidate(candEN0) {
+			t.Fatal("cross-subnet en0 (192.168.50.50) MUST be deferred when same-subnet en1 exists")
+		}
+		if !p.shouldDeferLocalCandidate(candVLAN) {
+			t.Fatal("vlan0 MUST be deferred when same-subnet en1 exists")
+		}
+		if !p.shouldDeferLocalCandidate(candUTUN) {
+			t.Fatal("utun4 MUST be deferred when same-subnet en1 exists")
+		}
+	})
+
+	t.Run("NATSignalingWithSameSubnetOfferCandidateDefersEN0", func(t *testing.T) {
+		p := newCandidatePrioritizerFromInterfaces(
+			netip.MustParseAddr("192.168.50.50"),
+			netip.MustParseAddr("192.168.53.107"),
+			ifaces,
+			addrs,
+		)
+		// Before observing remote 10.1.0.209, nothing is deferred.
+		if p.shouldDeferLocalCandidate(candEN0) || p.shouldDeferLocalCandidate(candEN1) {
+			t.Fatal("before remote match, no candidate should be deferred")
+		}
+		p.observeRemoteCandidateInit(webrtc.ICECandidateInit{
+			Candidate: "candidate:1 1 UDP 2130706431 10.1.0.209 39835 typ host",
+		})
+		if p.shouldDeferLocalCandidate(candEN1) {
+			t.Fatal("en1 (10.1.0.99) must NOT be deferred once remote 10.1.0.209 is observed")
+		}
+		if !p.shouldDeferLocalCandidate(candEN0) {
+			t.Fatal("en0 (192.168.50.50) MUST be deferred once remote 10.1.0.209 is observed")
+		}
+		p.resetRemoteHostIPs()
+		if p.shouldDeferLocalCandidate(candEN0) {
+			t.Fatal("after resetRemoteHostIPs with NAT signaling, en0 must NOT be deferred")
+		}
+	})
+
+	t.Run("NoSameSubnetMatchNeverDefersFallback", func(t *testing.T) {
+		p := newCandidatePrioritizerFromInterfaces(
+			netip.MustParseAddr("192.168.50.50"),
+			netip.MustParseAddr("192.168.53.107"),
+			ifaces,
+			addrs,
+		)
+		p.observeRemoteCandidates([]webrtc.ICECandidateInit{
+			{Candidate: "candidate:1 1 UDP 2130706431 172.20.10.5 40001 typ host"},
+			{Candidate: "candidate:2 1 UDP 2130706431 100.64.0.88 40002 typ host"},
+		})
+		for _, c := range []string{candEN0, candEN1, candVLAN, candUTUN} {
+			if p.shouldDeferLocalCandidate(c) {
+				t.Fatalf("candidate %q must NOT be deferred when no same-subnet NIC exists", c)
+			}
+		}
+	})
+}

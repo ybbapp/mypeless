@@ -209,4 +209,18 @@ func TestMobileDebugReleaseMode(t *testing.T) {
 	if rel.HasText("字幕性能观测") {
 		t.Fatalf("release settings must hide 字幕性能观测 toggle: %v", rel.Texts())
 	}
+
+	// Unlocking DebugModeUnlocked in Release mode immediately enables screenQualityBadge details.
+	origCh, origMobCh := buildinfo.Channel, mobileChannel
+	t.Cleanup(func() { buildinfo.Channel, mobileChannel = origCh, origMobCh })
+	buildinfo.Channel = "stable"
+	mobileChannel = "stable"
+	rel.remote.prefs.DebugModeUnlocked = true
+	if got := rel.remote.screenQualityBadge(true); got != "自动 1280·60" {
+		t.Fatalf("unlocked release screenQualityBadge(true) = %q, want 自动 1280·60", got)
+	}
+	rel.remote.prefs.DebugModeUnlocked = false
+	if got := rel.remote.screenQualityBadge(true); got != "自动" {
+		t.Fatalf("re-locked release screenQualityBadge(true) = %q, want 自动", got)
+	}
 }

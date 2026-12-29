@@ -406,3 +406,468 @@ func TestFocusDriftTrackingAndReturnDuringRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func strictTokenInjectFn(req domain.InjectionRequest, front domain.ActiveAppContext) (domain.InjectionResult, error) {
+	if req.Target.ProcessID != front.ProcessID ||
+		req.Target.BundleID != front.BundleID ||
+		req.Target.TargetToken != front.TargetToken {
+		return domain.InjectionResult{
+			Status:  domain.OutputFailed,
+			Message: domain.Message{Key: "errors.target_changed"},
+		}, domain.ErrTargetChanged
+	}
+	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+}
+
+func TestDictationReturnBeforeFinishRebindsTokenWithoutRecoveryDock(t *testing.T) {
+	ctx := context.Background()
+	herdrT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+	notif := domain.ActiveAppContext{ProcessID: 404, BundleID: "com.apple.notificationcenterui", AppName: "NotificationCenter", WindowTitle: "", TargetToken: "n1"}
+	herdrT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t2"}
+
+	native := &focusTestNative{
+		front:    herdrT1,
+		injectFn: strictTokenInjectFn,
+	}
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "切回后直接上屏"}, nil
+		},
+	}
+
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:                   &fakeAudio{},
+		Native:                  native,
+		BufferSelfPID:           999,
+		SuccessResetDelay:       50 * time.Millisecond,
+		ErrorResetDelay:         50 * time.Millisecond,
+		FocusRebindWaitTimeout:  200 * time.Millisecond,
+		FocusRebindPollInterval: 20 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = false
+	})
+
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	native.setFront(notif)
+	native.setFront(herdrT2)
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleSuccess
+	})
+	if snap.Recovery.Visible {
+		t.Fatalf("expected zero recovery dock, got %+v", snap.Recovery)
+	}
+
+	native.mu.Lock()
+	injections := append([]domain.InjectionRequest(nil), native.injections...)
+	native.mu.Unlock()
+	if len(injections) != 2 || injections[0].Target.TargetToken != "t1" || injections[1].Target.TargetToken != "t2" {
+		t.Fatalf("expected strict token t1->t2 rebind injections, got %+v", injections)
+	}
+}
+
+func TestDictationTransientPopupFadeOutCaughtByShortPoll(t *testing.T) {
+	ctx := context.Background()
+	herdrT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+	notif := domain.ActiveAppContext{ProcessID: 404, BundleID: "com.apple.notificationcenterui", AppName: "NotificationCenter", TargetToken: "n1"}
+	herdrT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t2"}
+
+	native := &focusTestNative{
+		front: herdrT1,
+		injectFn: func(req domain.InjectionRequest, front domain.ActiveAppContext) (domain.InjectionResult, error) {
+			return strictTokenInjectFn(req, front)
+		},
+	}
+	returned := make(chan struct{})
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			// Simulate popup still visible at inject start, then fading out 150ms later.
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				native.setFront(herdrT2)
+				close(returned)
+			}()
+			return domain.Transcription{Text: "弹窗淡出后直接上屏"}, nil
+		},
+	}
+
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:                   &fakeAudio{},
+		Native:                  native,
+		BufferSelfPID:           999,
+		SuccessResetDelay:       50 * time.Millisecond,
+		ErrorResetDelay:         50 * time.Millisecond,
+		FocusRebindWaitTimeout:  350 * time.Millisecond,
+		FocusRebindPollInterval: 30 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = false
+	})
+
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	native.setFront(notif)
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleSuccess
+	})
+	<-returned
+	if snap.Recovery.Visible {
+		t.Fatalf("expected zero recovery dock after popup fade-out, got %+v", snap.Recovery)
+	}
+	native.mu.Lock()
+	injections := append([]domain.InjectionRequest(nil), native.injections...)
+	native.mu.Unlock()
+	if len(injections) != 2 || injections[1].Target.TargetToken != "t2" {
+		t.Fatalf("expected retry with rebound token t2, got %+v", injections)
+	}
+}
+
+func TestDictationSmartRebindGuards(t *testing.T) {
+	t.Run("window title changed keeps recovery dock", func(t *testing.T) {
+		ctx := context.Background()
+		groupA := domain.ActiveAppContext{ProcessID: 101, BundleID: "com.tencent.xinWeChat", AppName: "WeChat", WindowTitle: "群 A", TargetToken: "t1"}
+		groupB := domain.ActiveAppContext{ProcessID: 101, BundleID: "com.tencent.xinWeChat", AppName: "WeChat", WindowTitle: "群 B", TargetToken: "t2"}
+
+		native := &focusTestNative{front: groupA, injectFn: strictTokenInjectFn}
+		engine := &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "不要发错群"}, nil
+			},
+		}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:                   &fakeAudio{},
+			Native:                  native,
+			BufferSelfPID:           999,
+			FocusRebindWaitTimeout:  80 * time.Millisecond,
+			FocusRebindPollInterval: 20 * time.Millisecond,
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = false
+		})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		native.setFront(groupB)
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		if snap.Recovery.Reason != domain.RecoveryReasonFocusChanged {
+			t.Fatalf("reason = %q, want focus_changed", snap.Recovery.Reason)
+		}
+		native.mu.Lock()
+		n := len(native.injections)
+		native.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("must not retry when window title changed; inject calls = %d", n)
+		}
+	})
+
+	t.Run("replace selection never rebinds token", func(t *testing.T) {
+		ctx := context.Background()
+		cursorT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "com.todesktop.cursor", AppName: "Cursor", WindowTitle: "main.go", TargetToken: "t1"}
+		cursorT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "com.todesktop.cursor", AppName: "Cursor", WindowTitle: "main.go", TargetToken: "t2"}
+
+		native := &focusTestNative{front: cursorT1, selected: "old", injectFn: strictTokenInjectFn}
+		engine := &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "把这段改成更简洁"}, nil
+			},
+		}
+		client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+			return "更简洁", nil
+		}}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:                   &fakeAudio{},
+			Native:                  native,
+			LLM:                     client,
+			BufferSelfPID:           999,
+			FocusRebindWaitTimeout:  80 * time.Millisecond,
+			FocusRebindPollInterval: 20 * time.Millisecond,
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = true
+			s.PolishMinChars = -1
+			s.UseSelectedText = true
+			s.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+		})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		native.setFront(cursorT2)
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		if snap.Recovery.Reason != domain.RecoveryReasonFocusChanged {
+			t.Fatalf("reason = %q, want focus_changed", snap.Recovery.Reason)
+		}
+		native.mu.Lock()
+		n := len(native.injections)
+		native.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("replace-selection must not rebind; inject calls = %d", n)
+		}
+	})
+
+	t.Run("uneditable after rebind reports no_editable", func(t *testing.T) {
+		ctx := context.Background()
+		herdrT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+		herdrT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t2"}
+
+		native := &focusTestNative{
+			front: herdrT1,
+			injectFn: func(req domain.InjectionRequest, front domain.ActiveAppContext) (domain.InjectionResult, error) {
+				if req.Target.TargetToken == "t1" {
+					return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrTargetChanged
+				}
+				return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrNoEditableField
+			},
+		}
+		engine := &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "焦点变成按钮"}, nil
+			},
+		}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:                   &fakeAudio{},
+			Native:                  native,
+			BufferSelfPID:           999,
+			FocusRebindWaitTimeout:  80 * time.Millisecond,
+			FocusRebindPollInterval: 20 * time.Millisecond,
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = false
+		})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		native.setFront(herdrT2)
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		if snap.Recovery.Reason != domain.RecoveryReasonNoEditable {
+			t.Fatalf("reason = %q, want no_editable", snap.Recovery.Reason)
+		}
+	})
+
+	t.Run("partial output never retries", func(t *testing.T) {
+		ctx := context.Background()
+		herdrT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+		herdrT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t2"}
+
+		native := &focusTestNative{
+			front: herdrT1,
+			injectFn: func(req domain.InjectionRequest, front domain.ActiveAppContext) (domain.InjectionResult, error) {
+				return domain.InjectionResult{Status: domain.OutputPartial}, domain.ErrTargetChanged
+			},
+		}
+		engine := &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "部分已上屏"}, nil
+			},
+		}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:                   &fakeAudio{},
+			Native:                  native,
+			BufferSelfPID:           999,
+			FocusRebindWaitTimeout:  80 * time.Millisecond,
+			FocusRebindPollInterval: 20 * time.Millisecond,
+		}, engine, func(s *domain.Settings) {
+			s.AutoPolish = false
+		})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		native.setFront(herdrT2)
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+		})
+		native.mu.Lock()
+		n := len(native.injections)
+		native.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("partial output must not retry; inject calls = %d", n)
+		}
+	})
+}
+
+func TestRecoveryInsertIntoOriginLifecycle(t *testing.T) {
+	ctx := context.Background()
+	herdrT1 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+	wechat := domain.ActiveAppContext{ProcessID: 202, BundleID: "com.tencent.xinWeChat", AppName: "WeChat", WindowTitle: "Chat", TargetToken: "w1"}
+	herdrT2 := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t2"}
+
+	native := &focusTestNative{
+		front:    herdrT1,
+		injectFn: strictTokenInjectFn,
+	}
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "稍后插回原窗口"}, nil
+		},
+	}
+
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:                   &fakeAudio{},
+		Native:                  native,
+		BufferSelfPID:           999,
+		FocusDriftPollInterval:  15 * time.Millisecond,
+		FocusRebindWaitTimeout:  60 * time.Millisecond,
+		FocusRebindPollInterval: 20 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = false
+	})
+
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	native.setFront(wechat)
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Capsule.Phase == domain.CapsuleIdle
+	})
+	if !snap.Recovery.CanInsertBack || snap.Recovery.OriginFocused || snap.Recovery.OriginBundleID != "dev.herdr.app" || snap.Recovery.OriginApp != "Herdr" {
+		t.Fatalf("unexpected recovery target fields: %+v", snap.Recovery)
+	}
+
+	// Still in WeChat -> refuses insert, preserves recovery card with clear message.
+	if err := ctrl.InsertRecoveryIntoOrigin(ctx); !errors.Is(err, domain.ErrTargetChanged) {
+		t.Fatalf("expected ErrTargetChanged when not in origin app, got %v", err)
+	}
+	warnSnap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Recovery.Message.Key == "recovery.insertNotOrigin"
+	})
+	if !warnSnap.Recovery.CanInsertBack || warnSnap.Recovery.Text != "稍后插回原窗口" {
+		t.Fatalf("recovery lost on mismatch: %+v", warnSnap.Recovery)
+	}
+
+	// User switches back to Herdr -> watcher flips OriginFocused=true and clears warning.
+	native.setFront(herdrT2)
+	readySnap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Recovery.OriginFocused && s.Recovery.Message.Key == ""
+	})
+	if !readySnap.Recovery.CanInsertBack {
+		t.Fatalf("expected CanInsertBack=true when back in origin app: %+v", readySnap.Recovery)
+	}
+
+	// If injection fails in origin (e.g., non-editable), keep card with accurate error key.
+	native.mu.Lock()
+	native.injectFn = func(domain.InjectionRequest, domain.ActiveAppContext) (domain.InjectionResult, error) {
+		return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrNoEditableField
+	}
+	native.mu.Unlock()
+	if err := ctrl.InsertRecoveryIntoOrigin(ctx); !errors.Is(err, domain.ErrNoEditableField) {
+		t.Fatalf("expected ErrNoEditableField, got %v", err)
+	}
+	failSnap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Recovery.Message.Key == "capsule.errors.no_editable_field"
+	})
+	if failSnap.Recovery.Text != "稍后插回原窗口" {
+		t.Fatalf("recovery lost on inject error: %+v", failSnap.Recovery)
+	}
+
+	// Restore strict token check -> insert succeeds with fresh token t2 and clears dock.
+	native.mu.Lock()
+	native.injectFn = strictTokenInjectFn
+	native.mu.Unlock()
+	if err := ctrl.InsertRecoveryIntoOrigin(ctx); err != nil {
+		t.Fatalf("InsertRecoveryIntoOrigin failed: %v", err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return !s.Recovery.Visible && s.Recovery.Text == "" && !s.Recovery.CanInsertBack
+	})
+
+	native.mu.Lock()
+	last := native.injections[len(native.injections)-1]
+	native.mu.Unlock()
+	if last.Target.TargetToken != "t2" || last.Mode != domain.InjectAtCursor || last.Text != "稍后插回原窗口" {
+		t.Fatalf("unexpected recovery inject request: %+v", last)
+	}
+}
+
+func TestRecoveryTargetClearedOnNewRecordingWithoutDroppingText(t *testing.T) {
+	ctx := context.Background()
+	herdr := domain.ActiveAppContext{ProcessID: 101, BundleID: "dev.herdr.app", AppName: "Herdr", WindowTitle: "main.go", TargetToken: "t1"}
+	wechat := domain.ActiveAppContext{ProcessID: 202, BundleID: "com.tencent.xinWeChat", AppName: "WeChat", WindowTitle: "Chat", TargetToken: "w1"}
+
+	native := &focusTestNative{front: herdr, injectFn: strictTokenInjectFn}
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "未处理的恢复文本"}, nil
+		},
+	}
+
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:                   &fakeAudio{},
+		Native:                  native,
+		BufferSelfPID:           999,
+		FocusDriftPollInterval:  15 * time.Millisecond,
+		FocusRebindWaitTimeout:  60 * time.Millisecond,
+		FocusRebindPollInterval: 20 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = false
+	})
+
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	native.setFront(wechat)
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Recovery.Visible && s.Recovery.CanInsertBack
+	})
+
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	listening := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening
+	})
+	if !listening.Recovery.Visible || listening.Recovery.Text != "未处理的恢复文本" {
+		t.Fatalf("new recording dropped pending recovery text: %+v", listening.Recovery)
+	}
+	if listening.Recovery.CanInsertBack || listening.Recovery.OriginFocused {
+		t.Fatalf("new recording should clear stale recovery target: %+v", listening.Recovery)
+	}
+	if err := ctrl.CancelRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

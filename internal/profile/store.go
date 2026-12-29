@@ -16,14 +16,55 @@ import (
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
+// SceneRuleSummary describes a parsed ~/.mypeless/scenes/*.md rule file for UI display.
+type SceneRuleSummary struct {
+	File          string
+	Path          string
+	Scene         string
+	Apps          []string
+	Titles        []string
+	Priority      int
+	InheritGlobal bool
+	Enabled       bool
+	Prompt        string
+}
+
 type Summary struct {
 	Dir                                                      string
 	PolishActive                                             bool
 	PolishRuleLines                                          int
+	GlobalPrompt                                             string
 	PinnedCount, CorrectionCount, BlockedCount, LearnedCount int
 	PendingYellowCount, RedCardCount                         int
 	SceneFiles                                               []string
+	SceneRules                                               []SceneRuleSummary
 	LoadedAt                                                 time.Time
+}
+
+func cloneSummary(src Summary) Summary {
+	dst := src
+	dst.SceneFiles = slices.Clone(src.SceneFiles)
+	if len(src.SceneRules) > 0 {
+		dst.SceneRules = make([]SceneRuleSummary, len(src.SceneRules))
+		for i, r := range src.SceneRules {
+			r.Apps = slices.Clone(r.Apps)
+			r.Titles = slices.Clone(r.Titles)
+			dst.SceneRules[i] = r
+		}
+	} else {
+		dst.SceneRules = nil
+	}
+	return dst
+}
+
+func sceneRuleTier(r SceneRuleSummary) int {
+	if len(r.Apps) > 0 {
+		return 3
+	}
+	if len(r.Titles) > 0 {
+		return 2
+	}
+	return 1
 }
 
 type Store struct {
@@ -123,9 +164,7 @@ func (store *Store) Reload() (Summary, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	err := store.reload()
-	summary := store.summary
-	summary.SceneFiles = slices.Clone(summary.SceneFiles)
-	return summary, err
+	return cloneSummary(store.summary), err
 }
 
 func (store *Store) reload() error {
@@ -180,6 +219,7 @@ func (store *Store) reload() error {
 		switch name {
 		case "polish.md":
 			global = strings.TrimSpace(string(data))
+			summary.GlobalPrompt = global
 			summary.PolishActive = global != ""
 			for line := range strings.SplitSeq(global, "\n") {
 				if strings.TrimSpace(line) != "" {
@@ -198,11 +238,37 @@ func (store *Store) reload() error {
 			if err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
+			summary.SceneRules = append(summary.SceneRules, SceneRuleSummary{
+				File:          base,
+				Path:          "scenes/" + base,
+				Scene:         parsed.scene,
+				Apps:          slices.Clone(parsed.apps),
+				Titles:        slices.Clone(parsed.titles),
+				Priority:      parsed.priority,
+				InheritGlobal: parsed.inherit,
+				Enabled:       parsed.enabled,
+				Prompt:        strings.TrimSpace(parsed.body),
+			})
 			if parsed.enabled {
 				rules = append(rules, parsed)
 			}
 		}
 	}
+	slices.SortFunc(summary.SceneRules, func(a, b SceneRuleSummary) int {
+		if a.Enabled != b.Enabled {
+			if a.Enabled {
+				return -1
+			}
+			return 1
+		}
+		if ta, tb := sceneRuleTier(a), sceneRuleTier(b); ta != tb {
+			return tb - ta
+		}
+		if a.Priority != b.Priority {
+			return b.Priority - a.Priority
+		}
+		return strings.Compare(a.File, b.File)
+	})
 	store.summary, store.files, store.global, store.rules = summary, files, global, rules
 	return nil
 }

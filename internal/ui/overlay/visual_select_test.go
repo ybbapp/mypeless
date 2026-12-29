@@ -438,8 +438,14 @@ func TestCapsuleVisualThumbStripAndInlineMarkerBadge(t *testing.T) {
 	if _, ok := tester.Find("visual-thumb-strip"); !ok {
 		t.Fatalf("expected visual-thumb-strip to render, got texts=%v", tester.Texts())
 	}
-	if !tester.HasText("img_1") {
-		t.Fatalf("expected inline/thumb img_1 badge text, got texts=%v", tester.Texts())
+	if _, ok := tester.Find("[img_1]"); !ok {
+		t.Fatalf("expected thumbnail accessible label [img_1] to remain, got texts=%v", tester.Texts())
+	}
+	if !tester.HasText("[Image #1]") {
+		t.Fatalf("expected inline [Image #1] cyan placeholder text, got texts=%v", tester.Texts())
+	}
+	if slices.Contains(tester.Texts(), "img_1") {
+		t.Fatalf("expected obscuring img_1 corner pill/badge text to be removed, got texts=%v", tester.Texts())
 	}
 	if err := tester.Click("Remove capture [img_1]"); err != nil {
 		t.Fatalf("expected to click remove button for [img_1]: %v (texts=%v)", err, tester.Texts())

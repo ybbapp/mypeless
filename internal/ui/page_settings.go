@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -120,8 +121,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 						case PageAgent:
 							renderAgentPage(s, lang, index)
 						case PageScenes:
-							renderSettingsProfileAndVocabCard(s, lang)
-							renderSceneRules(s, lang)
+							renderScenesPage(s, lang)
 						default:
 							renderMigrationNoticeBanner(s, lang)
 							renderSyncMissingBanner(s, lang)
@@ -2385,36 +2385,101 @@ func llmModelInputPlaceholder(s *appState, lang domain.Language) string {
 	return llmModelInputPlaceholderFor(s.tr, lang, s.settingsDraft.Get().LLM, s.snap.Get().Settings.LLM)
 }
 
-func renderSettingsAboutCard(s *appState, lang domain.Language) {
-	if s.opts.Updater == nil {
-		return
+func (s *appState) setDevMode(enabled bool, lang domain.Language, onError func()) {
+	next := s.snap.Peek().Settings
+	next.DevMode = enabled
+	msgKey := "settings.devMode.disabled"
+	if enabled {
+		msgKey = "settings.devMode.enabled"
 	}
-	mygoui.Row().Style(cardStyle, style.Align(style.Center), style.Gap(12)).Children(func() {
-		mygoui.Text(t(s.tr, lang, "about.title")).Style(sectionTitleStyle, style.Grow(1))
-		mygoui.Text(func() string {
-			snap := s.updateSnap.Get()
-			switch snap.Phase {
-			case updater.PhaseReadyToRestart:
-				return t(s.tr, lang, "update.ready", updateVersion(snap.TargetVersion))
-			case updater.PhaseIdle:
-				if snap.Manual {
-					return t(s.tr, lang, "about.upToDate")
-				}
-			case updater.PhaseError:
-				if snap.Manual {
-					return t(s.tr, lang, "update.failed")
-				}
-			case updater.PhaseChecking, updater.PhaseDownloading:
-				return TrayUpdateLabel(snap, string(lang))
+	s.updateSettingsWithError(next, func() {
+		s.toast(t(s.tr, lang, msgKey))
+	}, onError)
+}
+
+func (s *appState) toggleDevMode(lang domain.Language) {
+	s.setDevMode(!s.snap.Peek().Settings.DevMode, lang, nil)
+}
+
+func renderSettingsAboutCard(s *appState, lang domain.Language) {
+	isDebugBuild := buildinfo.IsDebug()
+	devModeOn := mygoui.NewSignal(debugDiagnosticsEnabled(s.snap.Peek().Settings))
+	mygoui.Watch(func() bool {
+		return debugDiagnosticsEnabled(s.snap.Get().Settings)
+	}, func(enabled, _ bool) {
+		if devModeOn.Peek() != enabled {
+			devModeOn.Set(enabled)
+		}
+	})
+
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(12),
+			style.Width(style.Fill),
+		).Children(func() {
+			renderDevModeLogoEntry(36, 24, 10, "Mypeless Logo", func() {
+				s.toggleDevMode(lang)
+			})
+			mygoui.Text(t(s.tr, lang, "about.title")).Style(sectionTitleStyle, style.Grow(1))
+			if s.opts.Updater != nil {
+				mygoui.Text(func() string {
+					snap := s.updateSnap.Get()
+					switch snap.Phase {
+					case updater.PhaseReadyToRestart:
+						return t(s.tr, lang, "update.ready", updateVersion(snap.TargetVersion))
+					case updater.PhaseIdle:
+						if snap.Manual {
+							return t(s.tr, lang, "about.upToDate")
+						}
+					case updater.PhaseError:
+						if snap.Manual {
+							return t(s.tr, lang, "update.failed")
+						}
+					case updater.PhaseChecking, updater.PhaseDownloading:
+						return TrayUpdateLabel(snap, string(lang))
+					}
+					return ""
+				}).Style(mutedTextStyle)
+				mygoui.Button(func() string {
+					if s.updateSnap.Get().Phase == updater.PhaseReadyToRestart {
+						return t(s.tr, lang, "about.restartUpdate")
+					}
+					return t(s.tr, lang, "about.checkUpdate")
+				}).OnClick(func() { runUpdateAction(s.opts.Updater) })
 			}
-			return ""
-		}).Style(mutedTextStyle)
-		mygoui.Button(func() string {
-			if s.updateSnap.Get().Phase == updater.PhaseReadyToRestart {
-				return t(s.tr, lang, "about.restartUpdate")
+		})
+
+		mygoui.Show(func() bool { return debugDiagnosticsEnabled(s.snap.Get().Settings) }, func() {
+			mygoui.Divider()
+			descKey := "settings.devMode.desc"
+			if isDebugBuild {
+				descKey = "settings.devMode.debugBuildHint"
 			}
-			return t(s.tr, lang, "about.checkUpdate")
-		}).OnClick(func() { runUpdateAction(s.opts.Updater) })
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(12),
+			).Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.devMode.title")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Text(t(s.tr, lang, descKey)).Style(mutedTextStyle)
+				})
+				mygoui.Switch(devModeOn, "").
+					Label(t(s.tr, lang, "settings.devMode.title")).
+					Disabled(isDebugBuild).
+					OnChange(func() {
+						if isDebugBuild {
+							return
+						}
+						s.setDevMode(devModeOn.Peek(), lang, func() {
+							devModeOn.Set(s.snap.Peek().Settings.DevMode)
+						})
+					})
+			})
+		})
 	})
 }
 

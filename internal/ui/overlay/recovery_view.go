@@ -25,11 +25,17 @@ var (
 	colorRecoverySuccessDot   = style.Hex("#4ADE80")
 	colorRecoveryPreviewBg    = style.RGBA(255, 255, 255, 0.055)
 	colorRecoveryPreviewBdr   = style.RGBA(255, 255, 255, 0.09)
-	colorRecoverySecBtnBg     = style.RGBA(255, 255, 255, 0.07)
-	colorRecoverySecBtnHover  = style.RGBA(255, 255, 255, 0.13)
-	colorRecoverySecBtnPress  = style.RGBA(255, 255, 255, 0.18)
-	colorRecoverySecBtnBorder = style.RGBA(255, 255, 255, 0.12)
-	colorRecoveryCopiedBg     = style.Hex("#16A34A")
+	colorRecoverySecBtnBg      = style.RGBA(255, 255, 255, 0.07)
+	colorRecoverySecBtnHover   = style.RGBA(255, 255, 255, 0.13)
+	colorRecoverySecBtnPress   = style.RGBA(255, 255, 255, 0.18)
+	colorRecoverySecBtnBorder  = style.RGBA(255, 255, 255, 0.12)
+	colorRecoveryInsertReadyBg = style.RGBA(52, 211, 153, 0.16)
+	colorRecoveryInsertHoverBg = style.RGBA(52, 211, 153, 0.24)
+	colorRecoveryInsertPressBg = style.RGBA(52, 211, 153, 0.30)
+	colorRecoveryInsertBorder  = style.RGBA(52, 211, 153, 0.45)
+	colorRecoveryInsertText    = style.Hex("#A7F3D0")
+	colorRecoveryWarnText      = style.Hex("#FCD34D")
+	colorRecoveryCopiedBg      = style.Hex("#16A34A")
 	colorRecoveryCopiedHover  = style.Hex("#15803D")
 	colorRecoveryShadows      = []style.BoxShadow{
 		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: style.RGBA(255, 255, 255, 0.11), Inset: true},
@@ -67,13 +73,25 @@ func formatRecoveryPreview(text string) string {
 }
 
 type recoveryRenderKey struct {
-	visible    bool
-	id         uint64
-	expanded   bool
-	copied     bool
-	expandable bool
-	hasVisual  bool
-	hasOrigin  bool
+	visible       bool
+	id            uint64
+	expanded      bool
+	copied        bool
+	expandable    bool
+	hasVisual     bool
+	hasOrigin     bool
+	canInsertBack bool
+	originFocused bool
+	hasMessage    bool
+	originApp     string
+}
+
+func recoveryInsertLabel(tr *i18n.Translator, l domain.Language, originApp string) string {
+	origin := strings.TrimSpace(originApp)
+	if origin != "" {
+		return tr.T(l, "recovery.insertInto", origin)
+	}
+	return tr.T(l, "recovery.insertOrigin")
 }
 
 // NewRecoveryView builds the reactive MyGo UI view for the independent
@@ -179,6 +197,20 @@ func NewRecoveryView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Recov
 			}()
 		}
 
+		insertIntoOrigin := func() {
+			rec := snapSig.Peek().Recovery
+			if !recoveryIsActive(rec) || !rec.CanInsertBack {
+				return
+			}
+			ri, ok := ctrl.(domain.RecoveryInsertController)
+			if !ok {
+				return
+			}
+			go func() {
+				_ = ri.InsertRecoveryIntoOrigin(context.Background())
+			}()
+		}
+
 		toggleExpand := func() {
 			if !recoveryCanExpand(snapSig.Peek().Recovery.Text) {
 				return
@@ -204,19 +236,23 @@ func NewRecoveryView(ctrl domain.Controller, tr *i18n.Translator, hooks ...Recov
 				rec := snapSig.Get().Recovery
 				vis := recoveryIsActive(rec)
 				return recoveryRenderKey{
-					visible:    vis,
-					id:         rec.ID,
-					expanded:   expanded.Get(),
-					copied:     copied.Get(),
-					expandable: vis && recoveryCanExpand(rec.Text),
-					hasVisual:  vis && rec.VisualCount > 0,
-					hasOrigin:  vis && rec.Reason == domain.RecoveryReasonFocusChanged && strings.TrimSpace(rec.OriginApp) != "",
+					visible:       vis,
+					id:            rec.ID,
+					expanded:      expanded.Get(),
+					copied:        copied.Get(),
+					expandable:    vis && recoveryCanExpand(rec.Text),
+					hasVisual:     vis && rec.VisualCount > 0,
+					hasOrigin:     vis && rec.Reason == domain.RecoveryReasonFocusChanged && strings.TrimSpace(rec.OriginApp) != "",
+					canInsertBack: vis && rec.CanInsertBack,
+					originFocused: vis && rec.CanInsertBack && rec.OriginFocused,
+					hasMessage:    vis && strings.TrimSpace(rec.Message.Key) != "",
+					originApp:     strings.TrimSpace(rec.OriginApp),
 				}
 			}, func(key recoveryRenderKey) {
 				if !key.visible {
 					return
 				}
-				renderRecoveryCard(tr, snapSig, lang, key, toggleExpand, copyAndDismiss, dismiss)
+				renderRecoveryCard(tr, snapSig, lang, key, toggleExpand, insertIntoOrigin, copyAndDismiss, dismiss)
 			})
 		})
 	}
@@ -228,6 +264,7 @@ func renderRecoveryCard(
 	lang func() domain.Language,
 	key recoveryRenderKey,
 	onToggleExpand func(),
+	onInsert func(),
 	onCopy func(),
 	onDismiss func(),
 ) {
@@ -248,7 +285,7 @@ func renderRecoveryCard(
 			style.Gap(7),
 		).Children(func() {
 			dotColor := colorRecoveryAmberDot
-			if key.copied {
+			if key.copied || key.originFocused {
 				dotColor = colorRecoverySuccessDot
 			}
 			ui.Box().Style(
@@ -379,11 +416,29 @@ func renderRecoveryCard(
 			}
 		}
 
-		// Bottom row: optional expand/origin cue on left + Close & Copy actions on right.
+		if key.hasMessage {
+			ui.Text(func() string {
+				msg := snapSig.Get().Recovery.Message
+				if strings.TrimSpace(msg.Key) == "" {
+					return ""
+				}
+				return tr.T(lang(), msg.Key, msg.Args...)
+			}).Style(
+				style.Width(style.Fill),
+				style.FontSize(11),
+				style.FontWeight(style.Medium),
+				style.TextColor(colorRecoveryWarnText),
+				style.SingleLine(true),
+				style.MaxLines(1),
+				style.Ellipsis("…"),
+			)
+		}
+
+		// Bottom row: optional expand/origin cue on left + Close, Insert Back & Copy actions on right.
 		ui.Row().Style(
 			style.Width(style.Fill),
 			style.Align(style.Center),
-			style.Gap(8),
+			style.Gap(6),
 		).Children(func() {
 			switch {
 			case key.expandable:
@@ -396,7 +451,7 @@ func renderRecoveryCard(
 					OnClick(onToggleExpand).
 					Style(
 						style.Height(28),
-						style.Padding(0, 8),
+						style.Padding(0, 6),
 						style.Radius(8),
 						style.Align(style.Center),
 						style.Justify(style.Center),
@@ -415,7 +470,7 @@ func renderRecoveryCard(
 							style.MaxLines(1),
 						)
 					})
-			case key.hasOrigin:
+			case key.hasOrigin && !key.canInsertBack:
 				ui.Text(func() string {
 					return tr.T(lang(), "recovery.originApp", snapSig.Get().Recovery.OriginApp)
 				}).Style(
@@ -424,6 +479,29 @@ func renderRecoveryCard(
 					style.SingleLine(true),
 					style.MaxLines(1),
 					style.MaxWidth(132),
+					style.Ellipsis("…"),
+				)
+			case key.originFocused && key.originApp != "":
+				ui.Text(func() string {
+					return tr.T(lang(), "recovery.originReturned", snapSig.Get().Recovery.OriginApp)
+				}).Style(
+					style.FontSize(11),
+					style.FontWeight(style.Medium),
+					style.TextColor(colorRecoveryInsertText),
+					style.SingleLine(true),
+					style.MaxLines(1),
+					style.MaxWidth(104),
+					style.Ellipsis("…"),
+				)
+			case key.hasOrigin:
+				ui.Text(func() string {
+					return tr.T(lang(), "recovery.originApp", snapSig.Get().Recovery.OriginApp)
+				}).Style(
+					style.FontSize(11),
+					style.TextColor(colorRecoveryMuted),
+					style.SingleLine(true),
+					style.MaxLines(1),
+					style.MaxWidth(104),
 					style.Ellipsis("…"),
 				)
 			}
@@ -439,7 +517,7 @@ func renderRecoveryCard(
 					style.Align(style.Center),
 					style.Justify(style.Center),
 					style.Height(30),
-					style.Padding(0, 12),
+					style.Padding(0, 10),
 					style.Radius(9),
 					style.Background(colorRecoverySecBtnBg),
 					style.BorderWidth(1),
@@ -458,6 +536,50 @@ func renderRecoveryCard(
 						style.MaxLines(1),
 					)
 				})
+
+			if key.canInsertBack {
+				insBg := colorRecoverySecBtnBg
+				insHover := colorRecoverySecBtnHover
+				insPress := colorRecoverySecBtnPress
+				insBorder := colorRecoverySecBtnBorder
+				insText := colorRecoveryTextSoft
+				if key.originFocused {
+					insBg = colorRecoveryInsertReadyBg
+					insHover = colorRecoveryInsertHoverBg
+					insPress = colorRecoveryInsertPressBg
+					insBorder = colorRecoveryInsertBorder
+					insText = colorRecoveryInsertText
+				}
+				ui.ButtonBase().
+					Label(func() string { return recoveryInsertLabel(tr, lang(), snapSig.Get().Recovery.OriginApp) }).
+					OnClick(onInsert).
+					Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.Center),
+						style.Height(30),
+						style.Padding(0, 10),
+						style.Radius(9),
+						style.Background(insBg),
+						style.BorderWidth(1),
+						style.BorderColor(insBorder),
+						style.Cursor(style.CursorPointer),
+						style.Hover(style.Background(insHover)),
+						style.Pressed(style.Background(insPress)),
+						style.NoShrink(true),
+					).
+					Children(func() {
+						ui.Text(func() string { return recoveryInsertLabel(tr, lang(), snapSig.Get().Recovery.OriginApp) }).Style(
+							style.FontSize(12),
+							style.FontWeight(style.Semibold),
+							style.TextColor(insText),
+							style.SingleLine(true),
+							style.MaxLines(1),
+							style.MaxWidth(96),
+							style.Ellipsis("…"),
+						)
+					})
+			}
 
 			// Primary action: Copy full text to clipboard with brief 350ms check feedback.
 			copyBg := colorPrimaryBtnBg
@@ -480,7 +602,7 @@ func renderRecoveryCard(
 					style.Align(style.Center),
 					style.Justify(style.Center),
 					style.Height(30),
-					style.Padding(0, 14),
+					style.Padding(0, 12),
 					style.Gap(5),
 					style.Radius(9),
 					style.Background(copyBg),

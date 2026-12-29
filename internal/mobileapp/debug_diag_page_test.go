@@ -494,6 +494,20 @@ func TestRunHTTPRawSpeedTestMultiStreamAndLegacy429Fallback(t *testing.T) {
 	}
 }
 
+func TestIsSameSubnetEloOP7PNoFalseCrossSubnet(t *testing.T) {
+	_, op7pNet, err := net.ParseCIDR("10.1.0.209/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	networks := []net.Addr{op7pNet}
+	if !isSameSubnetWithAddrs("10.1.0.99", networks) {
+		t.Fatal("10.1.0.99 must be classified as same subnet as 10.1.0.209/16")
+	}
+	if isSameSubnetWithAddrs("192.168.50.50", networks) {
+		t.Fatal("192.168.50.50 must be classified as cross subnet vs 10.1.0.209/16")
+	}
+}
+
 func TestDiagnoseLinkBottleneckAndUIRender(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -509,6 +523,20 @@ func TestDiagnoseLinkBottleneckAndUIRender(t *testing.T) {
 			res:        speedTestResult{Channel: diagChannelWebRTC, DownMbps: 45},
 			lang:       domain.LanguageChinese,
 			wantSubstr: "跨网段 NAT",
+		},
+		{
+			name:       "host/prflx NAT detail zh",
+			ice:        icePairInfo{Available: true, LocalIP: "192.168.50.50", RemoteIP: "192.168.53.107", LocalType: "host", RemoteType: "prflx"},
+			res:        speedTestResult{Channel: diagChannelWebRTC, DownMbps: 45},
+			lang:       domain.LanguageChinese,
+			wantSubstr: "192.168.50.50 ↔ 192.168.53.107 (host/prflx)",
+		},
+		{
+			name:       "host/prflx NAT detail en",
+			ice:        icePairInfo{Available: true, LocalIP: "192.168.50.50", RemoteIP: "192.168.53.107", LocalType: "host", RemoteType: "prflx"},
+			res:        speedTestResult{Channel: diagChannelWebRTC, DownMbps: 45},
+			lang:       domain.LanguageEnglish,
+			wantSubstr: "192.168.50.50 ↔ 192.168.53.107 (host/prflx)",
 		},
 		{
 			name:       "relay en",

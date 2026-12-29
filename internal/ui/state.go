@@ -376,6 +376,7 @@ type appState struct {
 	agentTab            *mygoui.Signal[int]
 	session             *mygoui.Signal[*overlay.AgentPresenterState]
 	vocabRevision       *mygoui.Signal[int]
+	agentLastChanged    *mygoui.Signal[[]string]
 	dismissedResolution string
 
 	ctrl   domain.Controller
@@ -525,7 +526,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		cancel:        cancel,
 		agentTab:      mygoui.NewSignal(0),
 		session:       mygoui.NewSignal(&overlay.AgentPresenterState{Mode: overlay.ModeHidden}),
-		vocabRevision: mygoui.NewSignal(0),
+		vocabRevision:    mygoui.NewSignal(0),
+		agentLastChanged: mygoui.NewSignalFunc([]string(nil), slices.Equal[[]string]),
 		toasts:        mygoui.NewSignalFunc([]*mainToast(nil), nil),
 		toastTimers:   make(map[string]func()),
 		snap: mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool {

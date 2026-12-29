@@ -918,7 +918,7 @@ func (c *Controller) runRemoteCompute(
 				scheduleReset, resetPhase, resetDelay = true, domain.CapsuleSuccess, c.successResetDelay
 			case strings.TrimSpace(result.FinalText) != "":
 				reason := mapRecoveryReason(outcome.Err, target, frontmost, hasFrontmost)
-				c.setRecoveryAndIdleCapsuleLocked(reason, result.FinalText, targetAppDisplayName(target), 0)
+				c.setRecoveryAndIdleCapsuleLocked(reason, result.FinalText, target, 0)
 			default:
 				resetGen = c.setCapsuleErrorLocked(domain.HotkeyPTT, entry.Duration, mapOutputErrorKey(outcome.Err))
 				c.publishLocked()
@@ -2179,7 +2179,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 		c.publishLocked()
 		scheduleReset, resetPhase, resetDelay = true, domain.CapsuleSuccess, c.successResetDelay
 	case strings.TrimSpace(processedText) != "":
-		c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, targetAppDisplayName(target), 0)
+		c.setRecoveryAndIdleCapsuleLocked(recoveryReason, processedText, target, 0)
 	default:
 		resetGen = c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outcome.Err))
 		c.publishLocked()
