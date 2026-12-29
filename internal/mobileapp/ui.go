@@ -1400,7 +1400,7 @@ func drawMobileProgressRing(p *ui.Painter, r ui.Rect, progress float32, color s.
 	p.StrokePath(&path, mobileDebugRingStrokeW, color)
 }
 
-func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
+func (remote *app) settingsBrandHeader(th remoteTheme, lang domain.Language) {
 	ctx := ui.Current()
 	hold := &mobileLogoHoldState{
 		progress: ui.NewSignal(float32(0)),
@@ -1409,16 +1409,18 @@ func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
 		},
 	}
 	ui.OnCleanup(hold.reset)
-	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
-	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 0, 4, 0), s.Gap(4), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+	ui.Row().Style(
+		s.Width(s.Fill), s.Padding(2, 4), s.Gap(10), s.Align(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
 		ui.Box().
 			Label("Mypeless Logo").
 			OnPointer(func(ev ui.PointerEvent) {
 				hold.handlePointer(ctx, ev)
 			}).
 			Style(
-				s.Width(44),
-				s.Height(44),
+				s.Width(48),
+				s.Height(48),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.NoShrink(true),
@@ -1435,8 +1437,18 @@ func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
 				drawMobileProgressRing(p, r, prog, ringColor)
 			}).
 			Children(func() {
-				mobileBrandBadge(36, 24, 10)
+				mobileBrandBadge(40, 26, 11)
 			})
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text("Mypeless").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text), s.MaxLines(1))
+			ui.Text("Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+		})
+	})
+}
+
+func (remote *app) versionTapFooter(th remoteTheme, lang domain.Language) {
+	versionLabel := "Mypeless Mobile v" + currentMobileVersion()
+	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 0, 4, 0), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 		ui.Box().Role(ui.RoleButton).Label(versionLabel).OnClick(func() {
 			remote.handleVersionTap(lang)
 		}).Style(s.Padding(2, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
@@ -1449,6 +1461,7 @@ func (remote *app) preferences() {
 	context := ui.Current()
 	th := remotePalette(context.Theme().Dark)
 	lang := mobileLocale(context)
+	remote.settingsBrandHeader(th, lang)
 	remote.themePicker()
 	if !remote.connected {
 		remote.imeSettings()

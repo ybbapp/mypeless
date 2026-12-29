@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -587,5 +588,93 @@ func TestCandidatePairSummaryAndPeerLogFieldsSafe(t *testing.T) {
 	want := `client=lan-abc, device=dev-1, name="Pocket", route=lan`
 	if got := p.logFields(); got != want {
 		t.Fatalf("logFields() = %q, want %q", got, want)
+	}
+}
+
+func TestDirectLANSignalDefersNonSameSubnetCandidatesAndFallsBack(t *testing.T) {
+	origDelay := nonSameSubnetCandidateDelay
+	nonSameSubnetCandidateDelay = 80 * time.Millisecond
+	t.Cleanup(func() { nonSameSubnetCandidateDelay = origDelay })
+
+	ifaces, addrs := eloTestInterfaces(t)
+	prioritizer := newCandidatePrioritizerFromInterfaces(
+		netip.MustParseAddr("10.1.0.99"),
+		netip.MustParseAddr("10.1.0.209"),
+		ifaces,
+		addrs,
+	)
+
+	service := NewService()
+	defer service.Close()
+	ctx, cancel, room := newDirectTestRoom(t, service)
+	defer cancel()
+	service.state.HostName = "elo"
+
+	candidates := make(chan localCandidate, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{signalProtocol}})
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		_ = service.serveDirectSignalWithCandidates(room, ws, "lan-defer-test", prioritizer, candidates)
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Subprotocols: []string{signalProtocol}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+
+	var ready signalMessage
+	if err := wsjson.Read(ctx, ws, &ready); err != nil || ready.Type != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", ready, err)
+	}
+
+	// Register a real peer under clientID so lookupPeer matches.
+	activePeer, err := service.newPeerWithRoute(room, "lan-defer-test", routeLAN, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject wired en0 FIRST, then same-subnet Wi-Fi en1 immediately after.
+	// en1 MUST arrive on the wire first; en0 MUST arrive only after defer delay.
+	candidates <- localCandidate{
+		peer: activePeer,
+		init: webrtc.ICECandidateInit{Candidate: "candidate:1 1 UDP 2130706431 192.168.50.50 64200 typ host"},
+	}
+	candidates <- localCandidate{
+		peer: activePeer,
+		init: webrtc.ICECandidateInit{Candidate: "candidate:2 1 UDP 2130706431 10.1.0.99 50505 typ host"},
+	}
+
+	var first, second signalMessage
+	readCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if err := wsjson.Read(readCtx, ws, &first); err != nil {
+		t.Fatalf("read first candidate failed: %v", err)
+	}
+	firstAt := time.Now()
+	if err := wsjson.Read(readCtx, ws, &second); err != nil {
+		t.Fatalf("read second candidate failed: %v", err)
+	}
+	secondAt := time.Now()
+
+	if first.Type != "candidate" || first.Candidate == nil || !strings.Contains(first.Candidate.Candidate, "10.1.0.99") {
+		t.Fatalf("expected same-subnet en1 first, got %+v", first)
+	}
+	if prio := extractCandidatePriority(t, first.Candidate.Candidate); prio != rfc8445Priority(iceTypePrefHost, iceLocalPrefSameSubnetLAN, 1) {
+		t.Fatalf("en1 priority = %d, want %d", prio, rfc8445Priority(iceTypePrefHost, iceLocalPrefSameSubnetLAN, 1))
+	}
+	if second.Type != "candidate" || second.Candidate == nil || !strings.Contains(second.Candidate.Candidate, "192.168.50.50") {
+		t.Fatalf("expected deferred en0 fallback second (zero drops), got %+v", second)
+	}
+	if prio := extractCandidatePriority(t, second.Candidate.Candidate); prio != rfc8445Priority(iceTypePrefHost, iceLocalPrefOtherLAN, 1) {
+		t.Fatalf("en0 priority = %d, want %d", prio, rfc8445Priority(iceTypePrefHost, iceLocalPrefOtherLAN, 1))
+	}
+	if delta := secondAt.Sub(firstAt); delta < 55*time.Millisecond {
+		t.Fatalf("expected en0 to be deferred behind en1 (~80ms), got delta=%v", delta)
 	}
 }

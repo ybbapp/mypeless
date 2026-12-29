@@ -496,11 +496,13 @@ func sharedDefaultTCPMux() ice.TCPMux {
 }
 
 const (
-	lanBWEInitialBitrate  = 6_000_000
-	lanBWEMinBitrate      = 1_500_000
-	lanBWEMaxBitrate      = 40_000_000
-	iceUDPSocketBufBytes  = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
-	sctpMaxRecvBufferSize = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
+	lanBWEInitialBitrate      = 6_000_000
+	lanBWEMinBitrate          = 1_500_000
+	lanBWEMaxBitrate          = 40_000_000
+	iceUDPSocketBufBytes      = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
+	sctpMaxRecvBufferSize     = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
+	iceHostAcceptanceMinWait  = 200 * time.Millisecond
+	icePrflxAcceptanceMinWait = 1000 * time.Millisecond
 )
 
 var iceUDPBufferFallbackSizes = []int{
@@ -640,6 +642,10 @@ func lanPeerConnectionWithTCPMux(tcpMux ice.TCPMux) (*webrtc.PeerConnection, err
 		settings.SetICETCPMux(tcpMux)
 	}
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	// Give same-subnet host candidates a window to complete checks before any
+	// lower-priority host (or router-NAT'd prflx) pair can be nominated.
+	settings.SetHostAcceptanceMinWait(iceHostAcceptanceMinWait)
+	settings.SetPrflxAcceptanceMinWait(icePrflxAcceptanceMinWait)
 	engine := &webrtc.MediaEngine{}
 	_ = engine.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: transportCCURI}, webrtc.RTPCodecTypeVideo)
 	_ = engine.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: playoutDelayURI}, webrtc.RTPCodecTypeVideo)

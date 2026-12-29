@@ -222,6 +222,68 @@ func (p *candidatePrioritizer) hasAnyRemoteHostSubnetMatch() bool {
 	return false
 }
 
+func (p *candidatePrioritizer) hasSameSubnetLocalMatch() bool {
+	if p == nil {
+		return false
+	}
+	return p.isDirectSameSubnet() || p.hasAnyRemoteHostSubnetMatch()
+}
+
+func (p *candidatePrioritizer) isSameSubnetLocalIP(ip netip.Addr) bool {
+	if p == nil {
+		return false
+	}
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() || isCGNATIP(ip) || ip.IsLinkLocalUnicast() {
+		return false
+	}
+	entry, isLocal := p.byIP[ip]
+	if !isLocal || entry.class != ifaceClassPhysical {
+		return false
+	}
+	if p.localMatchesRemoteHostSubnet(entry) {
+		return true
+	}
+	if p.isDirectSameSubnet() {
+		if p.directLocalIP.IsValid() && ip == p.directLocalIP {
+			return true
+		}
+		if entry.prefix.IsValid() && p.directRemoteIP.IsValid() && entry.prefix.Contains(p.directRemoteIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCandidateIP(raw string) (netip.Addr, bool) {
+	body := strings.TrimPrefix(raw, "a=candidate:")
+	body = strings.TrimPrefix(body, "candidate:")
+	fields := strings.Fields(body)
+	if len(fields) < 8 || fields[6] != "typ" {
+		return netip.Addr{}, false
+	}
+	ip, err := netip.ParseAddr(fields[4])
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap().WithZone(""), true
+}
+
+// shouldDeferLocalCandidate reports whether a local candidate should wait a
+// brief window before being trickled out because a same-subnet physical NIC
+// candidate is available. Candidates are delayed, never dropped, so fallback to
+// cross-subnet/NAT/overlay remains intact when L2 connectivity is blocked.
+func (p *candidatePrioritizer) shouldDeferLocalCandidate(raw string) bool {
+	if !p.hasSameSubnetLocalMatch() {
+		return false
+	}
+	ip, ok := extractCandidateIP(raw)
+	if !ok {
+		return false
+	}
+	return !p.isSameSubnetLocalIP(ip)
+}
+
 func (p *candidatePrioritizer) matchesAnyLocalPrefixClass(ip netip.Addr, class localInterfaceClass) bool {
 	if p == nil || !ip.IsValid() {
 		return false

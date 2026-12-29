@@ -121,7 +121,7 @@ func TestMobileReleaseStableLogoLongPressEntryAndFooter(t *testing.T) {
 	v := render(t, func(a *app) {
 		a.pad.haptic = haptics
 	})
-	v.Resize(402, 1600)
+	v.Resize(402, 844)
 	v.Frame()
 
 	// Before unlock: footer hidden, captionTelemetryEnabled false.
@@ -132,10 +132,13 @@ func TestMobileReleaseStableLogoLongPressEntryAndFooter(t *testing.T) {
 		t.Fatal("Release Stable must hide debug-footer before unlock")
 	}
 
-	// Open connected Settings -> Logo present, disable button absent.
+	// Open connected Settings -> Logo visible on the first screen (top header), disable button absent.
 	v.click("设置")
 	v.Frame()
 	logoRect := v.bounds("Mypeless Logo")
+	if logoRect.Y >= 260 {
+		t.Fatalf("connected Settings Logo must be visible in top viewport without scrolling, got Y=%v (rect=%+v)", logoRect.Y, logoRect)
+	}
 	center := ui.Point{X: logoRect.X + logoRect.W/2, Y: logoRect.Y + logoRect.H/2}
 	if _, ok := v.Find("关闭开发者模式"); ok {
 		t.Fatal("must not show disable button before unlock")
@@ -193,8 +196,9 @@ func TestMobileReleaseStableLogoLongPressEntryAndFooter(t *testing.T) {
 		t.Fatalf("debug-footer text missing: %v", v.Texts())
 	}
 
-	// Return to Settings and click visible disable button.
+	// Return to Settings and click visible disable button (scroll viewport to reach bottom card).
 	v.click("设置")
+	v.Resize(402, 1600)
 	v.Frame()
 	v.click("关闭开发者模式")
 	v.Frame()
@@ -215,12 +219,16 @@ func TestMobileReleaseStableLogoLongPressEntryAndFooter(t *testing.T) {
 		t.Fatal("debug-footer must hide after disabling developer mode")
 	}
 
-	// Disconnected Settings also renders Mypeless Logo and supports 10s unlock/lock.
+	// Disconnected Settings also renders Mypeless Logo on the first screen and supports 10s unlock/lock.
+	v.Resize(402, 844)
 	v.remote.connected = false
 	v.remote.settings = true
 	v.remote.refresh()
 	v.Frame()
 	discLogo := v.bounds("Mypeless Logo")
+	if discLogo.Y >= 260 {
+		t.Fatalf("disconnected Settings Logo must be visible in top viewport without scrolling, got Y=%v (rect=%+v)", discLogo.Y, discLogo)
+	}
 	discCenter := ui.Point{X: discLogo.X + discLogo.W/2, Y: discLogo.Y + discLogo.H/2}
 	v.Press(discCenter, 0)
 	v.Advance(10100 * time.Millisecond)
