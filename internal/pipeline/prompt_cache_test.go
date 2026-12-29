@@ -76,7 +76,7 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 		global                  int
 	}{
 		{"Herdr", "code_comment", "Preserve commands", "直接输出简洁技术指令", 0},
-		{"飞书", "social_reply", "typing casually", "自然口语回复", 1},
+		{"飞书", "social_reply", "Clarity and fluency FIRST", "自然口语回复", 1},
 	} {
 		in, _ := ctrl.toolPromptInput(domain.ActiveAppContext{AppName: tc.app}, domain.DefaultSettings())
 		for _, dev := range []string{canvas.DeveloperInstructions(in), buffer.DeveloperInstructions(buffer.PromptInput{ScenePrompt: in.ScenePrompt, Instructions: in.UserInstructions, VocabWords: in.VocabWords})} {
