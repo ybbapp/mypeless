@@ -23,22 +23,56 @@ func draftSwitch(s *appState, key string, value bool, apply func(*domain.Setting
 	mygoui.Switch(enabled, label).Label(label)
 }
 
-func renderWritingOptions(s *appState, lang domain.Language) {
+func renderWritingContextCard(s *appState, lang domain.Language) {
 	cfg := s.settingsDraft.Peek()
 	ctxAdapt := mygoui.NewSignal(cfg.ContextAdaptation)
 	watchChange(ctxAdapt.Get, func(v bool) { s.editDraft(func(c *domain.Settings) { c.ContextAdaptation = v }) })
-	settingSwitchRow(s.TPeek("settings.contextAdaptation"), "", ctxAdapt)
 
 	selText := mygoui.NewSignal(cfg.UseSelectedText)
 	watchChange(selText.Get, func(v bool) { s.editDraft(func(c *domain.Settings) { c.UseSelectedText = v }) })
-	settingSwitchRow(s.TPeek("settings.selectedTextContext"), "", selText)
 
 	instructions := mygoui.NewSignal(cfg.PolishInstructions)
 	watchChange(instructions.Get, func(v string) { s.editDraft(func(c *domain.Settings) { c.PolishInstructions = v }) })
-	title := s.TPeek("settings.customPolishInstructions")
-	mygoui.Column().Style(style.Gap(6)).Children(func() {
-		mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
-		mygoui.TextArea(instructions).Lines(2, 4).Label(title).Style(style.Width(style.Fill))
+
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
+		mygoui.Column().Style(style.Gap(2)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "scenes.writingContext.title")).Style(sectionTitleStyle)
+			mygoui.Text(t(s.tr, lang, "scenes.writingContext.desc")).Style(mutedTextStyle)
+		})
+		settingSwitchRow(s.TPeek("settings.contextAdaptation"), "", ctxAdapt)
+		mygoui.Divider()
+		settingSwitchRow(s.TPeek("settings.selectedTextContext"), "", selText)
+		mygoui.Divider()
+		title := s.TPeek("settings.customPolishInstructions")
+		mygoui.Column().Style(style.Gap(6)).Children(func() {
+			mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			mygoui.TextArea(instructions).Lines(2, 4).Label(title).Style(style.Width(style.Fill))
+		})
+	})
+}
+
+func renderOutputOptions(s *appState, lang domain.Language) {
+	mygoui.Text(s.TPeek("settings.outputOptions")).Style(sectionTitleStyle)
+	cfg := s.settingsDraft.Peek()
+	binding, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyTranslate)
+	shortcut := mygoui.NewSignal(bindingToKeyShortcut(binding))
+	watchChange(shortcut.Get, func(ks mygoui.KeyShortcut) {
+		next, ok := keyShortcutToBinding(ks, domain.HotkeyTranslate, binding.Toggle)
+		if !ok {
+			return
+		}
+		s.editDraft(func(c *domain.Settings) { c.Hotkeys = upsertHotkeyBinding(c.Hotkeys, next) })
+	})
+	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+		label := s.TPeek("settings.translateHotkey")
+		mygoui.Text(label).Style(style.FontSize(13), style.FontWeight(style.Medium))
+		mygoui.ShortcutRecorder(shortcut).Label(label).Validate(func(ks mygoui.KeyShortcut) error {
+			next, ok := keyShortcutToBinding(ks, domain.HotkeyTranslate, binding.Toggle)
+			if !ok {
+				return domain.ErrInvalidConfig
+			}
+			return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyTranslate, next, lang)
+		}).Style(style.Width(200))
 	})
 
 	opts := translationLanguageOptions(lang)
@@ -52,36 +86,13 @@ func renderWritingOptions(s *appState, lang domain.Language) {
 			s.editDraft(func(c *domain.Settings) { c.TranslationLanguage = code })
 		}
 	})
-	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(10)).Children(func() {
+	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
 		title := s.TPeek("settings.targetLanguage")
 		mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
 		mygoui.Select(selected, optionLabels(opts)).Label(title)
 	})
-}
 
-func renderOutputOptions(s *appState, lang domain.Language) {
- mygoui.Text(s.TPeek("settings.outputOptions")).Style(sectionTitleStyle)
-	cfg := s.settingsDraft.Peek()
-	binding, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyTranslate)
-	shortcut := mygoui.NewSignal(bindingToKeyShortcut(binding))
-	watchChange(shortcut.Get, func(ks mygoui.KeyShortcut) {
-		next, ok := keyShortcutToBinding(ks, domain.HotkeyTranslate, binding.Toggle)
-		if !ok {
-			return
-		}
-		s.editDraft(func(c *domain.Settings) { c.Hotkeys = upsertHotkeyBinding(c.Hotkeys, next) })
-	})
-	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
-		label := s.TPeek("settings.translateHotkey")
-		mygoui.Text(label)
-		mygoui.ShortcutRecorder(shortcut).Label(label).Validate(func(ks mygoui.KeyShortcut) error {
-			next, ok := keyShortcutToBinding(ks, domain.HotkeyTranslate, binding.Toggle)
-			if !ok {
-				return domain.ErrInvalidConfig
-			}
-			return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyTranslate, next, lang)
-		}).Style(style.Width(200))
-	})
+	mygoui.Divider()
 	draftSwitch(s, "settings.autoInject", cfg.AutoInject, func(c *domain.Settings, v bool) { c.AutoInject = v })
 	draftSwitch(s, "settings.restoreClipboardAfterPaste", cfg.ProtectClipboard, func(c *domain.Settings, v bool) { c.ProtectClipboard = v })
 	draftSwitch(s, "settings.voiceBufferMode", cfg.VoiceBufferMode, func(c *domain.Settings, v bool) { c.VoiceBufferMode = v })

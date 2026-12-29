@@ -395,6 +395,7 @@ type appState struct {
 	page           *mygoui.Signal[Page]
 	dirtyPage      Page
 	soundTarget    string
+	scenesTab      *mygoui.Signal[int]
 	settingsTab    *mygoui.Signal[int]
 	lang           *mygoui.Memo[domain.Language]
 	theme          *mygoui.Memo[domain.Theme]
@@ -482,13 +483,15 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 
 	startPage := opts.InitialPage
 	startSoundTarget := ""
+	startSettingsTab := 0
 	if startPage == "" {
 		startPage = PageHome
 	} else if startPage == PagePolish {
 		startPage = PageSettings
 		startSoundTarget = "polish"
 	} else if startPage == PagePhonePairing {
-		startPage = PageSettings
+		startPage = PageSystem
+		startSettingsTab = 1
 		startSoundTarget = "phoneMic"
 	}
 
@@ -541,7 +544,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		levels:                   mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
 		page:                     mygoui.NewSignal(startPage),
 		soundTarget:              startSoundTarget,
-		settingsTab:              mygoui.NewSignal(0),
+		scenesTab:                mygoui.NewSignal(0),
+		settingsTab:              mygoui.NewSignal(startSettingsTab),
 		configTab:                mygoui.NewSignal(0),
 		expandProviderID:         mygoui.NewSignal(""),
 		addProviderOpen:          mygoui.NewSignal(false),
@@ -646,17 +650,17 @@ func (s *appState) mount() {
 			return
 		}
 		if p == PagePhonePairing {
-			s.configTab.Set(0)
+			s.settingsTab.Set(1)
 			s.soundTarget = "phoneMic"
-			s.page.Set(PageSettings)
+			s.page.Set(PageSystem)
 			return
 		}
-		if p == PageSettings && s.configTab.Peek() == 0 {
+		if p == PageSystem && s.settingsTab.Peek() == 1 {
 			s.dismissPairBanner()
 		}
 	})
-	watchChange(s.configTab.Get, func(tab int) {
-		if tab == 0 && s.page.Peek() == PageSettings {
+	watchChange(s.settingsTab.Get, func(tab int) {
+		if tab == 1 && s.page.Peek() == PageSystem {
 			s.dismissPairBanner()
 		}
 	})
@@ -1447,6 +1451,36 @@ func (s *appState) openBluetoothSettings() {
 	})
 }
 
+func (s *appState) openScenes(tab int) {
+	s.scenesTab.Set(tab)
+	s.page.Set(PageScenes)
+}
+
+func (s *appState) vocabEditor() domain.VocabularyEditor {
+	if provider, ok := s.ctrl.(interface {
+		Vocabulary() domain.VocabularyEditor
+	}); ok {
+		return provider.Vocabulary()
+	}
+	return nil
+}
+
+func (s *appState) vocabCounts() (total, pending int) {
+	_ = s.vocabRevision.Get()
+	_ = s.snap.Get().LibraryRevision
+	editor := s.vocabEditor()
+	if editor == nil {
+		return 0, 0
+	}
+	words := editor.Words()
+	for _, w := range words {
+		if w.Card == domain.VocabCardYellow {
+			pending++
+		}
+	}
+	return len(words), pending
+}
+
 func (s *appState) openSystem(tab int) {
 	s.settingsTab.Set(tab)
 	s.page.Set(PageSystem)
@@ -1478,9 +1512,9 @@ func (s *appState) openMicSettings() { s.openSound("mic") }
 func (s *appState) openPhonePairing() {
 	s.dismissPairBanner()
 	s.soundTarget = "phoneMic"
-	s.configTab.Set(0)
-	s.page.Set(PageSettings)
-	// Bump settingsRevision so if the user is already on Config Center tab 0,
+	s.settingsTab.Set(1)
+	s.page.Set(PageSystem)
+	// Bump settingsRevision so if the user is already on System -> Devices & Sync,
 	// the phone pairing card still re-runs scroll-into-view and highlight.
 	s.settingsRevision.Set(s.settingsRevision.Peek() + 1)
 }
@@ -1518,7 +1552,7 @@ func (s *appState) handleFirstSeenPair(item PendingPairItem) {
 	if s.opts.IsWindowVisible != nil {
 		visible = s.opts.IsWindowVisible()
 	}
-	onPairingPage := s.page.Peek() == PageSettings && s.configTab.Peek() == 0
+	onPairingPage := s.page.Peek() == PageSystem && s.settingsTab.Peek() == 1
 	if !visible || onPairingPage {
 		return
 	}

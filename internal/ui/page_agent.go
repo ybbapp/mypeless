@@ -49,7 +49,6 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 				Style(style.NoShrink(true)).
 				OnClick(func() { s.openConfigCenter(1, "") })
 		}, cardStyle, style.Width(style.Fill), style.Justify(style.SpaceBetween))
-		renderSettingsProfileAndVocabCard(s, lang)
 		return
 	}
 	cardCtx, cardCancel := context.WithCancel(s.ctx)
@@ -138,7 +137,7 @@ func renderAgentPage(s *appState, lang domain.Language, index int) {
 					})
 					mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
 						Label(t(s.tr, lang, "scenes.rules.viewRules")).
-						OnClick(func() { s.page.Set(PageScenes) })
+						OnClick(func() { s.openScenes(1) })
 				})
 			})
 			mygoui.DynamicOn(func() string {
@@ -330,50 +329,7 @@ func (s *appState) startMaintenanceWithPrompt(lang domain.Language, title, promp
 	})
 }
 
-func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
-	cardCtx, cardCancel := context.WithCancel(s.ctx)
-	mygoui.OnCleanup(cardCancel)
-
-	initSum := profile.Summary{}
-	summarySig := mygoui.NewSignal(&initSum)
-	summaryLoaded := mygoui.NewSignal(s.opts.Profile == nil)
-
-	loadSummary := func(reload bool) {
-		if s.opts.Profile == nil {
-			return
-		}
-		s.runAsync(func() {
-			var sum profile.Summary
-			var err error
-			if reload {
-				sum, err = s.opts.Profile.Reload()
-			} else {
-				sum = s.opts.Profile.Summary()
-			}
-			s.post(func() {
-				if cardCtx.Err() != nil {
-					return
-				}
-				cp := sum
-				summarySig.Set(&cp)
-				summaryLoaded.Set(true)
-				if reload {
-					if err != nil {
-						s.toastError(s.TPeek("vocab.failed"))
-						return
-					}
-					s.refreshVocabulary()
-					s.toast(s.TPeek("settings.profile.reloaded"))
-				}
-			})
-		})
-	}
-	mygoui.Watch(s.vocabRevision.Get, func(_, _ int) { loadSummary(false) })
-	renderProfileAndVocabCard(s, lang, summarySig, summaryLoaded, loadSummary)
-}
-
-func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *mygoui.Signal[*profile.Summary], summaryLoaded *mygoui.Signal[bool], loadSummary func(bool)) {
-
+func renderProfileDirCard(s *appState, lang domain.Language, summarySig *mygoui.Signal[*profile.Summary], summaryLoaded *mygoui.Signal[bool], loadSummary func(bool)) {
 	dirBadgeText := "~/.mypeless/"
 	if d := s.profileDir(); d != "" {
 		dirBadgeText = shortenHomeDir(d)
@@ -382,15 +338,7 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 		}
 	}
 
-	var vocabEditor domain.VocabularyEditor
-	if provider, ok := s.ctrl.(interface {
-		Vocabulary() domain.VocabularyEditor
-	}); ok && provider.Vocabulary() != nil {
-		vocabEditor = provider.Vocabulary()
-	}
-
-	mygoui.Column().Style(cardStyle, style.Gap(10)).Children(func() {
-
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(10)).Children(func() {
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -432,14 +380,6 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 			if s.opts.Profile == nil {
 				openBtn.Disabled(true)
 			}
-			if s.page.Peek() == PageAgent {
-				mygoui.Button(t(s.tr, lang, "settings.profile.copyPrompt")).
-					Label(t(s.tr, lang, "settings.profile.copyPrompt")).
-					OnClick(func() {
-						s.writeClipboard(s.maintenancePrompt(lang))
-						s.toast(t(s.tr, lang, "settings.profile.promptCopied"))
-					})
-			}
 			reloadBtn := mygoui.Button(t(s.tr, lang, "settings.profile.reload")).
 				Label(t(s.tr, lang, "settings.profile.reload")).
 				OnClick(func() { loadSummary(true) })
@@ -447,14 +387,5 @@ func renderProfileAndVocabCard(s *appState, lang domain.Language, summarySig *my
 				reloadBtn.Disabled(true)
 			}
 		})
-
-		if s.page.Peek() == PageScenes {
-			// Compact quick-add vocabulary section (synced bidirectionally with vocabulary.md)
-			if vocabEditor != nil {
-				mygoui.Divider()
-				renderVocabularyPanel(s, lang, vocabEditor)
-			}
-			return
-		}
 	})
 }

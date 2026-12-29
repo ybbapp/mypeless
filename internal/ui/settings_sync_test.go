@@ -90,11 +90,11 @@ func TestSyncSettings(test *testing.T) {
 	visible := func(text string) {
 		waitFor(test, view, text, func() bool { return view.HasExactText(text) })
 	}
-	click("Shortcuts & System")
-	click("Sync & Devices")
+	click("System & Devices")
+	click("Devices & Sync")
 	visible("Submitted to iCloud Drive")
 	click("Enable iCloud Sync")
-	visible("Off")
+	waitFor(test, view, "iCloud disabled", func() bool { return !view.HasExactText("Submitted to iCloud Drive") && !ctrl.Snapshot().Sync.Enabled })
 	click("Enable iCloud Sync")
 	visible("Submitted to iCloud Drive")
 	click("Sync Now")
@@ -177,8 +177,8 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl.snap.Sync.Enabled = true
 	ctrl.publishLocked(true)
 	ctrl.mu.Unlock()
-	syncClick(test, view, "Shortcuts & System")
-	syncClick(test, view, "Sync & Devices")
+	syncClick(test, view, "System & Devices")
+	syncClick(test, view, "Devices & Sync")
 	waitFor(test, view, "remote update", func() bool { return view.HasText("Syncing…") })
 	syncClick(test, view, "Save Settings")
 	waitFor(test, view, "merged settings", func() bool {

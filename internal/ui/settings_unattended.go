@@ -51,11 +51,13 @@ func unattendedBadgeInfo(st unattended.State) (string, badgeTone) {
 	}
 }
 
-func renderUnattendedCard(s *appState, lang domain.Language) {
+func renderAdvancedSystemServicesSection(s *appState, lang domain.Language) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	svc := getUnattendedService()
 
-	state := mygoui.NewSignal(svc.Status(context.Background()))
+	initState := svc.Status(context.Background())
+	state := mygoui.NewSignal(initState)
+	expanded := mygoui.NewSignal(initState.NeedsRepair)
 	busy := mygoui.NewSignal(false)
 	feedback := mygoui.NewSignal("")
 	feedbackErr := mygoui.NewSignal(false)
@@ -142,87 +144,112 @@ func renderUnattendedCard(s *appState, lang domain.Language) {
 	}
 
 	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
-		mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Text(label("unattended.title")).Style(sectionTitleStyle, style.Grow(1), style.Width(0))
-			reactiveStatusBadge(func() string {
-				key, _ := unattendedBadgeInfo(state.Get())
-				return label(key)
-			}, func() badgeTone {
-				_, tone := unattendedBadgeInfo(state.Get())
-				return tone
-			})
-		})
-
-		mygoui.Text(label("unattended.description")).Style(mutedTextStyle, style.Width(style.Fill))
-
-		mygoui.Show(func() bool {
-			return strings.TrimSpace(state.Get().BinaryPath) != ""
-		}, func() {
-			mygoui.Text(func() string {
-				return t(s.tr, lang, "unattended.binaryPath", state.Get().BinaryPath)
-			}).Style(mutedTextStyle, style.Width(style.Fill))
-		})
-
-		mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Show(func() bool {
-				st := state.Get()
-				return st.Supported && !st.Installed && !st.NeedsRepair
-			}, func() {
-				mygoui.Button(label("unattended.action.enable")).
-					Label(label("unattended.action.enable")).
-					Disabled(busy.Get).
-					OnClick(func() { runInstall(false) })
+		mygoui.ButtonBase().
+			Label(label("unattended.advancedGroup")).
+			OnClick(func() { expanded.Set(!expanded.Peek()) }).
+			Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Width(style.Fill),
+				style.Gap(10),
+				style.Cursor(style.CursorPointer),
+			).
+			Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Text(func() string {
+						if expanded.Get() {
+							return label("unattended.advancedGroup") + " ▾"
+						}
+						return label("unattended.advancedGroup") + " ▸"
+					}).Style(sectionTitleStyle)
+					mygoui.Text(label("unattended.advancedHint")).Style(mutedTextStyle)
+				})
+				reactiveStatusBadge(func() string {
+					key, _ := unattendedBadgeInfo(state.Get())
+					return label(key)
+				}, func() badgeTone {
+					_, tone := unattendedBadgeInfo(state.Get())
+					return tone
+				})
 			})
 
-			mygoui.Show(func() bool {
-				st := state.Get()
-				return st.Supported && st.NeedsRepair
-			}, func() {
-				mygoui.Button(label("unattended.action.repair")).
-					Label(label("unattended.action.repair")).
-					Disabled(busy.Get).
-					OnClick(func() { runInstall(true) })
+		mygoui.Show(expanded, func() {
+			mygoui.Column().Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
+				mygoui.Divider()
+				mygoui.Text(label("unattended.title")).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.Width(style.Fill))
+				mygoui.Text(label("unattended.description")).Style(mutedTextStyle, style.Width(style.Fill))
+
+				mygoui.Show(func() bool {
+					return strings.TrimSpace(state.Get().BinaryPath) != ""
+				}, func() {
+					mygoui.Text(func() string {
+						return t(s.tr, lang, "unattended.binaryPath", state.Get().BinaryPath)
+					}).Style(mutedTextStyle, style.Width(style.Fill))
+				})
+
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+					mygoui.Show(func() bool {
+						st := state.Get()
+						return st.Supported && !st.Installed && !st.NeedsRepair
+					}, func() {
+						mygoui.Button(label("unattended.action.enable")).
+							Label(label("unattended.action.enable")).
+							Disabled(busy.Get).
+							OnClick(func() { runInstall(false) })
+					})
+
+					mygoui.Show(func() bool {
+						st := state.Get()
+						return st.Supported && st.NeedsRepair
+					}, func() {
+						mygoui.Button(label("unattended.action.repair")).
+							Label(label("unattended.action.repair")).
+							Disabled(busy.Get).
+							OnClick(func() { runInstall(true) })
+					})
+
+					mygoui.Show(func() bool {
+						st := state.Get()
+						return st.Supported && (st.Installed || st.DaemonInstalled || st.AgentInstalled)
+					}, func() {
+						mygoui.Button(label("unattended.action.disable")).
+							Label(label("unattended.action.disable")).
+							Disabled(busy.Get).
+							OnClick(runUninstall)
+					})
+
+					mygoui.Show(func() bool {
+						return state.Get().Supported
+					}, func() {
+						mygoui.Button(label("unattended.action.refresh")).
+							Label(label("unattended.action.refresh")).
+							Disabled(busy.Get).
+							OnClick(refreshStatus)
+					})
+
+					mygoui.Show(busy.Get, func() {
+						mygoui.Text(label("unattended.busy")).Style(mutedTextStyle)
+					})
+				})
+
+				mygoui.Show(func() bool {
+					return feedback.Get() != ""
+				}, func() {
+					mygoui.Text(feedback.Get).Style(style.FontSize(12), style.Width(style.Fill), style.Dynamic(func() style.Attr {
+						tk := TokensFor(mygoui.Current().Theme().Dark)
+						if feedbackErr.Get() {
+							return style.TextColor(tk.Danger)
+						}
+						return style.TextColor(tk.TextMuted)
+					}))
+				})
+
+				mygoui.Column().Style(warningBox(10, 12), style.Width(style.Fill), style.Gap(4)).Children(func() {
+					mygoui.Text("• " + label("unattended.note.filevault")).Style(mutedTextStyle, style.Width(style.Fill))
+					mygoui.Text("• " + label("unattended.note.permissions")).Style(mutedTextStyle, style.Width(style.Fill))
+				})
 			})
-
-			mygoui.Show(func() bool {
-				st := state.Get()
-				return st.Supported && (st.Installed || st.DaemonInstalled || st.AgentInstalled)
-			}, func() {
-				mygoui.Button(label("unattended.action.disable")).
-					Label(label("unattended.action.disable")).
-					Disabled(busy.Get).
-					OnClick(runUninstall)
-			})
-
-			mygoui.Show(func() bool {
-				return state.Get().Supported
-			}, func() {
-				mygoui.Button(label("unattended.action.refresh")).
-					Label(label("unattended.action.refresh")).
-					Disabled(busy.Get).
-					OnClick(refreshStatus)
-			})
-
-			mygoui.Show(busy.Get, func() {
-				mygoui.Text(label("unattended.busy")).Style(mutedTextStyle)
-			})
-		})
-
-		mygoui.Show(func() bool {
-			return feedback.Get() != ""
-		}, func() {
-			mygoui.Text(feedback.Get).Style(style.FontSize(12), style.Width(style.Fill), style.Dynamic(func() style.Attr {
-				tk := TokensFor(mygoui.Current().Theme().Dark)
-				if feedbackErr.Get() {
-					return style.TextColor(tk.Danger)
-				}
-				return style.TextColor(tk.TextMuted)
-			}))
-		})
-
-		mygoui.Column().Style(warningBox(10, 12), style.Width(style.Fill), style.Gap(4)).Children(func() {
-			mygoui.Text("• " + label("unattended.note.filevault")).Style(mutedTextStyle, style.Width(style.Fill))
-			mygoui.Text("• " + label("unattended.note.permissions")).Style(mutedTextStyle, style.Width(style.Fill))
 		})
 	})
 }

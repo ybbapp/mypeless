@@ -8,29 +8,26 @@ import (
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 func renderHomePage(s *appState, lang domain.Language) {
 	mygoui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		mygoui.Column().Style(style.Width(style.Fill), style.Padding(22, 24), style.Gap(16)).Children(func() {
-			// Missing local components one-click install banner (shared with Config Center)
+		mygoui.Column().Style(style.Width(style.Fill), style.Padding(20, 24), style.Gap(14)).Children(func() {
+			// Missing local components one-click install banner
 			renderSyncMissingBanner(s, lang)
 
-			// Hero Capsule Card (with transparency badges & live transcript preview)
+			// 1. Compact Dictation Bar (status, mic/language quick switch, hotkey hint, waveform)
 			renderHomeCapsuleCard(s, lang)
 
-			// 2x2 Responsive Local & Cloud Readiness Card
-			renderHomeReadinessCard(s, lang)
+			// 2. 4-tile lightweight workbench control/entry grid (no nested box-in-box)
+			renderHomeWorkbenchGrid(s, lang)
 
-			// Direct LAN Phone Microphone Card (gracefully hidden when PhoneMic == nil)
-			if s.opts.PhoneMic != nil {
-				renderPhoneMicPanel(s, lang, false, mygoui.NewSignal(false))
-			}
-
-			// 3 Metric Cards
-			mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Gap(12)).Children(func() {
+			// 3. Compact 3-Metric Summary Strip
+			mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Gap(10)).Children(func() {
 				renderMetricCard(
 					t(s.tr, lang, "home.totalRecordings"),
 					func() string { return strconv.Itoa(s.stats.Get().TotalRecordings) },
@@ -45,7 +42,7 @@ func renderHomePage(s *appState, lang domain.Language) {
 				)
 			})
 
-			// Recent 5 History Entries
+			// 4. Recent Transcriptions Workspace (quick copy/replay + link to full History & Usage)
 			renderHomeRecentHistory(s, lang)
 		})
 	})
@@ -109,13 +106,13 @@ func resolveHomeModelBadge(snap domain.AppSnapshot) (label string, isAI bool) {
 
 func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 	icons := getIcons()
-	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(14)).Children(func() {
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Padding(14, 16), style.Gap(11)).Children(func() {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(12), style.Wrap(true)).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(12), style.Grow(1), style.MinWidth(240)).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(11), style.Grow(1), style.MinWidth(240)).Children(func() {
 				mygoui.Box().Style(
-					style.Width(44),
-					style.Height(44),
-					style.Radius(12),
+					style.Width(40),
+					style.Height(40),
+					style.Radius(11),
 					style.Align(style.Center),
 					style.Justify(style.Center),
 					style.NoShrink(true),
@@ -124,14 +121,14 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 						return style.Of(style.Background(bg), style.TextColor(fg))
 					}),
 				).Children(func() {
-					mygoui.Icon(icons.mic).Style(style.Width(20), style.Height(20))
+					mygoui.Icon(icons.mic).Style(style.Width(19), style.Height(19))
 				})
 
-				mygoui.Column().Style(style.Gap(5), style.Grow(1), style.Width(0)).Children(func() {
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
 						mygoui.Text(func() string {
 							return capsulePhaseLabel(s.tr, lang, s.snap.Get().Capsule)
-						}).Style(style.FontSize(16), style.FontWeight(style.Semibold))
+						}).Style(style.FontSize(15.5), style.FontWeight(style.Semibold))
 
 						mygoui.Show(func() bool {
 							cs := s.snap.Get().Capsule
@@ -145,26 +142,41 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 							)
 						})
 
-						reactiveStatusBadge(
-							func() string {
-								lbl, _ := audioSourceSummary(s, lang)
-								return lbl
-							},
-							func() badgeTone {
-								_, tn := audioSourceSummary(s, lang)
-								return tn
-							},
-						)
-						reactiveStatusBadge(
-							func() string {
-								lbl, _ := sttRouteSummary(s, lang)
-								return lbl
-							},
-							func() badgeTone {
-								_, tn := sttRouteSummary(s, lang)
-								return tn
-							},
-						)
+						// Clickable mic badge -> Voice & Models mic section
+						mygoui.ButtonBase().
+							Label(t(s.tr, lang, "settings.audioInput")).
+							OnClick(s.openMicSettings).
+							Style(style.Cursor(style.CursorPointer)).
+							Children(func() {
+								reactiveStatusBadge(
+									func() string {
+										lbl, _ := audioSourceSummary(s, lang)
+										return lbl
+									},
+									func() badgeTone {
+										_, tn := audioSourceSummary(s, lang)
+										return tn
+									},
+								)
+							})
+
+						// Clickable STT route badge -> Voice & Models engine section
+						mygoui.ButtonBase().
+							Label(t(s.tr, lang, "settings.speechRecognition")).
+							OnClick(func() { s.openSound("engine") }).
+							Style(style.Cursor(style.CursorPointer)).
+							Children(func() {
+								reactiveStatusBadge(
+									func() string {
+										lbl, _ := sttRouteSummary(s, lang)
+										return lbl
+									},
+									func() badgeTone {
+										_, tn := sttRouteSummary(s, lang)
+										return tn
+									},
+								)
+							})
 					})
 
 					mygoui.Text(func() string {
@@ -319,8 +331,8 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 		// Live audio waveform strip
 		waveBox := mygoui.Box().Style(
 			style.Width(style.Fill),
-			style.Height(34),
-			style.Radius(9),
+			style.Height(30),
+			style.Radius(8),
 			style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
 			style.BorderWidth(1),
 			style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
@@ -344,15 +356,16 @@ func renderMetricCard(label string, valueFn func() string) {
 		cardStyle,
 		style.Grow(1),
 		style.Width(0),
-		style.Gap(4),
-		style.Padding(14, 16),
+		style.Gap(3),
+		style.Padding(12, 15),
 	).Children(func() {
 		mygoui.Text(label).Style(smallLabelStyle)
-		mygoui.Text(valueFn).Style(style.FontSize(24), style.FontWeight(style.Bold), style.FontFeatures("tnum"))
+		mygoui.Text(valueFn).Style(style.FontSize(21), style.FontWeight(style.Bold), style.FontFeatures("tnum"))
 	})
 }
 
-type readinessCellSpec struct {
+type homeTileSpec struct {
+	icon        *mygoui.SVG
 	title       string
 	accessLabel string
 	tagFn       func() (string, badgeTone)
@@ -363,7 +376,11 @@ type readinessCellSpec struct {
 	onClick     func()
 }
 
-func renderHomeReadinessCard(s *appState, lang domain.Language) {
+func renderHomeWorkbenchGrid(s *appState, lang domain.Language) {
+	icons := getIcons()
+	cCtx, cCancel := context.WithCancel(s.ctx)
+	mygoui.OnCleanup(cCancel)
+
 	var initInstPtr *stt.OmniInstallerSnapshot
 	var initStPtr *stt.OmniStatus
 	if s.opts.Omni != nil {
@@ -376,8 +393,6 @@ func renderHomeReadinessCard(s *appState, lang domain.Language) {
 	omniStatusSig := mygoui.NewSignal(initStPtr)
 
 	if s.opts.Omni != nil {
-		cCtx, cCancel := context.WithCancel(s.ctx)
-		mygoui.OnCleanup(cCancel)
 		if ch := s.opts.Omni.SubscribeInstaller(cCtx); ch != nil {
 			s.runAsync(func() {
 				for snap := range ch {
@@ -404,53 +419,80 @@ func renderHomeReadinessCard(s *appState, lang domain.Language) {
 		}
 	}
 
+	profileSumSig := mygoui.NewSignal((*profile.Summary)(nil))
+	if s.opts.Profile != nil {
+		loadProfileSum := func() {
+			s.runAsync(func() {
+				sum := s.opts.Profile.Summary()
+				s.post(func() {
+					if cCtx.Err() == nil {
+						cp := sum
+						profileSumSig.Set(&cp)
+					}
+				})
+			})
+		}
+		loadProfileSum()
+		mygoui.Watch(s.vocabRevision.Get, func(_, _ int) { loadProfileSum() })
+	}
+
+	lastMaintSig := mygoui.NewSignal((*agentcli.MaintenanceRecord)(nil))
+	if s.opts.AgentCLI != nil {
+		loadLastMaint := func() {
+			s.runAsync(func() {
+				recs := s.opts.AgentCLI.MaintenanceHistory()
+				var latest *agentcli.MaintenanceRecord
+				if len(recs) > 0 {
+					cp := recs[0]
+					latest = &cp
+				}
+				s.post(func() {
+					if cCtx.Err() == nil {
+						lastMaintSig.Set(latest)
+					}
+				})
+			})
+		}
+		loadLastMaint()
+		mygoui.Watch(func() string {
+			st := s.session.Get()
+			return st.Task.Status + "|" + st.Task.FinishedAt.String()
+		}, func(_, _ string) { loadLastMaint() })
+	}
+
 	codexReady := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
 
-	speechCell := readinessCellSpec{
-		title:       t(s.tr, lang, "home.readiness.speech"),
-		accessLabel: t(s.tr, lang, "settings.speechRecognition"),
+	// Tile 1: Voice & Polish -> Voice & Models (Tab 0)
+	voicePolishTile := homeTileSpec{
+		icon:        icons.mic,
+		title:       t(s.tr, lang, "home.tile.voicePolish"),
+		accessLabel: t(s.tr, lang, "home.tile.voicePolish"),
 		tagFn: func() (string, badgeTone) {
-			cfg := s.snap.Get().Settings.STT
-			switch {
-			case cfg.Provider == domain.STTSGLangOmni:
+			cfg := s.snap.Get().Settings
+			if cfg.STT.Provider == domain.STTSGLangOmni {
 				if inst := omniInstSig.Get(); inst != nil && !inst.RuntimeInstalled {
 					return t(s.tr, lang, "home.readiness.notReadyTag"), toneWarning
 				}
-				return t(s.tr, lang, "home.readiness.localTag"), toneSuccess
-			case cfg.Provider == "" || cfg.Provider == domain.STTAppleSpeech:
-				return t(s.tr, lang, "home.readiness.systemTag"), toneNeutral
-			default:
-				return t(s.tr, lang, "home.readiness.cloudTag"), toneInfo
 			}
+			if cfg.AutoPolish && cfg.LLM.IsCodex() && !codexReady && s.opts.CodexAvailable != nil {
+				return t(s.tr, lang, "home.readiness.notReadyTag"), toneWarning
+			}
+			if cfg.STT.Provider == "" || cfg.STT.Provider == domain.STTAppleSpeech || cfg.STT.Provider == domain.STTSGLangOmni {
+				if !cfg.AutoPolish || cfg.LLM.IsCodex() {
+					return t(s.tr, lang, "home.readiness.localTag"), toneSuccess
+				}
+			}
+			return t(s.tr, lang, "home.readiness.cloudTag"), toneInfo
 		},
 		valueFn: func() string {
-			cfg := s.snap.Get().Settings.STT
-			if cfg.Provider == domain.STTSGLangOmni {
-				model := strings.TrimSpace(cfg.Model)
-				if model == "" {
-					model = "Qwen3-ASR-1.7B-4bit"
-				}
-				return "sglang-omni · " + strings.TrimPrefix(omniFriendlyModelName(model), "Qwen3-ASR ")
-			}
-			if cfg.ProviderID != "" {
-				for _, p := range s.listProviders() {
-					if p.ID == cfg.ProviderID {
-						if cfg.Model != "" {
-							return p.Name + " · " + cfg.Model
-						}
-						return p.Name
-					}
-				}
-			}
-			name := sttProviderName(s.tr, lang, cfg.Provider)
-			if cfg.Model != "" {
-				return fmt.Sprintf("%s · %s", name, cfg.Model)
-			}
-			return name
+			cfg := s.snap.Get().Settings
+			sttLabel := sttShortSummary(s, lang, cfg.STT)
+			polishLabel := polishShortSummary(s, lang, cfg)
+			return sttLabel + " · " + polishLabel
 		},
 		statusFn: func() string {
-			cfg := s.snap.Get().Settings.STT
-			if cfg.Provider == domain.STTSGLangOmni {
+			cfg := s.snap.Get().Settings
+			if cfg.STT.Provider == domain.STTSGLangOmni {
 				if inst := omniInstSig.Get(); inst != nil && !inst.RuntimeInstalled {
 					return t(s.tr, lang, "home.readiness.statusNotInstalled")
 				}
@@ -462,10 +504,12 @@ func renderHomeReadinessCard(s *appState, lang domain.Language) {
 						return t(s.tr, lang, "home.readiness.statusIdle")
 					}
 				}
-				return t(s.tr, lang, "home.readiness.statusStopped")
 			}
-			if cfg.Provider == "" || cfg.Provider == domain.STTAppleSpeech {
-				return t(s.tr, lang, "home.readiness.statusOffline")
+			if !cfg.AutoPolish {
+				return t(s.tr, lang, "home.dictationOnly")
+			}
+			if n := len(cfg.LLM.Fallbacks); n > 0 {
+				return t(s.tr, lang, "home.readiness.fallbackBadge", n)
 			}
 			return t(s.tr, lang, "home.readiness.statusConfigured")
 		},
@@ -479,223 +523,270 @@ func renderHomeReadinessCard(s *appState, lang domain.Language) {
 			return ""
 		},
 		onAction: func() { s.openConfigCenter(1, "") },
-		onClick:  func() { s.openSound("engine") },
+		onClick:  func() { s.openConfigCenter(0, "") },
 	}
 
-	agentCell := readinessCellSpec{
-		title: t(s.tr, lang, "home.readiness.localAgent"),
+	// Tile 2: AI Assistant -> full-width PageAgent subpage
+	aiAssistantTile := homeTileSpec{
+		icon:        icons.sparkle,
+		title:       t(s.tr, lang, "home.tile.aiAssistant"),
+		accessLabel: t(s.tr, lang, "home.tile.aiAssistant"),
 		tagFn: func() (string, badgeTone) {
-			if codexReady {
-				return t(s.tr, lang, "home.readiness.localTag"), toneSuccess
+			st := s.session.Get()
+			if st.Task.Status == "running" {
+				return t(s.tr, lang, "home.tile.agentRunning"), toneAccent
 			}
-			return t(s.tr, lang, "home.readiness.notReadyTag"), toneWarning
+			if st.Task.Status == "failed" {
+				return t(s.tr, lang, "agent.float.failedTitle"), toneWarning
+			}
+			if s.snap.Get().Settings.ProfileMaintenance.Enabled {
+				return t(s.tr, lang, "home.tile.agentScheduled"), toneSuccess
+			}
+			return t(s.tr, lang, "home.tile.agentIdle"), toneNeutral
 		},
 		valueFn: func() string {
-			if codexReady {
-				return trBi(lang, "Codex · Auto", "Codex · 自动")
+			st := s.session.Get()
+			if st.Task.Status == "running" {
+				return t(s.tr, lang, "agent.float.runningStage")
 			}
-			return t(s.tr, lang, "home.readiness.statusNotInstalled")
+			if rec := lastMaintSig.Get(); rec != nil {
+				changes := rec.RulesChanged + rec.WordsChanged
+				ts := formatTimestamp(s.tr, lang, rec.FinishedAt, s.opts.Now())
+				if changes > 0 {
+					summary := t(s.tr, lang, "home.tile.agentLastChanges", changes)
+					if ts != "" {
+						return ts + " · " + summary
+					}
+					return summary
+				}
+				noChanges := t(s.tr, lang, "agent.maintain.noChanges")
+				if ts != "" {
+					return ts + " · " + noChanges
+				}
+				return noChanges
+			}
+			return t(s.tr, lang, "home.tile.agentNoRuns")
 		},
 		statusFn: func() string {
+			cfg := s.snap.Get().Settings.ProfileMaintenance
+			if cfg.Enabled {
+				interval := labelForOption(profileMaintenanceIntervalOptions(lang), cfg.Interval)
+				if interval == "" {
+					interval = labelForOption(profileMaintenanceIntervalOptions(lang), "daily")
+				}
+				if tm := strings.TrimSpace(cfg.ScheduleTime); tm != "" {
+					return interval + " " + tm
+				}
+				return interval
+			}
 			if codexReady {
 				return t(s.tr, lang, "settings.localAgent.codexCliReady")
 			}
-			return t(s.tr, lang, "settings.localAgent.codexMissingTitle")
+			return t(s.tr, lang, "agent.maintain.button")
 		},
-		actionLabel: func() string {
-			if !codexReady {
-				return t(s.tr, lang, "home.readiness.viewInstall")
-			}
-			return ""
-		},
-		onAction: func() { s.openConfigCenter(1, "") },
-		onClick:  func() { s.openConfigCenter(1, "") },
+		onClick: func() { s.page.Set(PageAgent) },
 	}
 
-	polishCell := readinessCellSpec{
-		title: t(s.tr, lang, "home.readiness.polish"),
+	// Tile 3: Phone Link -> System & Devices -> Devices & Sync (Phone Mic section)
+	phoneLinkTile := homeTileSpec{
+		icon:        icons.phone,
+		title:       t(s.tr, lang, "home.tile.phoneLink"),
+		accessLabel: t(s.tr, lang, "home.tile.phoneLink"),
 		tagFn: func() (string, badgeTone) {
-			cfg := s.snap.Get().Settings
-			if !cfg.AutoPolish {
-				return t(s.tr, lang, "home.readiness.systemTag"), toneNeutral
+			if n := len(s.pendingPairItems.Get()); n > 0 {
+				return t(s.tr, lang, "home.tile.phonePending", n), toneAccent
 			}
-			if cfg.LLM.IsCodex() {
-				if !codexReady && s.opts.CodexAvailable != nil {
-					return t(s.tr, lang, "home.readiness.notReadyTag"), toneWarning
-				}
-				return t(s.tr, lang, "home.readiness.localTag"), toneSuccess
+			if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
+				return t(s.tr, lang, "home.tile.phoneConnected"), toneSuccess
 			}
-			return t(s.tr, lang, "home.readiness.cloudTag"), toneInfo
+			return t(s.tr, lang, "home.tile.phoneStandby"), toneNeutral
 		},
 		valueFn: func() string {
-			cfg := s.snap.Get().Settings
-			if !cfg.AutoPolish {
-				return t(s.tr, lang, "home.readiness.polishOff")
-			}
-			if cfg.LLM.IsCodex() {
-				return trBi(lang, "Codex (Local)", "Codex（本机）")
-			}
-			if cfg.LLM.ProviderID != "" {
-				for _, p := range s.listProviders() {
-					if p.ID == cfg.LLM.ProviderID {
-						if m := strings.TrimSpace(cfg.LLM.Model); m != "" {
-							return p.Name + " · " + m
-						}
-						return p.Name
+			if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
+				st := s.phoneState.Get()
+				for _, d := range s.phoneDevices.Get() {
+					if d.DeviceID == st.DeviceID && strings.TrimSpace(d.DeviceName) != "" {
+						return strings.TrimSpace(d.DeviceName)
 					}
 				}
-			}
-			if model := strings.TrimSpace(cfg.LLM.Model); model != "" {
-				return domain.FormatModelWithProvider(cfg.LLM.Provider, model, "", true)
-			}
-			if cached := strings.TrimSpace(cfg.LLM.CachedModel); cached != "" {
-				return domain.FormatModelWithProvider(cfg.LLM.Provider, cached, "", true)
-			}
-			if prov := domain.FormatProviderDisplayName(cfg.LLM.Provider); prov != "" {
-				return prov
-			}
-			return t(s.tr, lang, "home.enabled")
-		},
-		statusFn: func() string {
-			cfg := s.snap.Get().Settings
-			if !cfg.AutoPolish {
-				return t(s.tr, lang, "home.dictationOnly")
-			}
-			if n := len(cfg.LLM.Fallbacks); n > 0 {
-				return t(s.tr, lang, "home.readiness.fallbackBadge", n)
-			}
-			if cfg.LLM.IsCodex() {
-				return t(s.tr, lang, "settings.providers.keyOptional")
-			}
-			return t(s.tr, lang, "home.readiness.statusConfigured")
-		},
-		onClick: func() { s.openConfigCenter(0, "polish") },
-	}
-
-	micHotkeyCell := readinessCellSpec{
-		title:       t(s.tr, lang, "home.readiness.micHotkey"),
-		accessLabel: t(s.tr, lang, "settings.audioInput"),
-		tagFn: func() (string, badgeTone) {
-			if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
-				return t(s.tr, lang, "home.readiness.lanTag"), toneSuccess
-			}
-			return t(s.tr, lang, "home.readiness.localTag"), toneSuccess
-		},
-		valueFn: func() string {
-			snap := s.snap.Get()
-			hk, _ := findHotkeyBinding(snap.Settings.Hotkeys, domain.HotkeyPTT)
-			micName := t(s.tr, lang, "settings.systemDefault")
-			devs := s.audioDevs.Get()
-			selID := snap.Settings.AudioDeviceID
-			if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
-				for _, d := range devs {
-					if d.Remote && (d.ID == selID || (selID == "" && (d.Default || !hasPhysicalMic(devs)))) {
-						micName = t(s.tr, lang, "phoneMic.title")
-						break
-					}
-				}
-			} else if dev, ok := activeAudioDevice(devs, selID); ok {
-				micName = audioDeviceName(s, lang, dev)
-			}
-			return fmt.Sprintf("%s · %s", micName, formatHotkeyBinding(hk))
-		},
-		statusFn: func() string {
-			if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
 				return t(s.tr, lang, "home.readiness.statusPhoneConnected")
 			}
-			return t(s.tr, lang, "home.readiness.statusMicReady")
+			if devs := s.phoneDevices.Get(); len(devs) > 0 {
+				return t(s.tr, lang, "home.tile.phoneDevicesCount", len(devs))
+			}
+			return t(s.tr, lang, "home.tile.phoneNoDevice")
 		},
-		onClick: s.openMicSettings,
+		statusFn: func() string {
+			if pending := s.pendingPairItems.Get(); len(pending) > 0 {
+				return pending[0].DisplayName()
+			}
+			return t(s.tr, lang, "home.tile.phoneHint")
+		},
+		onClick: s.openPhonePairing,
 	}
 
-	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
-		// Header row
-		hRow(func() {
-			hRow(func() {
-				mygoui.Text(t(s.tr, lang, "home.readiness.title")).Style(sectionTitleStyle)
-				reactiveStatusBadge(func() string {
-					if n := len(s.depGaps.Get()); n > 0 {
-						return t(s.tr, lang, "home.readiness.pendingCount", n)
-					}
-					return t(s.tr, lang, "home.readiness.allReady")
-				}, func() badgeTone {
-					if len(s.depGaps.Get()) > 0 {
-						return toneWarning
-					}
-					return toneSuccess
-				})
-			}, style.Gap(8), style.Wrap(true))
-
-			mygoui.Button(t(s.tr, lang, "home.readiness.allConfig")).
-				Style(style.NoShrink(true)).
-				OnClick(func() { s.openConfigCenter(0, "") })
-		}, style.Justify(style.SpaceBetween), style.Wrap(true))
-
-		// Responsive 2x2 grid (>= 620px content width) vs single-column 4-card stack (< 620px)
-		mygoui.DynamicOn(func() bool {
-			return contentWidth(s) >= 620
-		}, func(wide bool) {
-			if wide {
-				mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
-					mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(10)).Children(func() {
-						renderReadinessCell(speechCell)
-						renderReadinessCell(agentCell)
-					})
-					mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(10)).Children(func() {
-						renderReadinessCell(polishCell)
-						renderReadinessCell(micHotkeyCell)
-					})
-				})
-				return
+	// Tile 4: Words & Rules -> PageScenes
+	wordsRulesTile := homeTileSpec{
+		icon:        icons.scenes,
+		title:       t(s.tr, lang, "home.tile.wordsRules"),
+		accessLabel: t(s.tr, lang, "home.tile.wordsRules"),
+		tagFn: func() (string, badgeTone) {
+			_, pending := s.vocabCounts()
+			if pending > 0 {
+				return t(s.tr, lang, "home.tile.wordsPending", pending), toneWarning
 			}
-			mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-				renderReadinessCell(speechCell)
-				renderReadinessCell(agentCell)
-				renderReadinessCell(polishCell)
-				renderReadinessCell(micHotkeyCell)
+			return t(s.tr, lang, "home.tile.wordsReady"), toneSuccess
+		},
+		valueFn: func() string {
+			totalWords, _ := s.vocabCounts()
+			ruleCount := len(s.appStyles.Get())
+			if sum := profileSumSig.Get(); sum != nil {
+				if sum.PinnedCount+sum.LearnedCount > totalWords {
+					totalWords = sum.PinnedCount + sum.LearnedCount
+				}
+				for _, r := range sum.SceneRules {
+					if r.Enabled {
+						ruleCount++
+					}
+				}
+				if sum.PolishActive {
+					ruleCount++
+				}
+			}
+			return t(s.tr, lang, "home.tile.wordsSummary", totalWords, ruleCount)
+		},
+		statusFn: func() string {
+			_, pending := s.vocabCounts()
+			if pending > 0 {
+				return t(s.tr, lang, "home.tile.wordsPendingHint")
+			}
+			return t(s.tr, lang, "scenes.rules.subtitle")
+		},
+		onClick: func() { s.openScenes(0) },
+	}
+
+	// Responsive 2x2 grid (>= 620px) vs 1-column stack (< 620px) directly with cardStyle (zero box-in-box)
+	mygoui.DynamicOn(func() bool {
+		return contentWidth(s) >= 620
+	}, func(wide bool) {
+		if wide {
+			mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+				mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(10)).Children(func() {
+					renderHomeTile(voicePolishTile, true)
+					renderHomeTile(aiAssistantTile, true)
+				})
+				mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(10)).Children(func() {
+					renderHomeTile(phoneLinkTile, true)
+					renderHomeTile(wordsRulesTile, true)
+				})
 			})
+			return
+		}
+		mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+			renderHomeTile(voicePolishTile, false)
+			renderHomeTile(aiAssistantTile, false)
+			renderHomeTile(phoneLinkTile, false)
+			renderHomeTile(wordsRulesTile, false)
 		})
 	})
 }
 
-func renderReadinessCell(cell readinessCellSpec) {
+func sttShortSummary(s *appState, lang domain.Language, cfg domain.STTConfig) string {
+	if cfg.Provider == domain.STTSGLangOmni {
+		model := strings.TrimSpace(cfg.Model)
+		if model == "" {
+			model = "Qwen3-ASR-1.7B-4bit"
+		}
+		return "Omni " + strings.TrimPrefix(omniFriendlyModelName(model), "Qwen3-ASR ")
+	}
+	if cfg.ProviderID != "" {
+		for _, p := range s.listProviders() {
+			if p.ID == cfg.ProviderID {
+				return p.Name
+			}
+		}
+	}
+	return sttProviderName(s.tr, lang, cfg.Provider)
+}
+
+func polishShortSummary(s *appState, lang domain.Language, cfg domain.Settings) string {
+	if !cfg.AutoPolish {
+		return t(s.tr, lang, "home.dictationOnly")
+	}
+	if cfg.LLM.IsCodex() {
+		return trBi(lang, "Codex (Local)", "Codex（本机）")
+	}
+	if cfg.LLM.ProviderID != "" {
+		for _, p := range s.listProviders() {
+			if p.ID == cfg.LLM.ProviderID {
+				if m := strings.TrimSpace(cfg.LLM.Model); m != "" {
+					return m
+				}
+				return p.Name
+			}
+		}
+	}
+	if model := strings.TrimSpace(cfg.LLM.Model); model != "" {
+		return domain.FormatModelWithProvider(cfg.LLM.Provider, model, "", true)
+	}
+	if cached := strings.TrimSpace(cfg.LLM.CachedModel); cached != "" {
+		return domain.FormatModelWithProvider(cfg.LLM.Provider, cached, "", true)
+	}
+	if prov := domain.FormatProviderDisplayName(cfg.LLM.Provider); prov != "" {
+		return prov
+	}
+	return t(s.tr, lang, "home.enabled")
+}
+
+func renderHomeTile(tile homeTileSpec, inRow bool) {
 	hover := mygoui.NewSignal(false)
-	lbl := cell.accessLabel
+	lbl := tile.accessLabel
 	if lbl == "" {
-		lbl = cell.title
+		lbl = tile.title
+	}
+	widthAttr := style.Width(style.Fill)
+	if inRow {
+		widthAttr = style.Of(style.Grow(1), style.Width(0))
 	}
 	mygoui.ButtonBase().
 		Label(lbl).
 		OnHover(hover.Set).
-		OnClick(cell.onClick).
+		OnClick(tile.onClick).
 		Style(
-			subtleCardStyle,
+			cardStyle,
 			style.Direction(style.Vertical),
 			style.Align(style.Start),
 			style.Justify(style.Start),
-			style.Grow(1),
-			style.Width(style.Fill),
-			style.Padding(11, 13),
-			style.Gap(6),
+			widthAttr,
+			style.Padding(13, 15),
+			style.Gap(7),
 			style.Cursor(style.CursorPointer),
-			style.Hover(style.Background(style.Palette.SurfaceHover)),
+			style.Hover(
+				style.Background(style.Palette.SurfaceHover),
+				style.BorderColor(style.LightDark(lightTokens.CardHoverBorder, darkTokens.CardHoverBorder)),
+			),
 		).
 		Children(func() {
-			// Top row: capability title + domain badge
+			// Top row: subtle icon + title + semantic status badge
 			mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6)).Children(func() {
-				mygoui.Text(cell.title).Style(style.FontSize(11.5), style.FontWeight(style.Medium), style.TextColor(style.Palette.TextMuted))
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+					if tile.icon != nil {
+						mygoui.Icon(tile.icon).Style(style.Width(14), style.Height(14), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+					}
+					mygoui.Text(tile.title).Style(style.FontSize(12), style.FontWeight(style.Medium), style.TextColor(style.Palette.TextMuted))
+				})
 				reactiveStatusBadge(func() string {
-					lbl, _ := cell.tagFn()
+					lbl, _ := tile.tagFn()
 					return lbl
 				}, func() badgeTone {
-					_, tn := cell.tagFn()
+					_, tn := tile.tagFn()
 					return tn
 				})
 			})
 
-			// Main value line
-			mygoui.Text(cell.valueFn).Style(
-				style.FontSize(13.5),
+			// Main summary line
+			mygoui.Text(tile.valueFn).Style(
+				style.FontSize(14),
 				style.FontWeight(style.Semibold),
 				style.Width(style.Fill),
 				style.SingleLine(true),
@@ -703,9 +794,9 @@ func renderReadinessCell(cell readinessCellSpec) {
 				style.Ellipsis("…"),
 			)
 
-			// Bottom micro row: status + optional action or hover chevron
+			// Bottom micro row: secondary detail + optional action or chevron
 			mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(6)).Children(func() {
-				mygoui.Text(cell.statusFn).Style(
+				mygoui.Text(tile.statusFn).Style(
 					style.FontSize(11.5),
 					style.TextColor(style.Palette.TextMuted),
 					style.Grow(1),
@@ -714,40 +805,47 @@ func renderReadinessCell(cell readinessCellSpec) {
 					style.MaxLines(1),
 					style.Ellipsis("…"),
 				)
-				if cell.actionLabel != nil && cell.onAction != nil {
-					mygoui.Show(func() bool { return cell.actionLabel() != "" }, func() {
-						mygoui.Button(cell.actionLabel).
+				if tile.actionLabel != nil && tile.onAction != nil {
+					mygoui.Show(func() bool { return tile.actionLabel() != "" }, func() {
+						mygoui.Button(tile.actionLabel).
 							Style(style.Padding(2, 8), style.FontSize(11), style.NoShrink(true)).
-							OnClick(cell.onAction)
+							OnClick(tile.onAction)
 					}, func() {
-						mygoui.Show(hover, func() {
-							mygoui.Text("›").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-						})
+						mygoui.Text("›").Style(style.FontSize(13), style.NoShrink(true), style.Dynamic(func() style.Attr {
+							if hover.Get() {
+								return style.TextColor(style.Palette.Text)
+							}
+							return style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle))
+						}))
 					})
 				} else {
-					mygoui.Show(hover, func() {
-						mygoui.Text("›").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-					})
+					mygoui.Text("›").Style(style.FontSize(13), style.NoShrink(true), style.Dynamic(func() style.Attr {
+						if hover.Get() {
+							return style.TextColor(style.Palette.Text)
+						}
+						return style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle))
+					}))
 				}
 			})
 		})
 }
 
 func renderHomeRecentHistory(s *appState, lang domain.Language) {
-	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(10)).Children(func() {
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "history.title")).Style(sectionTitleStyle)
-			mygoui.Button(t(s.tr, lang, "capsule.menu.history")).OnClick(func() {
-				s.page.Set(PageHistory)
-			})
+	icons := getIcons()
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(8)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "home.recent.title")).Style(sectionTitleStyle)
+			mygoui.Button(t(s.tr, lang, "home.recent.viewAll")).
+				Label(t(s.tr, lang, "home.recent.viewAll")).
+				OnClick(func() { s.page.Set(PageHistory) })
 		})
 
 		mygoui.Show(func() bool { return len(s.recentHistory.Get()) == 0 }, func() {
-			mygoui.Column().Style(subtleCardStyle, style.Width(style.Fill), style.Align(style.Center), style.Padding(20)).Children(func() {
+			mygoui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(18, 12)).Children(func() {
 				mygoui.Text(t(s.tr, lang, "home.noHistory")).Style(mutedTextStyle)
 			})
 		}, func() {
-			mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+			mygoui.Column().Style(style.Width(style.Fill), style.Gap(0)).Children(func() {
 				mygoui.For(s.recentHistory, func(e domain.HistoryEntry) int64 { return e.ID }, func(entry domain.HistoryEntry) {
 					polishStatus := entry.EffectivePolishStatus()
 					display := historyDisplayText(entry, polishStatus)
@@ -763,52 +861,95 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 					}
 					metaLine := strings.Join(metaParts, " · ")
 
-					mygoui.Row().Style(
-						subtleCardStyle,
+					mygoui.Column().Style(
 						style.Width(style.Fill),
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Justify(style.SpaceBetween),
-						style.Gap(12),
+						style.BorderWidth(1, 0, 0, 0),
+						style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+						style.Padding(10, 2),
 					).Children(func() {
-						mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
-							mygoui.Text(display).Style(style.FontSize(13.5), style.LineHeight(1.45), style.MaxLines(2), style.Ellipsis("…"), style.Width(style.Fill))
-							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-								if metaLine != "" {
-									mygoui.Text(metaLine).Style(mutedTextStyle, style.FontFeatures("tnum"))
-								}
-								switch polishStatus {
-								case domain.PolishFailed:
-									renderHistoryPill(historyCardPill{
-										label:    t(s.tr, lang, "history.polishStatus.failedShort"),
-										tone:     toneWarning,
-										dot:      true,
-										bordered: true,
-									})
-								case domain.PolishSkipped:
-									renderHistoryPill(historyCardPill{
-										label: t(s.tr, lang, "history.polishStatus.skipped"),
-										tone:  toneNeutral,
-									})
-								case domain.PolishDone:
-									if entry.Mode == domain.HotkeyTranslate || entry.SceneID == string(domain.SceneTranslation) {
+						mygoui.Row().Style(
+							style.Width(style.Fill),
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.SpaceBetween),
+							style.Gap(12),
+						).Children(func() {
+							mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+								mygoui.Text(display).Style(style.FontSize(13.5), style.LineHeight(1.45), style.MaxLines(2), style.Ellipsis("…"), style.Width(style.Fill))
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+									if metaLine != "" {
+										mygoui.Text(metaLine).Style(mutedTextStyle, style.FontFeatures("tnum"))
+									}
+									switch polishStatus {
+									case domain.PolishFailed:
 										renderHistoryPill(historyCardPill{
-											label: t(s.tr, lang, "scenes.builtin.translation"),
-											tone:  toneAccent,
+											label:    t(s.tr, lang, "history.polishStatus.failedShort"),
+											tone:     toneWarning,
+											dot:      true,
+											bordered: true,
 										})
-									} else if !isDefaultPolishScene(s.tr, entry.SceneID, entry.SceneName) {
-										if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+									case domain.PolishSkipped:
+										renderHistoryPill(historyCardPill{
+											label: t(s.tr, lang, "history.polishStatus.skipped"),
+											tone:  toneNeutral,
+										})
+									case domain.PolishDone:
+										if entry.Mode == domain.HotkeyTranslate || entry.SceneID == string(domain.SceneTranslation) {
 											renderHistoryPill(historyCardPill{
-												label: name,
+												label: t(s.tr, lang, "scenes.builtin.translation"),
 												tone:  toneAccent,
 											})
+										} else if !isDefaultPolishScene(s.tr, entry.SceneID, entry.SceneName) {
+											if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+												renderHistoryPill(historyCardPill{
+													label: name,
+													tone:  toneAccent,
+												})
+											}
 										}
 									}
-								}
+								})
 							})
-						})
-						mygoui.Button(t(s.tr, lang, "common.copy")).Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).Style(style.NoShrink(true)).OnClick(func() {
-							s.copyText(display)
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
+								if strings.TrimSpace(entry.AudioPath) != "" && s.opts.HistoryAudioPlayer != nil {
+									eID := entry.ID
+									audioPath := entry.AudioPath
+									mygoui.ButtonBase().
+										Label(func() string {
+											if s.playingAudioID.Get() == eID {
+												return fmt.Sprintf("%s %d", t(s.tr, lang, "history.stopAudio"), eID)
+											}
+											return fmt.Sprintf("%s %d", t(s.tr, lang, "history.playAudio"), eID)
+										}).
+										OnClick(func() { s.toggleHistoryAudio(eID, audioPath) }).
+										Style(
+											style.Direction(style.Horizontal),
+											style.Align(style.Center),
+											style.Justify(style.Center),
+											style.Padding(5, 8),
+											style.Radius(7),
+											style.BorderWidth(1),
+											style.BorderColor(style.Palette.Border),
+											style.Background(style.Palette.Surface),
+											style.Cursor(style.CursorPointer),
+											style.Hover(style.Background(style.Palette.SurfaceHover)),
+											style.NoShrink(true),
+										).
+										Children(func() {
+											mygoui.DynamicOn(func() bool { return s.playingAudioID.Get() == eID }, func(playing bool) {
+												if playing {
+													mygoui.Icon(icons.stop).Style(style.Width(12), style.Height(12), style.TextColor(style.Palette.Accent))
+												} else {
+													mygoui.Icon(icons.play).Style(style.Width(12), style.Height(12), style.TextColor(style.Palette.TextMuted))
+												}
+											})
+										})
+								}
+								mygoui.Button(t(s.tr, lang, "common.copy")).
+									Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
+									Style(style.NoShrink(true)).
+									OnClick(func() { s.copyText(display) })
+							})
 						})
 					})
 				})

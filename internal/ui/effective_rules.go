@@ -44,7 +44,17 @@ type effectiveRuleRow struct {
 	dbRuleName   string
 }
 
-func renderScenesPage(s *appState, lang domain.Language) {
+func renderScenesPage(s *appState, lang domain.Language, tabIndex int) {
+	if tabIndex == 0 {
+		mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
+			if editor := s.vocabEditor(); editor != nil {
+				renderVocabularyPanel(s, lang, editor)
+			} else {
+				mygoui.Text(t(s.tr, lang, "settings.profile.uninitialized")).Style(mutedTextStyle)
+			}
+		})
+		return
+	}
 	cardCtx, cardCancel := context.WithCancel(s.ctx)
 	mygoui.OnCleanup(cardCancel)
 
@@ -132,7 +142,8 @@ func renderScenesPage(s *appState, lang domain.Language) {
 	})
 
 	renderEffectiveRulesCard(s, lang, summarySig, changedFilesSig, runStateSig)
-	renderProfileAndVocabCard(s, lang, summarySig, summaryLoaded, loadSummary)
+	renderWritingContextCard(s, lang)
+	renderProfileDirCard(s, lang, summarySig, summaryLoaded, loadSummary)
 }
 
 func renderEffectiveRulesCard(

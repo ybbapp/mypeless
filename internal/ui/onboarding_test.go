@@ -133,7 +133,7 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	}
 	syncClick(t, tt, "Start with Defaults")
 	waitFor(t, tt, "home", func() bool {
-		return tt.HasText("Local & Cloud Status")
+		return tt.HasText("Voice & Polish")
 	})
 	if tt.HasText("Permission setup") || !ctrl.Snapshot().Settings.OnboardingComplete {
 		t.Fatal(tt.Texts())
@@ -151,7 +151,7 @@ func TestOnboardingLater(t *testing.T) {
 	}
 	syncClick(t, tt, "Set Up Later")
 	waitFor(t, tt, "home with reminder", func() bool {
-		return tt.HasText("Local & Cloud Status") && tt.HasText("Fix permissions") && !tt.HasText("Permission setup")
+		return tt.HasText("Voice & Polish") && tt.HasText("Fix permissions") && !tt.HasText("Permission setup")
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -252,7 +252,7 @@ func TestChineseTrialNextAndDefaults(t *testing.T) {
 		t.Fatalf("defaults fill %v, want primary %v", got, primary)
 	}
 	syncClick(t, tt, "先用默认设置，直接开始")
-	waitFor(t, tt, "home", func() bool { return tt.HasText("本机能力状态") })
+	waitFor(t, tt, "home", func() bool { return tt.HasText("语音与润色") })
 }
 
 func TestTrialNoMicrophoneActions(t *testing.T) {

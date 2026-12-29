@@ -80,6 +80,7 @@ func TestPageScenesMergedEffectiveRulesAndExpand(t *testing.T) {
 	opts.Profile = prof
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1100, 1800)
+	syncClick(t, tt, "Writing Rules")
 
 	waitFor(t, tt, "merged rules rendered", func() bool {
 		return tt.HasText("Active writing rules") &&
@@ -152,6 +153,7 @@ func TestPageScenesAskAIToAdjustAndReload(t *testing.T) {
 	opts.Profile = prof
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1100, 1400)
+	syncClick(t, tt, "写作规则")
 
 	waitFor(t, tt, "wechat rule ready", func() bool {
 		return tt.HasText("微信") && tt.HasText("让 AI 调整")

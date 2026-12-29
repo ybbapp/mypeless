@@ -174,7 +174,7 @@ func TestUsageRecentListFormatsFormalModelWithProvider(t *testing.T) {
 	}
 
 	view := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 860)
-	syncClick(t, view, "用量与费用")
+	syncClick(t, view, "用量统计")
 	waitFor(t, view, "usage recent toggle visible", func() bool {
 		return view.HasText("最近 20 条消耗明细")
 	})

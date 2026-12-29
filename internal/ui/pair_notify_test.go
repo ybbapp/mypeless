@@ -266,7 +266,7 @@ func TestHandlePairNotificationClickRouting(t *testing.T) {
 
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 880)
 	waitFor(t, tt, "navigated to pairing card", func() bool {
-		return tt.HasText("局域网手机麦") && tt.HasText("手机局域网配对")
+		return tt.HasText("局域网手机麦") && tt.HasText("多设备与同步")
 	})
 
 	// Warm click from Home switches back to Config Center pairing card.

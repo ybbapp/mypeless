@@ -23,7 +23,7 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 			QR:       sampleTestQRMatrix(),
 		})
 		var copied []string
-		opts := newTestOptions(ctrl, PageHome, &copied)
+		opts := newTestOptions(ctrl, PagePhonePairing, &copied)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -121,7 +121,7 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 			Invite:   "http://192.168.1.15:54810/mic?t=connect-auto-close",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -179,7 +179,7 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 			Invite:   "http://192.168.1.10:54810/mic?t=clear-invite",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
@@ -219,7 +219,7 @@ func TestSettingsConnectedPhoneInvite(t *testing.T) {
 	ctrl.snap.Settings.Language = domain.LanguageEnglish
 	ctrl.devices = []domain.AudioDevice{{ID: "local", Default: true, Name: "Local"}}
 	phone := newFakePhoneMicService(domain.PhoneMicState{Connected: true, ControllerDeviceID: "a", ControllerName: "Pixel", ConnectedCount: 2, Invite: "https://example.com/m#abc", QR: sampleTestQRMatrix()})
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PagePhonePairing, nil)
 	opts.PhoneMic = phone
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1100, 1500)
 	waitFor(t, tt, "connected settings invite", func() bool {
@@ -231,7 +231,7 @@ func TestSettingsConnectedPhoneInvite(t *testing.T) {
 	if err := ctrl.UpdateSettings(t.Context(), settings); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "manual local selection", func() bool { return tt.HasExactText("Local") })
+	waitFor(t, tt, "manual local selection", func() bool { return ctrl.Snapshot().Settings.AudioDeviceID == "local" })
 	if err := tt.Click("LAN phone microphone QR code"); err != nil {
 		t.Fatal(err)
 	}

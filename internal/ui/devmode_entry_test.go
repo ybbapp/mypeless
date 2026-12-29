@@ -122,10 +122,10 @@ func TestSettingsAboutCardReleaseDevModeLogoEntryAndSwitch(t *testing.T) {
 	opts.Updater = nil // About card must still render even without Updater!
 	opts.AppVersion = "0.3.202"
 
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 	tt.Frame()
-	if err := tt.Click("同步与多设备"); err != nil {
-		t.Fatalf("click sync tab failed: %v; texts=%v", err, tt.Texts())
+	if err := tt.Click("常规与权限"); err != nil {
+		t.Fatalf("click general tab failed: %v; texts=%v", err, tt.Texts())
 	}
 	waitFor(t, tt, "about card visible without updater", func() bool {
 		_, ok := tt.Find("Mypeless Logo")
@@ -180,10 +180,10 @@ func TestSettingsAboutCardDebugBuildHint(t *testing.T) {
 	opts.Updater = nil
 	opts.AppVersion = "0.3.202"
 
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 	tt.Frame()
-	if err := tt.Click("同步与多设备"); err != nil {
-		t.Fatalf("click sync tab failed: %v", err)
+	if err := tt.Click("常规与权限"); err != nil {
+		t.Fatalf("click general tab failed: %v", err)
 	}
 	waitFor(t, tt, "debug build hint visible", func() bool {
 		return tt.HasText("开发者调试模式") && tt.HasText("当前为 Debug 构建，调试诊断默认开启。")

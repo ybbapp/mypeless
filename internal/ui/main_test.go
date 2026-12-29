@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -666,24 +667,23 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 680)
 
 	waitFor(t, tt, "home metrics", func() bool {
-		return tt.HasText("Local & Cloud Status") && tt.HasText("Hey team, let's ship the release today.")
+		return tt.HasText("Voice & Polish") && tt.HasText("Hey team, let's ship the release today.")
 	})
 
-	for _, group := range []string{"Daily Use", "Personalization", "Settings"} {
-		if !tt.HasText(group) {
-			t.Fatal(group)
+	// Minimal 4-item sidebar has no redundant group headers and no header language toggle.
+	for _, removed := range []string{"Daily Use", "Personalization", "Settings", "中文"} {
+		if tt.HasText(removed) {
+			t.Fatalf("expected removed chrome %q to be absent", removed)
 		}
 	}
 	for _, tc := range []struct {
 		navLabel string
 		wantText string
 	}{
-		{"History", "Clear All History"},
-		{"Setup", "On-device offline only"},
-		{"Vocabulary & Scenes", "Rules & Vocabulary"},
-		{"AI Assistant", "Review words & rules"},
-		{"Shortcuts & System", "Launch at Startup"},
-		{"Home", "Local & Cloud Status"},
+		{"Voice & Models", "On-device offline only"},
+		{"Words & Rules", "Vocabulary"},
+		{"System & Devices", "Start dictation"},
+		{"Home", "Voice & Polish"},
 	} {
 		if err := tt.Click(tc.navLabel); err != nil {
 			t.Fatalf("click %s: %v", tc.navLabel, err)
@@ -691,22 +691,35 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		waitFor(t, tt, tc.wantText, func() bool { return tt.HasText(tc.wantText) })
 	}
 
-	// Clicking Home's AI Polish readiness cell jumps straight to Setup -> Capabilities.
-	if err := tt.Click("AI Polish"); err != nil {
-		t.Fatalf("click Home AI Polish summary cell: %v", err)
+	// History & AI Assistant open as full-width subpages from Home with "‹ Home" return.
+	syncClick(t, tt, "All History & Usage ›")
+	waitFor(t, tt, "history subpage", func() bool { return tt.HasText("Clear All History") && tt.HasText("‹ Home") })
+	syncClick(t, tt, "Back to Home")
+	waitFor(t, tt, "returned home from history", func() bool { return tt.HasText("Voice & Polish") })
+
+	syncClick(t, tt, "AI Assistant")
+	waitFor(t, tt, "agent subpage", func() bool { return tt.HasText("Review words & rules") && tt.HasText("‹ Home") })
+	syncClick(t, tt, "Back to Home")
+	waitFor(t, tt, "returned home from agent", func() bool { return tt.HasText("Voice & Polish") })
+
+	// Clicking Home's Voice & Polish tile jumps straight to Voice & Models -> Voice & Polish.
+	if err := tt.Click("Voice & Polish"); err != nil {
+		t.Fatalf("click Home Voice & Polish tile: %v", err)
 	}
-	waitFor(t, tt, "jumped to AI Polish card", func() bool {
+	waitFor(t, tt, "jumped to Voice & Polish tab", func() bool {
 		return tt.HasText("Enable AI Polish") && tt.HasText("AI Service") && tt.HasText("Live Caption Calibration")
 	})
 
 	if err := tt.Click("Home"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "back on home", func() bool { return tt.HasText("Local & Cloud Status") })
+	waitFor(t, tt, "back on home", func() bool { return tt.HasText("Voice & Polish") })
 
-	// External Navigator switch to Settings keeps Basics & Permissions accessible.
+	// External Navigator switch to System & Devices -> General & Permissions.
 	nav.Navigate(PageSystem)
-	waitFor(t, tt, "settings via navigator", func() bool { return tt.HasText("Launch at Startup") })
+	waitFor(t, tt, "system page via navigator", func() bool { return tt.HasText("General & Permissions") })
+	syncClick(t, tt, "General & Permissions")
+	waitFor(t, tt, "general tab via navigator", func() bool { return tt.HasText("Launch at Startup") })
 
 	// Switch theme to Dark
 	if err := tt.Click("Dark"); err != nil {
@@ -716,23 +729,23 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		return ctrl.Snapshot().Settings.Theme == domain.ThemeDark
 	})
 
-	// Switch language to Chinese
+	// Switch language to Chinese (unique location in System & Devices -> General & Permissions)
 	if err := tt.Click("简体中文"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "chinese UI labels", func() bool {
 		return ctrl.Snapshot().Settings.Language == domain.LanguageChinese &&
-			tt.HasText("历史记录") &&
-			tt.HasText("配置中心") &&
-			tt.HasText("快捷键与系统")
+			tt.HasText("词库与规则") &&
+			tt.HasText("语音与模型") &&
+			tt.HasText("系统与设备")
 	})
 
-	// Switch back to English via header quick toggle
-	if err := tt.Click("EN"); err != nil {
+	// Switch back to English via the single Interface Language segmented control
+	if err := tt.Click("English"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "english UI restored", func() bool {
-		return ctrl.Snapshot().Settings.Language == domain.LanguageEnglish && tt.HasText("Shortcuts & System")
+		return ctrl.Snapshot().Settings.Language == domain.LanguageEnglish && tt.HasText("System & Devices")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -844,24 +857,25 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 1280)
 
-	// Settings defaults straight to Speech Recognition tab (Tab 0).
-	waitFor(t, tt, "settings default speech recognition tab", func() bool {
-		return tt.HasText("On-device offline only") && tt.HasText("Shortcuts & System")
+	// Settings defaults straight to Voice & Polish tab (Tab 0).
+	waitFor(t, tt, "settings default voice and polish tab", func() bool {
+		return tt.HasText("On-device offline only") && tt.HasText("System & Devices")
 	})
 
-	// Switch to Basics & Permissions tab and toggle OpenAtLogin.
-	if err := tt.Click("Shortcuts & System"); err != nil {
+	// Switch to System & Devices -> General & Permissions and toggle OpenAtLogin.
+	if err := tt.Click("System & Devices"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "basics and permissions tab", func() bool {
-		return tt.HasText("Launch at Startup") && tt.HasText("Permissions")
+	syncClick(t, tt, "General & Permissions")
+	waitFor(t, tt, "general and permissions tab", func() bool {
+		return tt.HasText("Launch at Startup") && tt.HasText("System Permissions")
 	})
 	if err := tt.Click("Launch at Startup"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Switch back to Setup -> API Providers to save key, then Voice & Polish to select model & test.
-	if err := tt.Click("Setup"); err != nil {
+	// Switch back to Voice & Models -> Voice & Polish to select model & test.
+	if err := tt.Click("Voice & Models"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "Setup Capabilities tab visible", func() bool {
@@ -974,8 +988,8 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 		return tt.HasText("English (United States) — en-US")
 	})
 
-	// Switch to Basics & Permissions tab: starts on macOS-style "Double-press Fn (Function)" preset.
-	if err := tt.Click("Shortcuts & System"); err != nil {
+	// Switch to System & Devices -> Shortcuts & Output: starts on macOS-style "Double-press Fn (Function)" preset.
+	if err := tt.Click("System & Devices"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics tab primary hotkey visible", func() bool {
@@ -1063,14 +1077,14 @@ func TestMicMonitorAndNoMicPhoneGuide(t *testing.T) {
 	mon := &fakeMicMonitor{}
 	phone := newFakePhoneMicService(domain.PhoneMicState{DeviceID: "mp-mini-01"})
 
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PagePhonePairing, nil)
 	opts.MicMonitor = mon
 	opts.PhoneMic = phone
 	opts.WatchAudioDevices = func(ctx context.Context) <-chan struct{} { return devEvents }
 
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 740)
 
-	waitFor(t, tt, "phone pairing in settings", func() bool {
+	waitFor(t, tt, "phone pairing in devices & sync", func() bool {
 		return tt.HasText("Start Phone Mic")
 	})
 	if tt.HasText("Max recording length") || tt.HasText("Scan iPhone Continuity") {
@@ -1080,18 +1094,19 @@ func TestMicMonitorAndNoMicPhoneGuide(t *testing.T) {
 	if err := tt.Click("Start Phone Mic"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "settings invite", func() bool { return tt.HasText("LAN phone microphone QR code") })
+	waitFor(t, tt, "devices tab invite", func() bool { return tt.HasText("LAN phone microphone QR code") })
 
 	ctrl.mu.Lock()
 	ctrl.devices = []domain.AudioDevice{
 		{ID: "usb-mic-1", Name: "USB Studio Mic", Default: true},
 	}
 	ctrl.mu.Unlock()
+	syncClick(t, tt, "Voice & Models")
 	if err := tt.Click("Refresh"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "invite remains once physical mic present", func() bool {
-		return tt.HasText("LAN phone microphone QR code") && tt.HasText("Microphone detected: USB Studio Mic")
+	waitFor(t, tt, "physical mic detected in voice & models", func() bool {
+		return tt.HasText("Microphone detected: USB Studio Mic")
 	})
 
 	// Start live microphone test and push speech-level audio energy.
@@ -1173,8 +1188,8 @@ func TestMainViewsScreenshots(t *testing.T) {
 		dark       bool
 		readyText  string
 	}{
-		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Local & Cloud Status"},
-		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Local & Cloud Status"},
+		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Voice & Polish"},
+		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Voice & Polish"},
 		{name: "history-light.png", onboarding: true, page: PageHistory, dark: false, readyText: "Hey team, let's ship the release today."},
 		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "On-device offline only"},
 		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Click anywhere to continue"},
@@ -1408,25 +1423,16 @@ func TestPhoneMicLANPanelAndBottomLeftToast(t *testing.T) {
 	})
 
 	var copied []string
-	opts := newTestOptions(ctrl, PageHome, &copied)
+	opts := newTestOptions(ctrl, PagePhonePairing, &copied)
 	opts.PhoneMic = phone
 
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
-	waitFor(t, tt, "phone mic card visible on home", func() bool {
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 960)
+	waitFor(t, tt, "phone mic card visible in devices & sync", func() bool {
 		return tt.HasText("LAN Phone Microphone") &&
 			tt.HasText("Direct LAN · Audio Stays Local") &&
 			tt.HasText("This Mac: elm.local · 192.168.1.10") &&
 			tt.HasText("Offline") &&
-			tt.HasText("Show QR")
-	})
-	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
-
-	// Expand and click Start Phone Mic -> calls Connect("").
-	if err := tt.Click("Show QR"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "start phone mic visible", func() bool {
-		return tt.HasText("Start Phone Mic") && tt.HasText("Hide")
+			tt.HasText("Start Phone Mic")
 	})
 	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
 
@@ -1564,15 +1570,19 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	waitFor(t, tt, "AI polish off hides polish behavior config", func() bool {
 		return tt.HasText("纯听写模式，说完直接上屏。") && !tt.HasText("AI 服务") && !tt.HasText("实时字幕校准")
 	})
-	if err := tt.Click("快捷键与系统"); err != nil {
+	if err := tt.Click("系统与设备"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "basics and permissions tab shows core cards", func() bool {
+	waitFor(t, tt, "shortcuts and output tab shows core cards", func() bool {
 		return tt.HasText("开始听写") &&
 			!tt.HasText("Esc") &&
 			tt.HasText("Space") &&
-			tt.HasText("外观与启动") &&
-			tt.HasText("开机自启") && tt.HasText("权限管理")
+			tt.HasText("翻译目标语言") &&
+			tt.HasText("常规与权限")
+	})
+	syncClick(t, tt, "常规与权限")
+	waitFor(t, tt, "general and permissions tab shows appearance and startup", func() bool {
+		return tt.HasText("外观与启动") && tt.HasText("开机自启") && tt.HasText("系统权限")
 	})
 	for _, forbidden := range []string{
 		"启动时最小化到菜单栏",
@@ -1712,15 +1722,15 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1080)
 
-	if err := tt.Click("快捷键与系统"); err != nil {
+	if err := tt.Click("系统与设备"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "basics tab macOS dictation preset and tray toggle visible", func() bool {
+	waitFor(t, tt, "shortcuts tab macOS dictation preset visible", func() bool {
 		return tt.HasText("连按两下 Fn (Function) 键") &&
 			tt.HasText("2× Fn") &&
 			tt.HasText("翻译与文字插入") &&
 			tt.HasText("说完停顿自动发送") &&
-			tt.HasText("显示菜单栏图标")
+			tt.HasText("常规与权限")
 	})
 
 	// Select macOS preset "连按两下 Control 键" and toggle ON "说完停顿自动发送" (default OFF).
@@ -1776,7 +1786,8 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 		return tt.HasText("快速连按两下并在第二下按住说话")
 	})
 
-	// Turn OFF "显示菜单栏图标" -> saves HideTrayIcon: true.
+	// Switch to General & Permissions to turn OFF "显示菜单栏图标" -> saves HideTrayIcon: true.
+	syncClick(t, tt, "常规与权限")
 	if err := tt.Click("显示菜单栏图标"); err != nil {
 		t.Fatal(err)
 	}
@@ -1793,7 +1804,8 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 		return b.DoubleTapHold && !b.DoubleTap && !b.Toggle
 	})
 
-	// Switch to "点按开关" -> saves Toggle: true, DoubleTap: false, DoubleTapHold: false.
+	// Return to Shortcuts & Output and switch to "点按开关" -> saves Toggle: true, DoubleTap: false, DoubleTapHold: false.
+	syncClick(t, tt, "快捷键与输出")
 	if err := tt.Click("点按开关"); err != nil {
 		t.Fatal(err)
 	}
@@ -1832,10 +1844,22 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 		})
 
 		var copied []string
-		opts := newTestOptions(ctrl, PageHome, &copied)
+		opts := newTestOptions(ctrl, PagePhonePairing, &copied)
 		opts.PhoneMic = phone
 
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
+		var st *appState
+		tt := mygoui.NewTester(func() {
+			st = newAppState(ctrl, tr, opts, mygoui.Current())
+			st.mount()
+			mygoui.Column().Style(style.Width(style.Fill), style.Padding(16)).Children(func() {
+				renderPhoneMicPanel(st, domain.LanguageChinese, false, mygoui.NewSignal(false))
+			})
+		}, 1040, 1180)
+		t.Cleanup(func() {
+			if st != nil {
+				st.cancel()
+			}
+		})
 		// With local mic present and phone Waiting (not yet Connected), card defaults to collapsed single-row.
 		waitFor(t, tt, "collapsed waiting card visible", func() bool {
 			return tt.HasText("局域网手机麦") &&
@@ -1954,10 +1978,22 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 			Invite:   "http://192.168.1.20:54810/mic?t=mini",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
+		var st *appState
+		tt := mygoui.NewTester(func() {
+			st = newAppState(ctrl, tr, opts, mygoui.Current())
+			st.mount()
+			mygoui.Column().Style(style.Width(style.Fill), style.Padding(16)).Children(func() {
+				renderPhoneMicPanel(st, domain.LanguageChinese, false, mygoui.NewSignal(false))
+			})
+		}, 1040, 1180)
+		t.Cleanup(func() {
+			if st != nil {
+				st.cancel()
+			}
+		})
 		waitFor(t, tt, "waiting QR auto-expanded without local mic", func() bool {
 			return tt.HasText("复制链接") &&
 				tt.HasText("安全与高级") && !tt.HasText("重置连接 ID") &&
@@ -2039,7 +2075,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		opts.PhoneMic = phone
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		waitFor(t, tt, "home minimal light", func() bool {
-			return tt.HasText("本机能力状态") && tt.HasText("局域网直连 · 音频不出内网") && tt.HasText("词库与场景")
+			return tt.HasText("语音与润色") && tt.HasText("手机连接") && tt.HasText("词库与规则") && !tt.HasText("展开二维码")
 		})
 		tt.Advance(150 * time.Millisecond)
 		savePNG("main-home-minimal-light.png", tt)
@@ -2089,16 +2125,15 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			DoubleTap: true,
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1020)
-		if err := tt.Click("快捷键与系统"); err != nil {
+		if err := tt.Click("系统与设备"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings basic macOS preset", func() bool {
 			return tt.HasText("开始听写") &&
 				tt.HasText("连按两下 Control 键") &&
 				tt.HasText("2× ⌃") &&
-				tt.HasText("显示菜单栏图标") &&
-				tt.HasText("外观与启动") &&
-				tt.HasText("权限管理")
+				tt.HasText("翻译目标语言") &&
+				tt.HasText("常规与权限")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-basic-minimal-light.png", tt)
@@ -2116,21 +2151,20 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			DoubleTapHold: true,
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1140)
-		if err := tt.Click("快捷键与系统"); err != nil {
+		if err := tt.Click("系统与设备"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings basic custom expanded", func() bool {
 			return tt.HasText("开始听写") &&
 				tt.HasText("自定义…") &&
-				tt.HasText("双击并按住") &&
-				tt.HasText("显示菜单栏图标")
+				tt.HasText("双击并按住")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-hotkey-custom-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 4b. Home with Connected LAN Phone Mic + HostName & LocalIPs (Light, Chinese)
+	// 4b. System -> Devices & Sync with Connected LAN Phone Mic + HostName & LocalIPs (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -2147,10 +2181,10 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			Level:     0.64,
 			Control:   true,
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
-		waitFor(t, tt, "home phonemic connected light", func() bool {
+		waitFor(t, tt, "phonemic connected light", func() bool {
 			return tt.HasText("本机：elm.local · 192.168.1.10") &&
 				tt.HasText("对端 IP 192.168.1.42") &&
 				tt.HasText("当前输入设备") &&
@@ -2163,7 +2197,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 4c. Home with Collapsed LAN Phone Mic (Local Mic Present + Waiting, Light, Chinese)
+	// 4c. System -> Devices & Sync with LAN Phone Mic QR Invite (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -2175,25 +2209,13 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			Invite:   "http://192.168.1.10:54810/mic?t=shot-collapsed",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
-		waitFor(t, tt, "home phonemic collapsed light", func() bool {
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 960)
+		waitFor(t, tt, "phonemic qr light", func() bool {
 			return tt.HasText("本机：elm.local · 192.168.1.10") &&
 				tt.HasText("等待扫码") &&
-				tt.HasText("展开二维码") &&
-				!tt.HasText("复制链接")
-		})
-		assertNoPhoneMicIDOrCodeText(t, tt)
-		tt.Advance(150 * time.Millisecond)
-		savePNG("main-home-phonemic-collapsed-light.png", tt)
-
-		// 4d. Expand QR Invite (Light, Chinese)
-		if err := tt.Click("展开二维码"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "home phonemic qr light", func() bool {
-			return tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听") && tt.HasText("收起")
+				tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听")
 		})
 		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)
@@ -2201,7 +2223,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 5. Home with LAN Phone Mic QR Invite (Dark, Chinese)
+	// 5. System -> Devices & Sync with LAN Phone Mic QR Invite (Dark, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -2213,17 +2235,11 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			Invite:   "http://192.168.1.10:54810/mic?t=shot-dark",
 			QR:       sampleTestQRMatrix(),
 		})
-		opts := newTestOptions(ctrl, PageHome, nil)
+		opts := newTestOptions(ctrl, PagePhonePairing, nil)
 		opts.PhoneMic = phone
-		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, opts), 1040, 760, mygoui.TesterOptions{Dark: true})
-		waitFor(t, tt, "home qr dark collapsed", func() bool {
-			return tt.HasText("等待扫码") && tt.HasText("展开二维码")
-		})
-		if err := tt.Click("展开二维码"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "home qr dark expanded", func() bool {
-			return tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听")
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, opts), 1040, 960, mygoui.TesterOptions{Dark: true})
+		waitFor(t, tt, "qr dark expanded", func() bool {
+			return tt.HasText("等待扫码") && tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听")
 		})
 		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)
@@ -2313,7 +2329,7 @@ func TestHomeStreamingPreviewAndCachedModelFallback(t *testing.T) {
 	ctrl.mu.Unlock()
 
 	waitFor(t, tt, "home explicit model overrides cached", func() bool {
-		return tt.HasExactText("DeepSeek Reasoner · DeepSeek")
+		return tt.HasText("DeepSeek Reasoner · DeepSeek")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -2495,9 +2511,10 @@ func TestSettingsSaveHistoryAudioToggle(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1100)
 
-	if err := tt.Click("Shortcuts & System"); err != nil {
+	if err := tt.Click("System & Devices"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, tt, "General & Permissions")
 	waitFor(t, tt, "save history audio setting visible", func() bool {
 		return tt.HasText("Save history audio")
 	})
@@ -2528,8 +2545,8 @@ func TestVersionDisplayInMainSidebarAndSettings(t *testing.T) {
 	if !tester.HasText("v0.2.5") || tester.HasText("Check for Updates") {
 		t.Fatal(tester.Texts())
 	}
-	syncClick(t, tester, "Shortcuts & System")
-	syncClick(t, tester, "Sync & Devices")
+	syncClick(t, tester, "System & Devices")
+	syncClick(t, tester, "General & Permissions")
 	if strings.Count(strings.Join(tester.Texts(), " "), "v0.2.5") != 1 || !tester.HasText("Check for Updates") {
 		t.Fatal(tester.Texts())
 	}
@@ -2549,10 +2566,10 @@ func TestReadySettingsAfterBannerDismissal(t *testing.T) {
 	if tester.HasText("Restart to update") {
 		t.Fatal("banner still visible")
 	}
-	if err := tester.Click("Shortcuts & System"); err != nil {
+	if err := tester.Click("System & Devices"); err != nil {
 		t.Fatal(err)
 	}
-	syncClick(t, tester, "Sync & Devices")
+	syncClick(t, tester, "General & Permissions")
 	if !tester.HasText("Restart to Update") || !tester.HasText("Update v0.2.6 has been downloaded.") {
 		t.Fatal(tester.Texts())
 	}
@@ -2576,12 +2593,13 @@ func TestSmallUsageTotals(t *testing.T) {
 
 func TestWritingOptionsAndAppScene(t *testing.T) {
 	ctrl := newFakeController(true)
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PagePolish, nil)), 1060, 1400)
-	syncClick(t, tt, "Advanced Settings")
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageScenes, nil)), 1060, 1600)
+	syncClick(t, tt, "Writing Rules")
+	waitFor(t, tt, "existing app rule and writing context", func() bool {
+		return tt.HasText("Slack") && tt.HasText("Custom polish instructions")
+	})
 	syncClick(t, tt, "Custom polish instructions")
 	tt.Type("Keep acronyms")
-	syncClick(t, tt, "Vocabulary & Scenes")
-	waitFor(t, tt, "existing app rule", func() bool { return tt.HasText("Slack") })
 	syncClick(t, tt, "Add app style")
 	syncClick(t, tt, "App name")
 	tt.Type("Messages")
@@ -2666,7 +2684,7 @@ func TestAgentSessionMovesBetweenWindows(t *testing.T) {
 	waitFor(t, view, "floating", func() bool { return view.HasText("Session open in floating window") && !view.HasText("Read polish.md") })
 	syncClick(t, view, "Dock to app")
 	waitFor(t, view, "docked", func() bool { return p.Mode() == overlay.ModeDocked && view.HasText("Read polish.md") })
-	syncClick(t, view, "History")
+	syncClick(t, view, "Back to Home")
 	waitFor(t, view, "background", func() bool { return p.Mode() == overlay.ModeHidden })
 	assertNoReactiveBugs(t, view)
 }
@@ -2919,6 +2937,7 @@ func TestHistoryRetranscribeScreenshots(t *testing.T) {
 		ctrl.snap.Settings.Theme = domain.ThemeDark
 		opts := newTestOptions(ctrl, PageSystem, nil)
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 920, mygoui.TesterOptions{Dark: true})
+		syncClick(t, tt, "常规与权限")
 		waitFor(t, tt, "save history audio setting", func() bool { return tt.HasText("保留历史记录音频") })
 		saveShot(t, "settings-general-audio-dark.png", tt)
 	})

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -130,7 +131,7 @@ func TestPhoneMicDiscoveryInteractionAndCleanup(t *testing.T) {
 	})
 
 	var copied []string
-	opts := newTestOptions(ctrl, PageSettings, &copied)
+	opts := newTestOptions(ctrl, PagePhonePairing, &copied)
 	opts.PhoneMic = phone
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1080, 1280)
 
@@ -238,7 +239,7 @@ func TestPhoneMicDiscoveryEnglishAndScreenshots(t *testing.T) {
 				Invite:   "https://mypeless.ybbapp.com/m#0123456789abcdef0123456789abcdef",
 				QR:       sampleTestQRMatrix(),
 			})
-			opts := newTestOptions(ctrl, PageSettings, nil)
+			opts := newTestOptions(ctrl, PagePhonePairing, nil)
 			opts.PhoneMic = phone
 			tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), tc.w, tc.h)
 
@@ -327,7 +328,7 @@ func (p *pairApprovalPhoneService) setPending(reqs []phonemic.PendingPairRequest
 }
 
 func TestPhoneMicPairRequestAutoExpandAndApproval(t *testing.T) {
-	// Home page with a local mic starts collapsed, then auto-expands when a LAN pair request arrives.
+	// Smart-collapse panel starts collapsed with a local mic, then auto-expands when a LAN pair request arrives.
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.devices = []domain.AudioDevice{{ID: "built-in", Name: "MacBook Pro Mic", Default: true}}
@@ -339,9 +340,23 @@ func TestPhoneMicPairRequestAutoExpandAndApproval(t *testing.T) {
 		Invite:   "https://mypeless.ybbapp.com/m#0123456789abcdef0123456789abcdef",
 		QR:       sampleTestQRMatrix(),
 	})
-	opts := newTestOptions(ctrl, PageHome, nil)
+	opts := newTestOptions(ctrl, PagePhonePairing, nil)
 	opts.PhoneMic = phone
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+	var st *appState
+	tt := mygoui.NewTester(func() {
+		st = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
+		st.mount()
+		mygoui.DynamicOn(st.lang.Get, func(lang domain.Language) {
+			mygoui.Column().Style(style.Width(style.Fill), style.Padding(16)).Children(func() {
+				renderPhoneMicPanel(st, lang, false, mygoui.NewSignal(false))
+			})
+		})
+	}, 1040, 960)
+	t.Cleanup(func() {
+		if st != nil {
+			st.cancel()
+		}
+	})
 
 	// Initially collapsed because a local mic exists and no phone is connected.
 	waitFor(t, tt, "phone card collapsed initially", func() bool {

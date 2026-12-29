@@ -133,8 +133,8 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 				view.HasText("实时字幕校准") &&
 				view.HasText("自动快速通道") &&
 				view.HasText("短文本跳过字数") &&
-				view.HasText("根据当前应用调整写作风格") &&
-				view.HasText("翻译目标语言")
+				!view.HasText("根据当前应用调整写作风格") &&
+				!view.HasText("翻译目标语言")
 		})
 		for _, forbidden := range []string{"16 轮", "8000", "8,000", "8k"} {
 			if view.HasText(forbidden) {

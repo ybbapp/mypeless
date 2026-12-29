@@ -94,7 +94,9 @@ func TestUnattendedCardEnableCancelAndDisable(t *testing.T) {
 	withFakeUnattended(t, fake)
 
 	ctrl := newFakeController(true)
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1200)
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1400)
+	syncClick(t, view, "Devices & Sync")
+	syncClick(t, view, "Advanced System Services")
 	visible := func(text string) {
 		waitFor(t, view, text, func() bool { return view.HasText(text) })
 	}
@@ -167,7 +169,8 @@ func TestUnattendedCardNeedsRepairAndChinese(t *testing.T) {
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.mu.Unlock()
 
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1200)
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1400)
+	syncClick(t, view, "多设备与同步")
 	visible := func(text string) {
 		waitFor(t, view, text, func() bool { return view.HasText(text) })
 	}
@@ -194,7 +197,8 @@ func TestUnattendedCardUnsupported(t *testing.T) {
 	withFakeUnattended(t, fake)
 
 	ctrl := newFakeController(true)
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1200)
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSystem, nil)), 980, 1400)
+	syncClick(t, view, "Devices & Sync")
 	waitFor(t, view, "macOS Only", func() bool { return view.HasText("macOS Only") })
 	if view.HasText("Enable Unattended Service (Admin Password)") {
 		t.Fatal("enable button must be hidden on unsupported platforms")
