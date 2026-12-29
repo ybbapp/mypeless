@@ -66,13 +66,12 @@ func desktopDebugFooterText(snap domain.AppSnapshot, version string) string {
 }
 
 func renderDebugFooter(s *appState) {
-	if buildinfo.IsRelease() {
-		return
-	}
 	text := func() string {
 		return desktopDebugFooterText(s.snap.Get(), s.appVersion())
 	}
-	mygoui.Show(func() bool { return text() != "" }, func() {
+	mygoui.Show(func() bool {
+		return debugDiagnosticsEnabled(s.snap.Get().Settings) && text() != ""
+	}, func() {
 		mygoui.Row().
 			Label("debug-footer").
 			Style(

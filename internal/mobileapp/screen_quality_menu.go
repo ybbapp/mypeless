@@ -173,19 +173,10 @@ func (a *app) toggleMetricsHUD() {
 	a.bumpQualityMenu()
 }
 
-// handleVersionTap tracks rapid taps on the Settings version label to toggle
-// Release Stable developer diagnostics unlock (5 taps within 3s per tap).
-func (a *app) handleVersionTap(lang domain.Language) bool {
+// toggleDebugMode flips Release Stable developer diagnostics unlock, persists
+// preferences, emits haptic feedback, and refreshes dependent UI immediately.
+func (a *app) toggleDebugMode(lang domain.Language) {
 	st := screenQualityUIFor(a)
-	now := a.currentTime()
-	if !st.versionTapAt.IsZero() && now.Sub(st.versionTapAt) > debugUnlockTapWindow {
-		st.versionTapCount = 0
-	}
-	st.versionTapAt = now
-	st.versionTapCount++
-	if st.versionTapCount < debugUnlockTapTarget {
-		return false
-	}
 	st.versionTapCount = 0
 	a.prefs.DebugModeUnlocked = !a.prefs.DebugModeUnlocked
 	if !a.screenDiagnosticsAllowed() {
@@ -201,6 +192,23 @@ func (a *app) handleVersionTap(lang domain.Language) bool {
 		a.pad.haptic.Success()
 	}
 	a.savePreferences()
+	a.refresh()
+}
+
+// handleVersionTap tracks rapid taps on the Settings version label to toggle
+// Release Stable developer diagnostics unlock (5 taps within 3s per tap).
+func (a *app) handleVersionTap(lang domain.Language) bool {
+	st := screenQualityUIFor(a)
+	now := a.currentTime()
+	if !st.versionTapAt.IsZero() && now.Sub(st.versionTapAt) > debugUnlockTapWindow {
+		st.versionTapCount = 0
+	}
+	st.versionTapAt = now
+	st.versionTapCount++
+	if st.versionTapCount < debugUnlockTapTarget {
+		return false
+	}
+	a.toggleDebugMode(lang)
 	return true
 }
 

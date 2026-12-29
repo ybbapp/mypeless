@@ -115,6 +115,27 @@ func TestMainWindowDebugFooterVisibility(t *testing.T) {
 		if tt.HasText("261227-1743") || tt.HasText("HEVC · 1280×800 · 24fps") {
 			t.Fatalf("release mode leaked debug info: %v", tt.Texts())
 		}
+		// Toggling DevMode on at runtime immediately reveals debug-footer & codec details.
+		next := ctrl.Snapshot().Settings
+		next.DevMode = true
+		if err := ctrl.UpdateSettings(t.Context(), next); err != nil {
+			t.Fatalf("UpdateSettings(DevMode=true): %v", err)
+		}
+		waitFor(t, tt, "debug footer and screen codec shown after enabling DevMode in release", func() bool {
+			r, ok := tt.Find("debug-footer")
+			return ok && r.H == debugFooterHeight &&
+				tt.HasText("Qwen3-ASR 1.7B · 1.4G · 142ms · 0.3.104 · 261227-1743") &&
+				tt.HasText("HEVC · 1280×800 · 24fps")
+		})
+		// Toggling DevMode off hides them immediately again.
+		next.DevMode = false
+		if err := ctrl.UpdateSettings(t.Context(), next); err != nil {
+			t.Fatalf("UpdateSettings(DevMode=false): %v", err)
+		}
+		waitFor(t, tt, "debug footer and screen codec hidden after disabling DevMode in release", func() bool {
+			_, ok := tt.Find("debug-footer")
+			return !ok && !tt.HasText("261227-1743") && !tt.HasText("HEVC · 1280×800 · 24fps")
+		})
 		assertNoReactiveBugs(t, tt)
 	})
 }
@@ -122,11 +143,14 @@ func TestMainWindowDebugFooterVisibility(t *testing.T) {
 func TestFormatPhoneScreenInfoRelease(t *testing.T) {
 	st := domain.PhoneMicState{ScreenCodec: "hevc", ScreenWidth: 1280, ScreenHeight: 800, ScreenFPS: 24}
 	setTestBuildInfo(t, "debug", "", "")
-	if got := formatPhoneScreenInfo(st); got != "HEVC · 1280×800 · 24fps" {
+	if got := formatPhoneScreenInfo(st, false); got != "HEVC · 1280×800 · 24fps" {
 		t.Fatalf("debug formatPhoneScreenInfo = %q", got)
 	}
 	setTestBuildInfo(t, "release", "", "")
-	if got := formatPhoneScreenInfo(st); got != "" {
+	if got := formatPhoneScreenInfo(st, false); got != "" {
 		t.Fatalf("release formatPhoneScreenInfo = %q, want empty", got)
+	}
+	if got := formatPhoneScreenInfo(st, true); got != "HEVC · 1280×800 · 24fps" {
+		t.Fatalf("release+devMode formatPhoneScreenInfo = %q, want details", got)
 	}
 }

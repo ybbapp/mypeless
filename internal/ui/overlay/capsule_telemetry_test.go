@@ -370,3 +370,95 @@ func TestCapsuleMicDeviceNameAndSanitizedHashModel(t *testing.T) {
 		t.Fatalf("release mode leaked debug telemetry: %v", relTester.Texts())
 	}
 }
+
+func TestCapsuleReleaseDevModeTelemetryAndCodexHUD(t *testing.T) {
+	origMode, origTime, origVer := buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.BuildMode, buildinfo.BuildTime, buildinfo.Version = origMode, origTime, origVer
+	})
+	buildinfo.BuildMode = "release"
+	buildinfo.Version = "0.3.202"
+	buildinfo.BuildTime = "261229-1200"
+
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+	tel := &domain.CaptionTelemetry{
+		STTEngine:    "sglang-omni",
+		STTBackend:   "MLX",
+		STTModel:     "Qwen3-ASR-1.7B-4bit",
+		STTLatencyMS: 142,
+		STTMemMB:     1454,
+	}
+	cs := domain.CapsuleState{
+		Phase:       domain.CapsuleListening,
+		PartialText: "测试正式版开发者遥测",
+		Telemetry:   tel,
+		Canvas: &domain.SubtitleCanvas{
+			AgentStatus: domain.AgentCanvasStatus{
+				Driver:        "codex",
+				Model:         "happeny/gpt-6-luna",
+				TurnCount:     3,
+				ContextTokens: 1400,
+				CacheHitPct:   96,
+			},
+		},
+	}
+	noTelCS := cs
+	noTelCS.Telemetry = nil
+	_, hNoTel := desiredCapsuleSize(noTelCS)
+
+	// 1. Release + DevMode=false -> hidden, zero extra height, Codex metrics hidden.
+	offSnap := domain.AppSnapshot{Settings: settings, Capsule: cs}
+	if capsuleShowsTelemetryBarForSettings(offSnap.Settings, cs) {
+		t.Fatal("release with DevMode=false must hide telemetry bar")
+	}
+	if _, h := desiredCapsuleSizeForSnapshot(offSnap); h != hNoTel {
+		t.Fatalf("release DevMode=false height=%d, want %d", h, hNoTel)
+	}
+	if hud := formatCodexHUD(&i18n.Translator{}, domain.LanguageChinese, offSnap, 285); hud.hasMetrics() {
+		t.Fatalf("release DevMode=false must hide Codex metrics: %+v", hud)
+	}
+
+	ctrl := newFakeController(offSnap)
+	tester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, float32(hNoTel+capsuleTelemetryBarH), ui.TesterOptions{Dark: true})
+	tester.Frame()
+	if tester.HasText("1.42 GB") || tester.HasText("142ms") {
+		t.Fatalf("release DevMode=false leaked telemetry: %v", tester.Texts())
+	}
+
+	// 2. Release + DevMode=true -> visible reactively, adds bar height, Codex metrics shown.
+	devSettings := settings
+	devSettings.DevMode = true
+	devSnap := domain.AppSnapshot{Settings: devSettings, Capsule: cs}
+	if !capsuleShowsTelemetryBarForSettings(devSnap.Settings, cs) {
+		t.Fatal("release with DevMode=true must allow telemetry bar")
+	}
+	if _, h := desiredCapsuleSizeForSnapshot(devSnap); h != hNoTel+capsuleTelemetryBarH {
+		t.Fatalf("release DevMode=true height=%d, want %d", h, hNoTel+capsuleTelemetryBarH)
+	}
+	if hud := formatCodexHUD(&i18n.Translator{}, domain.LanguageChinese, devSnap, 285); !hud.hasMetrics() || hud.Turns == "" || hud.Tokens == "" || hud.CachePct == "" {
+		t.Fatalf("release DevMode=true must show Codex metrics: %+v", hud)
+	}
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.DevMode = true
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("Qwen3-ASR 1.7B (MLX)") && tester.HasText("142ms") && tester.HasText("1.42 GB")
+	})
+
+	// 3. Release + DevMode=true + HideCaptionTelemetry=true -> user toggle still hides telemetry bar!
+	hiddenSettings := devSettings
+	hiddenSettings.HideCaptionTelemetry = true
+	hiddenSnap := domain.AppSnapshot{Settings: hiddenSettings, Capsule: cs}
+	if _, h := desiredCapsuleSizeForSnapshot(hiddenSnap); h != hNoTel {
+		t.Fatalf("release DevMode=true HideCaptionTelemetry=true height=%d, want %d", h, hNoTel)
+	}
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.HideCaptionTelemetry = true
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return !tester.HasText("1.42 GB")
+	})
+}

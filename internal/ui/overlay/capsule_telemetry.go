@@ -220,8 +220,8 @@ func formatTelemetryDetailLine(tel *domain.CaptionTelemetry) string {
 	return strings.Join(parts, " · ")
 }
 
-func capsuleShowsTelemetryBar(cs domain.CapsuleState) bool {
-	if buildinfo.IsRelease() || capsuleNeedsManualCopy(cs) || cs.Telemetry == nil || cs.Telemetry.IsEmpty() {
+func capsuleShowsTelemetryBarForSettings(settings domain.Settings, cs domain.CapsuleState) bool {
+	if (buildinfo.IsRelease() && !settings.DevMode) || capsuleNeedsManualCopy(cs) || cs.Telemetry == nil || cs.Telemetry.IsEmpty() {
 		return false
 	}
 	switch cs.Phase {
@@ -232,16 +232,14 @@ func capsuleShowsTelemetryBar(cs domain.CapsuleState) bool {
 	}
 }
 
+func capsuleShowsTelemetryBar(cs domain.CapsuleState) bool {
+	return capsuleShowsTelemetryBarForSettings(domain.Settings{}, cs)
+}
+
 func renderCapsuleTelemetryBar(tr *i18n.Translator, snapSig *ui.Signal[domain.AppSnapshot], lang func() domain.Language, expanded *ui.Signal[bool]) {
-	if buildinfo.IsRelease() {
-		return
-	}
 	visible := func() bool {
-		if buildinfo.IsRelease() {
-			return false
-		}
 		s := snapSig.Get()
-		return s.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBar(s.Capsule)
+		return s.Settings.CaptionTelemetryEnabled() && capsuleShowsTelemetryBarForSettings(s.Settings, s.Capsule)
 	}
 	ui.Show(visible, func() {
 		// Subtle top hairline divider.
