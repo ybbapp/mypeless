@@ -613,7 +613,7 @@ func formatCodexHUD(tr *i18n.Translator, lang domain.Language, snap domain.AppSn
 	}
 
 	out.CanReset = true
-	if buildinfo.IsRelease() {
+	if buildinfo.IsRelease() && !snap.Settings.DevMode {
 		if out.Model != "" {
 			out.Provider = ""
 			out.Full = out.Model

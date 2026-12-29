@@ -188,8 +188,8 @@ func formatPhoneScreenCodec(codec string) string {
 	}
 }
 
-func formatPhoneScreenInfo(st domain.PhoneMicState) string {
-	if buildinfo.IsRelease() {
+func formatPhoneScreenInfo(st domain.PhoneMicState, devMode bool) string {
+	if buildinfo.IsRelease() && !devMode {
 		return ""
 	}
 	var parts []string
@@ -838,7 +838,7 @@ func renderPhoneScreenSharingBanner(s *appState, msg func(string, ...any) string
 					style.TextColor(style.LightDark(lightTokens.Accent, darkTokens.Accent)),
 				)
 				mygoui.Text(func() string {
-					if info := formatPhoneScreenInfo(s.phoneState.Get()); info != "" {
+					if info := formatPhoneScreenInfo(s.phoneState.Get(), s.snap.Get().Settings.DevMode); info != "" {
 						return msg("screenSharingDetail", info)
 					}
 					return msg("screenSharingFallback")

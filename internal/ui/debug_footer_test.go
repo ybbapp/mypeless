@@ -122,11 +122,14 @@ func TestMainWindowDebugFooterVisibility(t *testing.T) {
 func TestFormatPhoneScreenInfoRelease(t *testing.T) {
 	st := domain.PhoneMicState{ScreenCodec: "hevc", ScreenWidth: 1280, ScreenHeight: 800, ScreenFPS: 24}
 	setTestBuildInfo(t, "debug", "", "")
-	if got := formatPhoneScreenInfo(st); got != "HEVC · 1280×800 · 24fps" {
+	if got := formatPhoneScreenInfo(st, false); got != "HEVC · 1280×800 · 24fps" {
 		t.Fatalf("debug formatPhoneScreenInfo = %q", got)
 	}
 	setTestBuildInfo(t, "release", "", "")
-	if got := formatPhoneScreenInfo(st); got != "" {
+	if got := formatPhoneScreenInfo(st, false); got != "" {
 		t.Fatalf("release formatPhoneScreenInfo = %q, want empty", got)
+	}
+	if got := formatPhoneScreenInfo(st, true); got != "HEVC · 1280×800 · 24fps" {
+		t.Fatalf("release+devMode formatPhoneScreenInfo = %q, want details", got)
 	}
 }

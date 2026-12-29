@@ -30,7 +30,7 @@ type captionTelemetryPref struct {
 }
 
 func (remote *app) captionTelemetryEnabled() bool {
-	return buildinfo.IsDebug() && !remote.captionTelemetryDisabled
+	return remote.screenDiagnosticsAllowed() && !remote.captionTelemetryDisabled
 }
 
 func (remote *app) debugFooterText() string {
