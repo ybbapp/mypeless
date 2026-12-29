@@ -406,6 +406,7 @@ final class TopStripView: UIView {
     private var voiceEnabled = true
     private var morphAnimator: UIViewPropertyAnimator?
     private var morphGeneration: Int = 0
+    private var voiceTitleAnimToken: Int = 0
 
     // Drawer header container (zero height jump, reuses 44pt/36pt strip)
     private let drawerContainer = UIView()
@@ -1066,6 +1067,16 @@ final class TopStripView: UIView {
             polishButton.alpha = stateMachine.polishVisible ? 1 : 0
             setNeedsLayout()
         }
+        let anchor = anchorState(for: mode)
+        if morphAnimator == nil && anchor.showRight && !anchor.rightCircular && !shouldVoiceBeCompactForIdle() {
+            if voiceTitleLabel.isHidden || voiceTitleLabel.alpha < 0.99 {
+                voiceTitleAnimToken &+= 1
+                voiceTitleLabel.layer.removeAllAnimations()
+                voiceTitleLabel.isHidden = false
+                voiceTitleLabel.alpha = 1
+                setNeedsLayout()
+            }
+        }
     }
 
     private func syncAuxiliaryVisibility(for current: Mode) {
@@ -1155,6 +1166,8 @@ final class TopStripView: UIView {
         morphAnimator = nil
         morphGeneration &+= 1
         let mGen = morphGeneration
+        voiceTitleAnimToken &+= 1
+        let titleToken = voiceTitleAnimToken
 
         if tx.isStripHidden {
             for (_, v) in slots {
@@ -1166,6 +1179,7 @@ final class TopStripView: UIView {
                 v.isHidden = true
                 v.isUserInteractionEnabled = false
             }
+            voiceTitleLabel.layer.removeAllAnimations()
             isHidden = true
             bottomHairline.isHidden = true
             return
@@ -1256,8 +1270,13 @@ final class TopStripView: UIView {
             voiceButton.isUserInteractionEnabled = targetAnchor.showRight
 
             // Fade pill text faster than width morph so text never clips/squishes.
+            voiceTitleLabel.layer.removeAllAnimations()
             if !voiceShowTitle && !voiceTitleLabel.isHidden {
                 UIView.animate(withDuration: 0.10, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                    self.voiceTitleLabel.alpha = 0
+                } completion: { [weak self] _ in
+                    guard let self, self.voiceTitleAnimToken == titleToken else { return }
+                    self.voiceTitleLabel.isHidden = true
                     self.voiceTitleLabel.alpha = 0
                 }
             } else if voiceShowTitle {
@@ -1295,6 +1314,9 @@ final class TopStripView: UIView {
                 if !voiceShowTitle {
                     self.voiceTitleLabel.isHidden = true
                     self.voiceTitleLabel.alpha = 0
+                } else if self.voiceTitleAnimToken == titleToken {
+                    self.voiceTitleLabel.isHidden = false
+                    self.voiceTitleLabel.alpha = 1
                 }
             }
             morphAnimator = animator
@@ -1484,6 +1506,10 @@ final class TopStripView: UIView {
             voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: btnSize)
         } else {
             voiceTitleLabel.isHidden = false
+            if morphAnimator == nil && voiceTitleLabel.alpha < 0.99 {
+                voiceTitleLabel.layer.removeAllAnimations()
+                voiceTitleLabel.alpha = 1
+            }
             voiceIconView.bounds = CGRect(x: 0, y: 0, width: iconW, height: btnSize)
             voiceIconView.center = CGPoint(x: leadPad + iconW / 2, y: btnSize / 2)
             voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: btnSize)
