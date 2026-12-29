@@ -44,11 +44,92 @@ type effectiveRuleRow struct {
 	dbRuleName   string
 }
 
+func renderScenesTabs(s *appState, lang domain.Language, tab *mygoui.Signal[int]) {
+	tabs := mygoui.TabsBase(tab)
+	tabs.List.Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Gap(4),
+		style.Padding(8, 24),
+		style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(style.Palette.Border),
+		style.Background(style.Palette.Surface),
+	).Children(func() {
+		addTab := func(idx int, titleKey string, countFn func() int) {
+			title := t(s.tr, lang, titleKey)
+			active := func() bool { return tab.Get() == idx }
+			tabs.Tab().Label(title).Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(6),
+				style.Padding(6, 12),
+				style.Radius(8),
+				style.Cursor(style.CursorPointer),
+				style.Hover(style.Background(style.Palette.SurfaceHover)),
+				style.Dynamic(func() style.Attr {
+					tk := currentTokens()
+					if active() {
+						return style.Of(style.Background(tk.AccentSoft), style.TextColor(tk.Accent))
+					}
+					return style.Of(style.Background(style.Transparent), style.TextColor(tk.TextMuted))
+				}),
+			).Children(func() {
+				mygoui.Text(title).Style(
+					style.FontSize(13),
+					style.NoWrap(true),
+					style.Dynamic(func() style.Attr {
+						if active() {
+							return style.FontWeight(style.Semibold)
+						}
+						return style.FontWeight(style.Medium)
+					}),
+				)
+				if countFn != nil {
+					mygoui.DynamicOn(countFn, func(n int) {
+						if n <= 0 {
+							return
+						}
+						mygoui.Box().Style(
+							style.Padding(1, 6),
+							style.Radius(999),
+							style.Dynamic(func() style.Attr {
+								tk := currentTokens()
+								if active() {
+									return style.Of(style.Background(tk.Accent.Alpha(0.22)), style.TextColor(tk.Accent))
+								}
+								return style.Of(style.Background(tk.Border.Alpha(0.55)), style.TextColor(tk.TextMuted))
+							}),
+						).Children(func() {
+							mygoui.Text(fmt.Sprintf("%d", n)).Style(style.FontSize(11), style.FontWeight(style.Semibold), style.FontFeatures("tnum"))
+						})
+					})
+				}
+			})
+		}
+		addTab(0, "scenes.tab.vocab", func() int {
+			total, _ := s.vocabCounts()
+			return total
+		})
+		addTab(1, "scenes.tab.corrections", s.vocabCorrectionCount)
+		addTab(2, "scenes.tab.rules", nil)
+	})
+}
+
 func renderScenesPage(s *appState, lang domain.Language, tabIndex int) {
 	if tabIndex == 0 {
 		mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
 			if editor := s.vocabEditor(); editor != nil {
 				renderVocabularyPanel(s, lang, editor)
+			} else {
+				mygoui.Text(t(s.tr, lang, "settings.profile.uninitialized")).Style(mutedTextStyle)
+			}
+		})
+		return
+	}
+	if tabIndex == 1 {
+		mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() {
+			if editor := s.vocabEditor(); editor != nil {
+				renderCorrectionsPanel(s, lang, editor)
 			} else {
 				mygoui.Text(t(s.tr, lang, "settings.profile.uninitialized")).Style(mutedTextStyle)
 			}

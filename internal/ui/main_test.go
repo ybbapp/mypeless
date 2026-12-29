@@ -967,13 +967,10 @@ func TestSettingsVocabulary(t *testing.T) {
 	}
 	waitFor(t, tt, "pinned term", func() bool { return tt.HasText("Pinned") && len(ctrl.words) == 2 && ctrl.words[1].Text == "COS" })
 	syncClick(t, tt, "WDGT")
-	syncClick(t, tt, "WDGT")
-	if !tt.HasText("Flagged 1") {
-		t.Fatal(tt.Texts())
-	}
-	tt.Advance(360 * time.Millisecond)
-	syncClick(t, tt, "WDGT")
-	tt.Advance(200 * time.Millisecond)
+	waitFor(t, tt, "detail bar opened", func() bool { return tt.HasText("Flag for review") && tt.HasText("Block term") })
+	syncClick(t, tt, "Flag for review")
+	waitFor(t, tt, "flagged term", func() bool { return tt.HasText("Flagged 1") })
+	syncClick(t, tt, "Block term")
 	waitFor(t, tt, "blocked term", func() bool { return !tt.HasText("Learned from dictation") && len(ctrl.words) == 1 })
 	assertNoReactiveBugs(t, tt)
 }
@@ -2635,39 +2632,29 @@ func TestVocabularyUndoAndRestore(t *testing.T) {
 	}
 	c := &cardController{newFakeController(true), words}
 	view := mygoui.NewTester(NewMainView(c, &i18n.Translator{}, newTestOptions(c.fakeController, PageScenes, nil)), 1050, 900)
-	before, _ := view.Find("MyGo")
 	syncClick(t, view, "MyGo")
-	if after, _ := view.Find("MyGo"); after != before {
-		t.Fatalf("moved %v -> %v", before, after)
-	}
-	view.Advance(360 * time.Millisecond)
-	syncClick(t, view, "MyGo")
-	view.Advance(200 * time.Millisecond)
-	if len(words.ListBlocked()) != 1 {
-		t.Fatal(view.Texts())
-	}
+	waitFor(t, view, "detail bar shown", func() bool { return view.HasText("Flag for review") && view.HasText("Block term") })
+	syncClick(t, view, "Flag for review")
+	waitFor(t, view, "flagged", func() bool { return view.HasText("Flagged 1") })
+	syncClick(t, view, "Block term")
+	waitFor(t, view, "blocked", func() bool { return len(words.ListBlocked()) == 1 })
 	syncClick(t, view, "Undo")
-	if w := words.Words()[0]; w.Text != "MyGo" || w.Card != domain.VocabCardYellow || !w.Pinned {
-		t.Fatal(w)
-	}
-	if err := view.RightClick("MyGo"); err != nil {
-		t.Fatal(err)
-	}
-	if err := view.ChooseMenuItem("Unflag"); err != nil {
-		t.Fatal(err)
-	}
-	if w := words.Words()[0]; w.Card != domain.VocabCardNone || !w.Pinned {
-		t.Fatal(w)
-	}
+	waitFor(t, view, "undo restored yellow card", func() bool {
+		ws := words.ListWords()
+		return len(ws) > 0 && ws[0].Text == "MyGo" && ws[0].Card == domain.VocabCardYellow && ws[0].Pinned
+	})
 	syncClick(t, view, "MyGo")
-	view.Advance(360 * time.Millisecond)
-	syncClick(t, view, "MyGo")
-	view.Advance(200 * time.Millisecond)
+	syncClick(t, view, "Unflag")
+	waitFor(t, view, "unflagged", func() bool {
+		ws := words.ListWords()
+		return len(ws) > 0 && ws[0].Card == domain.VocabCardNone && ws[0].Pinned
+	})
+	syncClick(t, view, "Block term")
+	waitFor(t, view, "blocked again", func() bool { return len(words.ListBlocked()) == 1 && view.HasText("Blocked 1") })
 	syncClick(t, view, "Blocked 1")
-	syncClick(t, view, "MyGo")
-	if len(words.ListBlocked()) > 0 || !words.Words()[0].Pinned {
-		t.Fatal(view.Texts())
-	}
+	waitFor(t, view, "blocked attribution shown", func() bool { return view.HasText("Blocked manually") && view.HasText("Restore MyGo") || view.HasText("Restore") })
+	syncClick(t, view, "Restore MyGo")
+	waitFor(t, view, "restored", func() bool { return len(words.ListBlocked()) == 0 && words.Words()[0].Pinned })
 	assertNoReactiveBugs(t, view)
 }
 

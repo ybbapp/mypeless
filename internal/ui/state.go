@@ -376,6 +376,7 @@ type appState struct {
 	agentTab            *mygoui.Signal[int]
 	session             *mygoui.Signal[*overlay.AgentPresenterState]
 	vocabRevision       *mygoui.Signal[int]
+	vocabCardFilter     *mygoui.Signal[domain.VocabCard]
 	agentLastChanged    *mygoui.Signal[[]string]
 	dismissedResolution string
 
@@ -527,9 +528,10 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		uiCtx:         uiCtx,
 		ctx:           ctx,
 		cancel:        cancel,
-		agentTab:      mygoui.NewSignal(0),
-		session:       mygoui.NewSignal(&overlay.AgentPresenterState{Mode: overlay.ModeHidden}),
-		vocabRevision:    mygoui.NewSignal(0),
+		agentTab:        mygoui.NewSignal(0),
+		session:         mygoui.NewSignal(&overlay.AgentPresenterState{Mode: overlay.ModeHidden}),
+		vocabRevision:   mygoui.NewSignal(0),
+		vocabCardFilter: mygoui.NewSignal(domain.VocabCardNone),
 		agentLastChanged: mygoui.NewSignalFunc([]string(nil), slices.Equal[[]string]),
 		toasts:        mygoui.NewSignalFunc([]*mainToast(nil), nil),
 		toastTimers:   make(map[string]func()),
@@ -1456,6 +1458,12 @@ func (s *appState) openScenes(tab int) {
 	s.page.Set(PageScenes)
 }
 
+func (s *appState) openVocabPending() {
+	s.vocabCardFilter.Set(domain.VocabCardYellow)
+	s.scenesTab.Set(0)
+	s.page.Set(PageScenes)
+}
+
 func (s *appState) vocabEditor() domain.VocabularyEditor {
 	if provider, ok := s.ctrl.(interface {
 		Vocabulary() domain.VocabularyEditor
@@ -1465,6 +1473,52 @@ func (s *appState) vocabEditor() domain.VocabularyEditor {
 	return nil
 }
 
+func (s *appState) vocabDetailEditor() domain.VocabularyDetailEditor {
+	editor := s.vocabEditor()
+	if detail, ok := editor.(domain.VocabularyDetailEditor); ok {
+		return detail
+	}
+	return nil
+}
+
+func (s *appState) vocabCorrectionsEditor() domain.VocabularyCorrectionsEditor {
+	editor := s.vocabEditor()
+	if corr, ok := editor.(domain.VocabularyCorrectionsEditor); ok {
+		return corr
+	}
+	return nil
+}
+
+func (s *appState) vocabWordsSplit(editor domain.VocabularyEditor) (active, blocked []domain.VocabularyWord) {
+	if editor == nil {
+		return nil, nil
+	}
+	if detail, ok := editor.(domain.VocabularyDetailEditor); ok {
+		all := detail.ListWords()
+		blockedSeen := make(map[string]bool)
+		for _, w := range all {
+			if w.Card == domain.VocabCardRed {
+				key := strings.ToLower(w.Text)
+				if !blockedSeen[key] {
+					blockedSeen[key] = true
+					blocked = append(blocked, w)
+				}
+			} else {
+				active = append(active, w)
+			}
+		}
+		for _, w := range editor.ListBlocked() {
+			key := strings.ToLower(w.Text)
+			if !blockedSeen[key] {
+				blockedSeen[key] = true
+				blocked = append(blocked, w)
+			}
+		}
+		return active, blocked
+	}
+	return editor.Words(), editor.ListBlocked()
+}
+
 func (s *appState) vocabCounts() (total, pending int) {
 	_ = s.vocabRevision.Get()
 	_ = s.snap.Get().LibraryRevision
@@ -1472,13 +1526,22 @@ func (s *appState) vocabCounts() (total, pending int) {
 	if editor == nil {
 		return 0, 0
 	}
-	words := editor.Words()
-	for _, w := range words {
+	active, _ := s.vocabWordsSplit(editor)
+	for _, w := range active {
 		if w.Card == domain.VocabCardYellow {
 			pending++
 		}
 	}
-	return len(words), pending
+	return len(active), pending
+}
+
+func (s *appState) vocabCorrectionCount() int {
+	_ = s.vocabRevision.Get()
+	_ = s.snap.Get().LibraryRevision
+	if corr := s.vocabCorrectionsEditor(); corr != nil {
+		return len(corr.Corrections())
+	}
+	return 0
 }
 
 func (s *appState) openSystem(tab int) {

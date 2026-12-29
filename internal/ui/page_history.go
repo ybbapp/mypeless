@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -12,6 +13,70 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
+
+type historyFilterKind string
+
+const (
+	historyFilterAll          historyFilterKind = "all"
+	historyFilterAudio        historyFilterKind = "audio"
+	historyFilterPolishFailed historyFilterKind = "polish_failed"
+	historyFilterTranslated   historyFilterKind = "translated"
+)
+
+func historyMatchesFilter(e domain.HistoryEntry, kind historyFilterKind, appFilter, allAppsLabel string) bool {
+	if appFilter != "" && appFilter != allAppsLabel {
+		if strings.TrimSpace(e.AppName) != appFilter {
+			return false
+		}
+	}
+	switch kind {
+	case historyFilterAudio:
+		return strings.TrimSpace(e.AudioPath) != ""
+	case historyFilterPolishFailed:
+		return e.EffectivePolishStatus() == domain.PolishFailed
+	case historyFilterTranslated:
+		return e.Mode == domain.HotkeyTranslate || e.SceneID == string(domain.SceneTranslation)
+	default:
+		return true
+	}
+}
+
+func historyAppOptions(entries []domain.HistoryEntry, allAppsLabel string) []string {
+	seen := make(map[string]bool)
+	var apps []string
+	for _, e := range entries {
+		name := strings.TrimSpace(e.AppName)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			apps = append(apps, name)
+		}
+	}
+	slices.Sort(apps)
+	return append([]string{allAppsLabel}, apps...)
+}
+
+type historyDateGroup struct {
+	key     string
+	label   string
+	entries []domain.HistoryEntry
+}
+
+func groupHistoryByDate(tr *i18n.Translator, lang domain.Language, entries []domain.HistoryEntry, now time.Time) []historyDateGroup {
+	var groups []historyDateGroup
+	for _, entry := range entries {
+		key := historyDateGroupKey(entry.CreatedAt, now)
+		if n := len(groups); n > 0 && groups[n-1].key == key {
+			groups[n-1].entries = append(groups[n-1].entries, entry)
+			continue
+		}
+		groups = append(groups, historyDateGroup{
+			key:     key,
+			label:   historyDateGroupLabel(tr, lang, entry.CreatedAt, now),
+			entries: []domain.HistoryEntry{entry},
+		})
+	}
+	return groups
+}
 
 func localizedSceneName(tr *i18n.Translator, lang domain.Language, sceneID, sceneName string) string {
 	if lang == domain.LanguageChinese {
@@ -210,6 +275,9 @@ func renderHistoryPill(p historyCardPill) {
 func renderHistoryPage(s *appState, lang domain.Language) {
 	confirmClearOpen := mygoui.NewSignal(false)
 	deletingID := mygoui.NewSignal(int64(0))
+	allAppsLabel := t(s.tr, lang, "history.filter.allApps")
+	filterKind := mygoui.NewSignal(historyFilterAll)
+	selectedApp := mygoui.NewSignal(allAppsLabel)
 	icons := getIcons()
 
 	mygoui.OnCleanup(func() {
@@ -281,42 +349,140 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 		},
 	)
 
+	hasActiveFilter := func() bool {
+		return strings.TrimSpace(s.historyQuery.Get()) != "" ||
+			filterKind.Get() != historyFilterAll ||
+			selectedApp.Get() != allAppsLabel
+	}
+
+	clearAllFilters := func() {
+		s.historyQuery.Set("")
+		filterKind.Set(historyFilterAll)
+		selectedApp.Set(allAppsLabel)
+	}
+
+	filterEntries := func(all []domain.HistoryEntry, kind historyFilterKind, app string) []domain.HistoryEntry {
+		if kind == historyFilterAll && (app == "" || app == allAppsLabel) {
+			return all
+		}
+		out := make([]domain.HistoryEntry, 0, len(all))
+		for _, e := range all {
+			if historyMatchesFilter(e, kind, app, allAppsLabel) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+
+	filteredList := func() []domain.HistoryEntry {
+		return filterEntries(s.historyList.Get(), filterKind.Get(), selectedApp.Get())
+	}
+
+	filteredListPeek := func() []domain.HistoryEntry {
+		return filterEntries(s.historyList.Peek(), filterKind.Peek(), selectedApp.Peek())
+	}
+
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		// Search + quiet stats summary + restrained Clear All toolbar
+		// Lightweight single-row search + filter pills + app dropdown toolbar
 		mygoui.Column().Style(
-			style.Padding(16, 24),
-			style.Gap(10),
+			style.Padding(10, 24),
+			style.Gap(6),
 			style.BorderWidth(0, 0, 1, 0),
 			style.BorderColor(style.Palette.Border),
 			style.Background(style.Palette.Surface),
 			style.NoShrink(true),
 		).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(12)).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 				mygoui.SearchField(s.historyQuery).
 					Placeholder(t(s.tr, lang, "history.searchPlaceholder")).
 					Label(t(s.tr, lang, "history.searchPlaceholder")).
-					Style(style.Grow(1))
+					Style(style.Grow(1), style.MinWidth(180))
+
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+					renderFilterPill := func(kind historyFilterKind, labelKey string) {
+						lbl := t(s.tr, lang, labelKey)
+						active := func() bool { return filterKind.Get() == kind }
+						mygoui.ButtonBase().
+							Label(lbl).
+							Checked(active).
+							OnClick(func() { filterKind.Set(kind) }).
+							Style(
+								style.Padding(4, 9),
+								style.Radius(999),
+								style.BorderWidth(1),
+								style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									tk := currentTokens()
+									if active() {
+										return style.Of(
+											style.Background(tk.AccentSoft),
+											style.BorderColor(tk.Accent.Alpha(0.32)),
+											style.TextColor(tk.Accent),
+										)
+									}
+									return style.Of(
+										style.Background(style.Transparent),
+										style.BorderColor(tk.BorderSubtle),
+										style.TextColor(tk.TextMuted),
+									)
+								}),
+								style.Hover(style.Background(style.Palette.SurfaceHover)),
+							).
+							Children(func() {
+								mygoui.Text(lbl).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+							})
+					}
+					renderFilterPill(historyFilterAll, "history.filter.all")
+					renderFilterPill(historyFilterAudio, "history.filter.audio")
+					renderFilterPill(historyFilterPolishFailed, "history.filter.polishFailed")
+					renderFilterPill(historyFilterTranslated, "history.filter.translated")
+				})
+
+				mygoui.DynamicOn(func() string {
+					return strings.Join(historyAppOptions(s.historyList.Get(), allAppsLabel), "\x00")
+				}, func(_ string) {
+					appOpts := historyAppOptions(s.historyList.Peek(), allAppsLabel)
+					if !slices.Contains(appOpts, selectedApp.Peek()) {
+						selectedApp.Set(allAppsLabel)
+					}
+					mygoui.Select(selectedApp, appOpts).
+						Label(t(s.tr, lang, "history.filter.appLabel")).
+						Style(style.MinWidth(116))
+				})
+			})
+
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(10),
+			).Children(func() {
+				mygoui.Text(func() string {
+					st := s.stats.Get()
+					base := t(s.tr, lang, "history.statsSummary",
+						st.TotalRecordings,
+						formatIntWithCommas(st.TotalWords),
+						formatDurationShort(st.TotalDuration),
+					)
+					if filterKind.Get() != historyFilterAll || selectedApp.Get() != allAppsLabel {
+						total := len(s.historyList.Get())
+						shown := len(filteredList())
+						return t(s.tr, lang, "history.filteredSummary", shown, total) + " · " + base
+					}
+					return base
+				}).Style(mutedTextStyle, style.FontFeatures("tnum"))
 
 				mygoui.Button(t(s.tr, lang, "history.clearAll")).
-					Style(quietDangerButtonStyle).
+					Style(quietDangerButtonStyle, style.FontSize(11.5), style.Padding(2, 8)).
 					Disabled(func() bool { return s.stats.Get().TotalRecordings == 0 }).
 					OnClick(func() { confirmClearOpen.Set(true) })
 			})
-
-			mygoui.Text(func() string {
-				st := s.stats.Get()
-				return t(s.tr, lang, "history.statsSummary",
-					st.TotalRecordings,
-					formatIntWithCommas(st.TotalWords),
-					formatDurationShort(st.TotalDuration),
-				)
-			}).Style(mutedTextStyle, style.FontFeatures("tnum"))
 		})
 
-		// Entries list
+		// Date-grouped entries list
 		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
-			mygoui.Column().Style(style.Padding(18, 24), style.Gap(10)).Children(func() {
-				mygoui.Show(func() bool { return len(s.historyList.Get()) == 0 }, func() {
+			mygoui.Column().Style(style.Padding(12, 24, 20, 24), style.Gap(10)).Children(func() {
+				mygoui.Show(func() bool { return len(filteredList()) == 0 }, func() {
 					mygoui.Column().Style(
 						style.Width(style.Fill),
 						style.Align(style.Center),
@@ -329,23 +495,55 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 							style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle)),
 						)
 						mygoui.Text(func() string {
+							if filterKind.Get() != historyFilterAll || selectedApp.Get() != allAppsLabel {
+								return t(s.tr, lang, "history.noFilterResults")
+							}
 							if s.historyQuery.Get() != "" {
 								return t(s.tr, lang, "history.noResults")
 							}
 							return t(s.tr, lang, "history.noHistory")
 						}).Style(sectionTitleStyle)
-						mygoui.Show(func() bool { return s.historyQuery.Get() != "" }, func() {
-							mygoui.Button(t(s.tr, lang, "history.clearSearch")).
+						mygoui.Show(hasActiveFilter, func() {
+							mygoui.Button(t(s.tr, lang, "history.clearFilters")).
+								Label(t(s.tr, lang, "history.clearFilters")).
 								Style(style.FontSize(12)).
-								OnClick(func() { s.historyQuery.Set("") })
+								OnClick(clearAllFilters)
 						}, func() {
 							mygoui.Text(t(s.tr, lang, "history.noHistoryHint")).Style(mutedTextStyle)
 						})
 					})
 				}, func() {
-					mygoui.For(s.historyList, func(e domain.HistoryEntry) int64 { return e.ID }, func(entry domain.HistoryEntry) {
-						renderHistoryRow(s, lang, entry, func() {
-							deletingID.Set(entry.ID)
+					mygoui.DynamicOn(func() string {
+						list := filteredList()
+						var b strings.Builder
+						for _, e := range list {
+							fmt.Fprintf(&b, "%d:%d;", e.ID, e.CreatedAt.Unix())
+						}
+						return b.String()
+					}, func(_ string) {
+						list := filteredListPeek()
+						groups := groupHistoryByDate(s.tr, lang, list, s.opts.Now())
+						mygoui.Column().Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
+							for _, grp := range groups {
+								mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+									if grp.label != "" {
+										mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Width(style.Fill)).Children(func() {
+											mygoui.Text(grp.label).Style(smallLabelStyle, style.FontFeatures("tnum"), style.NoShrink(true))
+											mygoui.Box().Style(
+												style.Grow(1),
+												style.Height(1),
+												style.Background(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+											)
+										})
+									}
+									for _, entry := range grp.entries {
+										e := entry
+										renderHistoryRow(s, lang, e, func() {
+											deletingID.Set(e.ID)
+										})
+									}
+								})
+							}
 						})
 					})
 				})
@@ -373,6 +571,8 @@ func renderHistoryRow(
 		RetranscribeHistory(context.Context, int64) (domain.Transcription, error)
 	})
 	canRetranscribe := canReplay && entry.AudioPath != ""
+	corrEditor := s.vocabCorrectionsEditor()
+	canAddCorrection := corrEditor != nil
 	hasMainText := strings.TrimSpace(mainText) != ""
 	replayText := mygoui.NewSignal("")
 	replayEngine := mygoui.NewSignal("")
@@ -381,6 +581,9 @@ func renderHistoryRow(
 	replayExpanded := mygoui.NewSignal(false)
 	copiedReplay := mygoui.NewSignal(false)
 	showRaw := mygoui.NewSignal(false)
+	showCorrection := mygoui.NewSignal(false)
+	corrFrom := mygoui.NewSignal("")
+	corrTo := mygoui.NewSignal("")
 	expandedText := mygoui.NewSignal(false)
 	copiedMain := mygoui.NewSignal(false)
 	copiedRaw := mygoui.NewSignal(false)
@@ -494,14 +697,14 @@ func renderHistoryRow(
 	}
 
 	mygoui.Column().Style(
-		style.Padding(14, 16),
+		style.Padding(12, 16),
 		style.Radius(12),
 		style.BorderWidth(1),
 		style.BorderColor(style.Palette.Border),
 		style.Hover(style.BorderColor(style.LightDark(lightTokens.CardHoverBorder, darkTokens.CardHoverBorder))),
 		style.Background(style.Palette.Surface),
 		style.Shadow(cardElevationShadows),
-		style.Gap(10),
+		style.Gap(8),
 		style.Width(style.Fill),
 	).Children(func() {
 		// Layer 1: Minimal metadata line + ≤2 restrained pills + quiet ghost actions
@@ -837,7 +1040,7 @@ func renderHistoryRow(
 		}
 
 		// Layer 3b: Footer row (left secondary transcript tools, right low-weight technical metadata)
-		if canToggleRaw || canRetranscribe || hasFooterMeta {
+		if canToggleRaw || canRetranscribe || canAddCorrection || hasFooterMeta {
 			mygoui.Row().Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
@@ -846,11 +1049,11 @@ func renderHistoryRow(
 				style.Wrap(true),
 				style.Width(style.Fill),
 			).Children(func() {
-				if canToggleRaw || canRetranscribe {
+				if canToggleRaw || canRetranscribe || canAddCorrection {
 					mygoui.Row().Style(
 						style.Direction(style.Horizontal),
 						style.Align(style.Center),
-						style.Gap(8),
+						style.Gap(10),
 						style.Wrap(true),
 					).Children(func() {
 						if canToggleRaw {
@@ -928,6 +1131,50 @@ func renderHistoryRow(
 										style.LineHeight(1.3),
 										style.NoWrap(true),
 										style.MaxLines(1),
+									)
+								})
+						}
+
+						if canAddCorrection {
+							mygoui.ButtonBase().
+								Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.addCorrection"), entry.ID)).
+								Style(
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Height(24),
+									style.Padding(0, 6),
+									style.Radius(6),
+									style.Cursor(style.CursorPointer),
+									style.Hover(style.TextColor(style.Palette.Text)),
+									style.Dynamic(func() style.Attr {
+										tk := currentTokens()
+										if showCorrection.Get() {
+											return style.Of(style.Background(tk.AccentSoft), style.TextColor(tk.Accent))
+										}
+										return style.Of(style.Background(style.Transparent), style.TextColor(tk.TextMuted))
+									}),
+								).
+								OnClick(func() {
+									if showCorrection.Peek() {
+										showCorrection.Set(false)
+										return
+									}
+									if hasDistinctRaw {
+										f, to := suggestCorrectionPair(entry.RawText, mainText)
+										corrFrom.Set(f)
+										corrTo.Set(to)
+									} else {
+										corrFrom.Set("")
+										corrTo.Set("")
+									}
+									showCorrection.Set(true)
+								}).
+								Children(func() {
+									mygoui.Text(t(s.tr, lang, "history.addCorrection")).Style(
+										style.FontSize(11.5),
+										style.FontWeight(style.Medium),
+										style.LineHeight(1.3),
+										style.NoWrap(true),
 									)
 								})
 						}
@@ -1242,15 +1489,75 @@ func renderHistoryRow(
 			})
 		}
 
-		// Layer 3c: Expanded unboxed raw transcript quote area (2px left QuoteBar line)
+		// Layer 3d: Inline one-click correction form (unboxed 2px accent left bar)
+		if canAddCorrection {
+			mygoui.Show(showCorrection, func() {
+				submitCorrection := func() {
+					from := strings.TrimSpace(corrFrom.Peek())
+					to := strings.TrimSpace(corrTo.Peek())
+					if from == "" || to == "" || from == to {
+						s.toastError(t(s.tr, lang, "history.correctionInvalid"))
+						return
+					}
+					if err := corrEditor.AddCorrection(from, to); err != nil {
+						s.toastError(t(s.tr, lang, "vocab.failed"))
+						return
+					}
+					showCorrection.Set(false)
+					corrFrom.Set("")
+					corrTo.Set("")
+					s.refreshVocabulary()
+					s.toast(t(s.tr, lang, "history.correctionAdded", from, to))
+				}
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Gap(8),
+					style.Wrap(true),
+					style.Width(style.Fill),
+					style.Margin(2, 0, 0, 0),
+					style.BorderWidth(0, 0, 0, 2),
+					style.BorderColor(style.Palette.Accent),
+					style.Padding(4, 0, 4, 10),
+				).Children(func() {
+					fromPH := t(s.tr, lang, "history.correctionFrom")
+					toPH := t(s.tr, lang, "history.correctionTo")
+					mygoui.TextInput(corrFrom).
+						OnSubmit(submitCorrection).
+						Placeholder(fromPH).
+						Label(fmt.Sprintf("%s %d", fromPH, entry.ID)).
+						Style(style.Grow(1), style.MinWidth(130))
+					mygoui.Text("→").Style(mutedTextStyle, style.NoShrink(true))
+					mygoui.TextInput(corrTo).
+						OnSubmit(submitCorrection).
+						Placeholder(toPH).
+						Label(fmt.Sprintf("%s %d", toPH, entry.ID)).
+						Style(style.Grow(1), style.MinWidth(130))
+					mygoui.PrimaryButton(t(s.tr, lang, "common.save")).
+						Label(fmt.Sprintf("%s %s %d", t(s.tr, lang, "common.save"), t(s.tr, lang, "history.addCorrection"), entry.ID)).
+						Disabled(func() bool {
+							f := strings.TrimSpace(corrFrom.Get())
+							to := strings.TrimSpace(corrTo.Get())
+							return f == "" || to == "" || f == to
+						}).
+						OnClick(submitCorrection)
+					mygoui.Button(t(s.tr, lang, "common.cancel")).
+						Label(fmt.Sprintf("%s %s %d", t(s.tr, lang, "common.cancel"), t(s.tr, lang, "history.addCorrection"), entry.ID)).
+						OnClick(func() { showCorrection.Set(false) })
+				})
+			})
+		}
+
+		// Layer 3e: Expanded unboxed raw transcript + word-level diff (2px left QuoteBar line)
 		if canToggleRaw {
 			mygoui.Show(showRaw, func() {
+				segs := computeWordDiff(entry.RawText, mainText)
 				mygoui.Column().Style(
 					style.Margin(2, 0, 0, 0),
 					style.BorderWidth(0, 0, 0, 2),
 					style.BorderColor(style.LightDark(lightTokens.QuoteBar, darkTokens.QuoteBar)),
 					style.Padding(3, 0, 3, 10),
-					style.Gap(4),
+					style.Gap(6),
 					style.Width(style.Fill),
 				).Children(func() {
 					mygoui.Row().Style(
@@ -1260,7 +1567,7 @@ func renderHistoryRow(
 						style.Gap(8),
 						style.Width(style.Fill),
 					).Children(func() {
-						mygoui.Text(t(s.tr, lang, "history.rawText")).Style(
+						mygoui.Text(t(s.tr, lang, "history.diffTitle")).Style(
 							style.FontSize(11.5),
 							style.FontWeight(style.Medium),
 							style.TextColor(style.Palette.TextMuted),
@@ -1311,13 +1618,36 @@ func renderHistoryRow(
 								)
 							})
 					})
-					mygoui.Text(entry.RawText).Style(
-						style.FontSize(12.5),
-						style.FontWeight(style.Regular),
-						style.LineHeight(1.5),
-						style.TextColor(style.Palette.TextMuted),
-						style.Width(style.Fill),
-					)
+
+					rawSpans, polishedSpans, hasChanges := buildDiffSpans(segs)
+					if hasChanges {
+						mygoui.Spans(rawSpans).Style(
+							style.FontSize(12.5),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.45),
+							style.Width(style.Fill),
+						)
+						prefixed := make([]mygoui.Span, 0, len(polishedSpans)+1)
+						prefixed = append(prefixed, mygoui.Span{
+							Text:  t(s.tr, lang, "history.diffPolished") + ": ",
+							Style: style.Of(style.FontWeight(style.Medium), style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle))),
+						})
+						prefixed = append(prefixed, polishedSpans...)
+						mygoui.Spans(prefixed).Style(
+							style.FontSize(12),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.45),
+							style.Width(style.Fill),
+						)
+					} else {
+						mygoui.Text(entry.RawText).Style(
+							style.FontSize(12.5),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.5),
+							style.TextColor(style.Palette.TextMuted),
+							style.Width(style.Fill),
+						)
+					}
 				})
 			})
 		}

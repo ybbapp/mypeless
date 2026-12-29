@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,17 +12,227 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+const (
+	vocabInitialPageSize       = 120
+	vocabPageStep              = 120
+	correctionsInitialPageSize = 80
+	correctionsPageStep        = 80
+
+	vocabCategoryUncategorized = "__uncategorized__"
+)
+
+type vocabSourceFilter string
+
+const (
+	vocabSourceAll     vocabSourceFilter = "all"
+	vocabSourcePinned  vocabSourceFilter = "pinned"
+	vocabSourceLearned vocabSourceFilter = "learned"
+	vocabSourceSeed    vocabSourceFilter = "seed"
+)
+
+type correctionSourceFilter string
+
+const (
+	corrSourceAll     correctionSourceFilter = "all"
+	corrSourceManual  correctionSourceFilter = "manual"
+	corrSourceLearned correctionSourceFilter = "learned"
+)
+
 func (s *appState) refreshVocabulary() { s.vocabRevision.Set(s.vocabRevision.Peek() + 1) }
+
 func (s *appState) maintenanceRunning() bool {
 	task := s.session.Peek().Task
 	return task.Status == "running" && task.Source == agentcli.SourceMaintenance
 }
 
+func parseSmartCorrectionInput(raw string) (from, to string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	for _, sep := range []string{"->", "=>", "→"} {
+		if left, right, found := strings.Cut(trimmed, sep); found {
+			f := strings.TrimSpace(left)
+			toWord := strings.TrimSpace(right)
+			if f != "" && toWord != "" && f != toWord {
+				return f, toWord, true
+			}
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+func parseAliasesInput(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '；' || r == '\n'
+	})
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+func wordSourceKind(w domain.VocabularyWord) vocabSourceFilter {
+	switch {
+	case w.Pinned:
+		return vocabSourcePinned
+	case w.Seed:
+		return vocabSourceSeed
+	default:
+		return vocabSourceLearned
+	}
+}
+
+func wordSourceLabel(s *appState, lang domain.Language, w domain.VocabularyWord) string {
+	switch wordSourceKind(w) {
+	case vocabSourcePinned:
+		return t(s.tr, lang, "vocab.source.pinned")
+	case vocabSourceSeed:
+		return t(s.tr, lang, "vocab.source.seed")
+	default:
+		return t(s.tr, lang, "vocab.source.learned")
+	}
+}
+
+func formatBlockedAttribution(s *appState, lang domain.Language, w domain.VocabularyWord) string {
+	var parts []string
+	switch strings.ToLower(strings.TrimSpace(w.RejectedBy)) {
+	case "agent":
+		parts = append(parts, t(s.tr, lang, "vocab.blockedByAgent"))
+	case "user":
+		parts = append(parts, t(s.tr, lang, "vocab.blockedByUser"))
+	default:
+		parts = append(parts, t(s.tr, lang, "vocab.blockedGeneric"))
+	}
+	switch strings.ToLower(strings.TrimSpace(w.PrevGroup)) {
+	case "pinned":
+		parts = append(parts, t(s.tr, lang, "vocab.prevGroup.pinned"))
+	case "learned":
+		parts = append(parts, t(s.tr, lang, "vocab.prevGroup.learned"))
+	case "seed":
+		parts = append(parts, t(s.tr, lang, "vocab.prevGroup.seed"))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func vocabWordMatches(w domain.VocabularyWord, query string, src vocabSourceFilter, cat string) bool {
+	if src != vocabSourceAll && wordSourceKind(w) != src {
+		return false
+	}
+	switch cat {
+	case "":
+	case vocabCategoryUncategorized:
+		if strings.TrimSpace(w.Category) != "" {
+			return false
+		}
+	default:
+		if strings.TrimSpace(w.Category) != cat {
+			return false
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(w.Text), q) || strings.Contains(strings.ToLower(w.Category), q) {
+		return true
+	}
+	for _, a := range w.Aliases {
+		if strings.Contains(strings.ToLower(a), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectVocabCategories(words []domain.VocabularyWord) (categories []string, hasUncategorized bool) {
+	seen := make(map[string]bool)
+	for _, w := range words {
+		cat := strings.TrimSpace(w.Category)
+		if cat == "" {
+			hasUncategorized = true
+			continue
+		}
+		if !seen[cat] {
+			seen[cat] = true
+			categories = append(categories, cat)
+		}
+	}
+	slices.Sort(categories)
+	return categories, hasUncategorized
+}
+
+func vocabCategoryPresets(s *appState, lang domain.Language) []struct {
+	label string
+	value string
+} {
+	return []struct {
+		label string
+		value string
+	}{
+		{label: t(s.tr, lang, "vocab.category.presetGeneral"), value: ""},
+		{label: t(s.tr, lang, "vocab.category.presetDev"), value: t(s.tr, lang, "vocab.category.presetDev")},
+		{label: t(s.tr, lang, "vocab.category.presetProduct"), value: t(s.tr, lang, "vocab.category.presetProduct")},
+		{label: t(s.tr, lang, "vocab.category.presetComm"), value: t(s.tr, lang, "vocab.category.presetComm")},
+	}
+}
+
+func renderVocabFilterPill(label string, active bool, onClick func()) {
+	mygoui.ButtonBase().
+		Label(label).
+		Checked(active).
+		OnClick(onClick).
+		Style(
+			style.Padding(4, 10),
+			style.Radius(999),
+			style.BorderWidth(1),
+			style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				tk := currentTokens()
+				if active {
+					return style.Of(
+						style.Background(tk.AccentSoft),
+						style.BorderColor(tk.Accent.Alpha(0.32)),
+						style.TextColor(tk.Accent),
+					)
+				}
+				return style.Of(
+					style.Background(style.Transparent),
+					style.BorderColor(tk.BorderSubtle),
+					style.TextColor(tk.TextMuted),
+				)
+			}),
+			style.Hover(style.Background(style.Palette.SurfaceHover)),
+		).
+		Children(func() {
+			mygoui.Text(label).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+		})
+}
+
 func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.VocabularyEditor) {
-	input := mygoui.NewSignal("")
-	filter := mygoui.NewSignal(domain.VocabCardNone)
+	searchQuery := mygoui.NewSignal("")
+	addInput := mygoui.NewSignal("")
+	filter := s.vocabCardFilter
+	sourceFilter := mygoui.NewSignal(vocabSourceAll)
+	categoryFilter := mygoui.NewSignal("")
+	selectedWord := mygoui.NewSignal("")
+	editCategory := mygoui.NewSignal("")
+	editAliases := mygoui.NewSignal("")
+	visibleLimit := mygoui.NewSignal(vocabInitialPageSize)
 	details := mygoui.NewSignal(false)
-	lockedUntil := map[string]time.Time{}
+
+	detailEditor, hasDetail := editor.(domain.VocabularyDetailEditor)
+	corrEditor, hasCorr := editor.(domain.VocabularyCorrectionsEditor)
+
 	update := func(err error) bool {
 		if err != nil {
 			s.toastError(s.TPeek("vocab.failed"))
@@ -29,68 +241,155 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 		s.refreshVocabulary()
 		return true
 	}
-	add := func() {
-		word := strings.TrimSpace(input.Peek())
-		if word == "" {
+
+	openWordEditor := func(w domain.VocabularyWord) {
+		if strings.EqualFold(selectedWord.Peek(), w.Text) {
+			selectedWord.Set("")
 			return
 		}
-		if err := editor.SetWord(word, true); err != nil {
+		selectedWord.Set(w.Text)
+		editCategory.Set(strings.TrimSpace(w.Category))
+		editAliases.Set(strings.Join(w.Aliases, ", "))
+	}
+
+	add := func() {
+		raw := strings.TrimSpace(addInput.Peek())
+		if raw == "" {
+			return
+		}
+		if from, to, isCorr := parseSmartCorrectionInput(raw); isCorr {
+			if !hasCorr {
+				s.toastError(t(s.tr, lang, "vocab.corrections.unavailable"))
+				return
+			}
+			if err := corrEditor.AddCorrection(from, to); err != nil {
+				s.toastError(s.TPeek("vocab.failed"))
+				return
+			}
+			addInput.Set("")
+			s.refreshVocabulary()
+			s.toast(t(s.tr, lang, "vocab.smartCorrectionAdded", from, to))
+			return
+		}
+		if err := editor.SetWord(raw, true); err != nil {
 			s.toastError(s.TPeek("settings.vocab.error"))
 			return
 		}
-		input.Set("")
+		addInput.Set("")
 		filter.Set(domain.VocabCardNone)
 		update(nil)
 	}
-	mygoui.Row().Style(style.Gap(8)).Children(func() {
-		label := s.TPeek("settings.vocab.input")
-		mygoui.TextInput(input).OnSubmit(add).Placeholder(label).Label(label).Style(style.Grow(1))
-		mygoui.Button(s.TPeek("settings.vocab.add")).OnClick(add)
+
+	// Compact top toolbar: Search + Smart Add
+	mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		searchLabel := t(s.tr, lang, "vocab.searchPlaceholder")
+		mygoui.SearchField(searchQuery).
+			Placeholder(searchLabel).
+			Label(searchLabel).
+			Style(style.Grow(1), style.MinWidth(200))
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.Grow(1), style.MinWidth(260)).Children(func() {
+			addLabel := s.TPeek("settings.vocab.input")
+			mygoui.TextInput(addInput).
+				OnSubmit(add).
+				Placeholder(t(s.tr, lang, "vocab.smartAddPlaceholder")).
+				Label(addLabel).
+				Style(style.Grow(1))
+			mygoui.Button(s.TPeek("settings.vocab.add")).
+				Label(s.TPeek("settings.vocab.add")).
+				OnClick(add)
+		})
 	})
+
 	type revision struct {
-		edit    int
-		library uint64
-		filter  domain.VocabCard
-		busy    bool
+		edit         int
+		library      uint64
+		filter       domain.VocabCard
+		source       vocabSourceFilter
+		category     string
+		query        string
+		selectedText string
+		limit        int
+		busy         bool
 	}
 	mygoui.DynamicOn(func() revision {
 		task := s.session.Get().Task
-		return revision{s.vocabRevision.Get(), s.snap.Get().LibraryRevision, filter.Get(), task.Status == "running" && task.Source == agentcli.SourceMaintenance}
+		return revision{
+			edit:         s.vocabRevision.Get(),
+			library:      s.snap.Get().LibraryRevision,
+			filter:       filter.Get(),
+			source:       sourceFilter.Get(),
+			category:     categoryFilter.Get(),
+			query:        strings.TrimSpace(searchQuery.Get()),
+			selectedText: selectedWord.Get(),
+			limit:        visibleLimit.Get(),
+			busy:         task.Status == "running" && task.Source == agentcli.SourceMaintenance,
+		}
 	}, func(rev revision) {
-		words, blocked := editor.Words(), editor.ListBlocked()
+		words, blocked := s.vocabWordsSplit(editor)
 		var pending []domain.VocabularyWord
-		for _, word := range words {
-			if word.Card == domain.VocabCardYellow {
-				pending = append(pending, word)
+		for _, w := range words {
+			if w.Card == domain.VocabCardYellow {
+				pending = append(pending, w)
 			}
 		}
-		selected := rev.filter
-		if selected == domain.VocabCardYellow && len(pending) == 0 || selected == domain.VocabCardRed && len(blocked) == 0 {
-			selected = domain.VocabCardNone
+
+		selectedView := rev.filter
+		if selectedView == domain.VocabCardYellow && len(pending) == 0 ||
+			selectedView == domain.VocabCardRed && len(blocked) == 0 {
+			selectedView = domain.VocabCardNone
 			s.post(func() {
 				if filter.Peek() == rev.filter {
 					filter.Set(domain.VocabCardNone)
 				}
 			})
 		}
-		// Keep the first word at the same height when filters appear.
-		mygoui.Row().Style(style.Height(34), style.Align(style.Center), style.Gap(6)).Children(func() {
-			tab := func(card domain.VocabCard, label string) {
-				b := mygoui.Button(label).Style(style.Radius(15), style.Padding(4, 10)).OnClick(func() { filter.Set(card) })
-				if selected == card {
-					b.Style(style.Background(currentTokens().AccentSoft), style.TextColor(currentTokens().Accent))
-				}
-			}
-			if len(pending)+len(blocked) == 0 {
-				mygoui.Text(s.TPeek("settings.vocab.title")).Style(smallLabelStyle)
-				return
-			}
-			tab(domain.VocabCardNone, s.TPeek("vocab.all"))
+
+		// View status pills: Active (N) | Pending (N) | Blocked (N) + AI Review CTA
+		mygoui.Row().Style(style.MinHeight(32), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+			renderVocabFilterPill(
+				t(s.tr, lang, "vocab.filter.active", len(words)),
+				selectedView == domain.VocabCardNone,
+				func() { filter.Set(domain.VocabCardNone) },
+			)
 			if len(pending) > 0 {
-				tab(domain.VocabCardYellow, s.TPeek("vocab.pending", len(pending)))
+				lbl := s.TPeek("vocab.pending", len(pending))
+				active := selectedView == domain.VocabCardYellow
+				mygoui.ButtonBase().
+					Label(lbl).
+					Checked(active).
+					OnClick(func() { filter.Set(domain.VocabCardYellow) }).
+					Style(
+						style.Padding(4, 10),
+						style.Radius(999),
+						style.BorderWidth(1),
+						style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							tk := currentTokens()
+							if active {
+								return style.Of(
+									style.Background(tk.WarningSoft),
+									style.BorderColor(tk.WarningBorder),
+									style.TextColor(tk.Warning),
+								)
+							}
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(tk.WarningBorder),
+								style.TextColor(tk.Warning),
+							)
+						}),
+					).
+					Children(func() {
+						mygoui.Text(lbl).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+					})
 			}
 			if len(blocked) > 0 {
-				tab(domain.VocabCardRed, s.TPeek("vocab.blocked", len(blocked)))
+				renderVocabFilterPill(
+					s.TPeek("vocab.blocked", len(blocked)),
+					selectedView == domain.VocabCardRed,
+					func() { filter.Set(domain.VocabCardRed) },
+				)
 			}
 			if len(pending) > 0 {
 				mygoui.Box().Style(style.Grow(1))
@@ -111,92 +410,433 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 				})
 			}
 		})
+
 		if result := editor.LastResolution(); result != nil && len(result.Items) > 0 && !result.Dismissed && !rev.busy {
 			renderResolution(s, result, details)
 		}
-		chip := func(w domain.VocabularyWord) {
-			name := w.Text
-			flagged := s.TPeek("vocab.flagged", name)
-			removed := s.TPeek("vocab.deleted", name)
-			unflag := func() {
+
+		// Find currently selected word (single-slot lightweight detail editor)
+		var activeDetail *domain.VocabularyWord
+		if rev.selectedText != "" && selectedView != domain.VocabCardRed {
+			for i := range words {
+				if strings.EqualFold(words[i].Text, rev.selectedText) {
+					cp := words[i]
+					activeDetail = &cp
+					break
+				}
+			}
+		}
+
+		if activeDetail != nil {
+			renderWordDetailBar(s, lang, editor, detailEditor, hasDetail, *activeDetail, editCategory, editAliases, func() {
+				selectedWord.Set("")
+			}, update)
+		}
+
+		switch selectedView {
+		case domain.VocabCardRed:
+			renderBlockedWordsList(s, lang, editor, blocked, rev.query, update)
+
+		case domain.VocabCardYellow:
+			renderPendingWordsList(s, lang, editor, pending, rev.query, rev.selectedText, rev.busy, openWordEditor, update)
+
+		default:
+			// Source + Attribution Category filters
+			categories, hasUncategorized := collectVocabCategories(words)
+			activeCat := rev.category
+			if activeCat != "" && activeCat != vocabCategoryUncategorized && !slices.Contains(categories, activeCat) {
+				activeCat = ""
+				s.post(func() {
+					if categoryFilter.Peek() == rev.category {
+						categoryFilter.Set("")
+					}
+				})
+			}
+
+			mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					for _, opt := range []struct {
+						val vocabSourceFilter
+						key string
+					}{
+						{vocabSourceAll, "vocab.source.all"},
+						{vocabSourcePinned, "vocab.source.pinned"},
+						{vocabSourceLearned, "vocab.source.learned"},
+						{vocabSourceSeed, "vocab.source.seed"},
+					} {
+						srcVal := opt.val
+						renderVocabFilterPill(t(s.tr, lang, opt.key), rev.source == srcVal, func() {
+							sourceFilter.Set(srcVal)
+							visibleLimit.Set(vocabInitialPageSize)
+						})
+					}
+				})
+
+				if len(categories) > 0 {
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+						renderVocabFilterPill(t(s.tr, lang, "vocab.category.all"), activeCat == "", func() {
+							categoryFilter.Set("")
+							visibleLimit.Set(vocabInitialPageSize)
+						})
+						for _, cat := range categories {
+							cVal := cat
+							renderVocabFilterPill(cVal, activeCat == cVal, func() {
+								categoryFilter.Set(cVal)
+								visibleLimit.Set(vocabInitialPageSize)
+							})
+						}
+						if hasUncategorized {
+							renderVocabFilterPill(t(s.tr, lang, "vocab.category.uncategorized"), activeCat == vocabCategoryUncategorized, func() {
+								categoryFilter.Set(vocabCategoryUncategorized)
+								visibleLimit.Set(vocabInitialPageSize)
+							})
+						}
+					})
+				}
+			})
+
+			var filtered []domain.VocabularyWord
+			for _, w := range words {
+				if vocabWordMatches(w, rev.query, rev.source, activeCat) {
+					filtered = append(filtered, w)
+				}
+			}
+
+			if len(words) == 0 {
+				mygoui.Text(s.TPeek("vocab.empty")).Style(mutedTextStyle)
+				return
+			}
+			if len(filtered) == 0 {
+				mygoui.Text(t(s.tr, lang, "vocab.noFilterMatch")).Style(mutedTextStyle)
+				return
+			}
+
+			displayWords := filtered
+			remaining := 0
+			if rev.query == "" && len(filtered) > rev.limit {
+				displayWords = filtered[:rev.limit]
+				remaining = len(filtered) - rev.limit
+			}
+
+			chip := func(w domain.VocabularyWord) {
+				isSel := strings.EqualFold(rev.selectedText, w.Text)
+				renderWordChip(s, w, isSel, rev.busy, func() { openWordEditor(w) })
+			}
+
+			if rev.source != vocabSourceAll {
+				wordRow(displayWords, chip)
+			} else {
+				var pinned, learned, seeds []domain.VocabularyWord
+				for _, w := range displayWords {
+					switch wordSourceKind(w) {
+					case vocabSourcePinned:
+						pinned = append(pinned, w)
+					case vocabSourceSeed:
+						seeds = append(seeds, w)
+					default:
+						learned = append(learned, w)
+					}
+				}
+				group := func(key string, items []domain.VocabularyWord) {
+					if len(items) > 0 {
+						mygoui.Text(s.TPeek("settings.vocab." + key)).Style(smallLabelStyle)
+						wordRow(items, chip)
+					}
+				}
+				group("pinned", pinned)
+				group("learned", learned)
+				group("seed", seeds)
+			}
+
+			if remaining > 0 {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Padding(4, 0, 0, 0)).Children(func() {
+					moreLabel := t(s.tr, lang, "vocab.showMore", remaining)
+					mygoui.Button(moreLabel).Label(moreLabel).OnClick(func() {
+						visibleLimit.Set(rev.limit + vocabPageStep)
+					})
+					allLabel := t(s.tr, lang, "vocab.showAll", len(filtered))
+					mygoui.Button(allLabel).Label(allLabel).OnClick(func() {
+						visibleLimit.Set(len(filtered))
+					})
+				})
+			}
+		}
+	})
+}
+
+func renderWordDetailBar(
+	s *appState,
+	lang domain.Language,
+	editor domain.VocabularyEditor,
+	detailEditor domain.VocabularyDetailEditor,
+	hasDetail bool,
+	w domain.VocabularyWord,
+	editCategory *mygoui.Signal[string],
+	editAliases *mygoui.Signal[string],
+	onClose func(),
+	update func(error) bool,
+) {
+	name := w.Text
+	metaParts := []string{wordSourceLabel(s, lang, w)}
+	if w.Count > 0 {
+		metaParts = append(metaParts, t(s.tr, lang, "vocab.detail.hits", w.Count))
+	}
+	if !w.LastUsed.IsZero() {
+		if ts := formatTimestamp(s.tr, lang, w.LastUsed, s.opts.Now()); ts != "" {
+			metaParts = append(metaParts, t(s.tr, lang, "vocab.detail.lastUsed", ts))
+		}
+	}
+	if dev := strings.TrimSpace(w.DeviceID); dev != "" {
+		metaParts = append(metaParts, t(s.tr, lang, "vocab.detail.device", dev))
+	}
+
+	saveMeta := func() {
+		if !hasDetail {
+			return
+		}
+		aliases := parseAliasesInput(editAliases.Peek())
+		cat := strings.TrimSpace(editCategory.Peek())
+		if !update(detailEditor.UpdateWordMeta(name, aliases, cat)) {
+			return
+		}
+		s.toast(t(s.tr, lang, "vocab.detail.saved", name))
+	}
+
+	mygoui.Column().Style(
+		style.Width(style.Fill),
+		style.Padding(12, 14),
+		style.Radius(9),
+		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			tk := currentTokens()
+			return style.BorderColor(tk.Accent.Alpha(0.32))
+		}),
+		style.Gap(10),
+	).Children(func() {
+		// Header: term title + readonly attribution metadata + close button
+		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.Wrap(true)).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.Text(name).Style(style.FontSize(14), style.FontWeight(style.Semibold), style.TextColor(style.Palette.Text))
+				if w.Card == domain.VocabCardYellow {
+					statusBadge(t(s.tr, lang, "vocab.pending", 1), toneWarning)
+				}
+				mygoui.Text(strings.Join(metaParts, " · ")).Style(mutedTextStyle, style.FontFeatures("tnum"))
+			})
+			mygoui.Button("×").Label(t(s.tr, lang, "common.close")).Style(style.Padding(2, 8)).OnClick(onClose)
+		})
+
+		if hasDetail {
+			// Category attribution row (quick presets + custom input)
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				catLabel := t(s.tr, lang, "vocab.detail.categoryLabel")
+				mygoui.Text(catLabel).Style(smallLabelStyle, style.MinWidth(68))
+				for _, preset := range vocabCategoryPresets(s, lang) {
+					p := preset
+					mygoui.ButtonBase().
+						Label(p.label).
+						OnClick(func() { editCategory.Set(p.value) }).
+						Style(
+							style.Padding(3, 9),
+							style.Radius(999),
+							style.BorderWidth(1),
+							style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr {
+								tk := currentTokens()
+								cur := strings.TrimSpace(editCategory.Get())
+								if cur == p.value {
+									return style.Of(
+										style.Background(tk.AccentSoft),
+										style.BorderColor(tk.Accent.Alpha(0.32)),
+										style.TextColor(tk.Accent),
+									)
+								}
+								return style.Of(
+									style.Background(style.Transparent),
+									style.BorderColor(tk.BorderSubtle),
+									style.TextColor(tk.TextMuted),
+								)
+							}),
+						).
+						Children(func() {
+							mygoui.Text(p.label).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+						})
+				}
+				mygoui.TextInput(editCategory).
+					OnSubmit(saveMeta).
+					Placeholder(t(s.tr, lang, "vocab.detail.categoryPlaceholder")).
+					Label(catLabel).
+					Style(style.Grow(1), style.MinWidth(160))
+			})
+
+			// Aliases row
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				aliasLabel := t(s.tr, lang, "vocab.detail.aliasesLabel")
+				mygoui.Text(aliasLabel).Style(smallLabelStyle, style.MinWidth(68))
+				mygoui.TextInput(editAliases).
+					OnSubmit(saveMeta).
+					Placeholder(t(s.tr, lang, "vocab.detail.aliasesPlaceholder")).
+					Label(aliasLabel).
+					Style(style.Grow(1), style.MinWidth(200))
+			})
+		}
+
+		// Quick actions row
+		mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+			if hasDetail {
+				saveLbl := t(s.tr, lang, "vocab.detail.save")
+				mygoui.PrimaryButton(saveLbl).Label(saveLbl).OnClick(saveMeta)
+			}
+			if !w.Pinned && !w.Seed {
+				pinLbl := t(s.tr, lang, "vocab.detail.pin")
+				mygoui.Button(pinLbl).Label(pinLbl).OnClick(func() {
+					if update(editor.SetWord(name, true)) {
+						s.toast(t(s.tr, lang, "vocab.detail.pinned", name))
+					}
+				})
+			}
+			if w.Card == domain.VocabCardYellow {
+				unflagLbl := s.TPeek("vocab.unflag")
+				mygoui.Button(unflagLbl).Label(unflagLbl).OnClick(func() {
+					if s.maintenanceRunning() {
+						s.toast(s.TPeek("vocab.checking"))
+						return
+					}
+					update(editor.UnflagWord(name))
+				})
+			} else {
+				flagLbl := t(s.tr, lang, "vocab.detail.flag")
+				mygoui.Button(flagLbl).Label(flagLbl).OnClick(func() {
+					if !update(editor.FlagWord(name)) {
+						return
+					}
+					flaggedMsg := s.TPeek("vocab.flagged", name)
+					s.pushToast(flaggedMsg, false, 3200*time.Millisecond, func() {
+						update(editor.UnflagWord(name))
+					})
+				})
+			}
+			blockLbl := t(s.tr, lang, "vocab.detail.block")
+			mygoui.Button(blockLbl).Label(blockLbl).Style(quietDangerButtonStyle).OnClick(func() {
 				if s.maintenanceRunning() {
 					s.toast(s.TPeek("vocab.checking"))
 					return
 				}
-				s.dismissToast(flagged)
-				update(editor.UnflagWord(name))
-			}
-			click := func() {
-				switch w.Card {
-				case domain.VocabCardRed:
-					s.dismissToast(removed)
+				if !update(editor.RejectWord(name)) {
+					return
+				}
+				onClose()
+				removedMsg := s.TPeek("vocab.deleted", name)
+				undo := func() {
+					if undoer, ok := editor.(interface{ UndoRejectWord(string) error }); ok {
+						update(undoer.UndoRejectWord(name))
+						return
+					}
 					update(editor.RestoreWord(name))
-				case domain.VocabCardYellow:
-					if s.maintenanceRunning() || s.uiCtx.Now().Before(lockedUntil[name]) {
-						return
-					}
-					if !update(editor.RejectWord(name)) {
-						return
-					}
-					s.dismissToast(flagged)
-					undo := func() {
-						if undoer, ok := editor.(interface{ UndoRejectWord(string) error }); ok {
-							update(undoer.UndoRejectWord(name))
-							return
-						}
-						if update(editor.RestoreWord(name)) {
-							update(editor.FlagWord(name))
-						}
-					}
-					s.pushToast(removed, false, 4600*time.Millisecond, undo)
-				default:
-					if !update(editor.FlagWord(name)) {
-						return
-					}
-					lockedUntil[name] = s.uiCtx.Now().Add(350 * time.Millisecond)
-					s.pushToast(flagged, false, 2800*time.Millisecond, unflag)
 				}
-			}
-			renderWordChip(s, w, rev.busy, lockedUntil[name], click, unflag)
+				s.pushToast(removedMsg, false, 4600*time.Millisecond, undo)
+			})
+		})
+	})
+}
+
+func renderPendingWordsList(
+	s *appState,
+	lang domain.Language,
+	editor domain.VocabularyEditor,
+	pending []domain.VocabularyWord,
+	query, selectedText string,
+	busy bool,
+	onOpen func(domain.VocabularyWord),
+	update func(error) bool,
+) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	shown := 0
+	for _, w := range pending {
+		word := w
+		if q != "" && !strings.Contains(strings.ToLower(word.Text), q) && !strings.Contains(strings.ToLower(word.FlagContext), q) {
+			continue
 		}
-		switch selected {
-		case domain.VocabCardRed:
-			wordRow(blocked, chip)
-		case domain.VocabCardYellow:
-			for _, w := range pending {
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-					chip(w)
-					context, _, _ := strings.Cut(w.FlagContext, "\n")
-					if context == "" {
-						context = s.TPeek("vocab.noContext")
+		shown++
+		mygoui.Row().Style(
+			style.Align(style.Center),
+			style.Gap(10),
+			style.Padding(6, 10),
+			style.Radius(8),
+			style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+			style.BorderWidth(1),
+			style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+		).Children(func() {
+			renderWordChip(s, word, strings.EqualFold(selectedText, word.Text), busy, func() { onOpen(word) })
+			ctxLine, _, _ := strings.Cut(word.FlagContext, "\n")
+			if ctxLine == "" {
+				ctxLine = s.TPeek("vocab.noContext")
+			}
+			mygoui.Text(ctxLine).Style(mutedTextStyle, style.MaxLines(1), style.Ellipsis("…"), style.Grow(1), style.Width(0)).TooltipTruncated()
+			mygoui.Button(s.TPeek("vocab.unflag")).
+				Label(fmt.Sprintf("%s %s", s.TPeek("vocab.unflag"), word.Text)).
+				Style(style.FontSize(12), style.Padding(3, 8)).
+				Disabled(busy).
+				OnClick(func() { update(editor.UnflagWord(word.Text)) })
+			mygoui.Button(t(s.tr, lang, "vocab.detail.block")).
+				Label(fmt.Sprintf("%s %s", t(s.tr, lang, "vocab.detail.block"), word.Text)).
+				Style(quietDangerButtonStyle, style.FontSize(12), style.Padding(3, 8)).
+				Disabled(busy).
+				OnClick(func() {
+					if update(editor.RejectWord(word.Text)) {
+						removedMsg := s.TPeek("vocab.deleted", word.Text)
+						s.pushToast(removedMsg, false, 4600*time.Millisecond, func() {
+							update(editor.RestoreWord(word.Text))
+						})
 					}
-					mygoui.Text(context).Style(mutedTextStyle, style.MaxLines(1), style.Ellipsis("…"), style.Grow(1)).TooltipTruncated()
 				})
+		})
+	}
+	if shown == 0 {
+		mygoui.Text(t(s.tr, lang, "vocab.noFilterMatch")).Style(mutedTextStyle)
+	}
+}
+
+func renderBlockedWordsList(
+	s *appState,
+	lang domain.Language,
+	editor domain.VocabularyEditor,
+	blocked []domain.VocabularyWord,
+	query string,
+	update func(error) bool,
+) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	shown := 0
+	mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+		for _, w := range blocked {
+			word := w
+			attr := formatBlockedAttribution(s, lang, word)
+			if q != "" && !strings.Contains(strings.ToLower(word.Text), q) && !strings.Contains(strings.ToLower(attr), q) {
+				continue
 			}
-		default:
-			var pinned, learned, seeds []domain.VocabularyWord
-			for _, w := range words {
-				switch {
-				case w.Pinned:
-					pinned = append(pinned, w)
-				case w.Seed:
-					seeds = append(seeds, w)
-				default:
-					learned = append(learned, w)
-				}
-			}
-			if len(pinned)+len(learned) == 0 {
-				mygoui.Text(s.TPeek("vocab.empty")).Style(mutedTextStyle)
-			}
-			group := func(key string, items []domain.VocabularyWord) {
-				if len(items) > 0 {
-					mygoui.Text(s.TPeek("settings.vocab." + key)).Style(smallLabelStyle)
-					wordRow(items, chip)
-				}
-			}
-			group("pinned", pinned)
-			group("learned", learned)
-			group("seed", seeds)
+			shown++
+			mygoui.Row().Style(
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(10),
+				style.Padding(7, 12),
+				style.Radius(8),
+				style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+				style.BorderWidth(1),
+				style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+			).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0), style.Wrap(true)).Children(func() {
+					mygoui.Text(word.Text).Style(style.FontSize(13), style.FontWeight(style.Medium), style.TextColor(style.Palette.Text))
+					mygoui.Text(attr).Style(mutedTextStyle)
+				})
+				mygoui.Button(s.TPeek("vocab.restore")).
+					Label(fmt.Sprintf("%s %s", s.TPeek("vocab.restore"), word.Text)).
+					Style(style.FontSize(12), style.Padding(3, 10), style.NoShrink(true)).
+					OnClick(func() { update(editor.RestoreWord(word.Text)) })
+			})
+		}
+		if shown == 0 {
+			mygoui.Text(t(s.tr, lang, "vocab.noFilterMatch")).Style(mutedTextStyle)
 		}
 	})
 }
@@ -209,79 +849,319 @@ func wordRow(words []domain.VocabularyWord, chip func(domain.VocabularyWord)) {
 	})
 }
 
-func renderWordChip(s *appState, w domain.VocabularyWord, busy bool, until time.Time, click, unflag func()) {
+func renderWordChip(s *appState, w domain.VocabularyWord, selected, busy bool, onClick func()) {
 	tk := currentTokens()
 	bg, border, fg, mark := tk.CardSubtleBg, tk.Border, tk.Text, style.Transparent
-	hint := "vocab.flag"
 	locked := busy && w.Card == domain.VocabCardYellow
 	switch {
+	case selected:
+		bg, border, fg, mark = tk.AccentSoft, tk.Accent, tk.Accent, tk.Accent
 	case w.Card == domain.VocabCardYellow:
 		bg, border, fg, mark = tk.WarningSoft, tk.Warning.Alpha(.45), tk.Warning, tk.Warning
-		hint = "vocab.reject"
-		if locked {
-			hint = "vocab.checking"
-		}
-	case w.Card == domain.VocabCardRed:
-		bg, border, fg, mark = tk.DangerSoft, tk.Danger.Alpha(.3), tk.TextMuted, tk.Danger
-		hint = "vocab.restore"
 	case w.Seed:
 		fg, border = tk.TextMuted, tk.BorderSubtle
 	case !w.Pinned:
 		bg, border = style.Transparent, tk.BorderSubtle
 	}
-	leaving := mygoui.NewSignal(false)
-	b := mygoui.ButtonBase().Label(w.Text).Tooltip(s.TPeek(hint)).Style(
+	tooltip := ""
+	if len(w.Aliases) > 0 {
+		tooltip = strings.Join(w.Aliases, ", ")
+	}
+	b := mygoui.ButtonBase().Label(w.Text).Style(
 		style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(5),
-		style.MaxWidth(220), style.Height(28), style.Padding(3, 12, 3, 5), style.Radius(14),
+		style.MaxWidth(280), style.Height(28), style.Padding(3, 10, 3, 6), style.Radius(14),
 		style.BorderWidth(1), style.BorderColor(border), style.Background(bg),
-		mygoui.Animate(&mygoui.Transition{Animation: mygoui.Snappy, Opacity: true, Pose: true}),
-		style.Dynamic(func() style.Attr {
-			if leaving.Get() {
-				return style.Of(style.Opacity(0), style.Scale(.75))
-			}
-			return style.Attr{}
-		}))
+	)
+	if tooltip != "" {
+		b.Tooltip(tooltip)
+	}
 	if !locked {
 		b.Style(style.Cursor(style.CursorPointer), style.Hover(style.BorderColor(tk.Accent)))
-		if w.Card == domain.VocabCardYellow {
-			var cancel func()
-			held := false
-			b.OnPress(func(down bool) {
-				if cancel != nil {
-					cancel()
-					cancel = nil
-				}
-				if down {
-					held = false
-					cancel = s.uiCtx.After(450*time.Millisecond, func() { held = true; unflag() })
-				}
-			})
-			mygoui.OnCleanup(func() {
-				if cancel != nil {
-					cancel()
-				}
-			})
-			remove := func() {
-				if held || leaving.Peek() || s.uiCtx.Now().Before(until) {
-					return
-				}
-				leaving.Set(true)
-				s.uiCtx.After(145*time.Millisecond, func() { click(); leaving.Set(false) })
-			}
-			b.ContextMenu(func(m *mygoui.Menu) {
-				m.Item(s.TPeek("vocab.unflag")).OnClick(unflag)
-				m.Item(s.TPeek("vocab.delete")).OnClick(remove)
-			})
-			b.OnClick(remove)
-		} else {
-			b.OnClick(click)
-		}
+		b.OnClick(onClick)
 	}
 	b.Children(func() {
-		pulseMark(3, 10, mark, locked)
+		if mark != style.Transparent {
+			pulseMark(3, 10, mark, locked)
+		}
 		mygoui.Text(w.Text).Style(style.FontSize(13), style.TextColor(fg), style.MaxLines(1), style.Ellipsis("…")).TooltipTruncated()
-		if w.Card == domain.VocabCardRed {
-			mygoui.Text(s.TPeek("vocab.restore")).Style(style.TextColor(tk.Accent), style.FontSize(12))
+		if cat := strings.TrimSpace(w.Category); cat != "" {
+			mygoui.Box().Style(
+				style.Padding(1, 5),
+				style.Radius(4),
+				style.Background(tk.AccentSoft),
+				style.NoShrink(true),
+			).Children(func() {
+				mygoui.Text(cat).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(tk.Accent), style.NoWrap(true))
+			})
+		}
+		if w.Count > 0 {
+			mygoui.Text(fmt.Sprintf("×%d", w.Count)).Style(style.FontSize(11), style.TextColor(tk.TextSubtle), style.FontFeatures("tnum"), style.NoWrap(true))
+		}
+		if len(w.Aliases) > 0 {
+			mygoui.Text(fmt.Sprintf("≈%d", len(w.Aliases))).Style(style.FontSize(11), style.TextColor(tk.TextSubtle), style.FontFeatures("tnum"), style.NoWrap(true))
+		}
+	})
+}
+
+func renderCorrectionsPanel(s *appState, lang domain.Language, editor domain.VocabularyEditor) {
+	corrEditor, ok := editor.(domain.VocabularyCorrectionsEditor)
+	if !ok {
+		mygoui.Text(t(s.tr, lang, "vocab.corrections.unavailable")).Style(mutedTextStyle)
+		return
+	}
+
+	searchQuery := mygoui.NewSignal("")
+	srcFilter := mygoui.NewSignal(corrSourceAll)
+	addFrom := mygoui.NewSignal("")
+	addTo := mygoui.NewSignal("")
+	editingFrom := mygoui.NewSignal("")
+	editFrom := mygoui.NewSignal("")
+	editTo := mygoui.NewSignal("")
+	visibleLimit := mygoui.NewSignal(correctionsInitialPageSize)
+
+	submitAdd := func() {
+		from := strings.TrimSpace(addFrom.Peek())
+		to := strings.TrimSpace(addTo.Peek())
+		if from == "" || to == "" || from == to {
+			s.toastError(t(s.tr, lang, "history.correctionInvalid"))
+			return
+		}
+		if err := corrEditor.AddCorrection(from, to); err != nil {
+			s.toastError(s.TPeek("vocab.failed"))
+			return
+		}
+		addFrom.Set("")
+		addTo.Set("")
+		s.refreshVocabulary()
+		s.toast(t(s.tr, lang, "vocab.smartCorrectionAdded", from, to))
+	}
+
+	// Quick add row: From -> To + Add
+	mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		fromPH := t(s.tr, lang, "vocab.corrections.fromPlaceholder")
+		toPH := t(s.tr, lang, "vocab.corrections.toPlaceholder")
+		mygoui.TextInput(addFrom).
+			OnSubmit(submitAdd).
+			Placeholder(fromPH).
+			Label(fromPH).
+			Style(style.Grow(1), style.MinWidth(150))
+		mygoui.Text("→").Style(mutedTextStyle, style.NoShrink(true))
+		mygoui.TextInput(addTo).
+			OnSubmit(submitAdd).
+			Placeholder(toPH).
+			Label(toPH).
+			Style(style.Grow(1), style.MinWidth(150))
+		addLbl := t(s.tr, lang, "vocab.corrections.add")
+		mygoui.PrimaryButton(addLbl).
+			Label(addLbl).
+			Disabled(func() bool {
+				f := strings.TrimSpace(addFrom.Get())
+				to := strings.TrimSpace(addTo.Get())
+				return f == "" || to == "" || f == to
+			}).
+			OnClick(submitAdd)
+	})
+
+	// Search + source filter row
+	mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		searchPH := t(s.tr, lang, "vocab.corrections.searchPlaceholder")
+		mygoui.SearchField(searchQuery).
+			Placeholder(searchPH).
+			Label(searchPH).
+			Style(style.Grow(1), style.MinWidth(200))
+
+		mygoui.DynamicOn(srcFilter.Get, func(cur correctionSourceFilter) {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+				renderVocabFilterPill(t(s.tr, lang, "history.filter.all"), cur == corrSourceAll, func() {
+					srcFilter.Set(corrSourceAll)
+					visibleLimit.Set(correctionsInitialPageSize)
+				})
+				renderVocabFilterPill(t(s.tr, lang, "vocab.corrections.sourceManual"), cur == corrSourceManual, func() {
+					srcFilter.Set(corrSourceManual)
+					visibleLimit.Set(correctionsInitialPageSize)
+				})
+				renderVocabFilterPill(t(s.tr, lang, "vocab.corrections.sourceLearned"), cur == corrSourceLearned, func() {
+					srcFilter.Set(corrSourceLearned)
+					visibleLimit.Set(correctionsInitialPageSize)
+				})
+			})
+		})
+	})
+
+	type corrRev struct {
+		edit    int
+		library uint64
+		query   string
+		src     correctionSourceFilter
+		editing string
+		limit   int
+	}
+	mygoui.DynamicOn(func() corrRev {
+		return corrRev{
+			edit:    s.vocabRevision.Get(),
+			library: s.snap.Get().LibraryRevision,
+			query:   strings.TrimSpace(searchQuery.Get()),
+			src:     srcFilter.Get(),
+			editing: editingFrom.Get(),
+			limit:   visibleLimit.Get(),
+		}
+	}, func(rev corrRev) {
+		all := corrEditor.Corrections()
+		q := strings.ToLower(rev.query)
+		var filtered []domain.VocabularyCorrection
+		for _, c := range all {
+			if rev.src == corrSourceManual && c.Source != "manual" {
+				continue
+			}
+			if rev.src == corrSourceLearned && c.Source != "learned" {
+				continue
+			}
+			if q != "" && !strings.Contains(strings.ToLower(c.From), q) && !strings.Contains(strings.ToLower(c.To), q) {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+
+		// Quiet summary line
+		if rev.query != "" || rev.src != corrSourceAll {
+			mygoui.Text(t(s.tr, lang, "vocab.corrections.filteredCount", len(filtered), len(all))).Style(mutedTextStyle, style.FontFeatures("tnum"))
+		} else {
+			mygoui.Text(t(s.tr, lang, "vocab.corrections.count", len(all))).Style(mutedTextStyle, style.FontFeatures("tnum"))
+		}
+
+		if len(all) == 0 {
+			mygoui.Text(t(s.tr, lang, "vocab.corrections.empty")).Style(mutedTextStyle)
+			return
+		}
+		if len(filtered) == 0 {
+			mygoui.Text(t(s.tr, lang, "vocab.corrections.noMatch")).Style(mutedTextStyle)
+			return
+		}
+
+		shown := filtered
+		remaining := 0
+		if rev.query == "" && len(filtered) > rev.limit {
+			shown = filtered[:rev.limit]
+			remaining = len(filtered) - rev.limit
+		}
+
+		mygoui.Column().Style(style.Gap(5), style.Width(style.Fill)).Children(func() {
+			for _, item := range shown {
+				c := item
+				if rev.editing == c.From {
+					saveEdit := func() {
+						nf := strings.TrimSpace(editFrom.Peek())
+						nt := strings.TrimSpace(editTo.Peek())
+						if nf == "" || nt == "" || nf == nt {
+							s.toastError(t(s.tr, lang, "history.correctionInvalid"))
+							return
+						}
+						if err := corrEditor.UpdateCorrection(c.From, nf, nt); err != nil {
+							s.toastError(s.TPeek("vocab.failed"))
+							return
+						}
+						editingFrom.Set("")
+						s.refreshVocabulary()
+						s.toast(t(s.tr, lang, "vocab.corrections.updated"))
+					}
+					mygoui.Row().Style(
+						style.Align(style.Center),
+						style.Gap(8),
+						style.Wrap(true),
+						style.Padding(8, 12),
+						style.Radius(8),
+						style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+						style.BorderWidth(1),
+						style.BorderColor(style.Palette.Accent),
+					).Children(func() {
+						mygoui.TextInput(editFrom).
+							OnSubmit(saveEdit).
+							Label(fmt.Sprintf("%s %s", t(s.tr, lang, "history.correctionFrom"), c.From)).
+							Style(style.Grow(1), style.MinWidth(130))
+						mygoui.Text("→").Style(mutedTextStyle, style.NoShrink(true))
+						mygoui.TextInput(editTo).
+							OnSubmit(saveEdit).
+							Label(fmt.Sprintf("%s %s", t(s.tr, lang, "history.correctionTo"), c.From)).
+							Style(style.Grow(1), style.MinWidth(130))
+						mygoui.PrimaryButton(t(s.tr, lang, "common.save")).
+							Label(t(s.tr, lang, "common.save")).
+							OnClick(saveEdit)
+						mygoui.Button(t(s.tr, lang, "common.cancel")).
+							Label(t(s.tr, lang, "common.cancel")).
+							OnClick(func() { editingFrom.Set("") })
+					})
+					continue
+				}
+
+				mygoui.Row().Style(
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(10),
+					style.Padding(7, 12),
+					style.Radius(8),
+					style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+					style.BorderWidth(1),
+					style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+				).Children(func() {
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0), style.Wrap(true)).Children(func() {
+						mygoui.Text(c.From).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+						mygoui.Text("→").Style(mutedTextStyle, style.NoShrink(true))
+						mygoui.Text(c.To).Style(style.FontSize(13), style.FontWeight(style.Medium), style.TextColor(style.Palette.Text))
+						if c.Blocked {
+							statusBadge(t(s.tr, lang, "vocab.corrections.blocked"), toneNeutral)
+						} else if c.Source == "learned" {
+							statusBadge(t(s.tr, lang, "vocab.corrections.sourceLearned"), toneNeutral)
+						} else {
+							statusBadge(t(s.tr, lang, "vocab.corrections.sourceManual"), toneAccent)
+						}
+						if c.Count > 0 {
+							mygoui.Text(fmt.Sprintf("×%d", c.Count)).Style(mutedTextStyle, style.FontFeatures("tnum"))
+						}
+					})
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
+						editLbl := t(s.tr, lang, "common.edit")
+						mygoui.Button(editLbl).
+							Label(fmt.Sprintf("%s %s", editLbl, c.From)).
+							Style(style.FontSize(12), style.Padding(3, 8)).
+							OnClick(func() {
+								editFrom.Set(c.From)
+								editTo.Set(c.To)
+								editingFrom.Set(c.From)
+							})
+						delLbl := t(s.tr, lang, "common.delete")
+						mygoui.Button(delLbl).
+							Label(fmt.Sprintf("%s %s", delLbl, c.From)).
+							Style(quietDangerButtonStyle, style.FontSize(12), style.Padding(3, 8)).
+							OnClick(func() {
+								if err := corrEditor.RemoveCorrection(c.From); err != nil {
+									s.toastError(s.TPeek("vocab.failed"))
+									return
+								}
+								s.refreshVocabulary()
+								msg := t(s.tr, lang, "vocab.corrections.deleted", c.From)
+								oldFrom, oldTo := c.From, c.To
+								s.pushToast(msg, false, 4500*time.Millisecond, func() {
+									if err := corrEditor.AddCorrection(oldFrom, oldTo); err == nil {
+										s.refreshVocabulary()
+									}
+								})
+							})
+					})
+				})
+			}
+		})
+
+		if remaining > 0 {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Padding(4, 0, 0, 0)).Children(func() {
+				moreLabel := t(s.tr, lang, "vocab.showMore", remaining)
+				mygoui.Button(moreLabel).Label(moreLabel).OnClick(func() {
+					visibleLimit.Set(rev.limit + correctionsPageStep)
+				})
+				allLabel := t(s.tr, lang, "vocab.showAll", len(filtered))
+				mygoui.Button(allLabel).Label(allLabel).OnClick(func() {
+					visibleLimit.Set(len(filtered))
+				})
+			})
 		}
 	})
 }

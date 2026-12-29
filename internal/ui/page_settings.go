@@ -55,7 +55,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		if page == PageScenes {
 			tab = s.scenesTab
-			mygoui.Tabs(tab, label("scenes.tab.vocab"), label("scenes.tab.rules")).Style(style.Padding(8, 24))
+			renderScenesTabs(s, lang, tab)
 		}
 		if page == PageSettings {
 			tab = s.configTab
@@ -2245,8 +2245,8 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 	if strings.EqualFold(strings.TrimSpace(rec.Trigger), "scheduled") {
 		triggerText = t(s.tr, lang, "settings.profile.triggerScheduled")
 	}
-	outcome, tone := maintenanceOutcome(s, lang, rec)
-	parts := make([]string, 0, 3)
+	statusLabel, statusTone, deltaDetail := maintenanceRowStatus(s, lang, rec)
+	parts := make([]string, 0, 4)
 	if timeText != "" {
 		parts = append(parts, timeText)
 	}
@@ -2264,43 +2264,59 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 	summary := strings.Join(parts, " · ")
 	expanded := mygoui.NewSignal(false)
 
-	mygoui.Row().Style(
-		style.Direction(style.Horizontal),
-		style.Align(style.Center),
-		style.Justify(style.SpaceBetween),
-		style.Gap(8),
-		style.Padding(5, 8),
-		style.Radius(6),
+	mygoui.Column().Style(
+		style.Radius(8),
+		style.BorderWidth(1),
+		style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
 		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
-		style.Wrap(true),
-	).Label(summary).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
-		mygoui.Text(func() string {
-			if expanded.Get() {
-				return "▾"
+		style.Gap(0),
+	).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(8),
+			style.Padding(8, 12),
+			style.Cursor(style.CursorPointer),
+			style.Wrap(true),
+		).Label(summary).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
+			mygoui.Text(func() string {
+				if expanded.Get() {
+					return "▾"
+				}
+				return "▸"
+			}).Style(mutedTextStyle, style.FontSize(12), style.NoShrink(true))
+			mygoui.Text(summary).Style(style.FontSize(12.5), style.Grow(1), style.FontFeatures("tnum"))
+			if deltaDetail != "" {
+				mygoui.Text(deltaDetail).Style(mutedTextStyle, style.FontSize(12))
 			}
-			return "▸"
+			if label := maintenancePrice(s, lang, rec); label != "" {
+				statusBadge(label, toneNeutral)
+			}
+			statusBadge(statusLabel, statusTone)
 		})
-		mygoui.Text(summary).Style(style.FontSize(12), style.Grow(1))
-		if label := maintenancePrice(s, lang, rec); label != "" {
-			statusBadge(label, toneNeutral)
-		}
-		statusBadge(outcome, tone)
-	})
-	mygoui.Show(expanded, func() {
-		if detail := maintenanceCostDetail(s, lang, rec); detail != "" {
-			mygoui.Text(detail).Style(mutedTextStyle)
-		}
-		renderFileDiffs(s, lang, rec.Diffs)
-		if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
-			detail := rec.Summary
-			if rec.Status == "skipped" || detail == "" {
-				detail = outcome
-			}
-			mygoui.Text(detail).Style(mutedTextStyle)
-			for _, line := range rec.LogTail {
-				mygoui.Text(line).Style(mutedTextStyle)
-			}
-		}
+		mygoui.Show(expanded, func() {
+			mygoui.Column().Style(
+				style.Padding(0, 12, 10, 26),
+				style.Gap(6),
+				style.Width(style.Fill),
+			).Children(func() {
+				if detail := maintenanceCostDetail(s, lang, rec); detail != "" {
+					mygoui.Text(detail).Style(mutedTextStyle)
+				}
+				renderFileDiffs(s, lang, rec.Diffs)
+				if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
+					detail := rec.Summary
+					if rec.Status == "skipped" || detail == "" {
+						detail = statusLabel
+					}
+					mygoui.Text(detail).Style(mutedTextStyle)
+					for _, line := range rec.LogTail {
+						mygoui.Text(line).Style(mutedTextStyle)
+					}
+				}
+			})
+		})
 	})
 }
 

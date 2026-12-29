@@ -304,7 +304,7 @@ func TestAgentDiagnostics(t *testing.T) {
 	// Diagnostics launch button lives uniquely on AI Assistant subpage.
 	syncClick(t, view, "首页")
 	syncClick(t, view, "AI 助手")
-	if err := view.Click("诊断配置"); err != nil {
+	if err := view.Click("配置体检"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, view, "launch diagnostics from AI Assistant", func() bool {
