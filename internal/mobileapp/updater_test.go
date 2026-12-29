@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -412,6 +413,8 @@ func TestAndroidUpdateBannerAndSettingsUI(t *testing.T) {
 	view.Frame()
 	view.bounds("应用更新")
 	view.bounds("发现新版本 v0.3.103")
+	view.Scroll(ui.Point{X: 195, Y: 500}, 0, 300)
+	view.Frame()
 	view.click("立即更新")
 	waitForPhase(t, view.remote.updater, mobileUpdateInstalling)
 	view.remote.bumpUpdate()

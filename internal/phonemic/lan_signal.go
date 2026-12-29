@@ -42,8 +42,13 @@ func (s *Service) serveDirectSignal(room *pairing, ws *websocket.Conn, clientID 
 	return s.serveDirectSignalWithEndpoints(room, ws, clientID, netip.Addr{}, netip.Addr{})
 }
 
+var nonSameSubnetCandidateDelay = 300 * time.Millisecond
+
 func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Conn, clientID string, directLocalIP, directRemoteIP netip.Addr) error {
-	prioritizer := newCandidatePrioritizer(directLocalIP, directRemoteIP)
+	return s.serveDirectSignalWithCandidates(room, ws, clientID, newCandidatePrioritizer(directLocalIP, directRemoteIP), make(chan localCandidate, 128))
+}
+
+func (s *Service) serveDirectSignalWithCandidates(room *pairing, ws *websocket.Conn, clientID string, prioritizer *candidatePrioritizer, candidates chan localCandidate) error {
 	ws.SetReadLimit(64 << 10)
 	ctx, cancel := context.WithCancel(room.ctx)
 	defer cancel()
@@ -71,7 +76,81 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 		return err
 	}
 
-	candidates := make(chan localCandidate, 128)
+	var (
+		deferredCandidates []localCandidate
+		deferTimer         *time.Timer
+		deferTimerCh       <-chan time.Time
+	)
+	stopDeferTimer := func() {
+		if deferTimer != nil {
+			if !deferTimer.Stop() {
+				select {
+				case <-deferTimer.C:
+				default:
+				}
+			}
+			deferTimer = nil
+		}
+		deferTimerCh = nil
+	}
+	clearDeferred := func() {
+		stopDeferTimer()
+		deferredCandidates = nil
+	}
+	defer stopDeferTimer()
+	scheduleDeferTimer := func() {
+		if deferTimer != nil || len(deferredCandidates) == 0 {
+			return
+		}
+		delay := nonSameSubnetCandidateDelay
+		if delay <= 0 {
+			delay = 300 * time.Millisecond
+		}
+		deferTimer = time.NewTimer(delay)
+		deferTimerCh = deferTimer.C
+	}
+	flushPromotedDeferred := func() error {
+		if len(deferredCandidates) == 0 {
+			return nil
+		}
+		current, _ := s.lookupPeer(room, clientID)
+		remaining := deferredCandidates[:0]
+		for _, item := range deferredCandidates {
+			if item.peer != current {
+				continue
+			}
+			if prioritizer.shouldDeferLocalCandidate(item.init.Candidate) {
+				remaining = append(remaining, item)
+				continue
+			}
+			init := prioritizeCandidateInit(item.init, prioritizer)
+			if err := writeSignal(ctx, ws, signalMessage{Type: "candidate", Candidate: &init}); err != nil {
+				return err
+			}
+		}
+		deferredCandidates = remaining
+		if len(deferredCandidates) == 0 {
+			stopDeferTimer()
+		}
+		return nil
+	}
+	flushAllDeferred := func() error {
+		current, _ := s.lookupPeer(room, clientID)
+		items := deferredCandidates
+		deferredCandidates = nil
+		stopDeferTimer()
+		for _, item := range items {
+			if item.peer != current {
+				continue
+			}
+			init := prioritizeCandidateInit(item.init, prioritizer)
+			if err := writeSignal(ctx, ws, signalMessage{Type: "candidate", Candidate: &init}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	keepalive := time.NewTicker(s.keepaliveInterval)
 	defer keepalive.Stop()
 	idleLimit := max(3*s.keepaliveInterval, 15*time.Second)
@@ -129,6 +208,7 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 			case msg.Type == "ready":
 				challenge = ""
 				if !healthy {
+					clearDeferred()
 					next := s.replacePeerWithRoute(room, clientID, routeLAN, p, candidates)
 					watchPeer(next)
 				}
@@ -144,6 +224,7 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 			case msg.Type == "left" || (msg.Type == "control" && msg.Action == "reset"):
 				challenge = ""
 				if !healthy || msg.Type == "control" {
+					clearDeferred()
 					s.resetPeer(room, p)
 					watchPeer(nil)
 				}
@@ -176,6 +257,7 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 					continue
 				}
 				if needsReplace {
+					clearDeferred()
 					next := s.replacePeerWithRoute(room, clientID, routeLAN, p, candidates)
 					if p != nil && next != nil {
 						next.pending = p.pending
@@ -213,14 +295,26 @@ func (s *Service) serveDirectSignalWithEndpoints(room *pairing, ws *websocket.Co
 				}
 			case p != nil && msg.Type == "candidate" && msg.Candidate != nil:
 				prioritizer.observeRemoteCandidateInit(*msg.Candidate)
+				if err := flushPromotedDeferred(); err != nil {
+					return err
+				}
 				p.addCandidate(prioritizeRemoteCandidateInit(*msg.Candidate, prioritizer))
 			}
 		case candidate := <-candidates:
 			if current, _ := s.lookupPeer(room, clientID); candidate.peer == current {
+				if prioritizer.shouldDeferLocalCandidate(candidate.init.Candidate) {
+					deferredCandidates = append(deferredCandidates, candidate)
+					scheduleDeferTimer()
+					continue
+				}
 				init := prioritizeCandidateInit(candidate.init, prioritizer)
 				if err := writeSignal(ctx, ws, signalMessage{Type: "candidate", Candidate: &init}); err != nil {
 					return err
 				}
+			}
+		case <-deferTimerCh:
+			if err := flushAllDeferred(); err != nil {
+				return err
 			}
 		case <-keepalive.C:
 			if err := writeSignal(ctx, ws, signalMessage{Type: "keepalive"}); err != nil {

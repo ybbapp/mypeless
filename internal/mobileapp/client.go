@@ -966,8 +966,10 @@ func dialSignalingSocketWithStaggers(parent context.Context, room pairing, direc
 }
 
 const (
-	mobileICEUDPSocketBufBytes  = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
-	mobileSCTPMaxRecvBufferSize = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
+	mobileICEUDPSocketBufBytes      = 4 << 20 // 4 MiB target OS UDP socket read/write buffer
+	mobileSCTPMaxRecvBufferSize     = 4 << 20 // 4 MiB SCTP receive window (a_rwnd)
+	mobileICEHostAcceptanceMinWait  = 200 * time.Millisecond
+	mobileICEPrflxAcceptanceMinWait = 1000 * time.Millisecond
 )
 
 var mobileUDPBufferFallbackSizes = []int{
@@ -1081,6 +1083,13 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		settings.SetNet(netStack)
 	}
 	settings.SetSCTPMaxReceiveBufferSize(mobileSCTPMaxRecvBufferSize)
+	// The mobile offerer is the ICE controlling agent. A router-NAT'd cross-subnet
+	// path (e.g. en0 192.168.50.50) appears as typ host to the phone even though the
+	// Mac sees the phone as typ prflx, so Pion's prflxAcceptanceMinWait never fires
+	// here. Waiting one check interval before nominating host pairs lets the higher-
+	// priority same-subnet Wi-Fi pair win instead of racing wired Ethernet.
+	settings.SetHostAcceptanceMinWait(mobileICEHostAcceptanceMinWait)
+	settings.SetPrflxAcceptanceMinWait(mobileICEPrflxAcceptanceMinWait)
 	engine := &webrtc.MediaEngine{}
 	if err := engine.RegisterDefaultCodecs(); err != nil {
 		return err

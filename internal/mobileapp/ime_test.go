@@ -140,6 +140,8 @@ func TestKeyboardGuideAndMicModeUI(t *testing.T) {
 		t.Fatal("ProximityAudio should default to true")
 	}
 	view.click("设置")
+	view.Scroll(ui.Point{X: 195, Y: 500}, 0, 160)
+	view.Frame()
 	view.bounds("尚未开启")
 	view.click("一键前往开启键盘 →")
 	if !openedSettings {
@@ -282,6 +284,8 @@ func TestMobileSettingsAndroidCopyLayoutAndSemantics(t *testing.T) {
 	}
 
 	// 7. Clicking 查找局域网电脑 closes settings and starts LAN discovery.
+	view.Scroll(ui.Point{X: 195, Y: 500}, 0, 200)
+	view.Frame()
 	view.click("查找局域网电脑")
 	if view.remote.settings || !view.remote.lan.open {
 		t.Fatalf("expected settings closed and LAN discovery opened: settings=%v lanOpen=%v", view.remote.settings, view.remote.lan.open)
