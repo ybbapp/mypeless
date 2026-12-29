@@ -102,7 +102,7 @@ func (store *Store) EnsureInitialized(polish string, vocab *stt.Vocabulary, rule
 		snapshot = vocab.ExportSnapshot()
 	}
 	files := map[string]string{"AGENTS.md": maintenanceGuide(), "polish.md": polish, "vocabulary.md": snapshot.Markdown("")}
-	for kind, body := range map[string]string{"code_comment": "保留代码标识符和路径。", "email": "段落清楚，礼貌简洁。", "social_reply": "保持自然口语。", "meeting_notes": "分点整理决定与待办。"} {
+	for kind, body := range map[string]string{"code_comment": "保留代码标识符和路径。", "email": "段落清楚，礼貌简洁。", "social_reply": "先保证通顺清晰、简洁好读，再贴合日常聊天的自然口吻；口述有明确分点时可适度分段或编号。", "meeting_notes": "分点整理决定与待办。"} {
 		files["scenes/"+kind+".md"] = "---\nscene: " + kind + "\n---\n" + body + "\n"
 	}
 	for _, legacy := range rules {

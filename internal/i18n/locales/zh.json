@@ -919,7 +919,7 @@
   "scenes.builtin.professionalEmail.description": "把口述笔记改写成简洁专业的邮件。",
   "scenes.builtin.professionalEmail.name": "专业邮件",
   "scenes.builtin.social_reply": "社交回复",
-  "scenes.builtin.social_reply.description": "用自然的口吻写出适合社交场合的回复。",
+  "scenes.builtin.social_reply.description": "先保证通顺清晰，再用自然口吻写出适合社交场合的回复。",
   "scenes.builtin.supportReply.description": "把口述内容整理成清晰、有帮助的客服回复。",
   "scenes.builtin.supportReply.name": "客服回复",
   "scenes.builtin.technicalExplanation.description": "把口述笔记整理成结构清楚的技术解释。",
