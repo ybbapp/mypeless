@@ -60,3 +60,10 @@ CGO_ENABLED=0 go build ./...
 ```
 
 MyGo reads `mygo.json` directly. **Never use ad-hoc signing (bare `go tool mygo build` or `-sign -`) for local macOS packaging or `/Applications/Mypeless.app` installs**—ad-hoc signatures bind macOS TCC permissions and Keychain access to `cdhash` and force re-authorization on every rebuild. Always package with `./scripts/package-macos.sh`, which resolves a valid Keychain codesigning identity from `CODESIGN_IDENTITY`, gitignored `.codesign.local`, `~/.config/mypeless/codesign.env`, or Keychain auto-detection, and refuses ad-hoc builds by default. Never commit personal signing identities to git.
+
+## Release workflow
+
+- Cut and push every release from `main` or a dedicated `release/*` branch—never publish a release tag from a feature branch or an unpushed isolated worktree branch.
+- Before releasing from a `release/*` branch, merge every feature intended for that release into it first.
+- Every release must have a `v<version>` tag (matching `mygo.json`), and the tagged commit must be on `main` or that `release/*` branch.
+- Always push both the release branch (`main` or `release/*`) and the tag together so remote clones can reach every published tag from a branch.

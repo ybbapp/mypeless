@@ -6,3 +6,4 @@
 .DS_Store
 /.codesign.local
 /HANDOFF.md
+.gemini-task/
