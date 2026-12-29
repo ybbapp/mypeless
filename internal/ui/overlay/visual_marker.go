@@ -11,18 +11,19 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
-const capsuleThumbStripHeight = 38
+const (
+	capsuleThumbSize        = 44
+	capsuleThumbStripHeight = 56
+)
 
 var (
-	inlineVisualMarkerRe = regexp.MustCompile(`\[img_\d+\]`)
+	inlineVisualMarkerRe    = regexp.MustCompile(`\[img_\d+\]`)
+	inlineVisualMarkerNumRe = regexp.MustCompile(`^\[img_(\d+)\]$`)
 
-	colorMarkerBadgeBg     = style.LightDark(style.RGBA(14, 165, 233, 0.14), style.RGBA(56, 189, 248, 0.16))
-	colorMarkerBadgeBorder = style.LightDark(style.RGBA(14, 165, 233, 0.42), style.RGBA(56, 189, 248, 0.48))
-	colorMarkerBadgeFg     = style.LightDark(style.Hex("#0369A1"), style.Hex("#7DD3FC"))
-	colorThumbCardBg       = style.LightDark(style.RGBA(15, 23, 42, 0.06), style.RGBA(255, 255, 255, 0.08))
-	colorThumbCardBorder   = style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(255, 255, 255, 0.16))
-	colorThumbLabelBg      = style.RGBA(15, 23, 42, 0.72)
-	colorThumbRemoveBg     = style.RGBA(15, 23, 42, 0.80)
+	colorMarkerBadgeFg   = style.LightDark(style.Hex("#0E7490"), style.Hex("#67E8F9"))
+	colorThumbCardBg     = style.LightDark(style.RGBA(15, 23, 42, 0.06), style.RGBA(255, 255, 255, 0.08))
+	colorThumbCardBorder = style.LightDark(style.RGBA(15, 23, 42, 0.16), style.RGBA(255, 255, 255, 0.18))
+	colorThumbRemoveBg   = style.RGBA(15, 23, 42, 0.80)
 )
 
 type thumbCacheKey struct {
@@ -66,52 +67,37 @@ func (c *thumbBitmapCache) getOrDecode(seq int, data []byte) *ui.Bitmap {
 
 func markerBadgeDisplay(raw string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "\u00A0", ""))
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
-	if s == "" {
-		return "img"
+	if m := inlineVisualMarkerNumRe.FindStringSubmatch(s); len(m) == 2 {
+		return "[Image #" + m[1] + "]"
 	}
-	return s
+	if strings.HasPrefix(s, "[Image #") && strings.HasSuffix(s, "]") {
+		return s
+	}
+	return "[Image]"
 }
 
 func renderVisualMarkerBadge(labelFn func() string, isOldFn func() bool) {
-	ui.Row().
-		Label(func() string {
-			raw := strings.TrimSpace(strings.ReplaceAll(labelFn(), "\u00A0", ""))
-			if raw == "" {
-				return "[img]"
+	renderVisualMarkerToken(labelFn, isOldFn, 13.5, 1.38)
+}
+
+func renderVisualMarkerToken(labelFn func() string, isOldFn func() bool, fontSize float32, lineHeight float32) {
+	ui.Text(func() string {
+		return markerBadgeDisplay(labelFn())
+	}).Style(
+		style.FontSize(fontSize),
+		style.LineHeight(lineHeight),
+		style.FontWeight(style.Medium),
+		style.NoWrap(true),
+		style.SingleLine(true),
+		style.MaxLines(1),
+		style.NoShrink(true),
+		style.Dynamic(func() style.Attr {
+			if isOldFn != nil && isOldFn() {
+				return style.TextColor(colorMarkerBadgeFg.Alpha(0.65))
 			}
-			return raw
-		}).
-		Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Gap(3),
-			style.Height(18),
-			style.Padding(0, 5),
-			style.Radius(4),
-			style.Background(colorMarkerBadgeBg),
-			style.BorderWidth(1),
-			style.BorderColor(colorMarkerBadgeBorder),
-			style.NoShrink(true),
-		).
-		Children(func() {
-			drawIcon(iconImage, 10, colorMarkerBadgeFg)
-			ui.Text(func() string {
-				return markerBadgeDisplay(labelFn())
-			}).Style(
-				style.FontSize(11),
-				style.FontWeight(style.Semibold),
-				style.NoWrap(true),
-				style.MaxLines(1),
-				style.Dynamic(func() style.Attr {
-					if isOldFn != nil && isOldFn() {
-						return style.TextColor(colorMarkerBadgeFg.Alpha(0.65))
-					}
-					return style.TextColor(colorMarkerBadgeFg)
-				}),
-			)
-		})
+			return style.TextColor(colorMarkerBadgeFg)
+		}),
+	)
 }
 
 func renderInlineMarkerSegments(text string, fontSize float32, textColor style.Color) {
@@ -139,7 +125,7 @@ func renderInlineMarkerSegments(text string, fontSize float32, textColor style.C
 			)
 		}
 		tok := text[m[0]:m[1]]
-		renderVisualMarkerBadge(func() string { return tok }, nil)
+		renderVisualMarkerToken(func() string { return tok }, nil, fontSize, 1.38)
 		cursor = m[1]
 	}
 	if cursor < len(text) {
@@ -189,9 +175,9 @@ func capsuleVisualThumbStrip(
 			Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
-				style.Height(36),
+				style.Height(capsuleThumbStripHeight),
 				style.Gap(8),
-				style.Padding(4, 13, 4, 13),
+				style.Padding(6, 13, 6, 13),
 				style.BorderWidth(1, 0, 0, 0),
 				style.BorderColor(colorDivider),
 				style.NoShrink(true),
@@ -202,15 +188,14 @@ func capsuleVisualThumbStrip(
 					if marker == "" {
 						marker = domain.VisualMarker(th.Seq)
 					}
-					short := markerBadgeDisplay(marker)
 					bm := cache.getOrDecode(th.Seq, th.ThumbJPEG)
 
 					ui.Box().
 						Label(marker).
 						Style(
-							style.Width(48),
-							style.Height(28),
-							style.Radius(5),
+							style.Width(capsuleThumbSize),
+							style.Height(capsuleThumbSize),
+							style.Radius(6),
 							style.Background(colorThumbCardBg),
 							style.BorderWidth(1),
 							style.BorderColor(colorThumbCardBorder),
@@ -219,12 +204,12 @@ func capsuleVisualThumbStrip(
 						).
 						Children(func() {
 							if bm != nil {
-								ui.Image(bm).Style(
+								ui.Image(bm).Fit(ui.Cover).Style(
 									style.Position(style.Absolute),
 									style.Top(0),
 									style.Left(0),
-									style.Width(48),
-									style.Height(28),
+									style.Width(capsuleThumbSize),
+									style.Height(capsuleThumbSize),
 								)
 							} else {
 								ui.Row().Style(
@@ -233,26 +218,9 @@ func capsuleVisualThumbStrip(
 									style.Align(style.Center),
 									style.Justify(style.Center),
 								).Children(func() {
-									drawIcon(iconImage, 12, colorMarkerBadgeFg)
+									drawIcon(iconImage, 16, colorMarkerBadgeFg)
 								})
 							}
-
-							// Corner index pill (img_1).
-							ui.Row().PassThrough(true).Style(
-								style.Position(style.Absolute),
-								style.Left(2),
-								style.Bottom(2),
-								style.Padding(0, 3),
-								style.Radius(3),
-								style.Background(colorThumbLabelBg),
-							).Children(func() {
-								ui.Text(short).Style(
-									style.FontSize(8.5),
-									style.FontWeight(style.Semibold),
-									style.TextColor(style.RGBA(241, 245, 249, 1)),
-									style.NoWrap(true),
-								)
-							})
 
 							// Remove button (×).
 							removeLabel := func() string {
@@ -267,11 +235,11 @@ func capsuleVisualThumbStrip(
 								}).
 								Style(
 									style.Position(style.Absolute),
-									style.Right(1),
-									style.Top(1),
-									style.Width(13),
-									style.Height(13),
-									style.Radius(6.5),
+									style.Right(2),
+									style.Top(2),
+									style.Width(14),
+									style.Height(14),
+									style.Radius(7),
 									style.Align(style.Center),
 									style.Justify(style.Center),
 									style.Background(colorThumbRemoveBg),
