@@ -263,13 +263,17 @@ const (
 // bottom-left recovery dock so focus switches or uneditable windows never lose
 // text or overwrite the user's clipboard.
 type RecoveryState struct {
-	ID          uint64         `json:"id,omitempty"`
-	Visible     bool           `json:"visible,omitempty"`
-	Reason      RecoveryReason `json:"reason,omitempty"`
-	Text        string         `json:"text,omitempty"`
-	OriginApp   string         `json:"originApp,omitempty"`
-	VisualCount int            `json:"visualCount,omitempty"`
-	CreatedAt   time.Time      `json:"createdAt,omitempty"`
+	ID             uint64         `json:"id,omitempty"`
+	Visible        bool           `json:"visible,omitempty"`
+	Reason         RecoveryReason `json:"reason,omitempty"`
+	Text           string         `json:"text,omitempty"`
+	OriginApp      string         `json:"originApp,omitempty"`
+	OriginBundleID string         `json:"originBundleID,omitempty"`
+	CanInsertBack  bool           `json:"canInsertBack,omitempty"`
+	OriginFocused  bool           `json:"originFocused,omitempty"`
+	VisualCount    int            `json:"visualCount,omitempty"`
+	CreatedAt      time.Time      `json:"createdAt,omitempty"`
+	Message        Message        `json:"message,omitempty"`
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
@@ -315,6 +319,9 @@ func (s AppSnapshot) Clone() AppSnapshot {
 	if s.Capsule.Telemetry != nil {
 		tel := *s.Capsule.Telemetry
 		s.Capsule.Telemetry = &tel
+	}
+	if s.Recovery.Message.Args != nil {
+		s.Recovery.Message.Args = slices.Clone(s.Recovery.Message.Args)
 	}
 	if s.Sync.LastErrorArgs != nil {
 		s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)
@@ -387,4 +394,11 @@ type VisualCaptureController interface {
 type RecoveryController interface {
 	CopyRecoveryResult(ctx context.Context) error
 	DismissRecovery(ctx context.Context) error
+}
+
+// RecoveryInsertController defines an optional command for safely inserting a
+// recovered dictation result back into its original target app after focus
+// returns.
+type RecoveryInsertController interface {
+	InsertRecoveryIntoOrigin(ctx context.Context) error
 }

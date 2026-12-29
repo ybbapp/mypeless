@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"bytes"
 	"image/color"
 	"strings"
 	"testing"
@@ -232,4 +233,65 @@ func TestRecoveryBottomLeftPlacementAndMultiDisplaySelection(t *testing.T) {
 	if compactBottom != wantBottom {
 		t.Fatalf("bottom edge = %d, want %d", compactBottom, wantBottom)
 	}
+}
+
+func TestRecoveryViewInsertIntoOriginButtonAndHighlight(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Recovery: domain.RecoveryState{
+			ID:             21,
+			Visible:        true,
+			Reason:         domain.RecoveryReasonFocusChanged,
+			Text:           "切回原应用后一键插回。",
+			OriginApp:      "Herdr",
+			OriginBundleID: "dev.herdr.app",
+			CanInsertBack:  true,
+			OriginFocused:  false,
+		},
+	})
+	tt := ui.NewTester(NewRecoveryView(ctrl, &i18n.Translator{}), recoveryWindowWidth, recoveryCompact2LineHeight+22)
+	tt.Advance(32 * time.Millisecond)
+
+	if !tt.HasText("插回 Herdr") {
+		t.Fatalf("expected insert-back button label, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("原窗口：Herdr") {
+		t.Fatalf("expected origin cue while away, texts=%v", tt.Texts())
+	}
+	unfocusedImg := tt.Image()
+
+	// Returning to Herdr highlights the cue and button subtly.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Recovery.OriginFocused = true
+	})
+	waitForOverlayCond(t, tt, "origin returned cue visible", func() bool {
+		return tt.HasText("已回到 Herdr")
+	})
+	focusedImg := tt.Image()
+	if bytes.Equal(unfocusedImg.Pix, focusedImg.Pix) {
+		t.Fatal("expected visual highlight change when OriginFocused flips to true")
+	}
+
+	if err := tt.Click("插回 Herdr"); err != nil {
+		t.Fatalf("click insert-back failed: %v", err)
+	}
+	waitForOverlayCond(t, tt, "InsertRecoveryIntoOrigin invoked", func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.insertRecoveryCalls == 1
+	})
+
+	// Warning message rendered when trying to insert while away from origin.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Recovery.OriginFocused = false
+		s.Recovery.Message = domain.Message{Key: "recovery.insertNotOrigin", Args: []any{"Herdr"}}
+	})
+	waitForOverlayCond(t, tt, "not-origin warning visible", func() bool {
+		return tt.HasText("当前不在 Herdr，已保留未插入")
+	})
+
+	assertCleanReactivity(t, tt)
 }
