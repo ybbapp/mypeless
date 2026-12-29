@@ -3,12 +3,12 @@
   "slug": "mypeless-remote",
   "identifier": "com.ybbapp.mypeless.remote",
   "urlSchemes": ["mypeless-remote", "mypeless"],
-  "version": "0.3.203",
+  "version": "0.3.204",
   "out": "../../build",
   "icon": "../../icon/mobile-app.png",
   "ios": {
     "distribution": "development",
-    "buildNumber": "3203",
+    "buildNumber": "3204",
     "backgroundModes": ["audio", "voip"],
     "orientations": ["portrait", "landscape"],
     "infoPlist": {
@@ -24,7 +24,7 @@
     }
   },
   "android": {
-    "versionCode": 3203,
+    "versionCode": 3204,
     "minSdk": 26,
     "abis": ["arm64"],
     "extractNativeLibs": true,
