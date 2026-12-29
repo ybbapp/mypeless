@@ -523,9 +523,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
 		waitFor(t, tt, "launch agent maintenance button ready", func() bool {
-			return tt.HasText("立即整理词库")
+			return tt.HasText("立即整理词库与规则")
 		})
-		if err := tt.Click("立即整理词库"); err != nil {
+		if err := tt.Click("立即整理词库与规则"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "graceful fallback copy + open dir + neutral toast", func() bool {
@@ -604,9 +604,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 		waitFor(t, tt, "english launch agent button", func() bool {
-			return tt.HasText("Review vocabulary")
+			return tt.HasText("Review words & rules")
 		})
-		if err := tt.Click("Review vocabulary"); err != nil {
+		if err := tt.Click("Review words & rules"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "nil agent service falls back gracefully", func() bool {
@@ -750,14 +750,14 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 
 	// Initial state: idle progress is hidden; yesterday's scheduled history entry is visible.
 	waitFor(t, tt, "initial rules card and yesterday history ready", func() bool {
-		return tt.HasText("立即整理词库") &&
+		return tt.HasText("立即整理词库与规则") &&
 			tt.HasText("执行记录") &&
 			tt.HasText("昨天 21:15 · 定时 · Pi (pi)") && tt.HasText("无内容变更") &&
 			!tt.HasText("● 正在维护")
 	})
 
-	// 1. Click "立即整理词库" in default app mode -> invokes RunInApp (not Launch).
-	if err := tt.Click("立即整理词库"); err != nil {
+	// 1. Click "立即整理词库与规则" in default app mode -> invokes RunInApp (not Launch).
+	if err := tt.Click("立即整理词库与规则"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "in-app run started", func() bool {
@@ -811,7 +811,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	})
 
 	// 4. Start again and complete with 2 rules & 5 words changed -> reloads profile, triggers sync, updates badge & history.
-	if err := tt.Click("立即整理词库"); err != nil {
+	if err := tt.Click("立即整理词库与规则"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "second run started", func() bool {
@@ -1081,7 +1081,7 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 		return tt.HasText("规则与词库") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
 	})
 	syncClick(t, tt, "AI 助手")
-	syncClick(t, tt, "立即整理词库")
+	syncClick(t, tt, "立即整理词库与规则")
 	waitFor(t, tt, "maintenance run started in rules card", func() bool {
 		agentSvc.mu.Lock()
 		started := len(agentSvc.runInAppCalls) == 1 && agentSvc.runInAppCalls[0].req.Source == agentcli.SourceMaintenance
@@ -1090,7 +1090,7 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	})
 	agentSvc.emitProgress("maintenance-anchor-ready")
 	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
-		return tt.HasText("maintenance-anchor-ready") && tt.HasText("立即整理词库")
+		return tt.HasText("maintenance-anchor-ready") && tt.HasText("立即整理词库与规则")
 	})
 	syncClick(t, tt, "配置中心")
 	syncClick(t, tt, "本地与引擎")

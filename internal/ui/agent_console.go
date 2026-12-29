@@ -263,6 +263,11 @@ func renderConsoleResult(s *appState, lang domain.Language, state *agentcli.RunS
 				return t(s.tr, lang, "settings.profile.showDiff")
 			}).Label(t(s.tr, lang, "settings.profile.showDiff")).OnClick(func() { diffExpanded.Set(!diffExpanded.Peek()) })
 		}
+		if state.Status == "succeeded" && (state.Source == "" || state.Source == agentcli.SourceMaintenance) {
+			mygoui.Button(t(s.tr, lang, "scenes.rules.viewRules")).
+				Label(t(s.tr, lang, "scenes.rules.viewRules")).
+				OnClick(func() { s.page.Set(PageScenes) })
+		}
 	})
 	if len(state.ChangedFiles) > 0 {
 		mygoui.Text(t(s.tr, lang, "settings.profile.changedFiles", strings.Join(state.ChangedFiles, ", "))).Style(mutedTextStyle)
