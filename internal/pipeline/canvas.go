@@ -874,8 +874,28 @@ func (cs *canvasSession) flushFinal(ctx context.Context, finalRaw string, allowF
 			break
 		}
 	}
+	rawTrimmed := strings.TrimSpace(finalRaw)
+	rawRunes := utf8.RuneCountInString(rawTrimmed)
+	textRunes := utf8.RuneCountInString(strings.TrimSpace(text))
+	selfEditIntent := hasSpokenSelfEditIntent(rawTrimmed)
 	if !edited && !hasSelfEdit && strings.TrimSpace(text) == "" {
 		text = finalRaw
+		textRunes = rawRunes
+	} else if !skipped && rawRunes > 0 && textRunes == 0 && !hasSelfEdit && !selfEditIntent {
+		log.Printf("live canvas fallback: empty_final_output raw_runes=%d edited=%t", rawRunes, edited)
+		text = finalRaw
+		textRunes = rawRunes
+	}
+	if !skipped && rawRunes >= 40 && 3*textRunes < rawRunes {
+		replaceAllSeen := false
+		for _, diff := range finalSnap.RecentDiffs {
+			if diff.Op == "replace_all" {
+				replaceAllSeen = true
+				break
+			}
+		}
+		log.Printf("live canvas warning: final_output_shrunk raw_runes=%d out_runes=%d ratio=%.2f edited=%t self_edit=%t self_edit_intent=%t replace_all=%t",
+			rawRunes, textRunes, float64(textRunes)/float64(rawRunes), edited, hasSelfEdit, selfEditIntent, replaceAllSeen)
 	}
 	finalApplied := !skipped && flushErr == nil && cs.orch.FinalApplied()
 	log.Printf("live canvas final_applied=%t final_timeout=%t elapsed_ms=%d skipped=%t edited=%t self_edit=%t",
