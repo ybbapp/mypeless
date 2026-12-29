@@ -294,7 +294,7 @@ func (snap VocabularySnapshot) record(from, to string, now int64, device string,
 	}
 	entry.Last = now
 	if pinned {
-		entry.Pinned, entry.Blocked = true, false
+		entry.Pinned, entry.Blocked, entry.Deleted = true, false, false
 		entry.UpdatedAt, entry.DeviceID = max(now, entry.UpdatedAt+1), device
 	} else {
 		entry.Count++

@@ -25,6 +25,7 @@ type CorrectionEntry struct {
 	Pinned, Blocked bool
 	UpdatedAt       int64
 	DeviceID        string
+	Deleted         bool `json:",omitempty"`
 }
 
 type VocabularySnapshot struct {
@@ -52,7 +53,7 @@ func (snap VocabularySnapshot) valid() bool {
 		}
 	}
 	for key, item := range snap.Corrections {
-		if !validWord(item.From) || key != item.From || (!item.Blocked && !validWord(item.To)) || item.Count < 0 {
+		if !validWord(item.From) || key != item.From || (item.Deleted && !item.Blocked) || (!item.Blocked && !validWord(item.To)) || item.Count < 0 {
 			return false
 		}
 	}
@@ -231,7 +232,19 @@ func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
 			winner.FlagHistoryIDs = slices.Clone(incoming.FlagHistoryIDs)
 		}
 		winner.Count, winner.Last = max(old.Count, incoming.Count), max(old.Last, incoming.Last)
-		winner.Aliases = unionAliases(old.Aliases, incoming.Aliases)
+		switch {
+		case incoming.AliasesUpdatedAt > old.AliasesUpdatedAt:
+			winner.Aliases, winner.AliasesUpdatedAt = slices.Clone(incoming.Aliases), incoming.AliasesUpdatedAt
+		case old.AliasesUpdatedAt > incoming.AliasesUpdatedAt:
+			winner.Aliases, winner.AliasesUpdatedAt = old.Aliases, old.AliasesUpdatedAt
+		default:
+			winner.Aliases = unionAliases(old.Aliases, incoming.Aliases)
+		}
+		if incoming.CategoryUpdatedAt > old.CategoryUpdatedAt || incoming.CategoryUpdatedAt == old.CategoryUpdatedAt && incoming.Category > old.Category {
+			winner.Category, winner.CategoryUpdatedAt = incoming.Category, incoming.CategoryUpdatedAt
+		} else {
+			winner.Category, winner.CategoryUpdatedAt = old.Category, old.CategoryUpdatedAt
+		}
 		if !reflect.DeepEqual(old, winner) {
 			snap.Terms[key] = winner
 			changed = true

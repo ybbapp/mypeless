@@ -95,6 +95,21 @@ type VocabularyWord struct {
 	Text           string
 	Pinned         bool
 	Seed           bool
+	Aliases        []string  `json:",omitempty"`
+	Count          int       `json:",omitempty"`
+	LastUsed       time.Time `json:",omitempty,omitzero"`
+	DeviceID       string    `json:",omitempty"`
+	PrevGroup      string    `json:",omitempty"`
+	Category       string    `json:",omitempty"`
+}
+
+type VocabularyCorrection struct {
+	From, To        string
+	Count           int
+	LastUsed        time.Time
+	Pinned, Blocked bool
+	DeviceID        string
+	Source          string // "manual" or "learned"
 }
 
 type VocabularyEditor interface {
@@ -106,6 +121,22 @@ type VocabularyEditor interface {
 	RestoreWord(word string) error
 	ListBlocked() []VocabularyWord
 	LastResolution() *VocabResolution
+}
+
+// VocabularyDetailEditor exposes the full management list, including red and
+// yellow cards. Words keeps its existing selection for prompt consumers.
+type VocabularyDetailEditor interface {
+	VocabularyEditor
+	ListWords() []VocabularyWord
+	UpdateWordMeta(text string, aliases []string, category string) error
+}
+
+type VocabularyCorrectionsEditor interface {
+	VocabularyEditor
+	Corrections() []VocabularyCorrection
+	AddCorrection(from, to string) error
+	UpdateCorrection(oldFrom, newFrom, newTo string) error
+	RemoveCorrection(from string) error
 }
 
 type Vocabulary interface {
