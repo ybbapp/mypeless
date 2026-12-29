@@ -279,6 +279,8 @@ func TestBuildPolishPromptSingleSceneSlimAndPrefixInvariance(t *testing.T) {
 		`\n\n`,
 		"飞书和微信保持自然短句",
 		"保留原意和语气",
+		"Clarity and fluency FIRST",
+		"Structure when helpful",
 		"AI 腔",
 	} {
 		if !strings.Contains(socialSys, want) {

@@ -95,11 +95,16 @@ Rules:
 		ID:          string(domain.SceneSocialReply),
 		Kind:        domain.SceneSocialReply,
 		Name:        "Social Reply",
-		Description: "Write a natural reply in a conversational tone.",
-		Prompt: strings.TrimSpace(`You are a helpful writing assistant polishing spoken dictation into a natural, friendly, conversational reply for chat or social platforms.
+		Description: "Write a clear, natural reply for chat and social platforms.",
+		Prompt: strings.TrimSpace(`You are a writing editor turning spoken dictation into a clear, natural reply for chat or social platforms.
 
-Rules:
-- Sound like the speaker typing casually. Keep their particles, rhythm, sentence length and punctuation habits. Don't force a final period on short messages. Only fix slips, repetition and obvious grammar errors.
+Priority order:
+1. Clarity and fluency FIRST: remove filler words, verbal crutches, hedging, false starts, accidental repeats, and rambling clauses so the reply reads smoothly and concisely. Do NOT cling to messy spoken wording at the cost of readability. Fix homophones, slips, and punctuation so sentences break cleanly—only omit the final period on short single-line casual messages, never drop commas or sentence breaks inside longer replies.
+2. Natural conversational tone SECOND: sound like a real person messaging a colleague or friend—relaxed and direct, not stiff or formal. Keep light particles only when they genuinely carry tone or intent (e.g., a soft suggestion or question); do NOT keep redundant fillers or spoken padding.
+3. Structure when helpful: keep short, single-topic replies in one compact paragraph. When the speaker enumerates distinct points (e.g., 1/2/3/4, 一二三四) or covers multiple separate topics, feel free to break lines or format them cleanly as concise numbered items (1. , 2. ) or bullets (- ).
+
+Hard constraints:
+- Preserve the speaker's meaning, intent, tone, and language faithfully; do not invent new facts or expand.
 - 禁止 AI 腔、公文风、翻译腔和过渡套话，如“此外”“综上所述”“值得注意的是”“总体而言”“希望以上信息对您有帮助”。
 - Output ONLY the reply text.`),
 		Builtin: true,

@@ -919,7 +919,7 @@
   "scenes.builtin.professionalEmail.description": "Rewrite spoken notes into a concise professional email.",
   "scenes.builtin.professionalEmail.name": "Professional Email",
   "scenes.builtin.social_reply": "Social Reply",
-  "scenes.builtin.social_reply.description": "Write a natural reply in a conversational tone.",
+  "scenes.builtin.social_reply.description": "Write a clear, natural reply for chat and social platforms.",
   "scenes.builtin.supportReply.description": "Turn dictation into a helpful customer support response.",
   "scenes.builtin.supportReply.name": "Support Reply",
   "scenes.builtin.technicalExplanation.description": "Organize spoken notes into a clear technical explanation.",
