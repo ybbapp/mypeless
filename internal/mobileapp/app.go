@@ -51,6 +51,7 @@ type app struct {
 	builtinKeyboardFn                      func(method string, payload map[string]any)
 	voiceLevel                             *ui.Signal[float32]
 	voiceLevelAt                           time.Time
+	voiceAGC                               mobileWaveformAGC
 	pendingKeyboardFocus                   bool
 	keyboardOpen                           *ui.Signal[bool]
 	keyboardBlurDebounce                   time.Duration
@@ -2047,7 +2048,104 @@ func (remote *app) cleanupVoice() {
 	remote.localVoice = false
 }
 
-func samplePCMLevel(pcm []byte) float32 {
+const (
+	mobileWaveFloorDB        = -48.0
+	mobileWaveGamma          = 1.25
+	mobileWaveAGCDefaultPeak = float32(0.10)
+	mobileWaveAGCMinPeak     = float32(0.045)
+	mobileWaveAGCMaxPeak     = float32(0.45)
+	mobileWaveAGCNoiseGate   = float32(0.004)
+	mobileWaveAGCRefPeak     = float32(0.18)
+	mobileWaveAGCMaxGain     = float32(4.0)
+	mobileWaveAGCAttack      = float32(0.55)
+	mobileWaveAGCDecay       = float32(0.18)
+	mobileWaveAGCKneeWidth   = float32(0.006)
+)
+
+// mobileWaveformAGC maintains a smooth visual envelope for the mobile button
+// waveform so un-AGC'd Android speech (0.02–0.05 RMS) and iPhone speech
+// (0.10–0.20 RMS) animate at balanced bar heights while room noise stays calm
+// and handset.audioLevel keeps receiving the untouched linear level.
+type mobileWaveformAGC struct {
+	peak float32
+}
+
+func (a *mobileWaveformAGC) reset() {
+	a.peak = mobileWaveAGCDefaultPeak
+}
+
+func (a *mobileWaveformAGC) ensureInit() {
+	if a.peak <= 0 {
+		a.peak = mobileWaveAGCDefaultPeak
+	}
+}
+
+func (a *mobileWaveformAGC) process(rms float32) float32 {
+	a.ensureInit()
+	if rms != rms || rms <= mobileWaveAGCNoiseGate {
+		return 0
+	}
+	target := rms
+	if target < mobileWaveAGCMinPeak {
+		target = mobileWaveAGCMinPeak
+	}
+	if target > mobileWaveAGCMaxPeak {
+		target = mobileWaveAGCMaxPeak
+	}
+	alpha := mobileWaveAGCDecay
+	if target > a.peak {
+		alpha = mobileWaveAGCAttack
+	}
+	a.peak += (target - a.peak) * alpha
+	if a.peak < mobileWaveAGCMinPeak {
+		a.peak = mobileWaveAGCMinPeak
+	}
+	if a.peak > mobileWaveAGCMaxPeak {
+		a.peak = mobileWaveAGCMaxPeak
+	}
+	g := mobileWaveAGCRefPeak / a.peak
+	if g < 1.0 {
+		g = 1.0
+	}
+	if g > mobileWaveAGCMaxGain {
+		g = mobileWaveAGCMaxGain
+	}
+	knee := (rms - mobileWaveAGCNoiseGate) / mobileWaveAGCKneeWidth
+	if knee < 0 {
+		knee = 0
+	} else if knee > 1 {
+		knee = 1
+	}
+	effGain := 1.0 + (g-1.0)*knee
+	return displayMobileWaveformLevel(rms * effGain)
+}
+
+func displayMobileWaveformLevel(raw float32) float32 {
+	if raw != raw || raw <= 0 {
+		return 0
+	}
+	if raw > 1 {
+		raw = 1
+	}
+	db := 20.0 * math.Log10(float64(raw))
+	if db <= mobileWaveFloorDB {
+		return 0
+	}
+	norm := (db - mobileWaveFloorDB) / (-mobileWaveFloorDB)
+	if norm < 0 {
+		return 0
+	}
+	if norm > 1 {
+		return 1
+	}
+	out := math.Pow(norm, mobileWaveGamma)
+	if out > 1 {
+		return 1
+	}
+	return float32(out)
+}
+
+func samplePCMRMS(pcm []byte) float64 {
 	samples := len(pcm) / 2
 	if samples == 0 {
 		return 0
@@ -2057,7 +2155,14 @@ func samplePCMLevel(pcm []byte) float32 {
 		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
 		sum += v * v
 	}
-	rms := math.Sqrt(sum / float64(samples))
+	return math.Sqrt(sum / float64(samples))
+}
+
+func samplePCMLevel(pcm []byte) float32 {
+	rms := samplePCMRMS(pcm)
+	if rms == 0 {
+		return 0
+	}
 	// Boost quiet mobile speech into a responsive 0..1 visual range.
 	level := rms * 4.5
 	if level > 1 {
@@ -2068,9 +2173,14 @@ func samplePCMLevel(pcm []byte) float32 {
 
 func (remote *app) updateVoiceLevel(pcm []byte) {
 	now := remote.now()
-	level := samplePCMLevel(pcm)
+	rms := samplePCMRMS(pcm)
+	linearLevel := rms * 4.5
+	if linearLevel > 1 {
+		linearLevel = 1
+	}
 	if remote.handset != nil {
-		remote.handset.audioLevel(level, now)
+		// Preserve untouched linear min(1, rms*4.5) for Raise-to-Speak detection.
+		remote.handset.audioLevel(float32(linearLevel), now)
 	}
 	if remote.voiceLevel == nil {
 		return
@@ -2079,11 +2189,12 @@ func (remote *app) updateVoiceLevel(pcm []byte) {
 		return
 	}
 	remote.voiceLevelAt = now
-	remote.voiceLevel.Set(level)
+	remote.voiceLevel.Set(remote.voiceAGC.process(float32(rms)))
 }
 
 func (remote *app) resetVoiceLevel() {
 	remote.voiceLevelAt = time.Time{}
+	remote.voiceAGC.reset()
 	if remote.voiceLevel != nil && remote.voiceLevel.Peek() != 0 {
 		remote.voiceLevel.Set(0)
 	}

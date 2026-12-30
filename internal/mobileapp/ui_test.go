@@ -2,8 +2,10 @@ package mobileapp
 
 import (
 	"crypto/ed25519"
+	"encoding/binary"
 	"image"
 	"image/png"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -884,7 +886,7 @@ func TestCaptionPreparedChunksDotsAndScreenshots(t *testing.T) {
 	view.SetInsets(48, 0, 32, 0)
 	view.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
 
-	// Zero chunks: accessible label absent.
+	// Zero chunks: standalone dots absent.
 	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B"}`)
 	view.Frame()
 	barBefore := view.bounds("实时字幕栏")
@@ -892,44 +894,32 @@ func TestCaptionPreparedChunksDotsAndScreenshots(t *testing.T) {
 		t.Fatalf("expected no prepared dots when preparedChunks=0, got %+v", b)
 	}
 
-	// Pulse 2 chunks: micro-dots appear inside listening header with zero bar height jitter.
+	// Receiving preparedChunks/preparedChunkPulse keeps standalone green dots and ·N numbers removed
+	// while preserving protocol decoding and zero caption bar height jitter.
 	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":2,"preparedChunkPulse":2}`)
 	view.Advance(80 * time.Millisecond)
-	dots2 := view.bounds("已后台预识 2 段")
-	if dots2.W <= 0 || dots2.H <= 0 {
-		t.Fatalf("expected visible prepared dots label for 2 chunks, got %+v", dots2)
+	if b, found := view.Find("已后台预识 2 段"); found && !b.Empty() {
+		t.Fatalf("standalone prepared dots must be removed from mobile caption bar, got %+v", b)
 	}
 	barAfter := view.bounds("实时字幕栏")
 	if barAfter.H != barBefore.H {
-		t.Fatalf("prepared dots changed captionBar height: %.1f -> %.1f", barBefore.H, barAfter.H)
+		t.Fatalf("prepared chunks payload changed captionBar height: %.1f -> %.1f", barBefore.H, barAfter.H)
 	}
-	imgPulse := cloneRGBA(view.Image())
-	saveMobileShotPNG(t, view.Tester, "caption-bar-dots-2.png")
-
-	// After pulse settles (>560ms), pixels change cleanly relative to mid-pulse halo.
-	view.Advance(600 * time.Millisecond)
-	imgSettled := cloneRGBA(view.Image())
-	if diffs := countRGBADiffs(imgPulse, imgSettled); diffs == 0 {
-		t.Fatal("expected pulse halo animation to change rendered pixels between mid-pulse and settled")
+	if view.remote.captionAnim.preparedChunks != 2 {
+		t.Fatalf("expected protocol preparedChunks=2 preserved in captionAnim, got %d", view.remote.captionAnim.preparedChunks)
 	}
 
-	// Overflow >5 chunks shows compact ·7 badge and stays inside bar height.
+	// Overflow >5 chunks must not render standalone ·7 tag in caption bar.
 	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":7,"preparedChunkPulse":7}`)
 	view.Advance(100 * time.Millisecond)
-	dots7 := view.bounds("已后台预识 7 段")
-	if dots7.W <= dots2.W || dots7.H <= 0 {
-		t.Fatalf("expected wider overflow dots for 7 chunks, dots2=%+v dots7=%+v", dots2, dots7)
-	}
-	saveMobileShotPNG(t, view.Tester, "caption-bar-dots-7-overflow.png")
-
-	// Verify dots clear when leaving listening phase.
-	view.message(`{"type":"caption","phase":"transcribing","sttModel":"Qwen3-ASR 1.7B","preparedChunks":7,"preparedChunkPulse":7}`)
-	view.Frame()
 	if b, found := view.Find("已后台预识 7 段"); found && !b.Empty() {
-		t.Fatalf("expected prepared dots hidden in transcribing phase, got %+v", b)
+		t.Fatalf("standalone overflow dots must be removed from mobile caption bar, got %+v", b)
+	}
+	if view.HasText("·7") {
+		t.Fatalf("mobile caption bar must not render ·7 overflow text, texts=%v", view.Texts())
 	}
 
-	// Overlay card (keyboard open) also renders dots cleanly.
+	// Overlay card (keyboard open) also keeps standalone dots removed.
 	overlayView := render(t, nil)
 	overlayView.Resize(390, 844)
 	overlayView.SetInsets(48, 0, 32, 0)
@@ -937,11 +927,90 @@ func TestCaptionPreparedChunksDotsAndScreenshots(t *testing.T) {
 	overlayView.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
 	overlayView.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":4,"preparedChunkPulse":4}`)
 	overlayView.Advance(90 * time.Millisecond)
-	dotsOverlay := overlayView.bounds("已后台预识 4 段")
-	if dotsOverlay.W <= 0 || dotsOverlay.H <= 0 {
-		t.Fatalf("expected visible overlay prepared dots for 4 chunks, got %+v", dotsOverlay)
+	if b, found := overlayView.Find("已后台预识 4 段"); found && !b.Empty() {
+		t.Fatalf("standalone prepared dots must be removed from mobile overlay card, got %+v", b)
 	}
-	saveMobileShotPNG(t, overlayView.Tester, "caption-overlay-dots-pulse.png")
+}
+
+func TestMobileWaveformAGCEqualizesAndroidAndIPhoneAndPreservesHandset(t *testing.T) {
+	makeConstRMSPCM := func(rms float64, samples int) []byte {
+		amp := rms * math.Sqrt2
+		buf := make([]byte, samples*2)
+		for i := range samples {
+			v := amp * math.Sin(float64(i)*2*math.Pi/32.0)
+			if v > 1 {
+				v = 1
+			} else if v < -1 {
+				v = -1
+			}
+			binary.LittleEndian.PutUint16(buf[i*2:], uint16(int16(v*32767)))
+		}
+		return buf
+	}
+
+	androidPCM := makeConstRMSPCM(0.030, 320)
+	iphonePCM := makeConstRMSPCM(0.150, 320)
+	silencePCM := makeConstRMSPCM(0.002, 320)
+
+	// Verify handset.audioLevel receives untouched linear min(1, rms*4.5) while voiceLevel equalizes.
+	checkLinear := func(pcm []byte, wantLinear float32) float32 {
+		remote := newApp(nil, nil)
+		h := &handsetMode{remote: remote}
+		remote.handset = h
+		now := time.Unix(9000, 0)
+		remote.now = func() time.Time { return now }
+		gotLinear := samplePCMLevel(pcm)
+		if math.Abs(float64(gotLinear-wantLinear)) > 0.015 {
+			t.Fatalf("samplePCMLevel linear = %.4f, want ~%.4f", gotLinear, wantLinear)
+		}
+		var out float32
+		for range 20 {
+			remote.updateVoiceLevel(pcm)
+			out = remote.voiceLevel.Peek()
+			now = now.Add(70 * time.Millisecond)
+		}
+		// Silence after AGC adaptation must stay strictly 0 (never amplified).
+		remote.updateVoiceLevel(silencePCM)
+		if gotSilence := remote.voiceLevel.Peek(); gotSilence != 0 {
+			t.Fatalf("silence 0.002 RMS after AGC boost = %.4f, want 0", gotSilence)
+		}
+		return out
+	}
+
+	androidWave := checkLinear(androidPCM, 0.030*4.5)
+	iphoneWave := checkLinear(iphonePCM, 0.150*4.5)
+	if androidWave < 0.40 || iphoneWave < 0.40 {
+		t.Fatalf("expected lively mobile waveform levels, got android=%.3f iphone=%.3f", androidWave, iphoneWave)
+	}
+	if ratio := iphoneWave / androidWave; ratio > 1.30 || ratio < 0.80 {
+		t.Fatalf("mobile waveform AGC ratio iPhone(0.15)/Android(0.03) = %.3f (iphone=%.3f android=%.3f), want <= 1.30", ratio, iphoneWave, androidWave)
+	}
+
+	// Verify handset.audioLevel receives untouched linear min(1, rms*4.5) rather than AGC level:
+	// at rms=0.012, linear=0.054 < raiseVoiceThreshold (0.07), while AGC voiceLevel is well above 0.07.
+	subThresholdPCM := makeConstRMSPCM(0.012, 320)
+	aboveThresholdPCM := makeConstRMSPCM(0.020, 320)
+	remote := newApp(nil, nil)
+	h := &handsetMode{remote: remote}
+	h.watching = true
+	h.arming = true
+	h.automatic = false
+	h.gate.micLive = true
+	remote.handset = h
+	now := time.Unix(9100, 0)
+	remote.now = func() time.Time { return now }
+	remote.updateVoiceLevel(subThresholdPCM)
+	if !h.voiceAboveSince.IsZero() {
+		t.Fatalf("linear sub-threshold PCM (rms=0.012, linear=0.054 < 0.07) must not trigger handset voiceAboveSince")
+	}
+	if agcLvl := remote.voiceLevel.Peek(); agcLvl <= raiseVoiceThreshold {
+		t.Fatalf("expected perceptual AGC voiceLevel > raiseVoiceThreshold (%.2f) at rms=0.012, got %.3f", raiseVoiceThreshold, agcLvl)
+	}
+	now = now.Add(70 * time.Millisecond)
+	remote.updateVoiceLevel(aboveThresholdPCM)
+	if h.voiceAboveSince.IsZero() {
+		t.Fatalf("linear above-threshold PCM (rms=0.020, linear=0.090 >= 0.07) must set handset voiceAboveSince")
+	}
 }
 
 func TestVoiceGuideLifecycle(t *testing.T) {
