@@ -141,9 +141,68 @@ func (a *app) builtinKeyboardPayload() map[string]any {
 	}
 }
 
+// estimatedBuiltinKeyboardHeight mirrors KeyboardLayoutSpec.KeyboardHeightPreset.metrics
+// so Go-side layout spacers reserve the right height on the very first frame before the
+// asynchronous native builtinKeyboardMetrics callback arrives.
+func estimatedBuiltinKeyboardHeight(preset string, width, height int, secure bool) float32 {
+	isPadLandscape := width > height && min(width, height) >= 560 && width >= 900
+	isCompact := !isPadLandscape && width > height && height > 0 && height < 500
+	var topInset, stripHeight, bodyHeight float32
+	p := normalizeKeyboardHeight(preset)
+	switch {
+	case isPadLandscape:
+		topInset = 2
+		switch p {
+		case keyboardHeightCompact:
+			stripHeight, bodyHeight = 34, 180
+		case keyboardHeightTall:
+			stripHeight, bodyHeight = 36, 212
+		case keyboardHeightExtra:
+			stripHeight, bodyHeight = 36, 228
+		default:
+			stripHeight, bodyHeight = 36, 196
+		}
+	case isCompact:
+		topInset = 0
+		switch p {
+		case keyboardHeightCompact:
+			stripHeight, bodyHeight = 36, 162
+		case keyboardHeightTall:
+			stripHeight, bodyHeight = 38, 186
+		case keyboardHeightExtra:
+			stripHeight, bodyHeight = 38, 198
+		default:
+			stripHeight, bodyHeight = 38, 174
+		}
+	default:
+		switch p {
+		case keyboardHeightCompact:
+			topInset, stripHeight, bodyHeight = 2, 44, 216
+		case keyboardHeightTall:
+			topInset, stripHeight, bodyHeight = 6, 46, 264
+		case keyboardHeightExtra:
+			topInset, stripHeight, bodyHeight = 6, 46, 288
+		default:
+			topInset, stripHeight, bodyHeight = 6, 46, 240
+		}
+	}
+	if secure {
+		stripHeight = 0
+	}
+	return topInset + stripHeight + bodyHeight
+}
+
 func (a *app) showBuiltinKeyboardNative() {
 	if !a.builtinKeyboardSupported {
 		return
+	}
+	if a.builtinKbdHeight != nil && a.builtinKbdHeight.Peek() <= 0 {
+		var w, h int
+		if a.window != nil {
+			w, h = a.window.ContentSize()
+		}
+		secure := a.isMirrorActive() && a.mirror.state.Secure
+		a.builtinKbdHeight.Set(estimatedBuiltinKeyboardHeight(a.prefs.KeyboardHeight, w, h, secure))
 	}
 	a.builtinKeyboardVisible = true
 	a.callBuiltinKeyboard("showBuiltinKeyboard", a.builtinKeyboardPayload())

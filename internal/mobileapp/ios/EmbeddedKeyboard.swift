@@ -343,12 +343,20 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         lastReportedHeight = -1
     }
 
-    private func isPadLandscapeContainer(_ size: CGSize) -> Bool {
+    private static func isPadLandscapeContainer(_ size: CGSize) -> Bool {
         size.width > size.height && min(size.width, size.height) >= 560 && size.width >= 900
     }
 
-    func preferredContentHeight(in containerSize: CGSize) -> CGFloat {
+    static func preferredContentHeight(heightPreset rawPreset: String?, secure: Bool, in containerSize: CGSize) -> CGFloat {
         let isPadLandscape = isPadLandscapeContainer(containerSize)
+        let isCompact = !isPadLandscape && containerSize.width > containerSize.height && containerSize.height < 500
+        return KeyboardHeightPreset.parse(rawPreset)
+            .metrics(isCompactHeight: isCompact, isSecure: secure, isPadLandscape: isPadLandscape)
+            .totalHeight
+    }
+
+    func preferredContentHeight(in containerSize: CGSize) -> CGFloat {
+        let isPadLandscape = Self.isPadLandscapeContainer(containerSize)
         let isCompact = !isPadLandscape && containerSize.width > containerSize.height && containerSize.height < 500
         return heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField, isPadLandscape: isPadLandscape).totalHeight
     }
@@ -381,7 +389,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         super.layoutSubviews()
         let safeBottom = safeAreaInsets.bottom
         let containerSize = window?.bounds.size ?? bounds.size
-        let isPadLandscape = isPadLandscapeContainer(containerSize)
+        let isPadLandscape = Self.isPadLandscapeContainer(containerSize)
         let isCompact = !isPadLandscape && bounds.width > bounds.height && containerSize.height < 500
         let metrics = heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField, isPadLandscape: isPadLandscape)
 
@@ -690,7 +698,20 @@ final class EmbeddedKeyboardManager {
             return existing
         }
         container?.removeFromSuperview()
-        let view = EmbeddedKeyboardHostView()
+        let initContentH = EmbeddedKeyboardHostView.preferredContentHeight(
+            heightPreset: heightPreset,
+            secure: secure,
+            in: window.bounds.size
+        )
+        let initH = initContentH + window.safeAreaInsets.bottom
+        let initFrame = CGRect(
+            x: 0,
+            y: max(0, window.bounds.height - initH),
+            width: window.bounds.width,
+            height: initH
+        )
+        let view = EmbeddedKeyboardHostView(frame: initFrame)
+        view.isHidden = true
         view.translatesAutoresizingMaskIntoConstraints = false
         view.onMetricsChanged = { visible, contentHeight in
             PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
@@ -702,7 +723,7 @@ final class EmbeddedKeyboardManager {
             PluginHost.emit("remoteinput", "builtinKeyboardEvent", payload)
         }
         window.addSubview(view)
-        let hConstraint = view.heightAnchor.constraint(equalToConstant: 292 + window.safeAreaInsets.bottom)
+        let hConstraint = view.heightAnchor.constraint(equalToConstant: initH)
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(equalTo: window.leadingAnchor),
             view.trailingAnchor.constraint(equalTo: window.trailingAnchor),
@@ -736,17 +757,28 @@ final class EmbeddedKeyboardManager {
         }
         let contentH = view.preferredContentHeight(in: window.bounds.size)
         let totalH = contentH + window.safeAreaInsets.bottom
-        heightConstraint?.constant = totalH
-        view.isHidden = false
         if !wasVisible {
-            view.transform = CGAffineTransform(translationX: 0, y: 24)
-            view.alpha = 0
+            UIView.performWithoutAnimation {
+                heightConstraint?.constant = totalH
+                view.transform = .identity
+                view.isHidden = false
+                window.layoutIfNeeded()
+                view.layoutIfNeeded()
+                view.transform = CGAffineTransform(translationX: 0, y: 24)
+                view.alpha = 0
+            }
             UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
                 view.transform = .identity
                 view.alpha = 1
             }
+        } else {
+            UIView.performWithoutAnimation {
+                heightConstraint?.constant = totalH
+                view.isHidden = false
+                window.layoutIfNeeded()
+                view.layoutIfNeeded()
+            }
         }
-        window.layoutIfNeeded()
         PluginHost.emit("remoteinput", "builtinKeyboardMetrics", [
             "visible": true,
             "height": Double(contentH)

@@ -355,3 +355,64 @@ func TestBuiltinKeyboardPayloadThemeAndReturnKey(t *testing.T) {
 		t.Fatalf("expected dark=true in fullscreen desktop mode even when a.dark=false, got %v", last.payload["dark"])
 	}
 }
+
+func TestBuiltinKeyboardEstimatedHeightAndNativeOverride(t *testing.T) {
+	cases := []struct {
+		name   string
+		preset string
+		w, h   int
+		secure bool
+		want   float32
+	}{
+		{"portrait default", "", 390, 844, false, 292},
+		{"portrait compact", "compact", 390, 844, false, 262},
+		{"portrait standard", "standard", 390, 844, false, 292},
+		{"portrait tall", "tall", 390, 844, false, 316},
+		{"portrait extra", "extra", 390, 844, false, 340},
+		{"portrait standard secure", "standard", 390, 844, true, 246},
+		{"phone landscape standard", "standard", 844, 390, false, 212},
+		{"phone landscape compact", "compact", 844, 390, false, 198},
+		{"phone landscape tall", "tall", 844, 390, false, 224},
+		{"phone landscape extra", "extra", 844, 390, false, 236},
+		{"ipad landscape standard", "standard", 1024, 768, false, 234},
+		{"ipad landscape extra", "extra", 1024, 768, false, 266},
+		{"unknown preset falls back to standard", "bogus", 0, 0, false, 292},
+	}
+	for _, tc := range cases {
+		if got := estimatedBuiltinKeyboardHeight(tc.preset, tc.w, tc.h, tc.secure); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	v, _ := renderWithBuiltinKeyboard(t, func(a *app) {
+		a.prefs.KeyboardHeight = "tall"
+	})
+	a := v.remote
+
+	if a.builtinKbdHeight.Peek() != 0 {
+		t.Fatalf("expected initial builtinKbdHeight=0, got %v", a.builtinKbdHeight.Peek())
+	}
+
+	// Opening sets the preset-matched estimated height synchronously before any native callback.
+	v.click("展开键盘")
+	if got := a.builtinKbdHeight.Peek(); got != 316 {
+		t.Fatalf("expected immediate estimated height 316 for tall preset, got %v", got)
+	}
+
+	// Native metrics callback overrides the estimate precisely.
+	a.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":298.5}`))
+	if got := a.builtinKbdHeight.Peek(); got != 298.5 {
+		t.Fatalf("expected native override height 298.5, got %v", got)
+	}
+
+	// Dismiss clears height back to 0; reopening re-applies estimate synchronously.
+	v.click("收起键盘")
+	if got := a.builtinKbdHeight.Peek(); got != 0 {
+		t.Fatalf("expected cleared height 0 on dismiss, got %v", got)
+	}
+	a.prefs.KeyboardHeight = "compact"
+	v.click("展开键盘")
+	if got := a.builtinKbdHeight.Peek(); got != 262 {
+		t.Fatalf("expected immediate estimated height 262 for compact preset, got %v", got)
+	}
+}
