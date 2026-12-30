@@ -537,6 +537,12 @@ func TestScreenStreamKotlinHardeningInvariants(t *testing.T) {
 		"MediaCodec.CodecException",
 		"diagnosticInfo",
 		"codec == null && (w !in 1..MAX_DIM || h !in 1..MAX_DIM)",
+		"ScreenStreamColor.candidateColorFormats",
+		"ScreenStreamColor.copyRawBufferToNV12",
+		"ScreenStreamColor.sampleNV12",
+		"ScreenStreamColor.chooseFallbackDecoderName",
+		"ScreenStream: first frame",
+		"UV_ZERO_FALLBACK_FRAMES",
 	}
 	for _, needle := range required {
 		if !strings.Contains(src, needle) {
