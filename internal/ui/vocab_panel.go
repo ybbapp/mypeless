@@ -124,18 +124,76 @@ func formatBlockedAttribution(s *appState, lang domain.Language, w domain.Vocabu
 	return strings.Join(parts, " · ")
 }
 
-func vocabWordMatches(w domain.VocabularyWord, query string, src vocabSourceFilter, cat string) bool {
+func parseTagsInput(raw string) []string {
+	return parseAliasesInput(raw)
+}
+
+func wordTags(w domain.VocabularyWord) []string {
+	if len(w.Tags) > 0 {
+		return parseAliasesInput(strings.Join(w.Tags, "\n"))
+	}
+	if cat := strings.TrimSpace(w.Category); cat != "" {
+		return []string{cat}
+	}
+	return nil
+}
+
+func containsTagFold(tags []string, target string) bool {
+	return slices.ContainsFunc(tags, func(tag string) bool {
+		return strings.EqualFold(tag, target)
+	})
+}
+
+func mergeTags(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	seen := make(map[string]bool, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			clean := strings.TrimSpace(raw)
+			if clean == "" {
+				continue
+			}
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func toggleTag(tags []string, target string) []string {
+	if containsTagFold(tags, target) {
+		return removeTag(tags, target)
+	}
+	return mergeTags(tags, []string{target})
+}
+
+func removeTag(tags []string, target string) []string {
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if !strings.EqualFold(tag, target) {
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+func vocabWordMatches(w domain.VocabularyWord, query string, src vocabSourceFilter, tagFilter string) bool {
 	if src != vocabSourceAll && wordSourceKind(w) != src {
 		return false
 	}
-	switch cat {
+	tags := wordTags(w)
+	switch tagFilter {
 	case "":
 	case vocabCategoryUncategorized:
-		if strings.TrimSpace(w.Category) != "" {
+		if len(tags) > 0 {
 			return false
 		}
 	default:
-		if strings.TrimSpace(w.Category) != cat {
+		if !containsTagFold(tags, tagFilter) {
 			return false
 		}
 	}
@@ -143,8 +201,13 @@ func vocabWordMatches(w domain.VocabularyWord, query string, src vocabSourceFilt
 	if q == "" {
 		return true
 	}
-	if strings.Contains(strings.ToLower(w.Text), q) || strings.Contains(strings.ToLower(w.Category), q) {
+	if strings.Contains(strings.ToLower(w.Text), q) {
 		return true
+	}
+	for _, tag := range tags {
+		if strings.Contains(strings.ToLower(tag), q) {
+			return true
+		}
 	}
 	for _, a := range w.Aliases {
 		if strings.Contains(strings.ToLower(a), q) {
@@ -157,32 +220,28 @@ func vocabWordMatches(w domain.VocabularyWord, query string, src vocabSourceFilt
 func collectVocabCategories(words []domain.VocabularyWord) (categories []string, hasUncategorized bool) {
 	seen := make(map[string]bool)
 	for _, w := range words {
-		cat := strings.TrimSpace(w.Category)
-		if cat == "" {
+		tags := wordTags(w)
+		if len(tags) == 0 {
 			hasUncategorized = true
 			continue
 		}
-		if !seen[cat] {
-			seen[cat] = true
-			categories = append(categories, cat)
+		for _, tag := range tags {
+			key := strings.ToLower(tag)
+			if !seen[key] {
+				seen[key] = true
+				categories = append(categories, tag)
+			}
 		}
 	}
 	slices.Sort(categories)
 	return categories, hasUncategorized
 }
 
-func vocabCategoryPresets(s *appState, lang domain.Language) []struct {
-	label string
-	value string
-} {
-	return []struct {
-		label string
-		value string
-	}{
-		{label: t(s.tr, lang, "vocab.category.presetGeneral"), value: ""},
-		{label: t(s.tr, lang, "vocab.category.presetDev"), value: t(s.tr, lang, "vocab.category.presetDev")},
-		{label: t(s.tr, lang, "vocab.category.presetProduct"), value: t(s.tr, lang, "vocab.category.presetProduct")},
-		{label: t(s.tr, lang, "vocab.category.presetComm"), value: t(s.tr, lang, "vocab.category.presetComm")},
+func vocabCategoryPresets(s *appState, lang domain.Language) []string {
+	return []string{
+		t(s.tr, lang, "vocab.category.presetDev"),
+		t(s.tr, lang, "vocab.category.presetProduct"),
+		t(s.tr, lang, "vocab.category.presetComm"),
 	}
 }
 
@@ -225,12 +284,14 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 	sourceFilter := mygoui.NewSignal(vocabSourceAll)
 	categoryFilter := mygoui.NewSignal("")
 	selectedWord := mygoui.NewSignal("")
-	editCategory := mygoui.NewSignal("")
+	editTags := mygoui.NewSignal("")
+	tagInput := mygoui.NewSignal("")
 	editAliases := mygoui.NewSignal("")
 	visibleLimit := mygoui.NewSignal(vocabInitialPageSize)
 	details := mygoui.NewSignal(false)
 
 	detailEditor, hasDetail := editor.(domain.VocabularyDetailEditor)
+	tagsEditor, hasTags := editor.(domain.VocabularyTagsEditor)
 	corrEditor, hasCorr := editor.(domain.VocabularyCorrectionsEditor)
 
 	update := func(err error) bool {
@@ -248,7 +309,8 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 			return
 		}
 		selectedWord.Set(w.Text)
-		editCategory.Set(strings.TrimSpace(w.Category))
+		editTags.Set(strings.Join(wordTags(w), "\n"))
+		tagInput.Set("")
 		editAliases.Set(strings.Join(w.Aliases, ", "))
 	}
 
@@ -428,7 +490,7 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 		}
 
 		if activeDetail != nil {
-			renderWordDetailBar(s, lang, editor, detailEditor, hasDetail, *activeDetail, editCategory, editAliases, func() {
+			renderWordDetailBar(s, lang, editor, detailEditor, tagsEditor, hasDetail, hasTags, *activeDetail, editTags, tagInput, editAliases, func() {
 				selectedWord.Set("")
 			}, update)
 		}
@@ -444,7 +506,7 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 			// Source + Attribution Category filters
 			categories, hasUncategorized := collectVocabCategories(words)
 			activeCat := rev.category
-			if activeCat != "" && activeCat != vocabCategoryUncategorized && !slices.Contains(categories, activeCat) {
+			if activeCat != "" && activeCat != vocabCategoryUncategorized && !containsTagFold(categories, activeCat) {
 				activeCat = ""
 				s.post(func() {
 					if categoryFilter.Peek() == rev.category {
@@ -569,9 +631,12 @@ func renderWordDetailBar(
 	lang domain.Language,
 	editor domain.VocabularyEditor,
 	detailEditor domain.VocabularyDetailEditor,
+	tagsEditor domain.VocabularyTagsEditor,
 	hasDetail bool,
+	hasTags bool,
 	w domain.VocabularyWord,
-	editCategory *mygoui.Signal[string],
+	editTags *mygoui.Signal[string],
+	tagInput *mygoui.Signal[string],
 	editAliases *mygoui.Signal[string],
 	onClose func(),
 	update func(error) bool,
@@ -590,13 +655,37 @@ func renderWordDetailBar(
 		metaParts = append(metaParts, t(s.tr, lang, "vocab.detail.device", dev))
 	}
 
+	currentEditTags := func() []string { return parseTagsInput(editTags.Peek()) }
+	setEditTags := func(tags []string) { editTags.Set(strings.Join(tags, "\n")) }
+
+	commitTagInput := func() {
+		extra := parseTagsInput(tagInput.Peek())
+		if len(extra) == 0 {
+			return
+		}
+		setEditTags(mergeTags(currentEditTags(), extra))
+		tagInput.Set("")
+	}
+
 	saveMeta := func() {
 		if !hasDetail {
 			return
 		}
+		finalTags := mergeTags(currentEditTags(), parseTagsInput(tagInput.Peek()))
+		setEditTags(finalTags)
+		tagInput.Set("")
 		aliases := parseAliasesInput(editAliases.Peek())
-		cat := strings.TrimSpace(editCategory.Peek())
-		if !update(detailEditor.UpdateWordMeta(name, aliases, cat)) {
+		var err error
+		if hasTags {
+			err = tagsEditor.UpdateWordTags(name, aliases, finalTags)
+		} else {
+			first := ""
+			if len(finalTags) > 0 {
+				first = finalTags[0]
+			}
+			err = detailEditor.UpdateWordMeta(name, aliases, first)
+		}
+		if !update(err) {
 			return
 		}
 		s.toast(t(s.tr, lang, "vocab.detail.saved", name))
@@ -627,46 +716,82 @@ func renderWordDetailBar(
 		})
 
 		if hasDetail {
-			// Category attribution row (quick presets + custom input)
-			mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				catLabel := t(s.tr, lang, "vocab.detail.categoryLabel")
-				mygoui.Text(catLabel).Style(smallLabelStyle, style.MinWidth(68))
-				for _, preset := range vocabCategoryPresets(s, lang) {
-					p := preset
-					mygoui.ButtonBase().
-						Label(p.label).
-						OnClick(func() { editCategory.Set(p.value) }).
-						Style(
-							style.Padding(3, 9),
-							style.Radius(999),
-							style.BorderWidth(1),
-							style.Cursor(style.CursorPointer),
-							style.Dynamic(func() style.Attr {
-								tk := currentTokens()
-								cur := strings.TrimSpace(editCategory.Get())
-								if cur == p.value {
+			// Multi-tag row: removable selected tags + multi-select presets + custom input
+			tagsLabel := t(s.tr, lang, "vocab.detail.tagsLabel")
+			mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					mygoui.Text(tagsLabel).Style(smallLabelStyle, style.MinWidth(68))
+					for _, preset := range vocabCategoryPresets(s, lang) {
+						p := preset
+						mygoui.ButtonBase().
+							Label(p).
+							OnClick(func() { setEditTags(toggleTag(currentEditTags(), p)) }).
+							Style(
+								style.Padding(3, 9),
+								style.Radius(999),
+								style.BorderWidth(1),
+								style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									tk := currentTokens()
+									if containsTagFold(parseTagsInput(editTags.Get()), p) {
+										return style.Of(
+											style.Background(tk.AccentSoft),
+											style.BorderColor(tk.Accent.Alpha(0.32)),
+											style.TextColor(tk.Accent),
+										)
+									}
 									return style.Of(
-										style.Background(tk.AccentSoft),
-										style.BorderColor(tk.Accent.Alpha(0.32)),
-										style.TextColor(tk.Accent),
+										style.Background(style.Transparent),
+										style.BorderColor(tk.BorderSubtle),
+										style.TextColor(tk.TextMuted),
 									)
-								}
-								return style.Of(
-									style.Background(style.Transparent),
-									style.BorderColor(tk.BorderSubtle),
-									style.TextColor(tk.TextMuted),
-								)
-							}),
-						).
-						Children(func() {
-							mygoui.Text(p.label).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
-						})
-				}
-				mygoui.TextInput(editCategory).
-					OnSubmit(saveMeta).
-					Placeholder(t(s.tr, lang, "vocab.detail.categoryPlaceholder")).
-					Label(catLabel).
-					Style(style.Grow(1), style.MinWidth(160))
+								}),
+							).
+							Children(func() {
+								mygoui.Text(p).Style(style.FontSize(12), style.FontWeight(style.Medium), style.NoWrap(true))
+							})
+					}
+					mygoui.TextInput(tagInput).
+						OnSubmit(commitTagInput).
+						Placeholder(t(s.tr, lang, "vocab.detail.tagsPlaceholder")).
+						Label(tagsLabel).
+						Style(style.Grow(1), style.MinWidth(180))
+					addTagLbl := t(s.tr, lang, "vocab.detail.addTag")
+					mygoui.Button(addTagLbl).
+						Label(addTagLbl).
+						Style(style.FontSize(12), style.Padding(3, 9)).
+						OnClick(commitTagInput)
+				})
+				mygoui.DynamicOn(editTags.Get, func(raw string) {
+					cur := parseTagsInput(raw)
+					if len(cur) == 0 {
+						return
+					}
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true), style.Padding(0, 0, 0, 74)).Children(func() {
+						for _, tag := range cur {
+							tg := tag
+							tk := currentTokens()
+							mygoui.ButtonBase().
+								Label(t(s.tr, lang, "vocab.detail.removeTag", tg)).
+								OnClick(func() { setEditTags(removeTag(currentEditTags(), tg)) }).
+								Style(
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Gap(4),
+									style.Padding(2, 8),
+									style.Radius(999),
+									style.BorderWidth(1),
+									style.Background(tk.AccentSoft),
+									style.BorderColor(tk.Accent.Alpha(0.28)),
+									style.Cursor(style.CursorPointer),
+								).
+								Children(func() {
+									mygoui.Text(tg).Style(style.FontSize(11.5), style.FontWeight(style.Medium), style.TextColor(tk.Accent), style.NoWrap(true))
+									mygoui.Text("×").Style(style.FontSize(11.5), style.TextColor(tk.Accent.Alpha(0.75)), style.NoWrap(true))
+								})
+						}
+					})
+				})
 			})
 
 			// Aliases row
@@ -863,13 +988,18 @@ func renderWordChip(s *appState, w domain.VocabularyWord, selected, busy bool, o
 	case !w.Pinned:
 		bg, border = style.Transparent, tk.BorderSubtle
 	}
-	tooltip := ""
-	if len(w.Aliases) > 0 {
-		tooltip = strings.Join(w.Aliases, ", ")
+	tags := wordTags(w)
+	var tooltipParts []string
+	if len(tags) > 2 {
+		tooltipParts = append(tooltipParts, strings.Join(tags, ", "))
 	}
+	if len(w.Aliases) > 0 {
+		tooltipParts = append(tooltipParts, strings.Join(w.Aliases, ", "))
+	}
+	tooltip := strings.Join(tooltipParts, " · ")
 	b := mygoui.ButtonBase().Label(w.Text).Style(
 		style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(5),
-		style.MaxWidth(280), style.Height(28), style.Padding(3, 10, 3, 6), style.Radius(14),
+		style.MaxWidth(340), style.Height(28), style.Padding(3, 10, 3, 6), style.Radius(14),
 		style.BorderWidth(1), style.BorderColor(border), style.Background(bg),
 	)
 	if tooltip != "" {
@@ -884,14 +1014,25 @@ func renderWordChip(s *appState, w domain.VocabularyWord, selected, busy bool, o
 			pulseMark(3, 10, mark, locked)
 		}
 		mygoui.Text(w.Text).Style(style.FontSize(13), style.TextColor(fg), style.MaxLines(1), style.Ellipsis("…")).TooltipTruncated()
-		if cat := strings.TrimSpace(w.Category); cat != "" {
+		const maxChipTags = 2
+		for _, tag := range tags[:min(len(tags), maxChipTags)] {
 			mygoui.Box().Style(
 				style.Padding(1, 5),
 				style.Radius(4),
 				style.Background(tk.AccentSoft),
 				style.NoShrink(true),
 			).Children(func() {
-				mygoui.Text(cat).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(tk.Accent), style.NoWrap(true))
+				mygoui.Text(tag).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(tk.Accent), style.NoWrap(true))
+			})
+		}
+		if len(tags) > maxChipTags {
+			mygoui.Box().Style(
+				style.Padding(1, 5),
+				style.Radius(4),
+				style.Background(tk.AccentSoft),
+				style.NoShrink(true),
+			).Children(func() {
+				mygoui.Text(fmt.Sprintf("+%d", len(tags)-maxChipTags)).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(tk.Accent), style.NoWrap(true))
 			})
 		}
 		if w.Count > 0 {

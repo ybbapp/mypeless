@@ -81,6 +81,26 @@ func readVocabulary(path string) (localVocabulary, error) {
 	if !file.valid() {
 		return file, domain.ErrInvalidConfig
 	}
+	for key, item := range file.Terms {
+		if len(item.Tags) == 0 && strings.TrimSpace(item.Category) != "" {
+			item.Tags = []string{strings.TrimSpace(item.Category)}
+			if item.TagsUpdatedAt == 0 {
+				item.TagsUpdatedAt = item.CategoryUpdatedAt
+			}
+			file.Terms[key] = item
+		} else if len(item.Tags) > 0 {
+			item.Tags = normalizeTags(item.Tags)
+			if len(item.Tags) > 0 {
+				item.Category = item.Tags[0]
+			} else {
+				item.Category = ""
+			}
+			if item.CategoryUpdatedAt == 0 {
+				item.CategoryUpdatedAt = item.TagsUpdatedAt
+			}
+			file.Terms[key] = item
+		}
+	}
 	return file, nil
 }
 
@@ -155,6 +175,7 @@ func (snap VocabularySnapshot) clone() VocabularySnapshot {
 	snap.Terms = maps.Clone(snap.Terms)
 	for key, item := range snap.Terms {
 		item.Aliases = slices.Clone(item.Aliases)
+		item.Tags = slices.Clone(item.Tags)
 		item.FlagHistoryIDs = slices.Clone(item.FlagHistoryIDs)
 		snap.Terms[key] = item
 	}
@@ -172,6 +193,18 @@ func unionAliases(left, right []string) []string {
 	all := slices.Concat(left, right)
 	slices.Sort(all)
 	return slices.Compact(all)
+}
+
+func effectiveTagState(item term) (tags []string, updatedAt int64, locked bool) {
+	hasTags := len(item.Tags) > 0 || item.TagsUpdatedAt > 0
+	if hasTags && item.TagsUpdatedAt >= item.CategoryUpdatedAt {
+		return normalizeTags(item.Tags), item.TagsUpdatedAt, item.TagsLocked
+	}
+	cat := strings.TrimSpace(item.Category)
+	if cat != "" {
+		return []string{cat}, max(item.CategoryUpdatedAt, item.TagsUpdatedAt), item.TagsLocked
+	}
+	return nil, max(item.CategoryUpdatedAt, item.TagsUpdatedAt), item.TagsLocked
 }
 
 type vocabRevision struct {
@@ -240,11 +273,27 @@ func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
 		default:
 			winner.Aliases = unionAliases(old.Aliases, incoming.Aliases)
 		}
-		if incoming.CategoryUpdatedAt > old.CategoryUpdatedAt || incoming.CategoryUpdatedAt == old.CategoryUpdatedAt && incoming.Category > old.Category {
-			winner.Category, winner.CategoryUpdatedAt = incoming.Category, incoming.CategoryUpdatedAt
-		} else {
-			winner.Category, winner.CategoryUpdatedAt = old.Category, old.CategoryUpdatedAt
+		oldTags, oldTagTS, oldLocked := effectiveTagState(old)
+		inTags, inTagTS, inLocked := effectiveTagState(incoming)
+		inWinsTags := inTagTS > oldTagTS
+		if inTagTS == oldTagTS {
+			if inLocked != oldLocked {
+				inWinsTags = inLocked
+			} else {
+				inWinsTags = strings.Join(inTags, "\x00") > strings.Join(oldTags, "\x00")
+			}
 		}
+		if inWinsTags {
+			winner.Tags, winner.TagsUpdatedAt, winner.TagsLocked = slices.Clone(inTags), inTagTS, inLocked
+		} else {
+			winner.Tags, winner.TagsUpdatedAt, winner.TagsLocked = slices.Clone(oldTags), oldTagTS, oldLocked
+		}
+		if len(winner.Tags) > 0 {
+			winner.Category = winner.Tags[0]
+		} else {
+			winner.Category = ""
+		}
+		winner.CategoryUpdatedAt = winner.TagsUpdatedAt
 		if !reflect.DeepEqual(old, winner) {
 			snap.Terms[key] = winner
 			changed = true

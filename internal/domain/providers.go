@@ -101,6 +101,7 @@ type VocabularyWord struct {
 	DeviceID       string    `json:",omitempty"`
 	PrevGroup      string    `json:",omitempty"`
 	Category       string    `json:",omitempty"`
+	Tags           []string  `json:"tags,omitempty"`
 }
 
 type VocabularyCorrection struct {
@@ -129,6 +130,13 @@ type VocabularyDetailEditor interface {
 	VocabularyEditor
 	ListWords() []VocabularyWord
 	UpdateWordMeta(text string, aliases []string, category string) error
+}
+
+// VocabularyTagsEditor is an optional extension to VocabularyDetailEditor
+// that updates multi-label tags directly.
+type VocabularyTagsEditor interface {
+	VocabularyDetailEditor
+	UpdateWordTags(text string, aliases []string, tags []string) error
 }
 
 type VocabularyCorrectionsEditor interface {
