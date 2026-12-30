@@ -336,6 +336,12 @@ func (f *screenFeed) push(packet *rtp.Packet, hevc bool) {
 	}
 }
 
+// errFrameDropped signals that the platform decoder discarded an input access
+// unit before submitting it (e.g., Android MediaCodec dequeueInputBuffer
+// timeout). Callers must gate subsequent P-frames and request a fresh keyframe
+// without counting it as a fatal decoder failure.
+var errFrameDropped = errors.New("screen decoder dropped input frame")
+
 type screenDecoder interface {
 	decode(accessUnit) (*ui.YUVImage, error)
 	close()
@@ -507,9 +513,25 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 					continue
 				}
 			}
+			if f.needKey.Load() {
+				if !isKeyframeAccessUnit(unit.data, unit.hevc) {
+					f.needKeyGated.Add(1)
+					continue
+				}
+				f.needKey.Store(false)
+			}
 			t0 := time.Now()
 			frame, err := decoder.decode(unit)
 			if err != nil {
+				if errors.Is(err, errFrameDropped) {
+					f.dropped.Add(1)
+					f.needKey.Store(true)
+					if time.Since(keyAt) > 500*time.Millisecond {
+						log.Printf("screen: decoder dropped input frame (hevc=%v len=%d key=%v); requesting keyframe", unit.hevc, len(unit.data), isKeyframeAccessUnit(unit.data, unit.hevc))
+					}
+					requestKey()
+					continue
+				}
 				failures++
 				f.dropped.Add(1)
 				f.needKey.Store(true)
@@ -1569,6 +1591,14 @@ func (d *phoneDecoder) close() {
 	}
 }
 
+// decode feeds one Annex-B access unit to the native platform decoder.
+// Return value contract across platforms:
+//   - Android ScreenStream.kt: >0 packed (width<<32|height), 0 buffering (no
+//     output yet), <0 (DECODE_DROPPED = -1L) input dropped before decode ->
+//     errFrameDropped (hard decode errors throw and propagate as Call errors).
+//   - iOS ScreenStream.swift: >0 packed (width<<32|height), 0 buffering or
+//     parameter-set only, -1 fatal VideoToolbox decode error (kept as error so
+//     fatal failure counting and Main10 downgrade still trigger).
 func (d *phoneDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 	if len(unit.data) == 0 {
 		return nil, errors.ErrUnsupported
@@ -1607,6 +1637,10 @@ func (d *phoneDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
 		if err = result.Close(); err != nil {
 			putBack()
 			return nil, err
+		}
+		if size < 0 {
+			putBack()
+			return nil, errFrameDropped
 		}
 	} else {
 		size = d.invoke(d.ios, d.selector, &unit.data[0], len(unit.data), unit.hevc, &buf.Bytes()[0], maxScreenBytes)

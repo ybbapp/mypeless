@@ -538,11 +538,142 @@ func TestScreenStreamKotlinHardeningInvariants(t *testing.T) {
 		"MediaCodec.CodecException",
 		"diagnosticInfo",
 		"codec == null && (w !in 1..MAX_DIM || h !in 1..MAX_DIM)",
+		"ScreenStreamColor.candidateColorFormats",
+		"ScreenStreamColor.copyRawBufferToNV12",
+		"ScreenStreamColor.sampleNV12",
+		"ScreenStreamColor.chooseFallbackDecoderName",
+		"ScreenStream: first frame",
+		"UV_ZERO_FALLBACK_FRAMES",
+		"DECODE_DROPPED = -1L",
+		"DRAIN_WAIT_US",
+		"INPUT_RETRY_TIMEOUT_US",
+		"drainOutput(decoder, info, 0L, output)",
+		"if (codec !== decoder) return 0L",
+		"INPUT_DROP_LOG_INTERVAL_NS",
+		"return DECODE_DROPPED",
+		"hintNV12 = outputColorFormat == ScreenStreamColor.COLOR_FORMAT_YUV420_SEMI_PLANAR",
 	}
 	for _, needle := range required {
 		if !strings.Contains(src, needle) {
 			t.Errorf("ScreenStream.kt missing required hardening guard %q", needle)
 		}
+	}
+}
+
+type dropInjectingDecoder struct {
+	closed    chan struct{}
+	dropNext  atomic.Bool
+	dropAll   atomic.Bool
+	decodedCh chan []byte
+}
+
+func (d *dropInjectingDecoder) decode(unit accessUnit) (*ui.YUVImage, error) {
+	if d.dropAll.Load() || d.dropNext.CompareAndSwap(true, false) {
+		return nil, errFrameDropped
+	}
+	cp := append([]byte(nil), unit.data...)
+	select {
+	case d.decodedCh <- cp:
+	default:
+	}
+	return &ui.YUVImage{Format: ui.NV12, Width: 2, Height: 2}, nil
+}
+
+func (d *dropInjectingDecoder) close() { close(d.closed) }
+
+func TestScreenFeedErrFrameDroppedGatesUntilKeyframeWithoutFatalFailure(t *testing.T) {
+	f := newScreenFeed()
+	f.tickInterval = 500 * time.Millisecond
+	dec := &dropInjectingDecoder{
+		closed:    make(chan struct{}),
+		decodedCh: make(chan []byte, 8),
+	}
+	keyReqs := make(chan struct{}, 8)
+	woke := make(chan struct{}, 8)
+	failed := make(chan struct{}, 1)
+	go f.run(dec, func(c command) bool {
+		if c.Type == "screen" && c.Action == "keyframe" {
+			select {
+			case keyReqs <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	}, func() int { return 5 }, func() {
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	}, func() {
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
+	})
+	defer func() { close(f.done); <-dec.closed }()
+
+	pFrame := []byte{0, 0, 0, 1, 0x02, 0x01} // HEVC non-IRAP P-frame
+	idrFrame := []byte{0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01}
+
+	// Trigger input-side drop on P-frame.
+	dec.dropNext.Store(true)
+	f.frames <- accessUnit{data: pFrame, hevc: true, width: 1920, height: 1080}
+
+	select {
+	case <-keyReqs:
+	case <-time.After(time.Second):
+		t.Fatal("expected immediate PLI keyframe request on errFrameDropped")
+	}
+	if !f.needKey.Load() {
+		t.Fatal("expected needKey=true after errFrameDropped")
+	}
+	if got := f.dropped.Load(); got != 1 {
+		t.Fatalf("dropped = %d, want 1", got)
+	}
+
+	// Subsequent P-frames must be gated before reaching decoder.decode.
+	for range 3 {
+		f.frames <- accessUnit{data: pFrame, hevc: true, width: 1920, height: 1080}
+	}
+	// Send fresh IDR to clear gate and resume decoding.
+	f.frames <- accessUnit{data: idrFrame, hevc: true, width: 1920, height: 1080}
+
+	select {
+	case got := <-dec.decodedCh:
+		if !isKeyframeAccessUnit(got, true) {
+			t.Fatalf("expected only IDR to reach decoder after drop, got %x", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for IDR to resume decoding")
+	}
+	select {
+	case <-woke:
+	case <-time.After(time.Second):
+		t.Fatal("expected wake after IDR decoded")
+	}
+	if f.needKey.Load() {
+		t.Fatal("expected needKey=false after IDR resumed decoding")
+	}
+	if got := f.needKeyGated.Load(); got != 3 {
+		t.Fatalf("needKeyGated = %d, want 3", got)
+	}
+
+	// Repeated errFrameDropped (>10 fatal threshold) must NOT trigger fatal failure.
+	dec.dropAll.Store(true)
+	for range 12 {
+		f.frames <- accessUnit{data: idrFrame, hevc: true, width: 1920, height: 1080}
+	}
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-failed:
+		t.Fatal("errFrameDropped must never trigger fatal decoder failure")
+	default:
+	}
+	if got := f.dropped.Load(); got != 13 {
+		t.Fatalf("dropped = %d, want 13", got)
+	}
+	if !f.needKey.Load() {
+		t.Fatal("expected needKey=true after repeated errFrameDropped")
 	}
 }
 
