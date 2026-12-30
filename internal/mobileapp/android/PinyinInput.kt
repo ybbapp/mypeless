@@ -19,6 +19,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     companion object {
         const val NORMAL_LIMIT = 64
         const val EXPANDED_LIMIT = 100
+        const val CHOICE_WAIT_WATCHDOG_MS = 60L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -49,6 +50,12 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     private var englishRunning = false
     private var expandedTask: Future<*>? = null
     private val pending = ArrayDeque<() -> Unit>()
+    private var pendingWatchdogGen = -1L
+    private val pendingWatchdogRunnable = Runnable {
+        if (pending.isEmpty()) return@Runnable
+        queryInFlight = false
+        drainPendingWithFallback()
+    }
     private var editor: InputConnection? = null
     private var cursor = -1
     private var anchor = -1
@@ -212,6 +219,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         expandedTask = null
         expandedFetched = false
         clearEnglishSuggestions(notify = false)
+        cancelWatchdog()
         pending.clear()
         if (erase) clearSpan() else if (span.isNotEmpty() && editor === ime.currentInputConnection) {
             editor?.finishComposingText()
@@ -306,6 +314,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
                 session.acceptPrepared(job.ticket, results)
                 render()
                 while (pending.isNotEmpty() && !queryInFlight) pending.removeFirst().invoke()
+                if (pending.isNotEmpty()) scheduleWatchdogIfNeeded() else cancelWatchdog()
             }
         }
     }
@@ -441,12 +450,50 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         clearEnglishSuggestions(notify = true)
     }
 
-    // A fast space/punctuation must wait for its own candidates, without blocking the main thread.
+    private fun cancelWatchdog() {
+        pendingWatchdogGen = -1L
+        main.removeCallbacks(pendingWatchdogRunnable)
+    }
+
+    private fun scheduleWatchdogIfNeeded() {
+        if (pending.isEmpty()) {
+            cancelWatchdog()
+            return
+        }
+        val gen = session.generation
+        if (pendingWatchdogGen != gen) {
+            main.removeCallbacks(pendingWatchdogRunnable)
+            pendingWatchdogGen = gen
+            main.postDelayed(pendingWatchdogRunnable, CHOICE_WAIT_WATCHDOG_MS)
+        }
+    }
+
+    private fun drainPendingWithFallback() {
+        cancelWatchdog()
+        if (pending.isEmpty()) return
+        val snapshot = ArrayList<() -> Unit>(pending.size)
+        while (pending.isNotEmpty()) snapshot.add(pending.removeFirst())
+        for (action in snapshot) {
+            if (editor == null || editor !== ime.currentInputConnection) break
+            action.invoke()
+        }
+    }
+
+    // Ordinary letter input never blocks on decode head-of-line queues.
+    // Only space/punctuation/commit waits briefly (<= 60ms watchdog) when no fresh candidates exist yet.
     private fun event(needsChoices: Boolean = false, action: () -> Unit) {
         if (editor == null || editor !== ime.currentInputConnection) return
-        if (pending.isNotEmpty() || (needsChoices && session.composing && queryInFlight)) {
+        val lacksFreshChoices = session.composing && queryInFlight && (session.stale || session.allChoices.isEmpty())
+        if (needsChoices && lacksFreshChoices) {
             pending.add { runEvent(action) }
-        } else runEvent(action)
+            scheduleWatchdogIfNeeded()
+        } else {
+            if (pending.isNotEmpty()) {
+                queryInFlight = false
+                drainPendingWithFallback()
+            }
+            runEvent(action)
+        }
     }
 
     private fun runEvent(action: () -> Unit) {
@@ -461,11 +508,13 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     fun type(text: String) {
         if (!session.chinese) {
-            event { session.type(text) }
+            event(needsChoices = false) { session.type(text) }
             updateEnglishSuggestions(typedText = text)
             return
         }
-        event(text != "'" && text.firstOrNull()?.isLetter() != true) { session.type(text) }
+        val ch = text.singleOrNull()
+        val isPinyinKey = ch != null && (ch in 'a'..'z' || ch in 'A'..'Z' || ch == '\'')
+        event(needsChoices = !isPinyinKey) { session.type(text) }
     }
 
     /**
@@ -561,6 +610,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     fun voice(after: () -> Unit) = event {
         clearEnglishSuggestions(notify = false)
         if (session.beginVoice()) {
+            cancelWatchdog()
             pending.clear()
             after()
         }

@@ -229,19 +229,21 @@ internal object UserLexiconBridge {
         secure: Boolean = false
     ): List<Candidate> {
         if (secure || raw.isEmpty()) return candidates
-        val learned = store.learnedWords(forPinyin = raw, limit = 6)
-        if (learned.isEmpty()) return candidates
+        val exactLearned = store.learnedExactWords(forPinyin = raw, limit = 6)
+        val shortLearned = store.learnedShortWords(forShort = raw, limit = 4)
+        val prefixLearned = if (raw.length >= 2) store.learnedPrefixWords(forPrefix = raw, limit = 4) else emptyList()
+        if (exactLearned.isEmpty() && shortLearned.isEmpty() && prefixLearned.isEmpty()) return candidates
 
         val rawLen = raw.length
-        val full = ArrayList<Candidate>(candidates.size + learned.size)
+        val full = ArrayList<Candidate>(candidates.size + exactLearned.size + shortLearned.size + prefixLearned.size)
         val partial = ArrayList<Candidate>()
         for (item in candidates) {
             if (item.consumed == rawLen) full.add(item) else partial.add(item)
         }
 
         val isRawFallbackOnly = full.size == 1 && full[0].text == raw
-        val existingTexts = HashSet<String>(full.size * 2 + learned.size)
-        val scored = ArrayList<ScoredCandidate>(full.size + learned.size)
+        val existingTexts = HashSet<String>(full.size * 2 + exactLearned.size + shortLearned.size + prefixLearned.size)
+        val scored = ArrayList<ScoredCandidate>(full.size + exactLearned.size + shortLearned.size + prefixLearned.size)
 
         full.forEachIndexed { index, item ->
             if (existingTexts.add(item.text)) {
@@ -251,12 +253,31 @@ internal object UserLexiconBridge {
         }
 
         var injectedIndex = 0
-        for (word in learned) {
+        for (word in exactLearned) {
             if (existingTexts.add(word)) {
                 val item = Candidate(word, rawLen, word, generation)
                 val baseScore = 1000 - 16 - injectedIndex * 8
                 scored.add(ScoredCandidate(item, baseScore, scored.size))
                 injectedIndex++
+            }
+        }
+        var shortIndex = 0
+        for (word in shortLearned) {
+            if (existingTexts.add(word)) {
+                val item = Candidate(word, rawLen, word, generation)
+                val baseScore = 1000 - 20 - shortIndex * 8
+                scored.add(ScoredCandidate(item, baseScore, scored.size))
+                shortIndex++
+            }
+        }
+        var prefixIndex = 0
+        for (word in prefixLearned) {
+            if (existingTexts.add(word)) {
+                val item = Candidate(word, rawLen, word, generation)
+                // Keep prefix recall visible without hijacking #1 from exact matches.
+                val baseScore = 1000 - 30 - prefixIndex * 8
+                scored.add(ScoredCandidate(item, baseScore, scored.size))
+                prefixIndex++
             }
         }
 

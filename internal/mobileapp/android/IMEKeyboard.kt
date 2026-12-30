@@ -20,6 +20,10 @@ import android.graphics.drawable.RippleDrawable
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -67,12 +71,12 @@ internal class IMEKeyboard(
     val ink = Color.parseColor(if (dark) "#F1F5F9" else "#0F172A")
     val secondaryInk = Color.parseColor(if (dark) "#94A3B8" else "#5B677A")
     val normalFace = Color.parseColor(if (dark) "#232B38" else "#FFFFFF")
-    val normalPressed = Color.parseColor(if (dark) "#313B4D" else "#E1E7F0")
+    val normalPressed = Color.parseColor(if (dark) "#3E4B60" else "#D5DFEC")
     val normalLip = Color.parseColor(if (dark) "#090C11" else "#C4CDD9")
     val popupFace = Color.parseColor(if (dark) "#2D3748" else "#FFFFFF")
     val popupBorder = Color.parseColor(if (dark) "#2EF8FAFC" else "#1F0F172A")
     val specialFace = Color.parseColor(if (dark) "#161C27" else "#D8DFE9")
-    val specialPressed = Color.parseColor(if (dark) "#232C3D" else "#C6D0DE")
+    val specialPressed = Color.parseColor(if (dark) "#2C374A" else "#BCC7D8")
     val specialLip = Color.parseColor(if (dark) "#090C11" else "#B6C1D1")
     val accent = Color.parseColor(if (dark) "#3B82F6" else "#2563EB")
     val accentPressed = Color.parseColor(if (dark) "#2563EB" else "#1D4ED8")
@@ -127,7 +131,34 @@ internal class IMEKeyboard(
     val currentHeightPx: Int
         get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density, preset = heightPreset)
 
+    enum class HapticKind {
+        CHAR,
+        ACTION,
+        LONG_PRESS,
+        TICK
+    }
+
     private val audioManager: AudioManager? = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val vibrator: Vibrator? by lazy {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        }.getOrNull()
+    }
+    private val vibratorAvailable: Boolean by lazy {
+        runCatching { vibrator?.hasVibrator() == true }.getOrDefault(false)
+    }
+    private val vibratorHasAmplitude: Boolean by lazy {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) vibrator?.hasAmplitudeControl() == true else false
+        }.getOrDefault(false)
+    }
+    private var cachedHapticEnabled = true
+    private var cachedHapticCheckMs = -10_000L
     private val soundExecutor = Executors.newSingleThreadExecutor()
 
     private val rootColumn = LinearLayout(context).apply {
@@ -218,6 +249,78 @@ internal class IMEKeyboard(
     fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
     fun dpf(value: Float) = value * resources.displayMetrics.density
     fun spf(value: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
+
+    private fun isHapticEnabled(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now - cachedHapticCheckMs >= 1000L) {
+            cachedHapticCheckMs = now
+            cachedHapticEnabled = runCatching {
+                @Suppress("DEPRECATION")
+                Settings.System.getInt(
+                    context.contentResolver,
+                    Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                    1
+                ) != 0
+            }.getOrDefault(true)
+        }
+        return cachedHapticEnabled
+    }
+
+    /**
+     * Unified tiered linear-motor haptic feedback:
+     * - API 29+: prefers VibrationEffect.EFFECT_TICK (char) or crisp short one-shot impulse
+     *   (9ms/55 char fallback, 12ms/80 action keys), catching SecurityException gracefully.
+     * - Respects system haptic toggle; fallback uses FLAG_IGNORE_VIEW_SETTING for OEM ROMs.
+     */
+    fun performKeyHaptic(kind: HapticKind, hostView: View = this) {
+        if (!isHapticEnabled()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && vibratorAvailable) {
+            val vib = vibrator
+            if (vib != null) {
+                val handled = runCatching {
+                    val effect = when (kind) {
+                        HapticKind.CHAR -> {
+                            val tickSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                vib.areAllEffectsSupported(VibrationEffect.EFFECT_TICK) !=
+                                    Vibrator.VIBRATION_EFFECT_SUPPORT_NO
+                            } else {
+                                true
+                            }
+                            if (tickSupported) {
+                                VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                            } else if (vibratorHasAmplitude) {
+                                VibrationEffect.createOneShot(9L, 55)
+                            } else {
+                                VibrationEffect.createOneShot(9L, VibrationEffect.DEFAULT_AMPLITUDE)
+                            }
+                        }
+                        HapticKind.ACTION -> {
+                            if (vibratorHasAmplitude) {
+                                VibrationEffect.createOneShot(12L, 80)
+                            } else {
+                                VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+                            }
+                        }
+                        HapticKind.LONG_PRESS -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+                        HapticKind.TICK -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                    }
+                    vib.vibrate(effect)
+                    true
+                }.getOrDefault(false)
+                if (handled) return
+            }
+        }
+        val constant = when (kind) {
+            HapticKind.CHAR, HapticKind.ACTION -> HapticFeedbackConstants.KEYBOARD_TAP
+            HapticKind.LONG_PRESS -> HapticFeedbackConstants.LONG_PRESS
+            HapticKind.TICK -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                HapticFeedbackConstants.TEXT_HANDLE_MOVE
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
+        }
+        hostView.performHapticFeedback(constant, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+    }
 
     fun playKeySound(effect: Int = AudioManager.FX_KEYPRESS_STANDARD) {
         val mgr = audioManager ?: return
@@ -311,7 +414,7 @@ internal class IMEKeyboard(
             background = flatRipple(fill, radiusDp = 10, hInsetDp = 3f, vInsetDp = 4f, ripple = ripple)
             setPadding(dp(8), 0, dp(8), 0)
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                performKeyHaptic(HapticKind.CHAR, this)
                 playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
                 action()
             }
@@ -499,6 +602,9 @@ internal class KeyboardSurface(
 
     private val keys = ArrayList<KeySpec>(44)
     private val activePointers = LinkedHashMap<Int, PointerTrack>(4)
+    private val releaseTrailMs = 80L
+    // Per-key release uptimeMillis driving smooth 80ms easeOut press trail after release or rollover.
+    private val keyReleaseTimes = HashMap<Int, Long>(8)
     private var nextPointerSeq = 0L
     private val tmpRect = RectF()
 
@@ -540,7 +646,7 @@ internal class KeyboardSurface(
         if (track.committed || track.movedTooFarForHold || track.startKey.kind != KeyKind.LANG_TOGGLE) return@Runnable
         track.committed = true
         langLongPressPointerId = -1
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        keyboard.performKeyHaptic(IMEKeyboard.HapticKind.LONG_PRESS, this)
         cancelActiveTouches()
         ime.showSystemImePicker()
     }
@@ -551,7 +657,7 @@ internal class KeyboardSurface(
     private val repeatDeleteRunnable = object : Runnable {
         override fun run() {
             if (deletePointerId < 0) return
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.performKeyHaptic(IMEKeyboard.HapticKind.CHAR, this@KeyboardSurface)
             ime.dismissVoiceRevertOffer()
             ime.imeBackspace()
             deleteRepeatCount++
@@ -722,6 +828,7 @@ internal class KeyboardSurface(
 
     private fun rebuildKeySpecs() {
         keys.clear()
+        keyReleaseTimes.clear()
         val letters = page == KeyboardPage.LETTERS
         val chineseSession = ime.imeSession.chinese
         val composing = ime.imeSession.composing
@@ -1067,13 +1174,21 @@ internal class KeyboardSurface(
         val isSwitch = key.kind == KeyKind.LANG_TOGGLE || isPageSwitch
         if (!isSwitch) return false
         val elapsed = if (lastLetterKeyMs > 0L) nowMs - lastLetterKeyMs else Long.MAX_VALUE
+        // Tightened 75ms window suppressing only extreme inner/top edges so deliberate quick switches never drop.
+        if (elapsed !in 0L until 75L) return false
         val r = key.hitRect
         if (r.width() <= 0f || r.height() <= 0f) return false
         val nx = (x - r.left) / r.width()
         val ny = (y - r.top) / r.height()
+        val composing = ime.imeSession.composing
+        val topLimit = if (composing) 0.12f else 0.08f
+        val sideLimit = if (composing) 0.08f else 0.06f
+        val nearLeft = !isPageSwitch && nx < sideLimit
+        val nearRight = nx > 1f - sideLimit
+        if (!nearLeft && !nearRight && ny >= topLimit) return false
         return IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(
             elapsedSinceLetterMs = elapsed,
-            composing = ime.imeSession.composing,
+            composing = composing,
             nx = nx,
             ny = ny,
             isLeftEdgeKey = isPageSwitch
@@ -1088,12 +1203,45 @@ internal class KeyboardSurface(
         return null
     }
 
+    private fun startKeyTrail(key: KeySpec?, nowMs: Long = SystemClock.uptimeMillis()) {
+        if (key == null) return
+        keyReleaseTimes[key.id] = nowMs
+    }
+
     private fun isKeyPressed(key: KeySpec): Boolean {
         if (trackpadActive) return false
         for (track in activePointers.values) {
-            if (!track.committed && track.currentKey === key) return true
+            val activeBack = key.kind == KeyKind.BACKSPACE && track.pointerId == deletePointerId && !track.cancelledByDragOut
+            if ((!track.committed && track.currentKey === key) || activeBack) return true
         }
         return false
+    }
+
+    private fun keyPressAmount(key: KeySpec, nowMs: Long): Float {
+        if (trackpadActive) return 0f
+        if (isKeyPressed(key)) return 1f
+        val releasedAt = keyReleaseTimes[key.id] ?: return 0f
+        val elapsed = nowMs - releasedAt
+        if (elapsed < 0L) return 1f
+        if (elapsed >= releaseTrailMs) return 0f
+        val u = elapsed.toFloat() / releaseTrailMs.toFloat()
+        val inv = 1f - u
+        return inv * inv * inv
+    }
+
+    private fun lerpColor(from: Int, to: Int, t: Float): Int {
+        if (t <= 0f) return from
+        if (t >= 1f) return to
+        val a = (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * t).roundToInt()
+        val r = (Color.red(from) + (Color.red(to) - Color.red(from)) * t).roundToInt()
+        val g = (Color.green(from) + (Color.green(to) - Color.green(from)) * t).roundToInt()
+        val b = (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * t).roundToInt()
+        return Color.argb(a, r, g, b)
+    }
+
+    private fun hapticFor(key: KeySpec): IMEKeyboard.HapticKind = when (key.kind) {
+        KeyKind.BACKSPACE, KeyKind.SPACE, KeyKind.RETURN -> IMEKeyboard.HapticKind.ACTION
+        else -> IMEKeyboard.HapticKind.CHAR
     }
 
     private fun soundFor(key: KeySpec): Int = when (key.kind) {
@@ -1112,14 +1260,16 @@ internal class KeyboardSurface(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val x = event.getX(actionIndex)
                 val y = event.getY(actionIndex)
+                val downNowMs = SystemClock.uptimeMillis()
                 if (trackpadActive) return true // Ignore secondary fingers while gliding cursor
                 val key = hitTest(x, y) ?: return true
-                if (shouldSuppressFastTypingSwitch(key, x, y, SystemClock.uptimeMillis())) {
+                if (shouldSuppressFastTypingSwitch(key, x, y, downNowMs)) {
                     return true
                 }
 
                 // Two-finger Rollover: snapshot and commit held char/punct/space/Shift keys in press order (seq)
                 // so fast alternating thumbs and chorded Shift+letter never drop or reorder keys.
+                // Start the 80ms easeOut trail on finger A so rollover never kills its highlight abruptly.
                 if (activePointers.isNotEmpty()) {
                     val rolloverList = activePointers.values
                         .filter {
@@ -1135,15 +1285,17 @@ internal class KeyboardSurface(
                             removeCallbacks(activateTrackpadRunnable)
                             trackpadPointerId = -1
                         }
+                        startKeyTrail(otherKey, downNowMs)
                         other.committed = true
-                        keyboard.popupOverlay.dismiss(other.pointerId, dwellMs = 30L)
+                        keyboard.popupOverlay.dismiss(other.pointerId, dwellMs = KeyPopupOverlay.DEFAULT_DWELL_MS)
                         commitKey(otherKey, other)
                     }
                 }
 
-                // 0ms haptic + async system key sound on ACTION_DOWN
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                // 0ms tiered haptic + async system key sound on ACTION_DOWN
+                keyboard.performKeyHaptic(hapticFor(key), this)
                 keyboard.playKeySound(soundFor(key))
+                keyReleaseTimes.remove(key.id)
 
                 val track = PointerTrack(
                     pointerId = pointerId,
@@ -1227,6 +1379,7 @@ internal class KeyboardSurface(
                         if (!inside) {
                             removeCallbacks(repeatDeleteRunnable)
                             deletePointerId = -1
+                            startKeyTrail(track.startKey)
                             track.currentKey = null
                             track.cancelledByDragOut = true
                             changed = true
@@ -1255,6 +1408,7 @@ internal class KeyboardSurface(
                     // Dragged outside keyboard bounds -> cancel key cleanly
                     if (y < cancelTop || y > cancelBottom || x < -cancelSide || x > width + cancelSide) {
                         if (track.currentKey != null) {
+                            startKeyTrail(track.currentKey)
                             track.currentKey = null
                             track.cancelledByDragOut = true
                             keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
@@ -1268,6 +1422,7 @@ internal class KeyboardSurface(
                         val dy = y - track.downY
                         val dx = abs(x - track.downX)
                         if (dx > maxOf(keyboard.dpf(56f), track.startKey.hitRect.width() * 1.45f)) {
+                            startKeyTrail(track.currentKey)
                             track.currentKey = null
                             track.cancelledByDragOut = true
                             keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
@@ -1291,6 +1446,7 @@ internal class KeyboardSurface(
                         val cancelDist = maxOf(keyboard.dpf(58f), track.startKey.hitRect.width() * 1.65f)
                         val dist = hypot((x - track.downX).toDouble(), (y - track.downY).toDouble())
                         if (dist > cancelDist) {
+                            startKeyTrail(track.currentKey)
                             track.currentKey = null
                             track.cancelledByDragOut = true
                             keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
@@ -1300,6 +1456,8 @@ internal class KeyboardSurface(
                         val hovered = hitTest(x, y)
                         if (hovered != null && hovered.isChar) {
                             if (hovered !== track.currentKey) {
+                                startKeyTrail(track.currentKey)
+                                keyReleaseTimes.remove(hovered.id)
                                 track.currentKey = hovered
                                 if (hovered.showsPopup) {
                                     keyboard.mapSurfaceRectToRoot(hovered.visualRect, tmpRect)
@@ -1321,6 +1479,7 @@ internal class KeyboardSurface(
                             y >= r.top - keySlop && y <= r.bottom + keySlop
                         val target = if (inside) track.startKey else null
                         if (target !== track.currentKey) {
+                            if (target == null) startKeyTrail(track.currentKey) else keyReleaseTimes.remove(target.id)
                             track.currentKey = target
                             changed = true
                         }
@@ -1351,8 +1510,11 @@ internal class KeyboardSurface(
                 }
                 if (track != null) {
                     val key = track.currentKey
+                    if (key != null && !track.cancelledByDragOut) {
+                        startKeyTrail(key)
+                    }
                     if (key != null && key.showsPopup) {
-                        keyboard.popupOverlay.dismiss(pointerId, dwellMs = 40L)
+                        keyboard.popupOverlay.dismiss(pointerId, dwellMs = KeyPopupOverlay.DEFAULT_DWELL_MS)
                     } else {
                         keyboard.popupOverlay.dismiss(pointerId, dwellMs = 0L)
                     }
@@ -1382,7 +1544,7 @@ internal class KeyboardSurface(
         trackpadEdgeDir = 0
         trackpadVelocityDpPerSec = 0f
         keyboard.popupOverlay.clearAll()
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        keyboard.performKeyHaptic(IMEKeyboard.HapticKind.LONG_PRESS, this)
         ime.onTrackpadStateChanged(true)
         animateTrackpadVisuals(toTrackpad = true)
     }
@@ -1446,9 +1608,7 @@ internal class KeyboardSurface(
         val now = SystemClock.uptimeMillis()
         if (now - trackpadLastTickHapticMs < 28L) return
         trackpadLastTickHapticMs = now
-        val constant = if (Build.VERSION.SDK_INT >= 27) HapticFeedbackConstants.TEXT_HANDLE_MOVE
-        else HapticFeedbackConstants.CLOCK_TICK
-        performHapticFeedback(constant)
+        keyboard.performKeyHaptic(IMEKeyboard.HapticKind.TICK, this)
     }
 
     private fun animateTrackpadVisuals(toTrackpad: Boolean) {
@@ -1483,6 +1643,7 @@ internal class KeyboardSurface(
             trackpadPointerId = -1
         }
         activePointers.clear()
+        keyReleaseTimes.clear()
         keyboard.popupOverlay.clearAll()
         invalidate()
     }
@@ -1659,90 +1820,125 @@ internal class KeyboardSurface(
         val bevel = keyboard.dp(1).coerceAtLeast(1).toFloat()
         val fAlpha = (faceAlpha * 255).roundToInt().coerceIn(0, 255)
         val gAlpha = (glyphAlpha * 255).roundToInt().coerceIn(0, 255)
+        val nowMs = SystemClock.uptimeMillis()
+        val targetScale = if (page == KeyboardPage.NUMPAD) 0.96f else 0.97f
+        var hasActiveTrail = false
+
+        if (keyReleaseTimes.isNotEmpty()) {
+            val iter = keyReleaseTimes.entries.iterator()
+            while (iter.hasNext()) {
+                if (nowMs - iter.next().value >= releaseTrailMs) {
+                    iter.remove()
+                }
+            }
+        }
 
         for (key in keys) {
-            val pressed = isKeyPressed(key)
+            val pressAmt = keyPressAmount(key, nowMs)
+            if (pressAmt > 0f && !isKeyPressed(key)) {
+                hasActiveTrail = true
+            }
             val r = key.visualRect
+            val cx = r.centerX()
+            val cy = r.centerY()
+            val scale = if (pressAmt > 0f) 1f - (1f - targetScale) * pressAmt else 1f
+
+            if (scale < 0.999f) {
+                canvas.save()
+                canvas.scale(scale, scale, cx, cy)
+            }
 
             // One-handed rail buttons draw as soft floating Squircle badges
             if (key.kind == KeyKind.ONE_HAND_EXPAND || key.kind == KeyKind.ONE_HAND_FLIP) {
                 val squircleR = keyboard.dpf(10f)
-                facePaint.color = withAlpha(if (pressed) keyboard.normalPressed else keyboard.cardBg, fAlpha)
+                val railColor = lerpColor(keyboard.cardBg, keyboard.normalPressed, pressAmt)
+                facePaint.color = withAlpha(railColor, fAlpha)
                 canvas.drawRoundRect(r, squircleR, squircleR, facePaint)
                 if (gAlpha > 0) {
                     val icon = when (key.kind) {
                         KeyKind.ONE_HAND_EXPAND -> expandOneHandDrawable
                         else -> if (oneHandedMode == OneHandedMode.LEFT) flipRightDrawable else flipLeftDrawable
                     }
-                    drawIcon(canvas, icon, r.centerX(), r.centerY(), gAlpha)
+                    drawIcon(canvas, icon, cx, cy, gAlpha)
                 }
+                if (scale < 0.999f) canvas.restore()
                 continue
             }
 
-            val face = when {
-                key.highlighted -> if (pressed) keyboard.accentPressed else keyboard.accent
-                key.control -> if (pressed) keyboard.specialPressed else keyboard.specialFace
-                else -> if (pressed) keyboard.normalPressed else keyboard.normalFace
+            val baseFace = when {
+                key.highlighted -> keyboard.accent
+                key.control -> keyboard.specialFace
+                else -> keyboard.normalFace
             }
+            val pressedFace = when {
+                key.highlighted -> keyboard.accentPressed
+                key.control -> keyboard.specialPressed
+                else -> keyboard.normalPressed
+            }
+            val face = lerpColor(baseFace, pressedFace, pressAmt)
             val lip = when {
                 key.highlighted -> keyboard.accentLip
                 key.control -> keyboard.specialLip
                 else -> keyboard.normalLip
             }
 
-            // Draw keycap subtle bottom bevel + rounded 8dp face
-            lipPaint.color = withAlpha(lip, fAlpha)
+            // Subtle bottom bevel compresses/flattens smoothly as pressAmt -> 1.0
+            val lipAlpha = (fAlpha * (1f - 0.55f * pressAmt)).roundToInt().coerceIn(0, 255)
+            lipPaint.color = withAlpha(lip, lipAlpha)
             facePaint.color = withAlpha(face, fAlpha)
             canvas.drawRoundRect(r, radius, radius, lipPaint)
-            if (pressed) {
-                tmpRect.set(r.left, r.top + bevel, r.right, r.bottom)
-            } else {
-                tmpRect.set(r.left, r.top, r.right, r.bottom - bevel)
-            }
+            val topShift = bevel * pressAmt
+            val botShift = bevel * (1f - pressAmt)
+            tmpRect.set(r.left, r.top + topShift, r.right, r.bottom - botShift)
             canvas.drawRoundRect(tmpRect, radius, radius, facePaint)
 
-            if (gAlpha <= 0) continue
-
-            val cx = r.centerX()
-            val cy = r.centerY()
-            when (key.kind) {
-                KeyKind.BACKSPACE -> drawIcon(canvas, backspaceDrawable, cx, cy, gAlpha)
-                KeyKind.SHIFT -> {
-                    val icon = when {
-                        locked -> shiftLockedDrawable
-                        shift -> shiftActiveDrawable
-                        else -> shiftIdleDrawable
-                    }
-                    drawIcon(canvas, icon, cx, cy, gAlpha)
-                }
-                KeyKind.COMPOUND_PUNCT -> drawCompoundPunctuation(canvas, key, r, gAlpha)
-                KeyKind.SPACE -> drawSpaceIndicator(canvas, cx, cy, gAlpha)
-                KeyKind.LANG_TOGGLE -> drawLanguageToggleKey(canvas, key, cx, cy, gAlpha)
-                else -> {
-                    val fg = if (key.highlighted) keyboard.accentOn else keyboard.ink
-                    textPaint.color = withAlpha(fg, gAlpha)
-                    textPaint.typeface = if ((key.control && key.label.length > 1) || key.highlighted || key.kind == KeyKind.APOSTROPHE) {
-                        keyboard.mediumTypeface
-                    } else {
-                        Typeface.DEFAULT
-                    }
-                    textPaint.textSize = keyboard.spf(
-                        when {
-                            page == KeyboardPage.NUMPAD && !key.control -> if (keyboard.landscape) 20.5f else 24f
-                            page == KeyboardPage.NUMPAD && key.kind == KeyKind.CHAR -> if (keyboard.landscape) 18f else 21f
-                            key.kind == KeyKind.RETURN -> 14f
-                            key.kind == KeyKind.APOSTROPHE -> 22f
-                            key.control && key.label.length > 1 -> 13.5f
-                            key.label.length > 1 -> 15.5f // e.g. "……"
-                            key.label.length == 1 && key.label[0].isUpperCase() -> 19.5f
-                            else -> 21.5f
+            if (gAlpha > 0) {
+                val glyphCy = cy + topShift * 0.5f
+                when (key.kind) {
+                    KeyKind.BACKSPACE -> drawIcon(canvas, backspaceDrawable, cx, glyphCy, gAlpha)
+                    KeyKind.SHIFT -> {
+                        val icon = when {
+                            locked -> shiftLockedDrawable
+                            shift -> shiftActiveDrawable
+                            else -> shiftIdleDrawable
                         }
-                    )
-                    val fm = textPaint.fontMetrics
-                    val textY = cy - (fm.ascent + fm.descent) * 0.5f
-                    canvas.drawText(key.label, cx, textY, textPaint)
+                        drawIcon(canvas, icon, cx, glyphCy, gAlpha)
+                    }
+                    KeyKind.COMPOUND_PUNCT -> drawCompoundPunctuation(canvas, key, tmpRect, gAlpha)
+                    KeyKind.SPACE -> drawSpaceIndicator(canvas, cx, glyphCy, gAlpha)
+                    KeyKind.LANG_TOGGLE -> drawLanguageToggleKey(canvas, key, cx, glyphCy, gAlpha)
+                    else -> {
+                        val fg = if (key.highlighted) keyboard.accentOn else keyboard.ink
+                        textPaint.color = withAlpha(fg, gAlpha)
+                        textPaint.typeface = if ((key.control && key.label.length > 1) || key.highlighted || key.kind == KeyKind.APOSTROPHE) {
+                            keyboard.mediumTypeface
+                        } else {
+                            Typeface.DEFAULT
+                        }
+                        textPaint.textSize = keyboard.spf(
+                            when {
+                                page == KeyboardPage.NUMPAD && !key.control -> if (keyboard.landscape) 20.5f else 24f
+                                page == KeyboardPage.NUMPAD && key.kind == KeyKind.CHAR -> if (keyboard.landscape) 18f else 21f
+                                key.kind == KeyKind.RETURN -> 14f
+                                key.kind == KeyKind.APOSTROPHE -> 22f
+                                key.control && key.label.length > 1 -> 13.5f
+                                key.label.length > 1 -> 15.5f // e.g. "……"
+                                key.label.length == 1 && key.label[0].isUpperCase() -> 19.5f
+                                else -> 21.5f
+                            }
+                        )
+                        val fm = textPaint.fontMetrics
+                        val textY = glyphCy - (fm.ascent + fm.descent) * 0.5f
+                        canvas.drawText(key.label, cx, textY, textPaint)
+                    }
                 }
             }
+            if (scale < 0.999f) canvas.restore()
+        }
+
+        // Only request next animation frame while at least one key has an active 80ms trail (0 idle cost).
+        if (hasActiveTrail) {
+            postInvalidateOnAnimation()
         }
     }
 

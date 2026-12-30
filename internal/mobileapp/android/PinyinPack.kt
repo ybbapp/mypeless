@@ -214,17 +214,66 @@ internal class PinyinPack(
         }
     }
 
+    /**
+     * Zero-copy byte-range comparison between an indexed reading key in the mapped buffer
+     * and [queryBytes] (first [queryLength] bytes), avoiding ByteArray copies and String allocations.
+     */
+    internal fun compareKeyAt(
+        tableIndex: Int,
+        queryBytes: ByteArray,
+        abbreviated: Boolean = false,
+        queryLength: Int = queryBytes.size
+    ): Int {
+        val table = if (abbreviated) shortTable else fullTable
+        val id = index(table + tableIndex * 8)
+        val row = reading(id)
+        val offset = pool + index(row + if (abbreviated) 8 else 4)
+        val length = byte(row + if (abbreviated) 13 else 12)
+        val minLen = minOf(length, queryLength)
+        for (i in 0 until minLen) {
+            val a = data.get(offset + i).toInt() and 255
+            val b = queryBytes[i].toInt() and 255
+            if (a != b) return a - b
+        }
+        return length - queryLength
+    }
+
     private data class Hit(val id: Int, val block: Int = -1)
 
     fun lookup(raw: String, abbreviated: Boolean, complete: Boolean = true, limit: Int = 32): Match {
         val table = if (abbreviated) shortTable else fullTable
-        fun bound(query: String, upper: Boolean = false): Int {
-            var low = 0
-            var high = readings
+        val rawLen = raw.length
+        var asciiOnly = true
+        val asciiBuf = ByteArray(rawLen + 1)
+        for (i in 0 until rawLen) {
+            val c = raw[i].code
+            if (c > 127) {
+                asciiOnly = false
+                break
+            }
+            asciiBuf[i] = c.toByte()
+        }
+        val queryBytes: ByteArray
+        val queryLen: Int
+        if (asciiOnly) {
+            asciiBuf[rawLen] = '{'.code.toByte()
+            queryBytes = asciiBuf
+            queryLen = rawLen
+        } else {
+            val utf8 = raw.toByteArray(Charsets.UTF_8)
+            val buf = ByteArray(utf8.size + 1)
+            utf8.copyInto(buf)
+            buf[utf8.size] = '{'.code.toByte()
+            queryBytes = buf
+            queryLen = utf8.size
+        }
+        fun bound(length: Int, upper: Boolean = false, lowStart: Int = 0, highEnd: Int = readings): Int {
+            var low = lowStart
+            var high = highEnd
             while (low < high) {
                 val mid = (low + high) ushr 1
-                val value = key(index(table + mid * 8), abbreviated)
-                if (value < query || upper && value == query) low = mid + 1 else high = mid
+                val cmp = compareKeyAt(mid, queryBytes, abbreviated, length)
+                if (cmp < 0 || (upper && cmp == 0)) low = mid + 1 else high = mid
             }
             return low
         }
@@ -254,9 +303,9 @@ internal class PinyinPack(
             }
             return found.values.toList()
         }
-        val start = bound(raw)
-        val end = bound(raw + '{')
-        val exactEnd = if (start == end) start else bound(raw, true)
+        val start = bound(queryLen)
+        val end = bound(queryLen + 1, lowStart = start)
+        val exactEnd = if (start == end) start else bound(queryLen, upper = true, lowStart = start, highEnd = end)
         return Match(top(start, exactEnd), if (complete) top(exactEnd, end) else emptyList(), start < end)
     }
 
