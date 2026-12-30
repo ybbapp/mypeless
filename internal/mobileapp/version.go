@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	mobileVersion            = "0.3.209"
+	mobileVersion            = "0.3.210"
 	minExpectedHostProtocol  = 2
 	minCompatibleHostVersion = "0.2.0"
 )
