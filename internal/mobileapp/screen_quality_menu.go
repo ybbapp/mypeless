@@ -438,6 +438,89 @@ func (a *app) screenQualityMenuStatusSummary(lang domain.Language) string {
 	return i18n.T(lang, "screen.quality.currentStatus", strings.Join(parts, " · "))
 }
 
+type qualityMenuPlacement struct {
+	align     s.Alignment
+	topPad    float32
+	rightPad  float32
+	bottomPad float32
+	leftPad   float32
+}
+
+func (a *app) resolveQualityMenuPlacement(sz ui.Size, in ui.Insets) qualityMenuPlacement {
+	kbdOpen := (a.keyboardOpen != nil && a.keyboardOpen.Get()) || a.composerModeValue() == "keyboard"
+	kbdH := float32(0)
+	if a.builtinKbdHeight != nil && a.isBuiltinKeyboardActive() {
+		kbdH = a.builtinKbdHeight.Get()
+	}
+	layout := resolveFullscreenLayout(fullscreenLayoutInput{
+		ViewportW:        sz.Width,
+		ViewportH:        sz.Height,
+		SafeTop:          in.Top,
+		SafeBottom:       in.Bottom,
+		SafeLeft:         in.Left,
+		SafeRight:        in.Right,
+		StreamW:          a.desktop.state.Width,
+		StreamH:          a.desktop.state.Height,
+		KeyboardOpen:     kbdOpen,
+		BuiltinKeyboardH: kbdH,
+		MirrorHand:       a.prefs.FullscreenMirrorHand,
+		FoldSplitY:       a.desktop.foldSplitY,
+	})
+	topBase := max(float32(12), layout.PadTop+12)
+	bottomBase := max(float32(12), layout.PadBottom+12)
+	leftBase := max(float32(12), layout.PadLeft+12)
+	rightBase := max(float32(12), layout.PadRight+12)
+
+	switch layout.Mode {
+	case fullscreenDockTopStage:
+		// Quality button sits on the right side of the top bar.
+		return qualityMenuPlacement{
+			align:     s.End,
+			topPad:    layout.PadTop + fullscreenTopBarH + 8,
+			rightPad:  rightBase,
+			bottomPad: bottomBase,
+			leftPad:   leftBase,
+		}
+	case fullscreenDockSideRail:
+		// Quality button lives in the top cluster of the single side rail.
+		if layout.MirrorHand {
+			return qualityMenuPlacement{
+				align:     s.Start,
+				topPad:    topBase,
+				rightPad:  rightBase,
+				bottomPad: bottomBase,
+				leftPad:   layout.PadLeft + layout.LeftWingW + 10,
+			}
+		}
+		return qualityMenuPlacement{
+			align:     s.End,
+			topPad:    topBase,
+			rightPad:  layout.PadRight + layout.RightWingW + 10,
+			bottomPad: bottomBase,
+			leftPad:   leftBase,
+		}
+	default:
+		// Dual-wing landscape: utility wing (with quality button) is on the left by default,
+		// or on the right when MirrorHand is enabled.
+		if layout.MirrorHand {
+			return qualityMenuPlacement{
+				align:     s.End,
+				topPad:    topBase,
+				rightPad:  layout.PadRight + layout.RightWingW + 10,
+				bottomPad: bottomBase,
+				leftPad:   leftBase,
+			}
+		}
+		return qualityMenuPlacement{
+			align:     s.Start,
+			topPad:    topBase,
+			rightPad:  rightBase,
+			bottomPad: bottomBase,
+			leftPad:   layout.PadLeft + layout.LeftWingW + 10,
+		}
+	}
+}
+
 func (a *app) screenQualityMenuOverlay() {
 	ctx := ui.Current()
 	safeArea := ctx.SafeArea()
@@ -491,15 +574,13 @@ func (a *app) screenQualityMenuOverlay() {
 			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
 			s.ZIndex(62),
 			s.Background(s.Hex("#000000").Alpha(0.32)),
-			s.Align(s.Center), s.Justify(s.Start),
+			s.Justify(s.Start),
 			s.Dynamic(func() s.Attr {
-				in := safeArea.Get()
-				sz := size.Get()
-				topPad := max(float32(14), in.Top+fullscreenTopBarH+8)
-				if sz.Width > sz.Height {
-					topPad = max(float32(14), in.Top+12)
-				}
-				return s.Padding(topPad, max(float32(12), in.Right+12), max(float32(14), in.Bottom+12), max(float32(12), in.Left+12))
+				p := a.resolveQualityMenuPlacement(size.Get(), safeArea.Get())
+				return s.Of(
+					s.Align(p.align),
+					s.Padding(p.topPad, p.rightPad, p.bottomPad, p.leftPad),
+				)
 			}),
 		).Children(func() {
 			// Backdrop tap closes menu without stealing focus.
@@ -514,6 +595,15 @@ func (a *app) screenQualityMenuOverlay() {
 				s.Background(s.Hex("#0F172A").Alpha(0.96)),
 				s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.14)),
 				s.Radius(16),
+				s.Dynamic(func() s.Attr {
+					sz := size.Get()
+					p := a.resolveQualityMenuPlacement(sz, safeArea.Get())
+					availH := sz.Height - p.topPad - p.bottomPad
+					if availH > 0 {
+						return s.MaxHeight(max(float32(180), availH))
+					}
+					return s.Of()
+				}),
 			).Children(func() {
 				// Header
 				ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -631,8 +721,26 @@ func (a *app) screenQualityMenuOverlay() {
 	})
 }
 
+func screenMetricsHUDInsets(sz ui.Size, in ui.Insets, insideFullscreenStage bool) (top, right, bottom, left float32) {
+	if insideFullscreenStage {
+		// fullscreenStageBox is already inset by fullscreenOuterInsets, so only add
+		// crisp inner stage breathing room (slightly wider on landscape edges).
+		pad := float32(8)
+		if sz.Width > sz.Height {
+			pad = 10
+		}
+		return pad, pad, pad, pad
+	}
+	return max(float32(8), in.Top+8),
+		max(float32(8), in.Right+8),
+		max(float32(8), in.Bottom+8),
+		max(float32(8), in.Left+8)
+}
+
 func (a *app) screenMetricsHUDOverlay() {
 	ctx := ui.Current()
+	safeArea := ctx.SafeArea()
+	size := ctx.Size()
 	stUI := screenQualityUIFor(a)
 
 	type hudKey struct {
@@ -641,7 +749,12 @@ func (a *app) screenMetricsHUDOverlay() {
 		lang domain.Language
 	}
 	ui.Box().PassThrough(true).Style(
-		s.Position(s.Absolute), s.Top(8), s.Right(8), s.ZIndex(58),
+		s.Position(s.Absolute), s.ZIndex(58),
+		s.Align(s.End), s.Justify(s.Start),
+		s.Dynamic(func() s.Attr {
+			top, right, bottom, left := screenMetricsHUDInsets(size.Get(), safeArea.Get(), a.desktop.open)
+			return s.Of(s.Top(top), s.Right(right), s.Bottom(bottom), s.Left(left))
+		}),
 	).Children(func() {
 		ui.DynamicOn(func() hudKey {
 			tick := 0
@@ -718,7 +831,7 @@ func (a *app) screenMetricsHUDOverlay() {
 			pathText := "WebRTC · " + renderPath
 
 			ui.Column().KeepFocus().Label(i18n.T(lang, "screen.metrics.title")).Style(
-				s.Width(216), s.Padding(8, 10), s.Gap(5),
+				s.Width(216), s.MaxWidth(s.Fill), s.Padding(8, 10), s.Gap(5),
 				s.Radius(12),
 				s.Background(s.Hex("#0B1220").Alpha(0.88)),
 				s.BorderWidth(1), s.BorderColor(s.Hex("#F8FAFC").Alpha(0.14)),

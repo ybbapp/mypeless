@@ -1011,13 +1011,6 @@ func (a *app) renderTouchBarDeck(forceDark bool) {
 			return
 		}
 
-		fadeAttr := s.Dynamic(func() s.Attr {
-			if !forceDark && a.toolsSig != nil && a.toolsSig.Get() != "" {
-				return s.Opacity(0)
-			}
-			return s.Opacity(1)
-		})
-
 		lang := mobileLocale(ctx)
 		pal := makeTouchBarPalette(st.dark)
 		limit := min(len(a.pad.apps), 8)
@@ -1062,7 +1055,7 @@ func (a *app) renderTouchBarDeck(forceDark bool) {
 		if !showTouchBar {
 			ui.Row().KeepFocus().Style(
 				s.Width(s.Fill), s.Height(30), s.Gap(4), s.Align(s.Center),
-				s.Overflow(s.ScrollX), s.NoShrink(true), fadeAttr,
+				s.Overflow(s.ScrollX), s.NoShrink(true),
 			).Children(renderAppTabs)
 			return
 		}
@@ -1112,7 +1105,6 @@ func (a *app) renderTouchBarDeck(forceDark bool) {
 			s.Width(s.Fill), s.Padding(4, 6), s.Gap(4), s.NoShrink(true),
 			s.Background(pal.deckBg), s.Radius(radiusSubrow),
 			s.BorderWidth(1), s.BorderColor(pal.deckBorder),
-			fadeAttr,
 		).Children(func() {
 			// Upper Tier: App Switcher Tabs + One-Tap Touch Bar Collapse/Expand Toggle (2A).
 			if showApps {
@@ -2550,6 +2542,14 @@ func (a *app) clipboardBannerOverlay() {
 	})
 }
 
+func standardBottomSheetInsets(in ui.Insets, extraBottom float32) (top, right, bottom, left float32) {
+	bottomSafe := max(max(float32(0), in.Bottom), max(float32(0), extraBottom))
+	return max(float32(16), in.Top+16),
+		max(float32(14), in.Right+12),
+		max(float32(16), bottomSafe+12),
+		max(float32(14), in.Left+12)
+}
+
 func (a *app) clipboardSheetOverlay() {
 	ctx := ui.Current()
 	safeArea := ctx.SafeArea()
@@ -2567,20 +2567,13 @@ func (a *app) clipboardSheetOverlay() {
 		th := remotePalette(ctx.Theme().Dark)
 		modeBadge := clipboardSyncModeLabel(a.clip.mode)
 
-		sheetPads := func(in ui.Insets) (top, right, bottom, left float32) {
-			return max(float32(16), in.Top+16),
-				max(float32(14), in.Right+12),
-				max(float32(16), in.Bottom+12),
-				max(float32(14), in.Left+12)
-		}
-
 		ui.Box().Style(
 			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
 			s.ZIndex(70),
 			s.Background(s.Hex("#000000").Alpha(0.38)),
 			s.Align(s.Center), s.Justify(s.End),
 			s.Dynamic(func() s.Attr {
-				top, right, bottom, left := sheetPads(safeArea.Get())
+				top, right, bottom, left := standardBottomSheetInsets(safeArea.Get(), 0)
 				return s.Padding(top, right, bottom, left)
 			}),
 		).Children(func() {
@@ -2594,7 +2587,7 @@ func (a *app) clipboardSheetOverlay() {
 				s.Background(th.FloatingBg), s.BorderWidth(1), s.BorderColor(th.BorderStrong),
 				s.Radius(radiusStage), s.Shadow(th.ShadowFloat),
 				s.Dynamic(func() s.Attr {
-					top, _, bottom, _ := sheetPads(safeArea.Get())
+					top, _, bottom, _ := standardBottomSheetInsets(safeArea.Get(), 0)
 					availH := size.Get().Height - top - bottom
 					maxH := float32(460)
 					if availH > 0 {
@@ -2700,7 +2693,7 @@ func (a *app) clipboardSheetOverlay() {
 				}
 
 				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Shrink(1), s.Dynamic(func() s.Attr {
-					top, _, bottom, _ := sheetPads(safeArea.Get())
+					top, _, bottom, _ := standardBottomSheetInsets(safeArea.Get(), 0)
 					availH := size.Get().Height - top - bottom
 					maxListH := float32(290)
 					if availH > 0 {
