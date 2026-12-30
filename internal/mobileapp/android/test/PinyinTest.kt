@@ -747,6 +747,139 @@ private fun testLayoutSpec() {
     check(IMELayoutSpec.resolveImeInsets(0, 126, 0, 88, 60, 0) == ImeInsets(88, 126, 0))
     check(IMELayoutSpec.resolveImeInsets(-5, -1, -10, -2, -3, -4) == ImeInsets(0, 0, 0))
 
+    // resolveStandaloneImeInsets: standalone system IME bottom chin protection for gesture-nav OEMs
+    check(IMELayoutSpec.STANDALONE_MIN_BOTTOM_CHIN_DP == 48f)
+    // 1) Gesture-nav OEM (nav=0, consumed=0) in portrait -> pads exact 48dp chin
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 126) // 48 * 2.625 = 126px
+    )
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.15f
+        ) == ImeInsets(0, 0, 103) // (48 * 2.15).roundToInt() = 103px
+    )
+    // 2) 3-button nav (nav=48dp, consumed=0) in portrait -> stays 48dp (no double padding)
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 126,
+            navIgnoringVisBottomPx = 126,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 126, mandatoryGestureBottomPx = 126,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 126)
+    )
+    // 3) Pixel/AOSP system-drawn IME nav bar (consumed=48dp, nav=0) -> returns 0 (no double padding)
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 126, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 0)
+    )
+    // 4) Partial OEM offset (consumed=23dp, nav=0) -> tops up exact 25dp delta (total 48dp)
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 46, isLandscape = false, density = 2.0f
+        ) == ImeInsets(0, 0, 50) // 46 + 50 = 96px (48dp)
+    )
+    // Partial host offset + small rawBottom still below 48dp -> tops up remaining delta
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 20,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 40, isLandscape = false, density = 2.0f
+        ) == ImeInsets(0, 0, 56) // 40 + 56 = 96px (48dp)
+    )
+    // Larger rawBottom (> 48dp) is preserved without shrinking
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 150,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 150)
+    )
+    // 5) Landscape (nav=0, consumed=0) -> returns 0 (never wastes vertical viewport)
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = true, density = 2.625f
+        ) == ImeInsets(0, 0, 0)
+    )
+    // Landscape still respects rawBottom and left/right nav + cutout insets
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 126, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 88, cutoutRightPx = 40, cutoutBottomPx = 12,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 56,
+            consumedByHostBottomPx = 0, isLandscape = true, density = 2.625f
+        ) == ImeInsets(126, 40, 56)
+    )
+    // 6) mandatoryGesture / tappable / navIgnoringVis each feed rawBottom
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 140,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 140)
+    )
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 0,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 144, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 144)
+    )
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = 0, navRightPx = 0, navBottomPx = 0,
+            navIgnoringVisBottomPx = 148,
+            cutoutLeftPx = 0, cutoutRightPx = 0, cutoutBottomPx = 0,
+            tappableBottomPx = 0, mandatoryGestureBottomPx = 0,
+            consumedByHostBottomPx = 0, isLandscape = false, density = 2.625f
+        ) == ImeInsets(0, 0, 148)
+    )
+    // Negative values and low/zero density clamp safely
+    check(
+        IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = -5, navRightPx = -2, navBottomPx = -10,
+            navIgnoringVisBottomPx = -1,
+            cutoutLeftPx = -3, cutoutRightPx = -4, cutoutBottomPx = -6,
+            tappableBottomPx = -7, mandatoryGestureBottomPx = -8,
+            consumedByHostBottomPx = -20, isLandscape = false, density = 0f
+        ) == ImeInsets(0, 0, 48)
+    )
+    // Re-check shared resolveImeInsets remains completely unchanged (protects EmbeddedKeyboardController)
+    check(IMELayoutSpec.resolveImeInsets(0, 0, 0, 0, 0, 0) == ImeInsets(0, 0, 0))
+    check(IMELayoutSpec.PORTRAIT_BODY_BOTTOM_PAD_DP == 8)
+
     // System gesture exclusion rects: strictly <= 200dp per edge, bottom-anchored covering rows 3/2/1
     for (density in listOf(1.0f, 1.5f, 2.0f, 2.15f, 2.625f, 2.749f, 3.0f, 3.5f)) {
         val w = IMELayoutSpec.dpToPx(424, density)
