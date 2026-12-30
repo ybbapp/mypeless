@@ -22,24 +22,97 @@ type MarkdownVocabulary struct {
 	Tags                              map[string][]string
 }
 
-func markdownItem(section int, line string) (string, string) {
-	word, ok := strings.CutPrefix(strings.TrimSpace(line), "- ")
-	if !ok || section < 0 {
-		return "", ""
+func mergeTagSlices(groups ...[]string) []string {
+	var out []string
+	var seen map[string]bool
+	for _, group := range groups {
+		for _, tag := range group {
+			clean := strings.TrimSpace(tag)
+			if clean == "" || strings.ContainsFunc(clean, unicode.IsControl) {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]bool)
+			}
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, clean)
+		}
 	}
-	word = strings.TrimSpace(word)
+	return out
+}
+
+func stripInlineComment(raw string) (text string, tags []string, hasTags bool, stripped bool) {
+	idx := strings.Index(raw, "<!--")
+	if idx < 0 {
+		return raw, nil, false, false
+	}
+	rest := strings.TrimSpace(raw[idx:])
+	end := strings.LastIndex(rest, "-->")
+	if end < 0 || end != len(rest)-3 {
+		return raw, nil, false, false
+	}
+	parsedTags, ok := markdownTags(rest)
+	return strings.TrimSpace(raw[:idx]), parsedTags, ok, true
+}
+
+func stripPollutedWord(raw string) (text string, tags []string, hasTags bool) {
+	if clean, parsedTags, ok, stripped := stripInlineComment(raw); stripped {
+		if !containsHTMLCommentMarker(clean) {
+			return clean, parsedTags, ok
+		}
+		raw = clean
+	}
+	clean := raw
+	for {
+		idx := strings.Index(clean, "<!--")
+		if idx < 0 {
+			break
+		}
+		end := strings.Index(clean[idx:], "-->")
+		if end < 0 {
+			clean = clean[:idx]
+			break
+		}
+		comment := clean[idx : idx+end+3]
+		if parsedTags, ok := markdownTags(comment); ok {
+			tags = mergeTagSlices(tags, parsedTags)
+			hasTags = true
+		}
+		clean = clean[:idx] + " " + clean[idx+end+3:]
+	}
+	clean = strings.ReplaceAll(clean, "-->", "")
+	clean = strings.Join(strings.Fields(clean), " ")
+	return clean, tags, hasTags
+}
+
+func markdownItemWithTags(section int, line string) (word, to string, inlineTags []string, hasInlineTags, hadInlineComment bool) {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(line), "- ")
+	if !ok || section < 0 {
+		return "", "", nil, false, false
+	}
+	raw = strings.TrimSpace(raw)
+	raw, inlineTags, hasInlineTags, hadInlineComment = stripInlineComment(raw)
 	if section == 1 {
 		for _, sep := range correctionSeparators {
-			from, to, found := strings.Cut(word, sep)
-			from, to = strings.TrimSpace(from), strings.TrimSpace(to)
-			if found && validWord(from) && validWord(to) && from != to {
-				return from, to
+			from, target, found := strings.Cut(raw, sep)
+			from, target = strings.TrimSpace(from), strings.TrimSpace(target)
+			if found && validWord(from) && validWord(target) && from != target {
+				return from, target, nil, false, hadInlineComment
 			}
 		}
-	} else if validWord(word) {
-		return word, ""
+	} else if validWord(raw) {
+		return raw, "", inlineTags, hasInlineTags, hadInlineComment
 	}
-	return "", ""
+	return "", "", nil, false, hadInlineComment
+}
+
+func markdownItem(section int, line string) (string, string) {
+	word, to, _, _, _ := markdownItemWithTags(section, line)
+	return word, to
 }
 
 const (
@@ -47,37 +120,144 @@ const (
 	tagsPrefix     = "<!-- tags: "
 )
 
+func commentKeyValue(line string) (key, value string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	body, ok := strings.CutPrefix(trimmed, "<!--")
+	if !ok {
+		return "", "", false
+	}
+	body, ok = strings.CutSuffix(body, "-->")
+	if !ok {
+		return "", "", false
+	}
+	key, value, ok = strings.Cut(strings.TrimSpace(body), ":")
+	if !ok {
+		return "", "", false
+	}
+	return strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(value), true
+}
+
 func markdownCategory(line string) (string, bool) {
-	value, ok := strings.CutPrefix(strings.TrimSpace(line), categoryPrefix)
-	if !ok || !strings.HasSuffix(value, " -->") {
+	key, value, ok := commentKeyValue(line)
+	if !ok || key != "category" || value == "" {
 		return "", false
 	}
 	var category string
-	if json.Unmarshal([]byte(strings.TrimSuffix(value, " -->")), &category) != nil ||
-		category == "" || strings.TrimSpace(category) != category || strings.ContainsFunc(category, unicode.IsControl) {
+	if strings.HasPrefix(value, `"`) {
+		if json.Unmarshal([]byte(value), &category) != nil {
+			return "", false
+		}
+	} else if strings.HasPrefix(value, `'`) {
+		if len(value) < 2 || !strings.HasSuffix(value, `'`) {
+			return "", false
+		}
+		category = strings.ReplaceAll(value[1:len(value)-1], `\'`, `'`)
+	} else if strings.HasPrefix(value, "[") || strings.HasSuffix(value, "]") {
+		return "", false
+	} else {
+		category = value
+	}
+	if category == "" || strings.TrimSpace(category) != category || strings.ContainsFunc(category, unicode.IsControl) {
 		return "", false
 	}
 	return category, true
 }
 
-func markdownTags(line string) ([]string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if value, ok := strings.CutPrefix(trimmed, tagsPrefix); ok && strings.HasSuffix(value, " -->") {
-		var raw []string
-		if json.Unmarshal([]byte(strings.TrimSuffix(value, " -->")), &raw) != nil || len(raw) == 0 {
-			return nil, false
+func splitLenientTagList(inner string) ([]string, bool) {
+	var parts []string
+	var cur strings.Builder
+	var quote rune
+	escaped := false
+	for _, r := range inner {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
 		}
-		cleaned := make([]string, 0, len(raw))
-		seen := make(map[string]bool, len(raw))
-		for _, tag := range raw {
-			if tag == "" || strings.TrimSpace(tag) != tag || strings.ContainsFunc(tag, unicode.IsControl) {
-				return nil, false
-			}
-			key := strings.ToLower(tag)
-			if seen[key] {
+		if quote != 0 {
+			if r == '\\' {
+				escaped = true
 				continue
 			}
-			seen[key] = true
+			if r == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		if (r == '"' || r == '\'') && strings.TrimSpace(cur.String()) == "" {
+			quote = r
+			continue
+		}
+		if r == ',' || r == '，' {
+			parts = append(parts, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if quote != 0 || escaped {
+		return nil, false
+	}
+	parts = append(parts, strings.TrimSpace(cur.String()))
+	return parts, true
+}
+
+func markdownTags(line string) ([]string, bool) {
+	key, value, ok := commentKeyValue(line)
+	if !ok {
+		return nil, false
+	}
+	if key == "tags" {
+		if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+			return nil, false
+		}
+		var raw []string
+		if err := json.Unmarshal([]byte(value), &raw); err == nil {
+			if len(raw) == 0 {
+				return nil, false
+			}
+			cleaned := make([]string, 0, len(raw))
+			seen := make(map[string]bool, len(raw))
+			for _, tag := range raw {
+				if tag == "" || strings.TrimSpace(tag) != tag || strings.ContainsFunc(tag, unicode.IsControl) {
+					return nil, false
+				}
+				k := strings.ToLower(tag)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				cleaned = append(cleaned, tag)
+			}
+			if len(cleaned) == 0 {
+				return nil, false
+			}
+			return cleaned, true
+		}
+		inner := strings.TrimSpace(value[1 : len(value)-1])
+		if inner == "" {
+			return nil, false
+		}
+		parts, ok := splitLenientTagList(inner)
+		if !ok {
+			return nil, false
+		}
+		cleaned := make([]string, 0, len(parts))
+		seen := make(map[string]bool, len(parts))
+		for _, tag := range parts {
+			if tag == "" {
+				continue
+			}
+			if strings.ContainsFunc(tag, unicode.IsControl) {
+				return nil, false
+			}
+			k := strings.ToLower(tag)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			cleaned = append(cleaned, tag)
 		}
 		if len(cleaned) == 0 {
@@ -85,10 +265,23 @@ func markdownTags(line string) ([]string, bool) {
 		}
 		return cleaned, true
 	}
-	if category, ok := markdownCategory(trimmed); ok {
-		return []string{category}, true
+	if key == "category" {
+		if category, ok := markdownCategory(line); ok {
+			return []string{category}, true
+		}
 	}
 	return nil, false
+}
+
+func isCanonicalTagAnnotation(line string, tags []string) bool {
+	trimmed := strings.TrimSpace(line)
+	if len(tags) == 0 {
+		return false
+	}
+	if trimmed == tagsLine(tags) {
+		return true
+	}
+	return len(tags) == 1 && trimmed == categoryLine(tags[0])
 }
 
 func categoryLine(category string) string {
@@ -112,17 +305,45 @@ func sectionIndex(line string) int {
 	return slices.Index(sections, strings.TrimSpace(line[3:]))
 }
 
+func sectionRank(section int) int {
+	switch section {
+	case 3: // Blocked
+		return 3
+	case 2: // Flagged
+		return 2
+	case 0: // Pinned
+		return 1
+	default: // Learned
+		return 0
+	}
+}
+
 func ParseVocabularyMarkdown(text string) MarkdownVocabulary {
+	result, _ := parseVocabularyMarkdown(text)
+	return result
+}
+
+func parseVocabularyMarkdown(text string) (MarkdownVocabulary, bool) {
 	result := MarkdownVocabulary{
 		Corrections: map[string]string{},
 		Categories:  map[string]string{},
 		Tags:        map[string][]string{},
 	}
+	type parsedEntry struct {
+		word    string
+		section int
+	}
+	var order []string
+	entries := map[string]parsedEntry{}
+	dirty := false
 	section := -1
 	var pendingTags []string
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
 		if labels, ok := markdownTags(line); ok && section >= 0 && section != 1 {
+			if !isCanonicalTagAnnotation(line, labels) {
+				dirty = true
+			}
 			pendingTags = labels
 			continue
 		}
@@ -132,33 +353,59 @@ func ParseVocabularyMarkdown(text string) MarkdownVocabulary {
 			section = sectionIndex(line)
 			continue
 		}
-		word, to := markdownItem(section, line)
+		word, to, inlineTags, _, hadInlineComment := markdownItemWithTags(section, line)
+		if hadInlineComment {
+			dirty = true
+		}
 		if word == "" {
+			if section >= 0 && strings.HasPrefix(line, "- ") && containsHTMLCommentMarker(line) {
+				dirty = true
+			}
 			continue
 		}
-		if section != 1 {
-			key := strings.ToLower(word)
-			if len(labels) > 0 {
-				result.Tags[key] = slices.Clone(labels)
-				result.Categories[key] = labels[0]
-			} else {
-				result.Categories[key] = ""
-			}
-		}
-		switch section {
-		case 0:
-			result.Pinned = append(result.Pinned, word)
-		case 1:
+		if section == 1 {
 			result.Corrections[word] = to
-		case 2:
-			result.Flagged = append(result.Flagged, word)
-		case 3:
-			result.Blocked = append(result.Blocked, word)
-		case 4:
-			result.Learned = append(result.Learned, word)
+			continue
+		}
+		key := strings.ToLower(word)
+		mergedTags := mergeTagSlices(labels, inlineTags)
+		if existing, seen := entries[key]; seen {
+			dirty = true
+			if sectionRank(section) > sectionRank(existing.section) {
+				existing.section = section
+				existing.word = word
+				entries[key] = existing
+			}
+			combined := mergeTagSlices(result.Tags[key], mergedTags)
+			if len(combined) > 0 {
+				result.Tags[key] = combined
+				result.Categories[key] = combined[0]
+			}
+			continue
+		}
+		order = append(order, key)
+		entries[key] = parsedEntry{word: word, section: section}
+		if len(mergedTags) > 0 {
+			result.Tags[key] = slices.Clone(mergedTags)
+			result.Categories[key] = mergedTags[0]
+		} else {
+			result.Categories[key] = ""
 		}
 	}
-	return result
+	for _, key := range order {
+		entry := entries[key]
+		switch entry.section {
+		case 0:
+			result.Pinned = append(result.Pinned, entry.word)
+		case 2:
+			result.Flagged = append(result.Flagged, entry.word)
+		case 3:
+			result.Blocked = append(result.Blocked, entry.word)
+		case 4:
+			result.Learned = append(result.Learned, entry.word)
+		}
+	}
+	return result, dirty
 }
 
 func (snap VocabularySnapshot) Markdown(original string) string {
@@ -208,22 +455,37 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 	var annotatedTags []string
 	for line := range strings.SplitSeq(strings.TrimSuffix(original, "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
-		word, to := markdownItem(section, line)
+		word, to, _, _, hadInlineComment := markdownItemWithTags(section, line)
 		if word != "" {
 			values, ok := pending[section][word]
 			if ok {
-				if section == 1 && len(values) > 0 && values[0] != to {
-					line = "- " + word + " -> " + values[0]
-				} else if section != 1 && len(values) > 0 {
-					if slices.Equal(values, annotatedTags) {
-						out = append(out, annotation)
-					} else {
-						out = append(out, tagsLine(values))
+				if section == 1 {
+					if hadInlineComment || (len(values) > 0 && values[0] != to) {
+						target := to
+						if len(values) > 0 {
+							target = values[0]
+						}
+						line = "- " + word + " -> " + target
+					}
+				} else {
+					if hadInlineComment {
+						line = "- " + word
+					}
+					if len(values) > 0 {
+						if slices.Equal(values, annotatedTags) && isCanonicalTagAnnotation(annotation, values) {
+							out = append(out, annotation)
+						} else {
+							out = append(out, tagsLine(values))
+						}
 					}
 				}
 				out = append(out, line)
 				delete(pending[section], word)
 			}
+			annotation, annotatedTags = "", nil
+			continue
+		}
+		if section >= 0 && strings.HasPrefix(trimmed, "- ") && containsHTMLCommentMarker(trimmed) {
 			annotation, annotatedTags = "", nil
 			continue
 		}
@@ -324,10 +586,13 @@ func (v *Vocabulary) syncMarkdown() error {
 		}
 		markdownChanged = false
 	}
-	words := ParseVocabularyMarkdown(string(data))
+	words, mdDirty := parseVocabularyMarkdown(string(data))
 	next := VocabularySnapshot{Version: vocabularyVersion, Terms: map[string]term{}, Corrections: map[string]CorrectionEntry{}}
 	now := time.Now().UnixNano()
-	repair := false
+	repair := mdDirty
+	if v.state.sanitize() {
+		repair = true
+	}
 	previous := v.state.clone()
 	if v.feedback != nil {
 		cards, err := v.feedback.ReadCards()

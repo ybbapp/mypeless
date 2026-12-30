@@ -412,3 +412,275 @@ func TestVocabularyCorrectionManagementPreservesUsage(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestVocabularyLenientAndInlineTagsMarkdown(t *testing.T) {
+	original := strings.Join([]string{
+		"# 个人词库",
+		"",
+		"## 固定词表",
+		"<!-- tags: [AI] -->",
+		"- StandaloneUnquoted",
+		"<!-- tags: [开发， 歧义] -->",
+		"- StandaloneChineseComma",
+		"<!--tags:[网络]-->",
+		"- StandaloneTight",
+		"<!-- tags: ['设计', \"产品\"] -->",
+		"- StandaloneMixedQuotes",
+		"<!-- category: 运维 -->",
+		"- StandalonePlainCategory",
+		"- InlineSingle <!-- tags: [AI] -->",
+		"- InlineMulti <!-- tags: [开发, 歧义] -->",
+		"- InlineChineseComma <!-- tags: [项目， 歧义] -->",
+		"- InlineCategory <!-- category: 沟通 -->",
+		"- InlineTight <!--tags:[工具]-->",
+		"- InlineUnknownComment <!-- note: keep word only -->",
+		"<!-- tags: [\"基础\"] -->",
+		"- BothTags <!-- tags: [扩展, 基础] -->",
+		"- Agent Loop",
+		"- Agent Loop <!-- tags: [AI] -->",
+		"- BlackHole",
+		"- DirtyUnclosed <!-- unclosed",
+		"",
+		"## 纠错映射",
+		"- 错词A -> 正词A <!-- tags: [AI] -->",
+		"",
+		"## 待排查",
+		"",
+		"## 屏蔽词",
+		"",
+		"## 自动学习",
+		"- BlackHole <!-- tags: [歧义] -->",
+		"- BuilderX <!-- tags: [AI] -->",
+		"",
+	}, "\n")
+
+	parsed := ParseVocabularyMarkdown(original)
+	wantTags := map[string][]string{
+		"standaloneunquoted":     {"AI"},
+		"standalonechinesecomma": {"开发", "歧义"},
+		"standalonetight":        {"网络"},
+		"standalonemixedquotes":  {"设计", "产品"},
+		"standaloneplaincategory": {"运维"},
+		"inlinesingle":           {"AI"},
+		"inlinemulti":            {"开发", "歧义"},
+		"inlinechinesecomma":     {"项目", "歧义"},
+		"inlinecategory":         {"沟通"},
+		"inlinetight":            {"工具"},
+		"bothtags":               {"基础", "扩展"},
+		"agent loop":             {"AI"},
+		"blackhole":              {"歧义"},
+		"builderx":               {"AI"},
+	}
+	for key, want := range wantTags {
+		if got := parsed.Tags[key]; !slices.Equal(got, want) {
+			t.Fatalf("Tags[%q] = %v, want %v", key, got, want)
+		}
+		if got := parsed.Categories[key]; got != want[0] {
+			t.Fatalf("Categories[%q] = %q, want %q", key, got, want[0])
+		}
+	}
+	if len(parsed.Tags["inlineunknowncomment"]) != 0 {
+		t.Fatalf("unexpected tags for unknown comment: %v", parsed.Tags["inlineunknowncomment"])
+	}
+	if got := parsed.Corrections["错词A"]; got != "正词A" {
+		t.Fatalf("correction target = %q, want %q", got, "正词A")
+	}
+	// Agent Loop and BlackHole must each appear only once, with BlackHole kept in Pinned.
+	agentLoopCount := 0
+	for _, w := range parsed.Pinned {
+		if w == "Agent Loop" {
+			agentLoopCount++
+		}
+	}
+	if agentLoopCount != 1 {
+		t.Fatalf("expected single Agent Loop in Pinned, got %d (%v)", agentLoopCount, parsed.Pinned)
+	}
+	if !slices.Contains(parsed.Pinned, "BlackHole") || slices.Contains(parsed.Learned, "BlackHole") {
+		t.Fatalf("expected BlackHole deduplicated into Pinned: pinned=%v learned=%v", parsed.Pinned, parsed.Learned)
+	}
+	if slices.ContainsFunc(slices.Concat(parsed.Pinned, parsed.Learned, parsed.Flagged, parsed.Blocked), func(w string) bool {
+		return strings.Contains(w, "<!--") || strings.Contains(w, "-->")
+	}) {
+		t.Fatalf("HTML comment leaked into parsed vocabulary: %+v", parsed)
+	}
+
+	// Binding the polluted markdown must heal it and rewrite canonical standalone JSON tags.
+	v, md := managementVocabulary(t, original)
+	data, err := os.ReadFile(md)
+	checkVocab(t, err)
+	repairedMD := string(data)
+	for _, forbidden := range []string{
+		"<!-- tags: [AI] -->",
+		"<!-- tags: [开发, 歧义] -->",
+		"<!--tags:[工具]-->",
+		"<!-- note:",
+		"DirtyUnclosed",
+	} {
+		if strings.Contains(repairedMD, forbidden) {
+			t.Fatalf("repaired markdown still contains %q:\n%s", forbidden, repairedMD)
+		}
+	}
+	for _, want := range []string{
+		"<!-- tags: [\"AI\"] -->\n- Agent Loop\n",
+		"<!-- tags: [\"开发\", \"歧义\"] -->\n- InlineMulti\n",
+		"<!-- tags: [\"歧义\"] -->\n- BlackHole\n",
+		"<!-- tags: [\"AI\"] -->\n- BuilderX\n",
+		"- InlineUnknownComment\n",
+		"- 错词A -> 正词A\n",
+	} {
+		if !strings.Contains(repairedMD, want) {
+			t.Fatalf("repaired markdown missing %q:\n%s", want, repairedMD)
+		}
+	}
+	if v.ExportSnapshot().Markdown(repairedMD) != repairedMD {
+		t.Fatalf("repaired markdown is not idempotent:\n%s", repairedMD)
+	}
+	// Idempotent re-sync must not alter state.
+	snapBefore := v.ExportSnapshot()
+	checkVocab(t, v.SyncFromMarkdown())
+	if !reflect.DeepEqual(v.ExportSnapshot(), snapBefore) {
+		t.Fatal("re-sync after repair changed snapshot")
+	}
+}
+
+func TestVocabularySelfHealPollutedJSONAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	vocabPath := filepath.Join(dir, "vocabulary.json")
+	mdPath := filepath.Join(dir, "vocabulary.md")
+
+	// Write a pre-existing polluted vocabulary.json mimicking production corruption.
+	pollutedJSON := `{
+		"Version": 2,
+		"LocalDeviceID": "mac-1",
+		"Terms": {
+			"agent loop": {"Text": "Agent Loop", "Count": 5, "Last": 500, "Pinned": true, "UpdatedAt": 100},
+			"agent loop <!-- tags: [ai] -->": {"Text": "Agent Loop <!-- tags: [AI] -->", "Count": 0, "Last": 0, "Pinned": true, "UpdatedAt": 200},
+			"builderx <!-- tags: [ai] -->": {"Text": "BuilderX <!-- tags: [AI] -->", "Count": 2, "Last": 300, "Pinned": false, "UpdatedAt": 250},
+			"ca <!-- tags: [开发, 歧义] -->": {"Text": "CA <!-- tags: [开发, 歧义] -->", "Count": 0, "Last": 0, "Pinned": true, "UpdatedAt": 260},
+			"blackhole": {"Text": "BlackHole", "Count": 3, "Last": 400, "Pinned": true, "UpdatedAt": 120, "tags": ["音频"], "tagsLocked": true, "TagsUpdatedAt": 130, "category": "音频", "CategoryUpdatedAt": 130},
+			"blackhole <!-- tags: [歧义] -->": {"Text": "BlackHole <!-- tags: [歧义] -->", "Count": 8, "Last": 900, "Pinned": false, "UpdatedAt": 270},
+			" <!-- tags: [ai] -->": {"Text": " <!-- tags: [AI] -->", "Count": 1, "Last": 100, "Pinned": false, "UpdatedAt": 280}
+		},
+		"Corrections": {
+			"错词 <!-- tags: [ai] -->": {"From": "错词 <!-- tags: [AI] -->", "To": "正词 <!-- tags: [AI] -->", "Count": 2, "Last": 100, "Pinned": true, "UpdatedAt": 300}
+		}
+	}`
+	checkVocab(t, os.WriteFile(vocabPath, []byte(pollutedJSON), 0600))
+
+	// Write matching polluted markdown.
+	pollutedMD := "# 个人词库\n\n## 固定词表\n- Agent Loop\n- Agent Loop <!-- tags: [AI] -->\n- BlackHole\n- BlackHole <!-- tags: [歧义] -->\n- CA <!-- tags: [开发, 歧义] -->\n\n## 纠错映射\n- 错词 -> 正词\n\n## 待排查\n\n## 屏蔽词\n\n## 自动学习\n- BuilderX <!-- tags: [AI] -->\n"
+	checkVocab(t, os.WriteFile(mdPath, []byte(pollutedMD), 0600))
+
+	v, err := OpenVocabulary(vocabPath)
+	checkVocab(t, err)
+	snap := v.ExportSnapshot()
+	if len(snap.Terms) != 4 {
+		t.Fatalf("expected 4 healed terms, got %d: %+v", len(snap.Terms), snap.Terms)
+	}
+	for key, item := range snap.Terms {
+		if strings.Contains(key, "<!--") || strings.Contains(item.Text, "<!--") {
+			t.Fatalf("polluted term survived OpenVocabulary: %q -> %+v", key, item)
+		}
+	}
+	if al := snap.Terms["agent loop"]; al.Text != "Agent Loop" || al.Count != 5 || al.Last != 500 || !al.Pinned || !slices.Equal(al.Tags, []string{"AI"}) || !al.TagsLocked {
+		t.Fatalf("Agent Loop merge mismatch: %+v", al)
+	}
+	if bx := snap.Terms["builderx"]; bx.Text != "BuilderX" || bx.Count != 2 || !slices.Equal(bx.Tags, []string{"AI"}) || !bx.TagsLocked {
+		t.Fatalf("BuilderX migration mismatch: %+v", bx)
+	}
+	if ca := snap.Terms["ca"]; ca.Text != "CA" || !ca.Pinned || !slices.Equal(ca.Tags, []string{"开发", "歧义"}) || !ca.TagsLocked {
+		t.Fatalf("CA migration mismatch: %+v", ca)
+	}
+	if bh := snap.Terms["blackhole"]; bh.Text != "BlackHole" || bh.Count != 8 || bh.Last != 900 || !bh.Pinned || !slices.Equal(bh.Tags, []string{"音频", "歧义"}) || !bh.TagsLocked {
+		t.Fatalf("BlackHole merge mismatch: %+v", bh)
+	}
+	if c, ok := snap.Corrections["错词"]; !ok || c.To != "正词" {
+		t.Fatalf("correction healing mismatch: %+v", snap.Corrections)
+	}
+
+	// On-disk vocabulary.json must already be healed before BindMarkdown.
+	rawSaved, err := os.ReadFile(vocabPath)
+	checkVocab(t, err)
+	if strings.Contains(string(rawSaved), "<!--") {
+		t.Fatalf("healed vocabulary.json still contains HTML comment: %s", string(rawSaved))
+	}
+
+	// Binding polluted markdown cleans vocabulary.md and keeps BlackHole's existing tag merged.
+	checkVocab(t, v.BindMarkdown(mdPath))
+	rawMD, err := os.ReadFile(mdPath)
+	checkVocab(t, err)
+	if strings.Contains(string(rawMD), "- Agent Loop <!--") || strings.Contains(string(rawMD), "CA <!--") {
+		t.Fatalf("vocabulary.md still contains inline comments:\n%s", string(rawMD))
+	}
+
+	// Cross-device Merge with a polluted snapshot from an older peer must self-heal.
+	peer := openTestVocabulary(t, filepath.Join(t.TempDir(), "peer.json"))
+	pollutedSnap := VocabularySnapshot{
+		Version: vocabularyVersion,
+		Terms: map[string]term{
+			"antigravity":                     {Text: "Antigravity", Count: 4, Last: 600, Pinned: true, UpdatedAt: 100},
+			"antigravity <!-- tags: [ai] -->": {Text: "Antigravity <!-- tags: [AI] -->", Count: 1, Last: 100, Pinned: true, UpdatedAt: 200},
+			"adb <!-- tags: [开发] -->":         {Text: "ADB <!-- tags: [开发] -->", Count: 0, Last: 0, Pinned: true, UpdatedAt: 210},
+		},
+		Corrections: map[string]CorrectionEntry{},
+	}
+	if !peer.Merge(pollutedSnap) {
+		t.Fatal("expected Merge to accept and heal polluted snapshot")
+	}
+	peerSnap := peer.ExportSnapshot()
+	if peerSnap.Terms["antigravity"].Count != 4 || !slices.Equal(peerSnap.Terms["antigravity"].Tags, []string{"AI"}) {
+		t.Fatalf("peer antigravity merge mismatch: %+v", peerSnap.Terms["antigravity"])
+	}
+	if !slices.Equal(peerSnap.Terms["adb"].Tags, []string{"开发"}) {
+		t.Fatalf("peer adb migration mismatch: %+v", peerSnap.Terms["adb"])
+	}
+	if _, dirty := peerSnap.Terms["antigravity <!-- tags: [ai] -->"]; dirty {
+		t.Fatal("dirty key survived Merge")
+	}
+
+	// SyncFile with polluted shared file heals the shared file on disk.
+	sharedPath := filepath.Join(dir, "shared.json")
+	checkVocab(t, os.WriteFile(sharedPath, []byte(pollutedJSON), 0600))
+	checkVocab(t, peer.SyncFile(sharedPath))
+	sharedSaved, err := os.ReadFile(sharedPath)
+	checkVocab(t, err)
+	if strings.Contains(string(sharedSaved), "<!--") {
+		t.Fatalf("shared sync file still polluted after SyncFile: %s", string(sharedSaved))
+	}
+	if err := peer.ImportAndMerge(pollutedSnap); err != nil {
+		t.Fatalf("ImportAndMerge failed on polluted snapshot: %v", err)
+	}
+}
+
+func TestValidWordRejectsHTMLComments(t *testing.T) {
+	badInputs := []string{
+		"Foo <!-- tags: [AI] -->",
+		"Foo <!-- note -->",
+		"Foo <!--",
+		"Foo -->",
+		"<!-- tags: [AI] -->",
+	}
+	for _, bad := range badInputs {
+		if validWord(bad) {
+			t.Fatalf("validWord(%q) = true, want false", bad)
+		}
+	}
+	v, _ := managementVocabulary(t, "# 个人词库\n")
+	for _, bad := range badInputs {
+		if err := v.SetWord(bad, true); err == nil {
+			t.Fatalf("SetWord(%q) succeeded, want error", bad)
+		}
+		if err := v.AddCorrection(bad, "Clean"); err == nil {
+			t.Fatalf("AddCorrection(%q, Clean) succeeded, want error", bad)
+		}
+		if err := v.AddCorrection("Clean", bad); err == nil {
+			t.Fatalf("AddCorrection(Clean, %q) succeeded, want error", bad)
+		}
+	}
+	checkVocab(t, v.LearnExtracted(badInputs, map[string]string{"bad": badInputs[0]}))
+	for _, item := range v.ExportSnapshot().Terms {
+		if strings.Contains(item.Text, "<!--") || strings.Contains(item.Text, "-->") {
+			t.Fatalf("LearnExtracted leaked HTML comment: %+v", item)
+		}
+	}
+}
