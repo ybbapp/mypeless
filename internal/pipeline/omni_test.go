@@ -109,6 +109,20 @@ func TestStartRecordingWarmFallbackWithoutModel(t *testing.T) {
 	_ = ctrl.CancelRecording(t.Context())
 }
 
+func TestWarmSTTEngineAppleSpeech(t *testing.T) {
+	warmed := make(chan struct{}, 1)
+	engine := &warmingFakeSTT{
+		fakeSTTEngine: fakeSTTEngine{id: domain.STTAppleSpeech},
+		warmedNoID:    warmed,
+	}
+	warmSTTEngine(engine, domain.STTConfig{Provider: domain.STTAppleSpeech})
+	select {
+	case <-warmed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async AppleSpeech Warm hook")
+	}
+}
+
 func TestTrialTreatsSGLangOmniAsManagedLocal(t *testing.T) {
 	audio := &fakeAudio{
 		devices: []domain.AudioDevice{{ID: "mic-1", Name: "Built-in Mic", Default: true}},

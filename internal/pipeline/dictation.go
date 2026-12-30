@@ -229,7 +229,7 @@ type sttWarmer interface {
 }
 
 func warmSTTEngine(engine domain.STTEngine, cfg domain.STTConfig) {
-	if cfg.Provider != domain.STTSGLangOmni || engine == nil {
+	if (cfg.Provider != domain.STTSGLangOmni && cfg.Provider != domain.STTAppleSpeech) || engine == nil {
 		return
 	}
 	if model := strings.TrimSpace(cfg.Model); model != "" {
