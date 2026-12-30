@@ -991,6 +991,18 @@ class MypelessIME : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    override fun onWindowHidden() {
+        flushUserLexiconAsync()
+        super.onWindowHidden()
+    }
+
+    private fun flushUserLexiconAsync() {
+        val store = userLexicon ?: return
+        if (!lexiconWorker.isShutdown) {
+            runCatching { lexiconWorker.execute { runCatching { store.flush() } } }
+        }
+    }
+
     override fun onDestroy() {
         scan++
         stopVoiceTimers()
@@ -1013,6 +1025,7 @@ class MypelessIME : InputMethodService() {
         input.destroy()
         contextAssocTask?.cancel(true)
         contextAssocWorker.shutdownNow()
+        flushUserLexiconAsync()
         lexiconWorker.shutdown()
         probes.shutdownNow()
         super.onDestroy()

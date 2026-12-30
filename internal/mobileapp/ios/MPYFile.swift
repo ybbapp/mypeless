@@ -10,7 +10,7 @@ final class MPYFile {
     static let maxBaseSize = 40 * 1024 * 1024
     static let maxEnglishSize = 16 * 1024 * 1024
     static let maxDomainSize = 8 * 1024 * 1024
-    static let maxPersonalSize = 128 * 1024
+    static let maxPersonalSize = 512 * 1024
 
     private let fd: Int32
     private let mappedPtr: UnsafeRawPointer?

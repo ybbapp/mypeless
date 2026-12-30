@@ -28,7 +28,7 @@ internal class PinyinPack(
     allowAnyRevision: Boolean = personal
 ) {
     companion object {
-        const val PERSONAL_LIMIT = 128 * 1024
+        const val PERSONAL_LIMIT = 512 * 1024
         const val BASE_LIMIT = 40 * 1024 * 1024
         const val ENGLISH_LIMIT = 16 * 1024 * 1024
         const val DOMAIN_LIMIT = 8 * 1024 * 1024

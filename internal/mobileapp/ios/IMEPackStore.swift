@@ -416,7 +416,7 @@ struct IMEPackStore {
             case "install":
                 guard source == active.source, epoch == active.epoch else { throw MPYError.stale }
                 guard args["base"] as? Int == 1, let encoded = args["data"] as? String,
-                      encoded.utf8.count <= 174764, let data = Data(base64Encoded: encoded),
+                      encoded.utf8.count <= ((MPYFile.maxPersonalSize + 2) / 3) * 4, let data = Data(base64Encoded: encoded),
                       data.count <= MPYFile.maxPersonalSize else { throw MPYError.invalid }
                 let incoming = try MPYFile(data: data)
                 guard args["rev"] as? String == String(incoming.revision),

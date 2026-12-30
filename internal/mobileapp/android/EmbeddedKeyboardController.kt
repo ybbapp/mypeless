@@ -354,11 +354,18 @@ internal class EmbeddedKeyboardController(
         updateContainerLayout()
     }
 
+    private fun flushUserLexiconAsync() {
+        if (!lexiconQueue.isShutdown) {
+            runCatching { lexiconQueue.execute { runCatching { userLexicon.flush() } } }
+        }
+    }
+
     private fun hideOnMain() {
         synchronized(decodeLock) { nextDecodeJob = null }
         clearEnglishSuggestions(notify = false)
         candidateExpanded = false
         imeSession.reset(password = secureField, zh = imeSession.chinese)
+        flushUserLexiconAsync()
         if (!visible && wrapper?.visibility != View.VISIBLE) return
         visible = false
         keyboardView?.surface?.cancelActiveTouches()

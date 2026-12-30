@@ -212,7 +212,7 @@ print("Expanded limit (64/100), unpaged pickCandidate, and stale anti-flash test
 // MARK: - 3. MPY1 40 MiB Capacity Expansion
 
 check(MPYFile.maxBaseSize == 40 * 1024 * 1024)
-check(MPYFile.maxPersonalSize == 128 * 1024)
+check(MPYFile.maxPersonalSize == 512 * 1024)
 // Build a valid base pack > 8.5 MiB (exceeding old 8 MiB ceiling, under new 40 MiB limit)
 let longTextSuffix = String(repeating: "测", count: 40) // 120 bytes UTF-8
 let bigRows: [Row] = (0..<48_000).map { i in

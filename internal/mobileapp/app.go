@@ -297,7 +297,7 @@ func Open() {
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
 	remote.window.OnBlur(remote.handleWindowBlur)
 	remote.window.OnFocus(remote.handleWindowFocus)
-	remote.packJobs = make(chan packJob, 64)
+	remote.packJobs = make(chan packJob, 128)
 	go remote.runPacks()
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
