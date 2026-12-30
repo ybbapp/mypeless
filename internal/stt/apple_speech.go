@@ -1,6 +1,7 @@
 package stt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,12 +20,33 @@ var (
 )
 
 // AppleSpeech uses the system speech recognizer on macOS.
-type AppleSpeech struct{}
+type AppleSpeech struct {
+	daemon *speechDaemonClient
+}
 
 var _ domain.StreamingSTTEngine = (*AppleSpeech)(nil)
 
 // NewAppleSpeech creates an Apple Speech engine without asking for permission.
-func NewAppleSpeech() *AppleSpeech { return &AppleSpeech{} }
+func NewAppleSpeech() *AppleSpeech {
+	return &AppleSpeech{daemon: newSpeechDaemonClient(defaultSpeechHelperPath)}
+}
+
+// Warm silently pre-warms the persistent SpeechAnalyzer helper when available.
+// It never prompts for permission or returns an error.
+func (e *AppleSpeech) Warm(ctx context.Context) {
+	if e == nil || e.daemon == nil || !e.daemon.available() {
+		return
+	}
+	_, _ = e.daemon.Warm(ctx, "")
+}
+
+// Close shuts down the persistent SpeechAnalyzer helper process if running.
+func (e *AppleSpeech) Close() error {
+	if e == nil || e.daemon == nil {
+		return nil
+	}
+	return e.daemon.Close()
+}
 
 func (*AppleSpeech) ID() domain.STTProvider       { return domain.STTAppleSpeech }
 func (*AppleSpeech) Name() string                 { return "Apple Speech" }

@@ -25,7 +25,11 @@ func TestAppleSpeechFrameworkAndInvalidLocaleWithoutAuthorization(t *testing.T) 
 		t.Fatalf("NSString round trip = %q, want %q", got, text)
 	}
 	const unsupported = "qaa-ZZ"
-	err := NewAppleSpeech().TestConnection(t.Context(), domain.STTConfig{Language: unsupported, RequireOnDevice: true})
+	engine := NewAppleSpeech()
+	if engine.PreferBatch() {
+		t.Fatal("PreferBatch must be false now that speechhelper supports streaming")
+	}
+	err := engine.TestConnection(t.Context(), domain.STTConfig{Language: unsupported, RequireOnDevice: true})
 	if !errors.Is(err, errSpeechLocaleUnavailable) && !errors.Is(err, ErrOnDeviceUnavailable) {
 		t.Fatalf("unsupported locale returned %v", err)
 	}
