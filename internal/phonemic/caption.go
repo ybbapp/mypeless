@@ -13,18 +13,20 @@ import (
 const captionRunes = 1500
 
 type CaptionUpdate struct {
-	Type          string `json:"type"`
-	Phase         string `json:"phase"`
-	Mode          string `json:"mode,omitempty"`
-	PartialText   string `json:"partialText,omitempty"`
-	PolishedText  string `json:"polishedText,omitempty"`
-	AIModel       string `json:"aiModel,omitempty"`
-	AIProvider    string `json:"aiProvider,omitempty"`
-	STTModel      string `json:"sttModel,omitempty"`
-	AutoPolish    bool                   `json:"autoPolish,omitempty"`
-	CanSkipPolish bool                     `json:"canSkipPolish"`
-	Canvas        *domain.SubtitleCanvas   `json:"canvas,omitempty"`
-	Telemetry     *domain.CaptionTelemetry `json:"telemetry,omitempty"`
+	Type               string                   `json:"type"`
+	Phase              string                   `json:"phase"`
+	Mode               string                   `json:"mode,omitempty"`
+	PartialText        string                   `json:"partialText,omitempty"`
+	PolishedText       string                   `json:"polishedText,omitempty"`
+	AIModel            string                   `json:"aiModel,omitempty"`
+	AIProvider         string                   `json:"aiProvider,omitempty"`
+	STTModel           string                   `json:"sttModel,omitempty"`
+	AutoPolish         bool                     `json:"autoPolish,omitempty"`
+	CanSkipPolish      bool                     `json:"canSkipPolish"`
+	PreparedChunks     int                      `json:"preparedChunks,omitempty"`
+	PreparedChunkPulse int                      `json:"preparedChunkPulse,omitempty"`
+	Canvas             *domain.SubtitleCanvas   `json:"canvas,omitempty"`
+	Telemetry          *domain.CaptionTelemetry `json:"telemetry,omitempty"`
 }
 
 func (s *Service) SendCaption(update CaptionUpdate) error {

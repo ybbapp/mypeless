@@ -39,8 +39,11 @@ func (c *Controller) StartSharedStream(samples <-chan domain.AudioChunk) *domain
 		return nil
 	}
 	engine, err := c.deps.STT.Engine(cfg.Provider)
-	streaming, ok := engine.(domain.StreamingSTTEngine)
-	if err != nil || !ok {
+	if err != nil || engine == nil {
+		return nil
+	}
+	streaming, pauseChunks := dictationSTTPaths(settings, engine)
+	if streaming == nil && !pauseChunks {
 		return nil
 	}
 	opts := effectiveStreamOptions(settings, domain.TranscribeOptions{Config: cfg, ContextualStrings: c.KeyboardHints()})
@@ -53,6 +56,72 @@ func (c *Controller) StartSharedStream(samples <-chan domain.AudioChunk) *domain
 	c.workersWg.Add(1)
 	c.lifeMu.Unlock()
 	ctx, stop := context.WithCancel(parent)
+	c.warmDictationHarness(settings, domain.HotkeyPTT)
+	if pauseChunks {
+		var (
+			mu     sync.Mutex
+			latest string
+			pause  *pauseChunker
+			ready  = make(chan struct{})
+		)
+		var onPartial func(domain.PartialTranscript)
+		if settings.LiveStreamingEnabled() {
+			onPartial = func(p domain.PartialTranscript) {
+				if strings.TrimSpace(p.Text) == "" {
+					return
+				}
+				mu.Lock()
+				latest = p.Text
+				mu.Unlock()
+			}
+		}
+		go func() {
+			defer c.workersWg.Done()
+			if c.checkEndpoints(ctx, domain.Settings{STT: cfg}) != nil || ctx.Err() != nil {
+				stop()
+				close(ready)
+				return
+			}
+			p := newPauseChunker(ctx, engine, opts, samples, nil, onPartial)
+			mu.Lock()
+			pause = p
+			mu.Unlock()
+			close(ready)
+			<-p.done
+		}()
+		return &domain.SharedStream{
+			Engine: engine, Options: opts, Cancel: stop,
+			Preview: func() (string, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				return latest, ctx.Err() == nil
+			},
+			Finish: func(finishCtx context.Context, audio domain.AudioBuffer) (domain.Transcription, bool, bool) {
+				defer stop()
+				select {
+				case <-ready:
+				case <-finishCtx.Done():
+					return domain.Transcription{}, false, false
+				case <-ctx.Done():
+					return domain.Transcription{}, false, false
+				}
+				mu.Lock()
+				p := pause
+				mu.Unlock()
+				if p == nil {
+					return domain.Transcription{}, false, false
+				}
+				trans, err := p.finish(finishCtx, audio, nil)
+				if err == nil {
+					return trans, true, false
+				}
+				if errors.Is(err, domain.ErrNoSpeech) {
+					return domain.Transcription{}, true, false
+				}
+				return domain.Transcription{}, false, false
+			},
+		}
+	}
 	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
 	var latest string
 	go func() {

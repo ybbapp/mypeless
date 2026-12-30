@@ -2,6 +2,7 @@ package mobileapp
 
 import (
 	"crypto/ed25519"
+	"image"
 	"image/png"
 	"net/http"
 	"os"
@@ -835,6 +836,112 @@ func TestCaptionBarZeroHeightJitterDuringStreamScrollAndBlink(t *testing.T) {
 			}
 		})
 	}
+}
+
+func saveMobileShotPNG(t *testing.T, tester *ui.Tester, name string) string {
+	t.Helper()
+	const dir = "/tmp/mypeless-u101-shots"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	path := filepath.Join(dir, name)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	if err := png.Encode(f, tester.Image()); err != nil {
+		_ = f.Close()
+		t.Fatalf("encode %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+	return path
+}
+
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	dst := image.NewRGBA(src.Bounds())
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
+func countRGBADiffs(a, b *image.RGBA) int {
+	ba := a.Bounds()
+	diffs := 0
+	for y := ba.Min.Y; y < ba.Max.Y; y++ {
+		for x := ba.Min.X; x < ba.Max.X; x++ {
+			if a.RGBAAt(x, y) != b.RGBAAt(x, y) {
+				diffs++
+			}
+		}
+	}
+	return diffs
+}
+
+func TestCaptionPreparedChunksDotsAndScreenshots(t *testing.T) {
+	view := render(t, nil)
+	view.Resize(390, 844)
+	view.SetInsets(48, 0, 32, 0)
+	view.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+
+	// Zero chunks: accessible label absent.
+	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B"}`)
+	view.Frame()
+	barBefore := view.bounds("实时字幕栏")
+	if b, found := view.Find("已后台预识 2 段"); found && !b.Empty() {
+		t.Fatalf("expected no prepared dots when preparedChunks=0, got %+v", b)
+	}
+
+	// Pulse 2 chunks: micro-dots appear inside listening header with zero bar height jitter.
+	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":2,"preparedChunkPulse":2}`)
+	view.Advance(80 * time.Millisecond)
+	dots2 := view.bounds("已后台预识 2 段")
+	if dots2.W <= 0 || dots2.H <= 0 {
+		t.Fatalf("expected visible prepared dots label for 2 chunks, got %+v", dots2)
+	}
+	barAfter := view.bounds("实时字幕栏")
+	if barAfter.H != barBefore.H {
+		t.Fatalf("prepared dots changed captionBar height: %.1f -> %.1f", barBefore.H, barAfter.H)
+	}
+	imgPulse := cloneRGBA(view.Image())
+	saveMobileShotPNG(t, view.Tester, "caption-bar-dots-2.png")
+
+	// After pulse settles (>560ms), pixels change cleanly relative to mid-pulse halo.
+	view.Advance(600 * time.Millisecond)
+	imgSettled := cloneRGBA(view.Image())
+	if diffs := countRGBADiffs(imgPulse, imgSettled); diffs == 0 {
+		t.Fatal("expected pulse halo animation to change rendered pixels between mid-pulse and settled")
+	}
+
+	// Overflow >5 chunks shows compact ·7 badge and stays inside bar height.
+	view.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":7,"preparedChunkPulse":7}`)
+	view.Advance(100 * time.Millisecond)
+	dots7 := view.bounds("已后台预识 7 段")
+	if dots7.W <= dots2.W || dots7.H <= 0 {
+		t.Fatalf("expected wider overflow dots for 7 chunks, dots2=%+v dots7=%+v", dots2, dots7)
+	}
+	saveMobileShotPNG(t, view.Tester, "caption-bar-dots-7-overflow.png")
+
+	// Verify dots clear when leaving listening phase.
+	view.message(`{"type":"caption","phase":"transcribing","sttModel":"Qwen3-ASR 1.7B","preparedChunks":7,"preparedChunkPulse":7}`)
+	view.Frame()
+	if b, found := view.Find("已后台预识 7 段"); found && !b.Empty() {
+		t.Fatalf("expected prepared dots hidden in transcribing phase, got %+v", b)
+	}
+
+	// Overlay card (keyboard open) also renders dots cleanly.
+	overlayView := render(t, nil)
+	overlayView.Resize(390, 844)
+	overlayView.SetInsets(48, 0, 32, 0)
+	overlayView.remote.keyboardOpen.Set(true)
+	overlayView.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+	overlayView.message(`{"type":"caption","phase":"listening","sttModel":"Qwen3-ASR 1.7B","preparedChunks":4,"preparedChunkPulse":4}`)
+	overlayView.Advance(90 * time.Millisecond)
+	dotsOverlay := overlayView.bounds("已后台预识 4 段")
+	if dotsOverlay.W <= 0 || dotsOverlay.H <= 0 {
+		t.Fatalf("expected visible overlay prepared dots for 4 chunks, got %+v", dotsOverlay)
+	}
+	saveMobileShotPNG(t, overlayView.Tester, "caption-overlay-dots-pulse.png")
 }
 
 func TestVoiceGuideLifecycle(t *testing.T) {
