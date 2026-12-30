@@ -8,7 +8,108 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const waveformBarCount = 22
+const (
+	waveformBarCount       = 26
+	waveformDefaultWidth   = float32(124)
+	pauseMarkerSpawnPos    = float32(0.92)
+	pauseMarkerFadePos     = float32(0.14)
+	pauseMarkerDriftDur    = 2400 * time.Millisecond
+	pauseMarkerBloomDur    = 520 * time.Millisecond
+	pauseMarkerCoreR       = float32(2.3)
+	pauseMarkerMaxCount    = 8
+	waveformFloorDB        = -48.0
+	waveformGamma          = 1.25
+	waveformAGCDefaultPeak = float32(0.10)
+	waveformAGCMinPeak     = float32(0.045)
+	waveformAGCMaxPeak     = float32(0.45)
+	waveformAGCNoiseGate   = float32(0.004)
+	waveformAGCRefPeak     = float32(0.18)
+	waveformAGCMaxGain     = float32(4.0)
+	waveformAGCAttack      = float32(0.55)
+	waveformAGCDecay       = float32(0.18)
+	waveformAGCKneeWidth   = float32(0.006)
+)
+
+var (
+	colorPauseBeadCore = style.LightDark(style.Hex("#059669"), style.Hex("#34D399"))
+	colorPauseBeadGlow = style.LightDark(style.Hex("#10B981"), style.Hex("#6EE7B7"))
+	colorPauseBeadRim  = style.LightDark(style.RGBA(255, 255, 255, 0.94), style.RGBA(20, 22, 29, 0.88))
+)
+
+type pauseMarker struct {
+	born time.Time
+	pos  float32
+	age  time.Duration
+}
+
+// waveformAGC maintains a smooth session-level visual envelope so un-AGC'd
+// Android speech (0.02–0.05 RMS) and iPhone speech (0.10–0.20 RMS) animate at
+// comparable bar heights without touching raw PCM or amplifying room noise.
+type waveformAGC struct {
+	peak float32
+}
+
+func (a *waveformAGC) reset() {
+	a.peak = waveformAGCDefaultPeak
+}
+
+func (a *waveformAGC) ensureInit() {
+	if a.peak <= 0 {
+		a.peak = waveformAGCDefaultPeak
+	}
+}
+
+func (a *waveformAGC) observe(framePeak float32) {
+	a.ensureInit()
+	if framePeak != framePeak || framePeak <= waveformAGCNoiseGate {
+		return
+	}
+	target := framePeak
+	if target < waveformAGCMinPeak {
+		target = waveformAGCMinPeak
+	}
+	if target > waveformAGCMaxPeak {
+		target = waveformAGCMaxPeak
+	}
+	alpha := waveformAGCDecay
+	if target > a.peak {
+		alpha = waveformAGCAttack
+	}
+	a.peak += (target - a.peak) * alpha
+	if a.peak < waveformAGCMinPeak {
+		a.peak = waveformAGCMinPeak
+	}
+	if a.peak > waveformAGCMaxPeak {
+		a.peak = waveformAGCMaxPeak
+	}
+}
+
+func (a *waveformAGC) gain() float32 {
+	a.ensureInit()
+	g := waveformAGCRefPeak / a.peak
+	if g < 1.0 {
+		return 1.0
+	}
+	if g > waveformAGCMaxGain {
+		return waveformAGCMaxGain
+	}
+	return g
+}
+
+func (a *waveformAGC) apply(raw float32) float32 {
+	if raw != raw || raw <= waveformAGCNoiseGate {
+		return 0
+	}
+	g := a.gain()
+	knee := clamp01((raw - waveformAGCNoiseGate) / waveformAGCKneeWidth)
+	effGain := 1.0 + (g-1.0)*knee
+	return displayWaveformLevel(raw * effGain)
+}
+
+func (a *waveformAGC) currentPeak() float32 {
+	a.ensureInit()
+	return a.peak
+}
 
 // WaveformView renders a refined multi-bar spectrum waveform with smooth
 // asymmetric attack/decay interpolation and an Oklab vertical gradient per bar.
@@ -17,16 +118,36 @@ func WaveformView(
 	active func() bool,
 	gradient func() (style.Color, style.Color),
 ) ui.Element {
+	return WaveformViewWithPauseMarkers(levels, active, gradient, nil)
+}
+
+// WaveformViewWithPauseMarkers renders the refined 124px/26-bar spectrum
+// waveform with session-level visual AGC, a subtle breathing center halo, gentle
+// idle wave motion, and optional embedded emerald pause beads that spawn at
+// the right edge when preparedPulse increments and drift smoothly leftward.
+func WaveformViewWithPauseMarkers(
+	levels func() []float32,
+	active func() bool,
+	gradient func() (style.Color, style.Color),
+	preparedPulse func() int,
+) ui.Element {
 	el := ui.Box().
 		Label("Waveform").
-		Style(style.Width(106), style.Height(24), style.NoShrink(true))
+		Style(style.Width(waveformDefaultWidth), style.Height(24), style.NoShrink(true))
 
 	smoothed := make([]float32, waveformBarCount)
 	targets := make([]float32, waveformBarCount)
-	var lastFrame time.Time
-	isActive := false
-	gradStart := colorModePTTStart
-	gradEnd := colorModePTTEnd
+	var (
+		agc       waveformAGC
+		markers   []pauseMarker
+		lastFrame time.Time
+		lastPulse int
+		wasActive bool
+		isActive  bool
+		gradStart = colorModePTTStart
+		gradEnd   = colorModePTTEnd
+	)
+	agc.reset()
 
 	el.Draw(func(p *ui.Painter, r ui.Rect) {
 		now := p.Now()
@@ -39,14 +160,16 @@ func WaveformView(
 		}
 		lastFrame = now
 
+		reduceMotion := p.ReduceMotion()
+
 		// Faster attack than release gives a tactile, responsive voice meter feel.
 		alphaUp := float32(1.0 - math.Exp(float64(-dt*24.0)))
 		alphaDown := float32(1.0 - math.Exp(float64(-dt*11.5)))
-		if p.ReduceMotion() {
+		if reduceMotion {
 			alphaUp, alphaDown = 1, 1
 		}
 
-		moving := false
+		activePeak := float32(0)
 		for i := range waveformBarCount {
 			target := targets[i]
 			diff := target - smoothed[i]
@@ -56,13 +179,57 @@ func WaveformView(
 					alpha = alphaUp
 				}
 				smoothed[i] += diff * alpha
-				moving = true
 			} else {
 				smoothed[i] = target
 			}
+			if smoothed[i] > activePeak {
+				activePeak = smoothed[i]
+			}
 		}
 
-		if isActive && moving && r.W > 0 && r.H > 0 && !p.ReduceMotion() {
+		// Update pause markers using the painter's clock (deterministic in ui.Tester).
+		type activeMarker struct {
+			pos      float32
+			fade     float32
+			bloomT   float32
+			blooming bool
+		}
+		var live []activeMarker
+		if len(markers) > 0 {
+			kept := markers[:0]
+			for _, m := range markers {
+				if m.born.IsZero() {
+					m.born = now
+				}
+				age := now.Sub(m.born)
+				if age < 0 {
+					age = 0
+				}
+				life := float32(age.Seconds() / pauseMarkerDriftDur.Seconds())
+				if life >= 1.0 {
+					continue
+				}
+				m.age = age
+				m.pos = pauseMarkerSpawnPos * (1.0 - life)
+				fade := float32(1.0)
+				if m.pos < pauseMarkerFadePos {
+					u := clamp01(m.pos / pauseMarkerFadePos)
+					fade = u * u * (3 - 2*u)
+				}
+				bloomT := clamp01(float32(age.Seconds() / pauseMarkerBloomDur.Seconds()))
+				blooming := !reduceMotion && age < pauseMarkerBloomDur
+				kept = append(kept, m)
+				live = append(live, activeMarker{
+					pos:      m.pos,
+					fade:     fade,
+					bloomT:   bloomT,
+					blooming: blooming,
+				})
+			}
+			markers = kept
+		}
+
+		if isActive && r.W > 0 && r.H > 0 && !reduceMotion {
 			p.AnimationFrame()
 		}
 
@@ -70,48 +237,245 @@ func WaveformView(
 			return
 		}
 
-		gap := float32(2.3)
-		totalGap := gap * float32(waveformBarCount-1)
-		barW := (r.W - totalGap) / float32(waveformBarCount)
-		if barW < 2.2 {
-			barW = 2.2
-		}
-		minBarH := float32(3.5)
-		maxBarH := max(r.H-2, minBarH)
 		centerY := r.Y + r.H/2
-
 		cStart := p.Theme().Resolve(gradStart)
 		cEnd := p.Theme().Resolve(gradEnd)
+		isDark := p.Theme().Dark
+
+		// Soft feathered ambient energy glow responding to active speech peak.
+		// Using concentric Oklab transparent-edge gradients avoids any hard pill edge.
+		nowSec := float64(now.UnixMilli()%60000) / 1000.0
+		breath := float32(0.5)
+		if !reduceMotion {
+			breath = float32(0.5 + 0.5*math.Sin(nowSec*2.85))
+		}
+		if activePeak > 0.04 {
+			haloEnergy := clamp01((activePeak-0.04)*0.96 + 0.06*breath)
+			haloMid := cStart.MixOklab(cEnd, 0.58)
+			baseAlpha := float32(0.08 + 0.14*activePeak)
+			if isDark {
+				baseAlpha = float32(0.11 + 0.18*activePeak)
+			}
+			// Two feathered horizontal+vertical bands yield a smooth diffuse aura with zero visible box.
+			for _, layer := range []struct {
+				wFrac float32
+				hPx   float32
+				aMul  float32
+			}{
+				{wFrac: 0.72 + 0.24*haloEnergy, hPx: 20.0 + 4.0*haloEnergy, aMul: 0.42},
+				{wFrac: 0.48 + 0.22*haloEnergy, hPx: 12.0 + 6.0*haloEnergy, aMul: 0.62},
+			} {
+				lw := r.W * layer.wFrac
+				lh := min(r.H, layer.hPx)
+				lx := r.X + (r.W-lw)/2
+				ly := centerY - lh/2
+				p.FillGradient(
+					ui.Rect{X: lx, Y: ly, W: lw, H: lh},
+					ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: style.Transparent, At: 0},
+							{Color: haloMid.Alpha(baseAlpha * layer.aMul * 0.45), At: 0.25},
+							{Color: cEnd.Alpha(baseAlpha * layer.aMul), At: 0.50},
+							{Color: haloMid.Alpha(baseAlpha * layer.aMul * 0.45), At: 0.75},
+							{Color: style.Transparent, At: 1},
+						},
+						Oklab: true,
+					},
+					lh/2,
+				)
+			}
+		}
+
+		gap := float32(2.0)
+		totalGap := gap * float32(waveformBarCount-1)
+		barW := (r.W - totalGap) / float32(waveformBarCount)
+		if barW < 2.0 {
+			barW = 2.0
+		}
+		minBarH := float32(3.4)
+		maxBarH := max(r.H-2.0, minBarH)
+
+		// Delicate tip highlight gives each rounded bar a luminous jewel-like cap.
+		tipMix := float32(0.16)
+		if isDark {
+			tipMix = 0.26
+		}
+		cTipBase := cEnd.MixOklab(style.RGB(255, 255, 255), tipMix)
 
 		for i := range waveformBarCount {
 			amp := clamp01(smoothed[i])
 			pos := float64(i) / float64(waveformBarCount-1)
 			// Tapered bell silhouette reminiscent of Dynamic Island voice bars.
-			env := float32(0.56 + 0.44*math.Pow(math.Sin(pos*math.Pi), 0.75))
-			h := minBarH + (maxBarH-minBarH)*amp*env
-			x := r.X + float32(i)*(barW+gap)
-			y := centerY - h/2
+			env := float32(0.50 + 0.50*math.Pow(math.Sin(pos*math.Pi), 0.72))
 
-			opacity := float32(0.42 + 0.58*amp)
-			// Blend horizontal position subtly across the spectrum gradient.
+			// Gentle idle breathing ripple when listening in silence (respects ReduceMotion).
+			idleRipple := float32(0)
+			if isActive && !reduceMotion && amp < 0.12 {
+				quietWeight := 1.0 - amp/0.12
+				wave := float32(0.5 + 0.5*math.Sin(nowSec*2.9-pos*4.6))
+				idleRipple = (0.35 + 1.15*wave) * env * quietWeight
+			}
+
+			h := minBarH + idleRipple + (maxBarH-minBarH)*amp*env
+			x := r.X + float32(i)*(barW+gap)
+			barCenterX := x + barW/2
+
+			opacity := float32(0.40 + 0.60*amp)
+			if isActive && !reduceMotion && amp < 0.12 {
+				quietWeight := 1.0 - amp/0.12
+				wave := float32(0.5 + 0.5*math.Sin(nowSec*2.9-pos*4.6))
+				opacity += 0.14 * wave * quietWeight
+				opacity = clamp01(opacity)
+			}
+
+			// Softly cradle nearby bars around each embedded emerald pause bead.
+			for _, m := range live {
+				mx := r.X + m.pos*r.W
+				dist := float32(math.Abs(float64(barCenterX - mx)))
+				if dist < 8.5 {
+					prox := float32(math.Exp(-float64((dist / 4.4) * (dist / 4.4))))
+					dodge := 0.52 * prox * m.fade
+					h = max(minBarH*0.85, h*(1.0-dodge))
+					opacity *= 1.0 - 0.34*prox*m.fade
+				}
+			}
+
+			y := centerY - h/2
+			barColTop := cTipBase.MixOklab(cStart, float32(0.08*(1.0-math.Sin(pos*math.Pi))))
+			barColMid := cEnd.MixOklab(cStart, float32(0.22*(1.0-math.Sin(pos*math.Pi))))
 			barRect := ui.Rect{X: x, Y: y, W: barW, H: h}
 			p.FillGradient(barRect, ui.LinearGradient{
-				From:  cEnd.Alpha(opacity),
-				To:    cStart.Alpha(opacity * 0.92),
+				Stops: []ui.GradientStop{
+					{Color: barColTop.Alpha(opacity), At: 0},
+					{Color: barColMid.Alpha(opacity * 0.96), At: 0.38},
+					{Color: cStart.Alpha(opacity * 0.88), At: 1},
+				},
 				Angle: 180,
 				Oklab: true,
 			}, barW/2)
 		}
+
+		// Draw embedded emerald pause beads floating on the waveform center axis.
+		if len(live) > 0 {
+			beadCore := p.Theme().Resolve(colorPauseBeadCore)
+			beadGlow := p.Theme().Resolve(colorPauseBeadGlow)
+			beadRim := p.Theme().Resolve(colorPauseBeadRim)
+			specular := style.RGB(255, 255, 255)
+
+			for _, m := range live {
+				if m.fade <= 0.01 {
+					continue
+				}
+				mx := r.X + m.pos*r.W
+				coreR := pauseMarkerCoreR
+
+				if m.blooming {
+					u := 1 - m.bloomT
+					ease := 1 - u*u*u
+					outerR := float32(3.6 + 6.4*ease)
+					outerA := (1 - m.bloomT) * 0.24 * m.fade
+					p.Fill(
+						ui.Rect{X: mx - outerR, Y: centerY - outerR, W: outerR * 2, H: outerR * 2},
+						beadGlow.Alpha(outerA),
+						outerR,
+					)
+					midR := float32(2.8 + 3.4*ease)
+					midA := (1 - m.bloomT) * 0.22 * m.fade
+					p.Fill(
+						ui.Rect{X: mx - midR, Y: centerY - midR, W: midR * 2, H: midR * 2},
+						beadGlow.Alpha(midA),
+						midR,
+					)
+					pop := float32(1.0 + 0.20*(1-min(m.bloomT*2.2, 1)))
+					coreR *= pop
+				}
+
+				// Soft steady ambient emerald halo so drifting beads glow gently.
+				steadyR := coreR + 2.0
+				steadyA := float32(0.22) * m.fade
+				if !isDark {
+					steadyA = 0.16 * m.fade
+				}
+				p.Fill(
+					ui.Rect{X: mx - steadyR, Y: centerY - steadyR, W: steadyR * 2, H: steadyR * 2},
+					beadGlow.Alpha(steadyA),
+					steadyR,
+				)
+
+				// Whisper-thin backing halo separates the pearl softly without a bullseye ring.
+				rimR := coreR + 0.75
+				rimA := float32(0.36) * m.fade
+				if !isDark {
+					rimA = 0.56 * m.fade
+				}
+				p.Fill(
+					ui.Rect{X: mx - rimR, Y: centerY - rimR, W: rimR * 2, H: rimR * 2},
+					beadRim.Alpha(rimA),
+					rimR,
+				)
+
+				// Core luminous emerald pearl + subtle top-left specular glint.
+				p.Fill(
+					ui.Rect{X: mx - coreR, Y: centerY - coreR, W: coreR * 2, H: coreR * 2},
+					beadCore.Alpha(0.98*m.fade),
+					coreR,
+				)
+				specR := float32(0.62)
+				p.Fill(
+					ui.Rect{X: mx - 0.62 - specR, Y: centerY - 0.62 - specR, W: specR * 2, H: specR * 2},
+					specular.Alpha(0.62*m.fade),
+					specR,
+				)
+			}
+		}
 	})
 
 	ui.Effect(func() {
-		isActive = active()
+		nextActive := active()
+		if nextActive && !wasActive {
+			// New recording session: reset visual AGC baseline and clear stale pause markers.
+			agc.reset()
+			markers = nil
+			lastPulse = 0
+		} else if !nextActive && wasActive {
+			agc.reset()
+			markers = nil
+			lastPulse = 0
+		}
+		wasActive = nextActive
+		isActive = nextActive
+
 		var raw []float32
 		if isActive {
 			raw = levels()
 		}
 		gradStart, gradEnd = gradient()
-		resampleLevels(raw, targets)
+		resampleLevelsWithAGC(raw, targets, &agc)
+
+		if preparedPulse != nil {
+			pulse := preparedPulse()
+			if !isActive || pulse <= 0 {
+				if pulse <= 0 {
+					markers = nil
+					lastPulse = 0
+				}
+			} else if pulse < lastPulse {
+				// Counter reset indicates a new session.
+				markers = []pauseMarker{{pos: pauseMarkerSpawnPos}}
+				lastPulse = pulse
+			} else if pulse > lastPulse {
+				lastPulse = pulse
+				markers = append(markers, pauseMarker{pos: pauseMarkerSpawnPos})
+				if len(markers) > pauseMarkerMaxCount {
+					markers = markers[len(markers)-pauseMarkerMaxCount:]
+				}
+			}
+		} else if len(markers) > 0 {
+			markers = nil
+			lastPulse = 0
+		}
+
 		el.Repaint()
 	})
 
@@ -153,10 +517,51 @@ func resampleLevels(src, dst []float32) {
 	}
 }
 
-const (
-	waveformFloorDB = -48.0
-	waveformGamma   = 1.25
-)
+func resampleLevelsWithAGC(src, dst []float32, agc *waveformAGC) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if agc == nil {
+		resampleLevels(src, dst)
+		return
+	}
+	if len(src) == 0 {
+		for i := range dst {
+			dst[i] = 0.06
+		}
+		return
+	}
+	if len(src) > n {
+		src = src[len(src)-n:]
+	}
+	framePeak := float32(0)
+	for _, v := range src {
+		if v == v && v > framePeak {
+			framePeak = v
+		}
+	}
+	agc.observe(framePeak)
+	if len(src) == 1 {
+		v := agc.apply(src[0])
+		for i := range dst {
+			dst[i] = v
+		}
+		return
+	}
+	last := len(src) - 1
+	for i := range dst {
+		pos := float32(i) * float32(last) / float32(n-1)
+		lo := int(pos)
+		hi := lo + 1
+		if hi > last {
+			hi = last
+		}
+		frac := pos - float32(lo)
+		v := src[lo]*(1-frac) + src[hi]*frac
+		dst[i] = agc.apply(v)
+	}
+}
 
 // displayWaveformLevel maps linear microphone RMS [0, 1] onto a perceptual
 // dBFS curve so un-AGC'd speech (e.g. Android VOICE_RECOGNITION or distant Mac

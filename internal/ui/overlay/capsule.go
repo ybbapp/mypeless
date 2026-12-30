@@ -532,10 +532,17 @@ func renderCapsuleListening(
 				})
 
 				PulseDot(modeAccent, audible.Get)
-				WaveformView(
+				WaveformViewWithPauseMarkers(
 					levels.Get,
 					isListening,
 					modeGrad,
+					func() int {
+						s := snapSig.Get()
+						if s.Settings.LiveStreamingEnabled() {
+							return 0
+						}
+						return s.Capsule.PreparedChunkPulse
+					},
 				)
 
 				ui.Text(func() string {
@@ -554,8 +561,6 @@ func renderCapsuleListening(
 						style.MinWidth(38),
 						style.TextAlign(style.End),
 					)
-
-				capsulePreparedChunksDots(tr, snapSig, lang)
 			})
 		})
 

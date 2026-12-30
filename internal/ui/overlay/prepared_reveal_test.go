@@ -66,27 +66,6 @@ func saveCapsuleShotPNG(t *testing.T, tester *ui.Tester, name string) {
 	}
 }
 
-func TestPreparedDotsSpecAndOverflow(t *testing.T) {
-	cases := []struct {
-		count    int
-		dots     int
-		overflow string
-	}{
-		{0, 0, ""},
-		{1, 1, ""},
-		{2, 2, ""},
-		{5, 5, ""},
-		{6, 5, "·6"},
-		{12, 5, "·12"},
-	}
-	for _, tc := range cases {
-		dots, ov := preparedDotsSpec(tc.count)
-		if dots != tc.dots || ov != tc.overflow {
-			t.Fatalf("preparedDotsSpec(%d) = (%d, %q), want (%d, %q)", tc.count, dots, ov, tc.dots, tc.overflow)
-		}
-	}
-}
-
 func TestFinalRevealTimelineProgression(t *testing.T) {
 	var tl *ui.Timeline
 	var opacity, sweep *ui.Memo[float32]
@@ -112,7 +91,8 @@ func TestCapsulePreparedChunkPulseCompactAndFinalReveal(t *testing.T) {
 	baseGoroutines := runtime.NumGoroutine()
 	waveLevels := []float32{0.18, 0.42, 0.78, 0.94, 0.68, 0.52, 0.88, 0.74, 0.40, 0.62, 0.85, 0.56, 0.34, 0.48}
 
-	// 1. Default mode (LiveStreaming=false): stays 46px compact, triggers glowing micro-dots on PreparedChunkPulse.
+	// 1. Default mode (LiveStreaming=false): stays 46px compact, embeds emerald pause bead directly
+	// inside the waveform (no standalone capsule.preparedChunksLabel or ·N overflow digits).
 	for _, dark := range []bool{true, false} {
 		settings := domain.DefaultSettings()
 		settings.Language = domain.LanguageChinese
@@ -145,32 +125,34 @@ func TestCapsulePreparedChunkPulseCompactAndFinalReveal(t *testing.T) {
 		tester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, float32(capsuleCompactHeight), ui.TesterOptions{Dark: dark})
 		waitUntil(t, tester, time.Second, func() bool { return tester.HasExactText("00:12") })
 
-		// No prepared dots yet before first pause chunk.
-		if _, found := tester.Find("已后台预识"); found {
-			t.Fatal("prepared dots should stay hidden when PreparedChunks == 0")
+		waveRect, ok := tester.Find("Waveform")
+		if !ok {
+			t.Fatal("Waveform element not found")
+		}
+		if waveRect.W != waveformDefaultWidth {
+			t.Fatalf("expected widened waveform width %.1f, got %.1f", waveformDefaultWidth, waveRect.W)
 		}
 
-		// Publish 2 prepared chunks with pulse=2 -> dot indicator appears with accessible label, zero verbose text.
+		// Publish 2 prepared chunks with pulse=2 -> NO standalone green dot indicator or overflow text.
 		ctrl.Publish(func(s *domain.AppSnapshot) {
 			s.Capsule.PreparedChunks = 2
 			s.Capsule.PreparedChunkPulse = 2
 			s.Capsule.Duration = 16 * time.Second
 		})
 		waitUntil(t, tester, time.Second, func() bool {
-			_, ok := tester.AccessNamed("已后台预识 2 段")
-			return ok && tester.HasExactText("00:16")
+			return tester.HasExactText("00:16")
 		})
-		if dotsRect, ok := tester.Find("已后台预识 2 段"); !ok || dotsRect.W > 56 {
-			t.Fatalf("expected compact micro-dot indicator (width <= 56px), ok=%v rect=%+v", ok, dotsRect)
+		if _, found := tester.AccessNamed("已后台预识 2 段"); found {
+			t.Fatal("standalone prepared chunks dot indicator must not be rendered next to timer")
 		}
-		if tester.HasText("已后台识别") {
-			t.Fatalf("compact pill must not render verbose engineering copy, texts=%v", tester.Texts())
+		if tester.HasText("已后台识别") || tester.HasText("·2") {
+			t.Fatalf("compact pill must not render standalone chunk labels/digits, texts=%v", tester.Texts())
 		}
 		if _, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); h != capsuleCompactHeight {
 			t.Fatalf("prepared chunks must preserve compact height %d, got %d", capsuleCompactHeight, h)
 		}
 
-		// Peak pulse frame (~110ms) vs settled frame (~700ms).
+		// Embedded pause bead bloom frame (~110ms) vs settled/drifted frame (~760ms).
 		tester.Advance(110 * time.Millisecond)
 		peakImg := cloneCapsuleRGBA(tester.Image())
 		if dark {
@@ -181,19 +163,21 @@ func TestCapsulePreparedChunkPulseCompactAndFinalReveal(t *testing.T) {
 		tester.Advance(650 * time.Millisecond)
 		settledImg := cloneCapsuleRGBA(tester.Image())
 		if diff := countCapsulePixelDiffs(peakImg, settledImg); diff < 25 {
-			t.Fatalf("expected PreparedChunkPulse glow animation to visibly change pixels (dark=%v), got %d diffs", dark, diff)
+			t.Fatalf("expected embedded pause bead animation to visibly change pixels (dark=%v), got %d diffs", dark, diff)
 		}
 
-		// Overflow (>5 chunks) renders compact micro-tag without clipping.
+		// Overflow (>5 chunks) never renders compact ·7 standalone tag.
 		ctrl.Publish(func(s *domain.AppSnapshot) {
 			s.Capsule.PreparedChunks = 7
 			s.Capsule.PreparedChunkPulse = 7
 		})
-		waitUntil(t, tester, time.Second, func() bool {
-			_, ok := tester.AccessNamed("已后台预识 7 段")
-			return ok
-		})
 		tester.Advance(120 * time.Millisecond)
+		if _, found := tester.AccessNamed("已后台预识 7 段"); found {
+			t.Fatal("standalone overflow indicator must not be rendered")
+		}
+		if tester.HasText("·7") {
+			t.Fatalf("compact pill must not render ·7 overflow text, texts=%v", tester.Texts())
+		}
 		assertCleanReactivity(t, tester)
 	}
 
