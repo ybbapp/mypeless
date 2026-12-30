@@ -10,14 +10,17 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 type screenTrack struct {
-	track *webrtc.TrackLocalStaticRTP
-	codec domain.ScreenCodec
-	level int
+	track     *webrtc.TrackLocalStaticRTP
+	codec     domain.ScreenCodec
+	level     int
+	sequencer rtp.Sequencer
+	rtpClock  *screenRTPClock
 }
 
 type levelStreamer interface {
@@ -179,7 +182,12 @@ func (s *Service) reserveScreen(p *peer) error {
 				if err != nil {
 					return err
 				}
-				video := screenTrack{track: track, codec: domain.ScreenCodecHEVC}
+				video := screenTrack{
+					track:     track,
+					codec:     domain.ScreenCodecHEVC,
+					sequencer: rtp.NewRandomSequencer(),
+					rtpClock:  newScreenRTPClock(),
+				}
 				if mime == webrtc.MimeTypeH264 {
 					video.codec = domain.ScreenCodecH264
 					video.level = h264Level(codec.SDPFmtpLine)
@@ -728,7 +736,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		})
 	}
 	video := p.video
-	pacer := newScreenPacer(ctx, video.track, video.codec, func() {
+	pacer := newScreenPacer(ctx, video.track, video.codec, video.sequencer, video.rtpClock, func() {
 		if ctx.Err() == nil {
 			streamer.RequestKeyframe()
 		}
