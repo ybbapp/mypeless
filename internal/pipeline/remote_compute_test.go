@@ -1580,3 +1580,165 @@ func TestRemoteSharedStreamPauseCancelCleanShutdown(t *testing.T) {
 	}()
 	awaitValue(t, done)
 }
+
+func TestRemoteStreamPauseChunkerPreservesLiveLevels(t *testing.T) {
+	// Speech(3s) + pause(0.5s) + Speech(2s) using realistic phone-mic VOICE_RECOGNITION
+	// amplitude (~0.05 peak / ~0.035 RMS), PauseChunkASR=true, LiveStreaming=false.
+	var all []float32
+	all = append(all, makePauseTone(3.0, 0.05)...)
+	all = append(all, makePauseTone(0.5, 0.0)...)
+	all = append(all, makePauseTone(2.0, 0.05)...)
+	allPCM := make([]byte, len(all)*2)
+	for i, s := range all {
+		binary.LittleEndian.PutUint16(allPCM[i*2:], uint16(int16(s*32767)))
+	}
+
+	var calls atomic.Int32
+	engine := &fakeSTTEngine{
+		id: domain.STTSGLangOmni,
+		fn: func(_ context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			if calls.Add(1) == 1 {
+				return domain.Transcription{Text: "第一段预识", Language: "zh"}, nil
+			}
+			return domain.Transcription{Text: "第二段收尾", Language: "zh"}, nil
+		},
+	}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:             &fakeAudio{},
+		Native:            &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 101}},
+		SuccessResetDelay: 50 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR-1.7B-4bit"}
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+		s.AutoPolish = false
+	})
+
+	chunks := make(chan []byte, 256)
+	var obsMu sync.Mutex
+	var maxLevelBeforePrepared, maxLevelAfterPrepared float32
+	var sawPreparedWithLevels, clearedAfterPrepared bool
+	var sawNonZero bool
+	stopObs := make(chan struct{})
+	obsDone := make(chan struct{})
+	go func() {
+		defer close(obsDone)
+		for {
+			select {
+			case <-stopObs:
+				return
+			case snap, ok := <-sub:
+				if !ok {
+					return
+				}
+				cs := snap.Capsule
+				if cs.Phase != domain.CapsuleListening {
+					continue
+				}
+				var mx float32
+				for _, v := range cs.Levels {
+					if v > mx {
+						mx = v
+					}
+				}
+				obsMu.Lock()
+				if mx > 0.01 {
+					sawNonZero = true
+				}
+				if cs.PreparedChunks == 0 {
+					if mx > maxLevelBeforePrepared {
+						maxLevelBeforePrepared = mx
+					}
+				} else {
+					if mx > maxLevelAfterPrepared {
+						maxLevelAfterPrepared = mx
+					}
+					if mx > 0.01 {
+						sawPreparedWithLevels = true
+					} else if sawNonZero {
+						clearedAfterPrepared = true
+					}
+				}
+				obsMu.Unlock()
+			}
+		}
+	}()
+
+	done := make(chan struct {
+		res     domain.ComputeResult
+		outcome domain.RemoteInjectOutcome
+		err     error
+	}, 1)
+	go func() {
+		res, out, err := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{DeviceName: "MEIZU 21 Pro", SessionID: "meizu-pause-levels"},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks,
+			nil,
+			func(context.Context, string) (domain.InjectionResult, error) {
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			},
+		)
+		done <- struct {
+			res     domain.ComputeResult
+			outcome domain.RemoteInjectOutcome
+			err     error
+		}{res, out, err}
+	}()
+
+	// Stream 100ms PCM frames while letting the controller publish live levels & prepared chunks.
+	const stepBytes = 3200
+	for off := 0; off < len(allPCM); off += stepBytes {
+		end := min(off+stepBytes, len(allPCM))
+		chunks <- allPCM[off:end]
+		if off%(stepBytes*4) == 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctrl.Snapshot().Capsule.PreparedChunks >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cs := ctrl.Snapshot().Capsule
+	if cs.PreparedChunks < 1 {
+		close(chunks)
+		close(stopObs)
+		<-obsDone
+		t.Fatalf("expected PreparedChunks >= 1 before stop, got capsule=%+v", cs)
+	}
+	if cs.MicDeviceName != "MEIZU 21 Pro" || cs.AudioSource != "lan" || cs.STTRoute != "local" {
+		close(chunks)
+		close(stopObs)
+		<-obsDone
+		t.Fatalf("unexpected capsule metadata: %+v", cs)
+	}
+	// Push more audible frames after PreparedChunks >= 1 to verify levels keep flowing.
+	extra := makePauseTone(0.4, 0.05)
+	extraPCM := make([]byte, len(extra)*2)
+	for i, s := range extra {
+		binary.LittleEndian.PutUint16(extraPCM[i*2:], uint16(int16(s*32767)))
+	}
+	chunks <- extraPCM
+	time.Sleep(80 * time.Millisecond)
+
+	close(chunks)
+	out := <-done
+	close(stopObs)
+	<-obsDone
+
+	if out.err != nil || !out.outcome.Injected {
+		t.Fatalf("RunRemoteStream failed: %+v", out)
+	}
+	obsMu.Lock()
+	defer obsMu.Unlock()
+	if maxLevelBeforePrepared < 0.02 || maxLevelAfterPrepared < 0.02 || !sawPreparedWithLevels || clearedAfterPrepared {
+		t.Fatalf("levels lost or flat during pause-chunk listening: before=%.4f after=%.4f sawPreparedWithLevels=%v clearedAfterPrepared=%v",
+			maxLevelBeforePrepared, maxLevelAfterPrepared, sawPreparedWithLevels, clearedAfterPrepared)
+	}
+}
+

@@ -130,7 +130,7 @@ func resampleLevels(src, dst []float32) {
 		return
 	}
 	if len(src) == 1 {
-		v := clamp01(src[0])
+		v := displayWaveformLevel(src[0])
 		for i := range dst {
 			dst[i] = v
 		}
@@ -149,12 +149,34 @@ func resampleLevels(src, dst []float32) {
 		}
 		frac := pos - float32(lo)
 		v := src[lo]*(1-frac) + src[hi]*frac
-		dst[i] = clamp01(v)
+		dst[i] = displayWaveformLevel(v)
 	}
 }
 
+const (
+	waveformFloorDB = -48.0
+	waveformGamma   = 1.25
+)
+
+// displayWaveformLevel maps linear microphone RMS [0, 1] onto a perceptual
+// dBFS curve so un-AGC'd speech (e.g. Android VOICE_RECOGNITION or distant Mac
+// mics at 0.02–0.08 RMS) animates visibly while room noise stays calm and loud
+// peaks retain contour without flattening at 1.0.
+func displayWaveformLevel(raw float32) float32 {
+	if raw != raw || raw <= 0 {
+		return 0
+	}
+	v := clamp01(raw)
+	db := 20.0 * math.Log10(float64(v))
+	if db <= waveformFloorDB {
+		return 0
+	}
+	norm := clamp01(float32((db - waveformFloorDB) / (-waveformFloorDB)))
+	return clamp01(float32(math.Pow(float64(norm), waveformGamma)))
+}
+
 func clamp01(v float32) float32 {
-	if v < 0 {
+	if v != v || v < 0 {
 		return 0
 	}
 	if v > 1 {
