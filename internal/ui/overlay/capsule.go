@@ -554,6 +554,8 @@ func renderCapsuleListening(
 						style.MinWidth(38),
 						style.TextAlign(style.End),
 					)
+
+				capsulePreparedChunksDots(tr, snapSig, lang)
 			})
 		})
 
@@ -1100,6 +1102,19 @@ func renderCapsulePolishing(
 				},
 				showCursor: isStreaming,
 				revealLive: isStreaming,
+				smoothReveal: func() bool {
+					return !snapSig.Get().Settings.LiveStreamingEnabled()
+				},
+				smoothRevealTrigger: func() int {
+					cs := snapSig.Get().Capsule
+					if strings.TrimSpace(cs.PolishedText) != "" {
+						return 2
+					}
+					if strings.TrimSpace(cs.PartialText) != "" {
+						return 1
+					}
+					return 0
+				},
 				cursorCol: func() style.Color {
 					if isTranslate() {
 						return colorTranslateTagFg
@@ -1136,9 +1151,11 @@ type transcriptPaneSpec struct {
 	textFn          func() string
 	textCol         func() style.Color
 	oldCol          func() style.Color
-	showCursor      func() bool
-	cursorCol       func() style.Color
-	revealLive      func() bool
+	showCursor          func() bool
+	cursorCol           func() style.Color
+	revealLive          func() bool
+	smoothReveal        func() bool
+	smoothRevealTrigger func() int
 }
 
 func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
@@ -1369,18 +1386,97 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			})
 		}
 
-		// Bottom Live 3-Line Carriage viewport (always <= 3 lines, crisp active ink).
-		ui.Box().Style(
-			style.Overflow(style.Clip),
-			style.Align(style.Stretch),
-			style.Dynamic(func() style.Attr {
-				n := min(len(carriageLinesMemo.Get()), capsuleTranscriptMaxLines)
-				if n <= 0 {
-					return style.Height(0)
+	var revealTL *ui.Timeline
+	var revealOpacity *ui.Memo[float32]
+	var revealSweep *ui.Memo[float32]
+	if spec.smoothReveal != nil {
+		revealTL, revealOpacity, revealSweep = newFinalRevealTimeline()
+		triggerFn := spec.smoothRevealTrigger
+		if triggerFn == nil {
+			triggerFn = func() int {
+				if strings.TrimSpace(rawTextFn()) != "" {
+					return 1
 				}
-				return style.Height(float32(n)*capsuleTranscriptLineH + float32(n-1)*capsuleTranscriptLineGap)
-			}),
-		).Children(func() {
+				return 0
+			}
+		}
+		lastTrigger := 0
+		if ui.Untrack(spec.smoothReveal) {
+			if initTrig := ui.Untrack(triggerFn); initTrig > 0 {
+				lastTrigger = initTrig
+				revealTL.Restart()
+			}
+		}
+		ui.Watch(triggerFn, func(next, _ int) {
+			if !spec.smoothReveal() {
+				lastTrigger = next
+				return
+			}
+			if next > lastTrigger {
+				lastTrigger = next
+				revealTL.Restart()
+			} else if next == 0 {
+				lastTrigger = 0
+				revealTL.Pause()
+			}
+		})
+	}
+
+	// Bottom Live 3-Line Carriage viewport (always <= 3 lines, crisp active ink).
+	carriageBox := ui.Box().Style(
+		style.Overflow(style.Clip),
+		style.Align(style.Stretch),
+		style.Dynamic(func() style.Attr {
+			n := min(len(carriageLinesMemo.Get()), capsuleTranscriptMaxLines)
+			var h style.Attr
+			if n <= 0 {
+				h = style.Height(0)
+			} else {
+				h = style.Height(float32(n)*capsuleTranscriptLineH + float32(n-1)*capsuleTranscriptLineGap)
+			}
+			if revealOpacity != nil && spec.smoothReveal != nil && spec.smoothReveal() {
+				return style.Of(h, style.Opacity(revealOpacity.Get()))
+			}
+			return h
+		}),
+	)
+	if revealSweep != nil {
+		carriageBox.Draw(func(p *ui.Painter, r ui.Rect) {
+			if spec.smoothReveal == nil || !spec.smoothReveal() || revealTL == nil || revealTL.Settled() || p.ReduceMotion() {
+				return
+			}
+			t := revealSweep.Get()
+			if t <= 0 || t >= 1 || r.W <= 0 || r.H <= 0 {
+				return
+			}
+			bandW := max(84, r.W*0.42)
+			cx := r.X - bandW*0.35 + (r.W+bandW*0.7)*t
+			env := float32(math.Sin(float64(t) * math.Pi))
+			tint := p.Theme().Resolve(colorFinalRevealSweep)
+			p.Clip(r, 6, func() {
+				p.FillGradient(
+					ui.Rect{X: cx - bandW/2, Y: r.Y, W: bandW, H: r.H},
+					ui.LinearGradient{
+						Angle: 90,
+						Stops: []ui.GradientStop{
+							{Color: style.Transparent, At: 0},
+							{Color: tint.Alpha(env * 0.42), At: 0.28},
+							{Color: tint.Alpha(env), At: 0.50},
+							{Color: tint.Alpha(env * 0.42), At: 0.72},
+							{Color: style.Transparent, At: 1},
+						},
+						Oklab: true,
+					},
+					0,
+				)
+			})
+		})
+		ui.Effect(func() {
+			_ = revealSweep.Get()
+			carriageBox.Repaint()
+		})
+	}
+	carriageBox.Children(func() {
 			ui.Column().Style(
 				style.Align(style.Stretch),
 				style.Gap(capsuleTranscriptLineGap),

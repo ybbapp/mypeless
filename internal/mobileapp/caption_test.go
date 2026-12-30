@@ -235,3 +235,82 @@ func TestCaptionBaseLinesUnaffectedByCursorBlinkAndWidthBudget(t *testing.T) {
 		t.Fatalf("unexpected width column budgets: narrow=%d wide=%d", narrow, wide)
 	}
 }
+
+func TestCaptionPreparedChunksPulseAndOverflow(t *testing.T) {
+	cases := []struct {
+		count    int
+		dots     int
+		overflow string
+	}{
+		{0, 0, ""},
+		{1, 1, ""},
+		{3, 3, ""},
+		{5, 5, ""},
+		{6, 5, "·6"},
+		{12, 5, "·12"},
+	}
+	for _, tc := range cases {
+		dots, ov := preparedDotsSpec(tc.count)
+		if dots != tc.dots || ov != tc.overflow {
+			t.Fatalf("preparedDotsSpec(%d) = (%d, %q), want (%d, %q)", tc.count, dots, ov, tc.dots, tc.overflow)
+		}
+	}
+
+	var st captionState
+	now := time.Unix(8000, 0)
+
+	// Zero chunks stay hidden.
+	st.receive(event{Type: "caption", Phase: "listening"}, now)
+	if st.showPreparedDots() {
+		t.Fatal("prepared dots must stay hidden when preparedChunks == 0")
+	}
+
+	// Receiving pulse=1 starts 560ms breathing pulse while listening.
+	st.receive(event{Type: "caption", Phase: "listening", PreparedChunks: 2, PreparedChunkPulse: 1}, now)
+	if !st.showPreparedDots() || st.preparedChunks != 2 {
+		t.Fatalf("expected 2 prepared dots visible, got show=%v count=%d", st.showPreparedDots(), st.preparedChunks)
+	}
+	if p, pulsing := st.preparedPulseProgress(now); !pulsing || p != 0 {
+		t.Fatalf("expected pulse start at t=0, got p=%.3f pulsing=%v", p, pulsing)
+	}
+	mid := now.Add(200 * time.Millisecond)
+	changed, more := st.step(mid)
+	if !changed || !more {
+		t.Fatalf("expected active pulse frame at 200ms, changed=%v more=%v", changed, more)
+	}
+	if p, pulsing := st.preparedPulseProgress(mid); !pulsing || p <= 0.3 || p >= 0.4 {
+		t.Fatalf("expected mid-pulse progress ~0.357, got p=%.3f pulsing=%v", p, pulsing)
+	}
+
+	// Settles cleanly after 560ms.
+	end := now.Add(preparedChunkPulseDur + 10*time.Millisecond)
+	changed, _ = st.step(end)
+	if !changed {
+		t.Fatal("expected settled transition repaint after pulse duration")
+	}
+	if _, pulsing := st.preparedPulseProgress(end); pulsing {
+		t.Fatal("expected pulse to settle after 560ms")
+	}
+
+	// Same pulse does not re-trigger; incremented pulse restarts timer.
+	st.receive(event{Type: "caption", Phase: "listening", PreparedChunks: 7, PreparedChunkPulse: 1}, end)
+	if _, pulsing := st.preparedPulseProgress(end); pulsing {
+		t.Fatal("unchanged pulse must not restart glow")
+	}
+	st.receive(event{Type: "caption", Phase: "listening", PreparedChunks: 7, PreparedChunkPulse: 2}, end)
+	if _, pulsing := st.preparedPulseProgress(end); !pulsing {
+		t.Fatal("incremented pulse must restart glow")
+	}
+	if lbl := st.preparedDotsLabel("zh"); lbl != "已后台预识 7 段" {
+		t.Fatalf("unexpected zh label: %q", lbl)
+	}
+	if lbl := st.preparedDotsLabel("en"); lbl != "7 segments ready" {
+		t.Fatalf("unexpected en label: %q", lbl)
+	}
+
+	// Leaving listening clears dots.
+	st.receive(event{Type: "caption", Phase: "transcribing", PreparedChunks: 7, PreparedChunkPulse: 2}, end)
+	if st.showPreparedDots() || st.preparedChunks != 0 {
+		t.Fatalf("expected prepared dots cleared on transcribing, got show=%v count=%d", st.showPreparedDots(), st.preparedChunks)
+	}
+}

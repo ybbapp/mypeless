@@ -361,6 +361,45 @@ func TestSendCaption(t *testing.T) {
 	}
 }
 
+func TestCaptionUpdatePreparedChunksBackwardCompat(t *testing.T) {
+	// Zero values are omitted so legacy clients see unchanged payloads.
+	base, err := json.Marshal(CaptionUpdate{Type: "caption", Phase: "listening"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(base), "preparedChunks") || strings.Contains(string(base), "preparedChunkPulse") {
+		t.Fatalf("zero prepared fields must be omitted, got %s", base)
+	}
+
+	// Non-zero values round-trip cleanly.
+	withDots := CaptionUpdate{
+		Type:               "caption",
+		Phase:              "listening",
+		PreparedChunks:     3,
+		PreparedChunkPulse: 5,
+	}
+	data, err := json.Marshal(withDots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded CaptionUpdate
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.PreparedChunks != 3 || decoded.PreparedChunkPulse != 5 {
+		t.Fatalf("round-trip mismatch: %+v", decoded)
+	}
+
+	// Decoding legacy JSON lacking the new fields succeeds with zero defaults.
+	var legacy CaptionUpdate
+	if err := json.Unmarshal([]byte(`{"type":"caption","phase":"listening","partialText":"你好","canSkipPolish":false}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Phase != "listening" || legacy.PartialText != "你好" || legacy.PreparedChunks != 0 || legacy.PreparedChunkPulse != 0 {
+		t.Fatalf("unexpected legacy decode: %+v", legacy)
+	}
+}
+
 func TestPhoneMicPairingPCMAndControl(t *testing.T) {
 	l := newLoopback(t)
 	phone := newSender(t)

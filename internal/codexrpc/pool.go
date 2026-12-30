@@ -986,6 +986,7 @@ type CodexPool struct {
 
 	mu          sync.Mutex
 	proc        *codexProcess
+	starting    chan struct{}
 	lastUsed    time.Time
 	idleTimer   *time.Timer
 	activeCalls int
@@ -1137,20 +1138,51 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 	}, nil
 }
 
-func (pool *CodexPool) ensureProcess(ctx context.Context) (*codexProcess, error) {
-	pool.mu.Lock()
-	if pool.closed {
-		pool.mu.Unlock()
-		return nil, ErrCodexUnavailable
-	}
-	if pool.proc != nil && pool.proc.alive() {
-		proc := pool.proc
-		pool.lastUsed = time.Now()
-		pool.mu.Unlock()
-		return proc, nil
-	}
-	pool.mu.Unlock()
+// Warmup initializes the app-server without opening a thread or starting a turn.
+func (pool *CodexPool) Warmup(ctx context.Context) error {
+	defer pool.beginCall()()
+	_, err := pool.ensureProcess(ctx)
+	return err
+}
 
+func (pool *CodexPool) ensureProcess(ctx context.Context) (*codexProcess, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pool.mu.Lock()
+		if pool.closed {
+			pool.mu.Unlock()
+			return nil, ErrCodexUnavailable
+		}
+		if pool.proc != nil && pool.proc.alive() {
+			proc := pool.proc
+			pool.lastUsed = time.Now()
+			pool.mu.Unlock()
+			return proc, nil
+		}
+		if pending := pool.starting; pending != nil {
+			pool.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-pending:
+				continue
+			}
+		}
+		pool.starting = make(chan struct{})
+		pool.mu.Unlock()
+		defer func() {
+			pool.mu.Lock()
+			close(pool.starting)
+			pool.starting = nil
+			pool.mu.Unlock()
+		}()
+		return pool.startProcess(ctx)
+	}
+}
+
+func (pool *CodexPool) startProcess(ctx context.Context) (*codexProcess, error) {
 	binary := pool.cfg.resolveBinary()
 	if binary == "" {
 		return nil, fmt.Errorf("%w: binary not found", ErrCodexUnavailable)
@@ -1177,12 +1209,6 @@ func (pool *CodexPool) ensureProcess(ctx context.Context) (*codexProcess, error)
 		pool.mu.Unlock()
 		_ = proc.close()
 		return nil, ErrCodexUnavailable
-	}
-	if pool.proc != nil && pool.proc.alive() {
-		existing := pool.proc
-		pool.mu.Unlock()
-		_ = proc.close()
-		return existing, nil
 	}
 	pool.proc = proc
 	pool.lastUsed = time.Now()
@@ -1255,16 +1281,16 @@ func (pool *CodexPool) Close() error {
 
 // Thread represents one isolated ephemeral thread over the pooled subprocess.
 type Thread struct {
-	sequence       uint64
-	turnNumber     int
-	historyStore   domain.HarnessHistoryStore
-	historyWrites  sync.WaitGroup
-	rotationReason string
-	pool           *CodexPool
-	proc           *codexProcess
-	threadID       string
-	model          string
-	effort         string
+	sequence          uint64
+	turnNumber        int
+	historyStore      domain.HarnessHistoryStore
+	historyWrites     sync.WaitGroup
+	rotationReason    string
+	pool              *CodexPool
+	proc              *codexProcess
+	threadID          string
+	model             string
+	effort            string
 	prevTotal         codexTokenCounts
 	usageGap          bool
 	initPromptTokens  int64

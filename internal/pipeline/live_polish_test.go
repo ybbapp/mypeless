@@ -72,6 +72,7 @@ func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liv
 	native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "test.editor"}}
 	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}}, Native: native, LLM: client}, engine, func(settings *domain.Settings) {
 		settings.AutoPolish = true
+		settings.LiveStreaming = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 	})
 	// Disable production live-polish guardrails for fast unit tests of orthogonal
@@ -437,6 +438,7 @@ func TestLivePolishShortSpeechDebounceAndStopNoRace(t *testing.T) {
 		Clock:      clock,
 	}, engine, func(settings *domain.Settings) {
 		settings.AutoPolish = true
+		settings.LiveStreaming = true
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-test"}
 	})

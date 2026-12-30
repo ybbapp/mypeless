@@ -51,8 +51,8 @@ func TestOmniAdaptiveVADQuietHighSNRMic(t *testing.T) {
 	// Simulate quiet high-SNR mic: noise floor ~0.00003, speech ~0.0045 (peak < 0.010).
 	// Place a real 0.8s pause at [17.6s, 18.4s] (midpoint 18.0s), NOT at the 15.00s geometric midpoint.
 	pcm := makeQuietMicRecordingPCM(26.0, 17.6, 0.8, 0.00003, 0.0045)
-	series := omniWindowRMSSeries(pcm)
-	vad := omniComputeAdaptiveVAD(series)
+	series := testOmniWindowRMSSeries(pcm)
+	vad := ComputeAdaptiveVAD(series)
 
 	if vad.AllSilent {
 		t.Fatalf("quiet high-SNR speech misclassified as AllSilent: %+v", vad)
@@ -69,7 +69,7 @@ func TestOmniAdaptiveVADQuietHighSNRMic(t *testing.T) {
 	pauseMin := int(0.3 * omniSampleRate)
 	window := int(0.1 * omniSampleRate)
 
-	cut, ok := omniFindPieceCutWithVAD(pcm[:20*omniSampleRate*2], lo, hi, pauseMin, window, vad)
+	cut, ok := testOmniFindPieceCut(pcm[:20*omniSampleRate*2], lo, hi, pauseMin, window, vad)
 	if !ok {
 		t.Fatal("expected piece cut at real pause")
 	}
@@ -80,13 +80,13 @@ func TestOmniAdaptiveVADQuietHighSNRMic(t *testing.T) {
 
 	// Voiced quiet-mic tail after cut [18.0s, 26.0s] must NOT be classified as silent.
 	tail := pcm[cut*2:]
-	if omniSilentTail(tail, vad) {
+	if testOmniSilentTail(tail, vad) {
 		t.Fatalf("quiet-mic voiced tail falsely marked silent (vad=%+v)", vad)
 	}
 
 	// Trailing 2s pure noise floor after quiet-mic speech MUST still be skipped as silent.
 	silentTail := convertChunkToPCM16(makeQuietToneChunk(2.0, 0.00003))
-	if !omniSilentTail(silentTail, vad) {
+	if !testOmniSilentTail(silentTail, vad) {
 		t.Fatalf("2s pure noise tail after quiet-mic speech should be silent (vad=%+v)", vad)
 	}
 }
@@ -101,16 +101,16 @@ func TestOmniAdaptiveVADTrueSilenceGuardrail(t *testing.T) {
 			noiseRMS[i] = 0.00005
 		}
 	}
-	vad := omniComputeAdaptiveVAD(noiseRMS)
+	vad := ComputeAdaptiveVAD(noiseRMS)
 	if !vad.AllSilent {
 		t.Fatalf("pure noise floor should trigger AllSilent guardrail: %+v", vad)
 	}
-	if !omniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.5, 0.00005)), vad) {
+	if !testOmniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.5, 0.00005)), vad) {
 		t.Fatal("AllSilent VAD must treat noise tail as silent")
 	}
 
 	// Zero-amplitude silence -> AllSilent=true.
-	zeroVAD := omniComputeAdaptiveVAD(omniWindowRMSSeries(convertChunkToPCM16(makeSilentChunk(2.0))))
+	zeroVAD := ComputeAdaptiveVAD(testOmniWindowRMSSeries(convertChunkToPCM16(makeSilentChunk(2.0))))
 	if !zeroVAD.AllSilent {
 		t.Fatalf("zero silence should trigger AllSilent: %+v", zeroVAD)
 	}
@@ -126,19 +126,19 @@ func TestOmniAdaptiveVADHighGainLoudMic(t *testing.T) {
 			rms[i] = 0.12
 		}
 	}
-	vad := omniComputeAdaptiveVAD(rms)
+	vad := ComputeAdaptiveVAD(rms)
 	if vad.AllSilent {
 		t.Fatalf("loud mic should not be AllSilent: %+v", vad)
 	}
-	if vad.Threshold != omniAdaptiveMaxThreshold {
-		t.Fatalf("loud mic threshold = %.5f, want upper cap %.5f", vad.Threshold, omniAdaptiveMaxThreshold)
+	if vad.Threshold != adaptiveMaxThreshold {
+		t.Fatalf("loud mic threshold = %.5f, want upper cap %.5f", vad.Threshold, adaptiveMaxThreshold)
 	}
 
 	// Ambient noise (0.0071) is still skipped as silent; loud speech (0.08) is voiced.
-	if !omniSilentTail(convertChunkToPCM16(makeAmbientNoiseChunk(1.0)), vad) {
+	if !testOmniSilentTail(convertChunkToPCM16(makeAmbientNoiseChunk(1.0)), vad) {
 		t.Fatal("ambient noise tail should be silent on loud mic")
 	}
-	if omniSilentTail(convertChunkToPCM16(makeLoudChunk(0.5, 0.08)), vad) {
+	if testOmniSilentTail(convertChunkToPCM16(makeLoudChunk(0.5, 0.08)), vad) {
 		t.Fatal("voiced tail should not be silent on loud mic")
 	}
 }
@@ -156,17 +156,17 @@ func TestOmniAdaptiveVADContinuousQuietSpeechNoFalseSilent(t *testing.T) {
 			rms[i] = 0.0045
 		}
 	}
-	vad := omniComputeAdaptiveVAD(rms)
+	vad := ComputeAdaptiveVAD(rms)
 	if vad.AllSilent {
 		t.Fatalf("continuous quiet speech must not be AllSilent: %+v", vad)
 	}
 	if vad.Threshold >= 0.0030 {
 		t.Fatalf("threshold %.5f must remain below quiet speech RMS 0.0030", vad.Threshold)
 	}
-	if omniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.0, 0.0035)), vad) {
+	if testOmniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.0, 0.0035)), vad) {
 		t.Fatal("continuous quiet speech tail must not be marked silent")
 	}
-	if !omniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.0, 0.00003)), vad) {
+	if !testOmniSilentTail(convertChunkToPCM16(makeQuietToneChunk(1.0, 0.00003)), vad) {
 		t.Fatal("pure noise floor tail must still be marked silent")
 	}
 }
@@ -410,7 +410,7 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 	maxSamples := int(omniEarlyPieceMax.Seconds() * omniSampleRate)
 	pauseSamples := int(omniEarlyPauseMin.Seconds() * omniSampleRate)
 	windowSamples := max(int(omniCutWindow.Seconds()*omniSampleRate), 1)
-	stepSamples := omniPauseStepSamples()
+	stepSamples := VADWindowSamples(omniSampleRate)
 	frameBytes := omniFrameBytes
 
 	skippedSilentTails := 0
@@ -430,7 +430,7 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 			curBytes := min(off, len(pcm))
 			curSamples := curBytes / 2
 			for curSamples-rmsNext >= stepSamples {
-				sessionRMS = append(sessionRMS, omniWindowRMS(pcm, rmsNext, stepSamples))
+				sessionRMS = append(sessionRMS, WindowRMS(pcm, rmsNext, stepSamples))
 				rmsNext += stepSamples
 			}
 			pendingSamples := curSamples - committedSamples
@@ -438,16 +438,16 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 				continue
 			}
 			lookedSamples = curSamples
-			vad := omniComputeAdaptiveVAD(sessionRMS)
+			vad := ComputeAdaptiveVAD(sessionRMS)
 			pending := pcm[committedSamples*2 : curBytes]
-			cut, ok := omniFindPieceCutWithVAD(pending, minSamples, maxSamples, pauseSamples, windowSamples, vad)
+			cut, ok := testOmniFindPieceCut(pending, minSamples, maxSamples, pauseSamples, windowSamples, vad)
 			if !ok {
 				continue
 			}
 			absCut := committedSamples + cut
 			cutStart := max(0, absCut-stepSamples/2)
 			cutCount := min(stepSamples, totalSamples-cutStart)
-			cutRMS := omniWindowRMS(pcm, cutStart, cutCount)
+			cutRMS := WindowRMS(pcm, cutStart, cutCount)
 			if cutRMS >= vad.Threshold {
 				t.Errorf("#%02d (%s): cut at %.2fs landed on voiced audio (rms=%.5f >= thresh=%.5f)",
 					i+1, filepath.Base(sample.File), float64(absCut)/float64(omniSampleRate), cutRMS, vad.Threshold)
@@ -457,12 +457,12 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 			lookedSamples = 0
 		}
 		for totalSamples-rmsNext >= stepSamples {
-			sessionRMS = append(sessionRMS, omniWindowRMS(pcm, rmsNext, stepSamples))
+			sessionRMS = append(sessionRMS, WindowRMS(pcm, rmsNext, stepSamples))
 			rmsNext += stepSamples
 		}
-		finalVAD := omniComputeAdaptiveVAD(sessionRMS)
+		finalVAD := ComputeAdaptiveVAD(sessionRMS)
 		tail := pcm[committedSamples*2:]
-		tailSilent := omniSilentTail(tail, finalVAD)
+		tailSilent := testOmniSilentTail(tail, finalVAD)
 		if tailSilent {
 			skippedSilentTails++
 			t.Errorf("#%02d (%s): tail falsely marked silent (dur=%.2fs, tail=%.2fs, vad=%+v)",
@@ -470,7 +470,7 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 		}
 		// Verify synthetic 2s noise-floor tail appended after speech is still skipped as silent.
 		pureNoiseTail := convertChunkToPCM16(makeQuietToneChunk(2.0, 0.00003))
-		if !omniSilentTail(pureNoiseTail, finalVAD) {
+		if !testOmniSilentTail(pureNoiseTail, finalVAD) {
 			t.Errorf("#%02d (%s): synthetic 2s noise tail was not marked silent (vad=%+v)",
 				i+1, filepath.Base(sample.File), finalVAD)
 		}
@@ -481,4 +481,21 @@ func TestOmniAdaptiveVADRealReplay(t *testing.T) {
 	if skippedSilentTails != 0 {
 		t.Fatalf("skipped_silent_tail count = %d/%d, want 0", skippedSilentTails, len(manifest.Samples))
 	}
+}
+
+func convertChunkToPCM16(chunk domain.AudioChunk) []byte {
+	return Float32ToPCM16(chunk, omniSampleRate)
+}
+
+func testOmniWindowRMSSeries(pcm []byte) []float64 {
+	return WindowRMSSeries(pcm, omniSampleRate)
+}
+
+func testOmniFindPieceCut(pcm []byte, lo, hi, pause, window int, vad AdaptiveVAD) (int, bool) {
+	cut, _, ok := FindPauseCut(pcm, omniSampleRate, lo, hi, pause, window, vad)
+	return cut, ok
+}
+
+func testOmniSilentTail(pcm []byte, vad AdaptiveVAD) bool {
+	return IsSilentSegment(pcm, omniSampleRate, vad)
 }

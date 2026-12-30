@@ -1947,6 +1947,7 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 									remote.captionTick.Get()
 									return remote.captionAnim.badgeLabel()
 								}).PassThrough(true).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.85)), s.MaxLines(1), s.NoWrap(true))
+								remote.preparedChunksDots(true, 18)
 							})
 
 							ui.Row().PassThrough(true).Style(s.Gap(6), s.Align(s.Center), s.Shrink(1)).Children(func() {
@@ -2117,6 +2118,7 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 			ui.Box().Style(s.Height(26), s.Padding(0, 9), badgeBg, s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 				ui.Text(func() string { remote.captionTick.Get(); return cap.badgeLabel() }).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 			})
+			remote.preparedChunksDots(false, 20)
 			ui.Text(func() string { remote.captionTick.Get(); return cap.modelLabel() }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true), s.MaxLines(1), s.Ellipsis("…"))
 			ui.Show(func() bool {
 				remote.captionTick.Get()
@@ -2248,6 +2250,132 @@ func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 				).Children(renderLines)
 			})
 		})
+	})
+}
+
+var (
+	colorPreparedDot      = s.LightDark(s.Hex("#0D9488"), s.Hex("#2DD4BF"))
+	colorPreparedDotGlow  = s.LightDark(s.Hex("#14B8A6"), s.Hex("#5EEAD4"))
+	colorPreparedOverflow = s.LightDark(s.Hex("#0F766E"), s.Hex("#5EEAD4"))
+)
+
+func (remote *app) preparedChunksDots(darkSurface bool, rowH float32) {
+	ctx := ui.Current()
+	cap := &remote.captionAnim
+	ui.Show(func() bool {
+		remote.captionTick.Get()
+		return cap.showPreparedDots()
+	}, func() {
+		el := ui.Box().
+			Label(func() string {
+				remote.captionTick.Get()
+				return cap.preparedDotsLabel(remote.resolveLocale(ctx))
+			}).
+			Style(
+				s.Height(rowH),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					remote.captionTick.Get()
+					return s.Width(preparedDotsWidth(cap.preparedChunks))
+				}),
+			)
+		if darkSurface {
+			el.PassThrough(true)
+		}
+		el.Draw(func(p *ui.Painter, r ui.Rect) {
+			dots, overflow := preparedDotsSpec(cap.preparedChunks)
+			if dots == 0 || r.W <= 0 || r.H <= 0 {
+				return
+			}
+			now := p.Now()
+			if !cap.lastStepNow.IsZero() && (now.IsZero() || cap.lastStepNow.After(now)) {
+				now = cap.lastStepNow
+			}
+			t, pulsing := cap.preparedPulseProgress(now)
+			if p.ReduceMotion() {
+				pulsing = false
+			}
+			dotCol := p.Theme().Resolve(colorPreparedDot)
+			glowCol := p.Theme().Resolve(colorPreparedDotGlow)
+			ovCol := p.Theme().Resolve(colorPreparedOverflow)
+			if darkSurface {
+				dotCol = s.Hex("#2DD4BF")
+				glowCol = s.Hex("#5EEAD4")
+				ovCol = s.Hex("#5EEAD4")
+			}
+
+			cy := r.Y + r.H/2
+			dotDiam := float32(4.6)
+			dotGap := float32(5.0)
+			startX := r.X + 4
+
+			if pulsing && t < 0.58 {
+				sweepT := t / 0.58
+				bandW := float32(16)
+				cx := r.X + (r.W+bandW)*sweepT - bandW/2
+				env := float32(math.Sin(float64(sweepT) * math.Pi))
+				p.Clip(r, 6, func() {
+					p.FillGradient(
+						ui.Rect{X: cx - bandW/2, Y: cy - 5, W: bandW, H: 10},
+						ui.LinearGradient{
+							Angle: 90,
+							Stops: []ui.GradientStop{
+								{Color: s.Transparent, At: 0},
+								{Color: glowCol.Alpha(0.16 * env), At: 0.5},
+								{Color: s.Transparent, At: 1},
+							},
+							Oklab: true,
+						},
+						5,
+					)
+				})
+			}
+
+			for i := range dots {
+				cx := startX + float32(i)*(dotDiam+dotGap) + dotDiam/2
+				isNewest := i == dots-1
+				rad := dotDiam / 2
+				alpha := float32(0.76)
+
+				if isNewest && pulsing {
+					u := 1 - t
+					ease := 1 - u*u*u
+					haloR := float32(2.6 + 4.2*ease)
+					haloA := (1 - t) * 0.42
+					p.Fill(
+						ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2},
+						glowCol.Alpha(haloA),
+						haloR,
+					)
+					pop := float32(1.0 + 0.28*(1-min(t*2.0, 1)))
+					rad *= pop
+					alpha = 0.96
+				} else if isNewest {
+					alpha = 0.92
+				}
+
+				p.Fill(
+					ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2},
+					dotCol.Alpha(alpha),
+					rad,
+				)
+			}
+
+			if overflow != "" {
+				tagX := startX + float32(dots)*(dotDiam+dotGap)
+				spans := []ui.Span{{
+					Text: overflow,
+					Style: s.Of(
+						s.FontSize(9.5),
+						s.FontWeight(s.Semibold),
+						s.FontFeatures("tnum"),
+					),
+				}}
+				layout := ui.ShapeRichText(spans, s.Attr{}, 0)
+				p.TextSpans(layout, spans, tagX, cy-layout.Height/2, ovCol.Alpha(0.88))
+			}
+		})
+		ui.Watch(remote.captionTick.Get, func(_, _ int) { el.Repaint() })
 	})
 }
 

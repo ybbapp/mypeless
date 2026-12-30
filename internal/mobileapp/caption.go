@@ -1,17 +1,21 @@
 package mobileapp
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 const (
-	captionSuccessHold      = 3500 * time.Millisecond
-	captionCancelledHold    = 1800 * time.Millisecond
-	captionErrorHold        = 2800 * time.Millisecond
-	captionCursorBlink      = 520 * time.Millisecond
+	captionSuccessHold       = 3500 * time.Millisecond
+	captionCancelledHold     = 1800 * time.Millisecond
+	captionErrorHold         = 2800 * time.Millisecond
+	captionCursorBlink       = 520 * time.Millisecond
+	preparedChunkMaxDots     = 5
+	preparedChunkPulseDur    = 560 * time.Millisecond
 	captionMaxLines          = 3
 	captionMaxCols           = 96
 	captionDefaultMobileCols = 36
@@ -24,22 +28,27 @@ const (
 )
 
 type captionState struct {
-	visible       bool
-	phase         string
-	mode          string
-	sttModel      string
-	aiModel       string
-	aiProvider    string
-	autoPolish    bool
-	canSkipPolish bool
-	hasPolished   bool
-	telemetry     *domain.CaptionTelemetry
-	target        []rune
-	displayed     []rune
-	nextStepAt    time.Time
-	hideAt        time.Time
-	cursorOn      bool
-	cursorFlipAt  time.Time
+	visible            bool
+	phase              string
+	mode               string
+	sttModel           string
+	aiModel            string
+	aiProvider         string
+	autoPolish         bool
+	canSkipPolish      bool
+	hasPolished        bool
+	preparedChunks     int
+	preparedChunkPulse int
+	lastPulse          int
+	pulseStartAt       time.Time
+	lastStepNow        time.Time
+	telemetry          *domain.CaptionTelemetry
+	target             []rune
+	displayed          []rune
+	nextStepAt         time.Time
+	hideAt             time.Time
+	cursorOn           bool
+	cursorFlipAt       time.Time
 }
 
 func isCaptionStreaming(phase string) bool {
@@ -113,6 +122,7 @@ func (c *captionState) receive(msg event, now time.Time) {
 	c.visible = true
 	c.phase = phase
 	c.mode = msg.Mode
+	c.lastStepNow = now
 	if msg.STTModel != "" {
 		c.sttModel = msg.STTModel
 	}
@@ -124,6 +134,22 @@ func (c *captionState) receive(msg event, now time.Time) {
 	}
 	c.autoPolish = msg.AutoPolish
 	c.canSkipPolish = msg.CanSkipPolish
+	if phase == "listening" {
+		c.preparedChunks = max(0, msg.PreparedChunks)
+		c.preparedChunkPulse = max(0, msg.PreparedChunkPulse)
+		if c.preparedChunkPulse > c.lastPulse {
+			c.lastPulse = c.preparedChunkPulse
+			c.pulseStartAt = now
+		} else if c.preparedChunkPulse == 0 {
+			c.lastPulse = 0
+			c.pulseStartAt = time.Time{}
+		}
+	} else {
+		c.preparedChunks = 0
+		c.preparedChunkPulse = 0
+		c.lastPulse = 0
+		c.pulseStartAt = time.Time{}
+	}
 	if msg.Telemetry != nil && !msg.Telemetry.IsEmpty() {
 		tel := *msg.Telemetry
 		c.telemetry = &tel
@@ -224,6 +250,19 @@ func (c *captionState) step(now time.Time) (changed bool, more bool) {
 		}
 	}
 
+	c.lastStepNow = now
+	pulsing := false
+	if !c.pulseStartAt.IsZero() {
+		elapsed := now.Sub(c.pulseStartAt)
+		if elapsed >= 0 && elapsed < preparedChunkPulseDur {
+			pulsing = true
+			changed = true
+		} else if elapsed >= preparedChunkPulseDur {
+			c.pulseStartAt = time.Time{}
+			changed = true
+		}
+	}
+
 	streaming := c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing"
 	if streaming && !c.cursorFlipAt.IsZero() && !now.Before(c.cursorFlipAt) {
 		c.cursorOn = !c.cursorOn
@@ -231,8 +270,55 @@ func (c *captionState) step(now time.Time) (changed bool, more bool) {
 		changed = true
 	}
 
-	more = len(c.displayed) < len(c.target) || streaming || !c.hideAt.IsZero()
+	more = len(c.displayed) < len(c.target) || pulsing || streaming || !c.hideAt.IsZero()
 	return changed, more
+}
+
+func preparedDotsSpec(count int) (dots int, overflow string) {
+	if count <= 0 {
+		return 0, ""
+	}
+	if count <= preparedChunkMaxDots {
+		return count, ""
+	}
+	return preparedChunkMaxDots, fmt.Sprintf("·%d", count)
+}
+
+func preparedDotsWidth(count int) float32 {
+	dots, overflow := preparedDotsSpec(count)
+	if dots == 0 {
+		return 0
+	}
+	w := float32(4) + float32(dots)*4.6 + float32(max(0, dots-1))*5.0 + float32(4)
+	if overflow != "" {
+		w += 18
+		if count >= 10 {
+			w += 5
+		}
+	}
+	return w
+}
+
+func (c *captionState) showPreparedDots() bool {
+	return c.phase == "listening" && c.preparedChunks > 0
+}
+
+func (c *captionState) preparedDotsLabel(lang domain.Language) string {
+	return i18n.T(lang, "capsule.preparedChunksLabel", c.preparedChunks)
+}
+
+func (c *captionState) preparedPulseProgress(now time.Time) (float32, bool) {
+	if c.pulseStartAt.IsZero() {
+		return 1, false
+	}
+	if now.IsZero() {
+		now = c.lastStepNow
+	}
+	elapsed := now.Sub(c.pulseStartAt)
+	if elapsed >= 0 && elapsed < preparedChunkPulseDur {
+		return float32(elapsed) / float32(preparedChunkPulseDur), true
+	}
+	return 1, false
 }
 
 func (c *captionState) baseText() string {

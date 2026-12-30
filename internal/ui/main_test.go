@@ -707,7 +707,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		t.Fatalf("click Home Voice & Polish tile: %v", err)
 	}
 	waitFor(t, tt, "jumped to Voice & Polish tab", func() bool {
-		return tt.HasText("Enable AI Polish") && tt.HasText("AI Service") && tt.HasText("Live Caption Calibration")
+		return tt.HasText("Enable AI Polish") && tt.HasText("AI Service") && tt.HasText("Output pace")
 	})
 
 	if err := tt.Click("Home"); err != nil {
@@ -1540,7 +1540,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	})
 
 	waitFor(t, tt, "AI polish minimal controls visible on Tab 0", func() bool {
-		return tt.HasText("AI 服务") && tt.HasText("实时字幕校准") && tt.HasText("高级设置 ▸")
+		return tt.HasText("AI 服务") && tt.HasText("出稿方式") && tt.HasText("说完快出") && tt.HasText("边说边写") && tt.HasText("高级设置 ▸")
 	})
 
 	for _, forbidden := range []string{
@@ -1565,7 +1565,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI polish off hides polish behavior config", func() bool {
-		return tt.HasText("纯听写模式，说完直接上屏。") && !tt.HasText("AI 服务") && !tt.HasText("实时字幕校准")
+		return tt.HasText("纯听写模式，说完直接上屏。") && !tt.HasText("AI 服务") && !tt.HasText("出稿方式") && !tt.HasText("实时字幕校准")
 	})
 	if err := tt.Click("系统与设备"); err != nil {
 		t.Fatal(err)

@@ -50,18 +50,21 @@ type paperStream struct {
 
 func (s paperStream) StartStream(ctx context.Context, opts domain.TranscribeOptions, publish func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
 	return s.StreamingSTTEngine.StartStream(ctx, opts, func(frame domain.PartialTranscript) {
-		if strings.TrimSpace(frame.Text) == "" {
-			return
-		}
-		rec := s.rec
-		rec.paperMu.Lock()
-		defer rec.paperMu.Unlock()
-		rec.lastRaw = frame.Text
-		if rec.paper != nil && rec.canvas == nil {
-			frame.Text = rec.paper.text + rec.paper.tail(frame.Text)
-		}
-		publish(frame)
+		s.rec.withPaperPartial(frame, publish)
 	})
+}
+
+func (rec *recordingSession) withPaperPartial(frame domain.PartialTranscript, publish func(domain.PartialTranscript)) {
+	if strings.TrimSpace(frame.Text) == "" {
+		return
+	}
+	rec.paperMu.Lock()
+	defer rec.paperMu.Unlock()
+	rec.lastRaw = frame.Text
+	if rec.paper != nil && rec.canvas == nil {
+		frame.Text = rec.paper.text + rec.paper.tail(frame.Text)
+	}
+	publish(frame)
 }
 
 var _ domain.LivePaperEditController = (*Controller)(nil)
@@ -145,6 +148,8 @@ type recordingSession struct {
 	lastSpeechAt      time.Time
 	lastPartialAt     time.Time
 	bufferRound       bool
+	polishSnapshot    *recordingPolishSnapshot
+	tailQuietAt       atomic.Int64
 }
 
 func sttStageDetail(cfg domain.STTConfig, engine domain.STTEngine) string {
@@ -240,6 +245,35 @@ func warmSTTEngine(engine domain.STTEngine, cfg domain.STTConfig) {
 	if w, ok := engine.(sttModelWarmer); ok {
 		go w.WarmModel(context.Background(), "")
 	}
+}
+
+func (c *Controller) warmDictationHarness(settings domain.Settings, mode domain.HotkeyMode) {
+	if !settings.LLM.IsCodex() || (!settings.AutoPolish && mode != domain.HotkeyTranslate) {
+		return
+	}
+	warmer, ok := c.deps.LLM.(interface {
+		Warmup(context.Context, domain.LLMConfig) error
+	})
+	if !ok {
+		return
+	}
+	c.lifeMu.Lock()
+	parent := c.lifeCtx
+	c.lifeMu.Unlock()
+	c.workersWg.Go(func() {
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+		defer cancel()
+		_ = warmer.Warmup(ctx, settings.LLM)
+	})
+}
+
+func (rec *recordingSession) tailDrainDelay(configured time.Duration, now time.Time) time.Duration {
+	if quietAt := rec.tailQuietAt.Load(); quietAt != 0 {
+		if age := now.Sub(time.Unix(0, quietAt)); age >= 0 && age <= 100*time.Millisecond {
+			return min(configured, 50*time.Millisecond)
+		}
+	}
+	return configured
 }
 
 func (c *Controller) resetHotkeyActive() {
@@ -357,6 +391,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		return err
 	}
 	warmSTTEngine(engine, settings.STT)
+	c.warmDictationHarness(settings, mode)
 
 	levelsCtx, levelsCancel := context.WithCancel(context.Background())
 	rec := &recordingSession{
@@ -380,9 +415,9 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
 	}
 	levelsCh := c.deps.Audio.LevelsChannel()
-	streaming, isStreaming := engine.(domain.StreamingSTTEngine)
+	streaming, pauseChunks := dictationSTTPaths(settings, engine)
 	var samples <-chan domain.AudioChunk
-	if isStreaming {
+	if streaming != nil || pauseChunks {
 		samples = c.deps.Audio.Samples()
 	}
 
@@ -407,7 +442,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	c.mu.Unlock()
 
 	var preparedCanvas *canvasSession
-	if !skipCanvasPrep && isStreaming && samples != nil {
+	if !skipCanvasPrep && settings.LiveStreamingEnabled() && samples != nil {
 		preparedCanvas = c.prepareLiveCanvas(levelsCtx, rec)
 	}
 
@@ -462,16 +497,21 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		metadata.ReturnAppName = targetAppDisplayName(target)
 	}
 	c.snapshot.Capsule = metadata
-	if isStreaming && samples != nil {
+	if samples != nil {
 		if preparedCanvas != nil {
 			c.attachLiveCanvasLocked(preparedCanvas)
-		} else {
+		} else if settings.LiveStreamingEnabled() {
 			liveCtx, stopLive := context.WithCancel(levelsCtx)
 			rec.stopLive = stopLive
 			c.startLivePolish(liveCtx, rec)
 		}
-		rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
+		if pauseChunks {
+			rec.stream = c.startPauseDictationLocked(rec, samples, nil)
+		} else {
+			rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
+		}
 	}
+	rec.polishSnapshot = c.preloadRecordingPolish(rec.target, rec.settings, rec.mode)
 	c.setExternalRecordingActive(true)
 	c.publishLocked()
 	c.mu.Unlock()
@@ -547,7 +587,7 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 
 	c.setExternalRecordingActive(false)
 	c.resetHotkeyActive()
-	if delay := c.deps.TailDrainDelay; delay > 0 {
+	if delay := rec.tailDrainDelay(c.deps.TailDrainDelay, time.Now()); delay > 0 {
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
@@ -745,6 +785,9 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 	}()
 
 	levels := make([]float32, 0, maxWaveformLevels)
+	var tailRMS [40]float64
+	var tailFrames, quietTail int
+	var tailThreshold float64
 	ticker := time.NewTicker(levelPublishInterval)
 	defer ticker.Stop()
 
@@ -876,6 +919,22 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 				lvl = 0
 			} else if lvl > 1 {
 				lvl = 1
+			}
+			if c.deps.TailDrainDelay > 50*time.Millisecond {
+				tailRMS[tailFrames%len(tailRMS)] = float64(lvl)
+				tailFrames++
+				if tailFrames == 1 || tailFrames%4 == 0 {
+					tailThreshold = stt.ComputeAdaptiveVAD(tailRMS[:min(tailFrames, len(tailRMS))]).Threshold
+				}
+				if float64(lvl) < tailThreshold {
+					quietTail++
+					if quietTail >= 2 {
+						rec.tailQuietAt.Store(time.Now().UnixNano())
+					}
+				} else {
+					quietTail = 0
+					rec.tailQuietAt.Store(0)
+				}
 			}
 			now := c.now()
 			if rec.stream != nil && lvl >= 0.04 {
@@ -1046,8 +1105,11 @@ func (c *Controller) runDictationPipeline(
 		sawSTTFinalMetric.Store(true)
 	})
 	sttStarted := c.now()
-	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
-		rec.stream.cancel()
+	if rec.stream != nil && rec.stream.pause != nil {
+		trans, err = rec.stream.pause.finish(speechCtx, buf, func() {
+			setStage(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
+		})
+		streamed = true
 	} else if rec.stream != nil {
 		triedStream = true
 		trans, streamed, usedIncremental = rec.stream.finishWithMode(speechCtx, buf, canLLMJudge)
@@ -1072,7 +1134,7 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 	preservedPartial := false
-	if err != nil && !errors.Is(err, domain.ErrNoSpeech) && strings.TrimSpace(trans.Text) == "" {
+	if err != nil && (rec.stream == nil || rec.stream.pause == nil) && !errors.Is(err, domain.ErrNoSpeech) && strings.TrimSpace(trans.Text) == "" {
 		c.mu.Lock()
 		partialFallback := rec.partial
 		c.mu.Unlock()
@@ -1162,7 +1224,7 @@ func (c *Controller) runDictationPipeline(
 			req.CanRequestFullASR = canReplay
 			if settings.ContextAdaptation {
 				if resolved.scene.Kind == domain.SceneSocialReply {
-					req.PersonalStyleExamples = c.styleExamples(procCtx, target)
+					req.PersonalStyleExamples = rec.recordingStyleExamples(procCtx, c)
 				}
 				req.RecentContext = c.recentContext(target, text)
 			}
@@ -1271,7 +1333,7 @@ func (c *Controller) runDictationPipeline(
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
 	} else if rec.canvas != nil && mode == domain.HotkeyPTT {
-		resolved := c.resolvePolishStructured(procCtx, target, settings)
+		resolved := rec.recordingPolish(procCtx, c)
 		resolvedScene := resolved.scene
 
 		if directRes, ok := rec.canvas.tryZeroLatencyCommit(rawText, settings, target, resolvedScene); ok {
@@ -1503,7 +1565,7 @@ func (c *Controller) runDictationPipeline(
 			}
 		}
 	} else if settings.AutoPolish && llmAvailable {
-		resolved := c.resolvePolishStructured(procCtx, target, settings)
+		resolved := rec.recordingPolish(procCtx, c)
 		resolvedScene, combinedInst := resolved.scene, resolved.instructions
 
 		hasVisual := rec.visual != nil && rec.visual.Count() > 0

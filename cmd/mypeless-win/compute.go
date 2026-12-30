@@ -105,15 +105,17 @@ func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic
 	for snapshot := range snapshots {
 		state := snapshot.Capsule
 		update := phonemic.CaptionUpdate{
-			Phase:         string(state.Phase),
-			Mode:          string(state.Mode),
-			PartialText:   state.PartialText,
-			PolishedText:  state.PolishedText,
-			AIModel:       state.AIModel,
-			AIProvider:    state.AIProvider,
-			STTModel:      state.STTModel,
-			AutoPolish:    snapshot.Settings.AutoPolish,
-			CanSkipPolish: state.CanSkipPolish,
+			Phase:              string(state.Phase),
+			Mode:               string(state.Mode),
+			PartialText:        state.PartialText,
+			PolishedText:       state.PolishedText,
+			AIModel:            state.AIModel,
+			AIProvider:         state.AIProvider,
+			STTModel:           state.STTModel,
+			AutoPolish:         snapshot.Settings.AutoPolish,
+			CanSkipPolish:      state.CanSkipPolish,
+			PreparedChunks:     state.PreparedChunks,
+			PreparedChunkPulse: state.PreparedChunkPulse,
 		}
 		if update != previous {
 			_ = phoneMic.SendCaption(update)

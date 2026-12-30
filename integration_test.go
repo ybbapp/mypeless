@@ -56,7 +56,8 @@ func (*integrationAudio) Stop(context.Context) (domain.AudioBuffer, error) {
 		Samples: samples, Duration: time.Second,
 	}, nil
 }
-func (a *integrationAudio) LevelsChannel() <-chan float32 { return a.levels }
+func (a *integrationAudio) LevelsChannel() <-chan float32   { return a.levels }
+func (*integrationAudio) Samples() <-chan domain.AudioChunk { return nil }
 func (*integrationAudio) ListDevices(context.Context) ([]domain.AudioDevice, error) {
 	return []domain.AudioDevice{{ID: "local", Default: true}}, nil
 }

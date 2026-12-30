@@ -170,7 +170,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 // (prompt resolution, waiting on any in-flight async reset, document/orchestrator
 // creation or reset, and closing any superseded orchestrator) strictly outside c.mu.
 func (c *Controller) prepareLiveCanvas(ctx context.Context, rec *recordingSession) *canvasSession {
-	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvasEnabled() {
+	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveStreamingEnabled() {
 		return nil
 	}
 	activeLLM := c.activeLLMCandidate(rec.settings.LLM)

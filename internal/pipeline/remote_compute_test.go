@@ -640,6 +640,7 @@ func TestRemoteStreamLiveWaveformPartialsPolishAndInject(t *testing.T) {
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		settings.AutoPolish = true
+		settings.LiveStreaming = true
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
 	})
@@ -781,7 +782,7 @@ func TestRemoteStreamWithLiveCanvasAndPaperEdit(t *testing.T) {
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		settings.AutoPolish = true
-		settings.LiveCanvas = true
+		settings.LiveStreaming = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
 	})
 
@@ -1241,6 +1242,7 @@ func TestRemoteSharedStreamReplay(t *testing.T) {
 			}}
 			ctrl, _ := dictationFixture(t, Deps{LLM: llm, Native: &fakeNative{}, Audio: &fakeAudio{}}, engine, func(s *domain.Settings) {
 				s.AutoPolish = true
+				s.LiveStreaming = true
 				s.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
 			})
 			before := ctrl.Snapshot().Capsule
@@ -1291,7 +1293,9 @@ func TestRemoteSharedStreamCancelDuringStartup(t *testing.T) {
 		<-ctx.Done()
 		return &fakeStreamSession{cancel: func() { close(canceled) }}, nil
 	}}
-	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(s *domain.Settings) {
+		s.LiveStreaming = true
+	})
 	stream := ctrl.StartSharedStream(make(chan domain.AudioChunk))
 	if stream == nil {
 		t.Fatal("no stream")
@@ -1300,3 +1304,441 @@ func TestRemoteSharedStreamCancelDuringStartup(t *testing.T) {
 	stream.Cancel()
 	awaitValue(t, canceled)
 }
+
+func TestRemoteSharedStreamDefaultPauseChunkerAndCodexWarmup(t *testing.T) {
+	// Speech(3s) + pause(0.5s) + Speech(3s) + trailing pure silence(1s) = 7.5s.
+	speech1 := makePauseTone(3.0, 0.35)
+	gap := makePauseTone(0.5, 0.0)
+	speech2 := makePauseTone(3.0, 0.35)
+	tailSilence := makePauseTone(1.0, 0.0)
+	var all []float32
+	all = append(all, speech1...)
+	all = append(all, gap...)
+	all = append(all, speech2...)
+	all = append(all, tailSilence...)
+	full := makePauseBuffer(all)
+
+	var mu sync.Mutex
+	var callCount int
+	var callDurs []time.Duration
+	earlyDone := make(chan struct{}, 4)
+
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(_ context.Context, audio domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			mu.Lock()
+			callCount++
+			idx := callCount
+			callDurs = append(callDurs, audio.Duration)
+			mu.Unlock()
+			select {
+			case earlyDone <- struct{}{}:
+			default:
+			}
+			if idx == 1 {
+				return domain.Transcription{Text: "第一段话", Language: "zh"}, nil
+			}
+			return domain.Transcription{Text: "第二段话", Language: "zh"}, nil
+		},
+	}
+	codex := &codexGuardClient{warmupDone: make(chan struct{})}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: codex}, engine, func(s *domain.Settings) {
+		s.AutoPolish = true
+		s.DisablePolishFastPath = true
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+		s.LLM = domain.LLMConfig{Provider: "codex", Model: "gpt-6-luna"}
+	})
+
+	chunks := make(chan domain.AudioChunk, 256)
+	stream := ctrl.StartSharedStream(chunks)
+	if stream == nil {
+		t.Fatal("expected PauseChunker SharedStream in default mode")
+	}
+	defer stream.Cancel()
+
+	// Codex silent warmup must be triggered on StartSharedStream.
+	awaitValue(t, codex.warmupDone)
+	if got := codex.warmupCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Codex warmup call, got %d", got)
+	}
+
+	// Stream all chunks; first speech chunk should pre-transcribe on pause before Finish.
+	feedPauseChunks(chunks, all, 1600)
+	awaitValue(t, earlyDone)
+
+	// In default mode (LiveStreaming=false), Preview returns ("", true) so phonemic
+	// shared-dictate preview does not trigger redundant full-buffer batch previews.
+	if text, live := stream.Preview(); text != "" || !live {
+		t.Fatalf("expected silent live preview (\"\", true) in default pause mode, got (%q, %v)", text, live)
+	}
+
+	close(chunks)
+	res, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{
+		Audio:        &full,
+		AppName:      "Mypeless Keyboard",
+		SharedStream: stream,
+	})
+	if err != nil {
+		t.Fatalf("RemoteCompute: %v", err)
+	}
+	if res.RawText != "第一段话 第二段话" && res.RawText != "第一段话第二段话" {
+		t.Fatalf("unexpected joined pause-chunk transcript: %q", res.RawText)
+	}
+	if !res.Polished || res.FinalText != "HARNESS:"+res.RawText {
+		t.Fatalf("expected polish strictly through Codex harness, got %+v", res)
+	}
+	if codex.polishCalls.Load() != 1 || codex.lastReplay.Load() {
+		t.Fatalf("expected 1 Codex polish call without CanRequestFullASR replay, calls=%d replay=%v", codex.polishCalls.Load(), codex.lastReplay.Load())
+	}
+	mu.Lock()
+	gotCalls := callCount
+	gotDurs := slices.Clone(callDurs)
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("expected 2 STT chunk calls (pure-silence tail skipped, no fullBuf fallback), got %d (%v)", gotCalls, gotDurs)
+	}
+	for _, d := range gotDurs {
+		if d >= full.Duration {
+			t.Fatalf("expected chunk duration < full duration %v, got %v", full.Duration, d)
+		}
+	}
+}
+
+func TestRemoteSharedStreamPauseFallbackOnDroppedFrame(t *testing.T) {
+	speech := makePauseTone(2.0, 0.35)
+	full := makePauseBuffer(speech)
+	var batchCalls atomic.Int32
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(_ context.Context, audio domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			batchCalls.Add(1)
+			if len(audio.Samples) != len(full.Samples) {
+				t.Fatalf("expected fullBuf fallback (%d samples), got %d", len(full.Samples), len(audio.Samples))
+			}
+			return domain.Transcription{Text: "整段回退成功", Language: "zh"}, nil
+		},
+	}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(s *domain.Settings) {
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+	})
+
+	chunks := make(chan domain.AudioChunk, 16)
+	stream := ctrl.StartSharedStream(chunks)
+	if stream == nil {
+		t.Fatal("expected SharedStream")
+	}
+	defer stream.Cancel()
+
+	// Send first chunk, then skip a gap so offset mismatch marks pauseChunker untrusted.
+	chunks <- domain.AudioChunk{Format: full.Format, Samples: speech[:1600], Offset: 0}
+	chunks <- domain.AudioChunk{Format: full.Format, Samples: speech[3200:4800], Offset: 200 * time.Millisecond}
+	close(chunks)
+
+	res, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{
+		Audio:        &full,
+		AppName:      "Mypeless Keyboard",
+		SharedStream: stream,
+	})
+	if err != nil || res.RawText != "整段回退成功" || batchCalls.Load() != 1 {
+		t.Fatalf("unexpected fallback result: res=%+v err=%v calls=%d", res, err, batchCalls.Load())
+	}
+}
+
+func TestRemoteSharedStreamPauseLiveStreamingIncrementalPreview(t *testing.T) {
+	// Non-native-streaming engine with LiveStreaming=true reuses PauseChunker and emits ordered Preview.
+	var all []float32
+	all = append(all, makePauseTone(3.0, 0.35)...)
+	all = append(all, makePauseTone(0.5, 0.0)...)
+	all = append(all, makePauseTone(3.0, 0.35)...)
+	full := makePauseBuffer(all)
+
+	var idx atomic.Int32
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(_ context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			if idx.Add(1) == 1 {
+				return domain.Transcription{Text: "前段预览", Language: "zh"}, nil
+			}
+			return domain.Transcription{Text: "后段内容", Language: "zh"}, nil
+		},
+	}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(s *domain.Settings) {
+		s.LiveStreaming = true
+		s.DisablePauseChunkASR = false
+	})
+	chunks := make(chan domain.AudioChunk, 256)
+	stream := ctrl.StartSharedStream(chunks)
+	if stream == nil {
+		t.Fatal("expected PauseChunker SharedStream for non-streaming engine with LiveStreaming=true")
+	}
+	defer stream.Cancel()
+
+	feedPauseChunks(chunks, all, 1600)
+	deadline := time.Now().Add(2 * time.Second)
+	var preview string
+	var live bool
+	for time.Now().Before(deadline) {
+		preview, live = stream.Preview()
+		if preview != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !live || preview != "前段预览" {
+		t.Fatalf("expected live incremental preview \"前段预览\", got (%q, %v)", preview, live)
+	}
+	close(chunks)
+	res, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{
+		Audio:        &full,
+		AppName:      "Mypeless Keyboard",
+		SharedStream: stream,
+	})
+	if err != nil || !strings.Contains(res.RawText, "前段预览") || !strings.Contains(res.RawText, "后段内容") {
+		t.Fatalf("unexpected final result: res=%+v err=%v", res, err)
+	}
+}
+
+func TestRemoteSharedStreamDisabledAndPureSilence(t *testing.T) {
+	// Both PauseChunkASR and LiveStreaming disabled -> StartSharedStream returns nil.
+	ctrlOff, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, &fakeSTTEngine{id: domain.STTAppleSpeech}, func(s *domain.Settings) {
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = true
+	})
+	if got := ctrlOff.StartSharedStream(make(chan domain.AudioChunk)); got != nil {
+		t.Fatalf("expected nil SharedStream when both pause chunking and live streaming are disabled")
+	}
+
+	// Pure silence skips STT calls cleanly and returns ErrNoSpeech without falling back to fullBuf.
+	var sttCalls atomic.Int32
+	silence := makePauseTone(2.0, 0.0)
+	full := makePauseBuffer(silence)
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			sttCalls.Add(1)
+			return domain.Transcription{Text: "should-not-run"}, nil
+		},
+	}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(s *domain.Settings) {
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+	})
+	chunks := make(chan domain.AudioChunk, 64)
+	stream := ctrl.StartSharedStream(chunks)
+	if stream == nil {
+		t.Fatal("expected SharedStream")
+	}
+	defer stream.Cancel()
+	feedPauseChunks(chunks, silence, 1600)
+	close(chunks)
+	if _, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{Audio: &full, AppName: "Mypeless Keyboard", SharedStream: stream}); !errors.Is(err, domain.ErrNoSpeech) {
+		t.Fatalf("expected ErrNoSpeech for pure silence, got %v", err)
+	}
+	if got := sttCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 STT calls for pure silence, got %d", got)
+	}
+}
+
+func TestRemoteSharedStreamPauseCancelCleanShutdown(t *testing.T) {
+	started := make(chan struct{})
+	var calls atomic.Int32
+	engine := &fakeSTTEngine{
+		id: domain.STTAppleSpeech,
+		fn: func(ctx context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			<-ctx.Done()
+			return domain.Transcription{}, ctx.Err()
+		},
+	}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(s *domain.Settings) {
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+	})
+	chunks := make(chan domain.AudioChunk, 256)
+	stream := ctrl.StartSharedStream(chunks)
+	if stream == nil {
+		t.Fatal("expected SharedStream")
+	}
+	var all []float32
+	all = append(all, makePauseTone(3.0, 0.35)...)
+	all = append(all, makePauseTone(0.5, 0.0)...)
+	all = append(all, makePauseTone(3.0, 0.35)...)
+	feedPauseChunks(chunks, all, 1600)
+	awaitValue(t, started)
+	stream.Cancel()
+	if text, live := stream.Preview(); text != "" || live {
+		t.Fatalf("expected inactive preview after cancel, got (%q, %v)", text, live)
+	}
+	done := make(chan struct{})
+	go func() {
+		ctrl.workersWg.Wait()
+		close(done)
+	}()
+	awaitValue(t, done)
+}
+
+func TestRemoteStreamPauseChunkerPreservesLiveLevels(t *testing.T) {
+	// Speech(3s) + pause(0.5s) + Speech(2s) using realistic phone-mic VOICE_RECOGNITION
+	// amplitude (~0.05 peak / ~0.035 RMS), PauseChunkASR=true, LiveStreaming=false.
+	var all []float32
+	all = append(all, makePauseTone(3.0, 0.05)...)
+	all = append(all, makePauseTone(0.5, 0.0)...)
+	all = append(all, makePauseTone(2.0, 0.05)...)
+	allPCM := make([]byte, len(all)*2)
+	for i, s := range all {
+		binary.LittleEndian.PutUint16(allPCM[i*2:], uint16(int16(s*32767)))
+	}
+
+	var calls atomic.Int32
+	engine := &fakeSTTEngine{
+		id: domain.STTSGLangOmni,
+		fn: func(_ context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+			if calls.Add(1) == 1 {
+				return domain.Transcription{Text: "第一段预识", Language: "zh"}, nil
+			}
+			return domain.Transcription{Text: "第二段收尾", Language: "zh"}, nil
+		},
+	}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:             &fakeAudio{},
+		Native:            &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 101}},
+		SuccessResetDelay: 50 * time.Millisecond,
+	}, engine, func(s *domain.Settings) {
+		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR-1.7B-4bit"}
+		s.LiveStreaming = false
+		s.DisablePauseChunkASR = false
+		s.AutoPolish = false
+	})
+
+	chunks := make(chan []byte, 256)
+	var obsMu sync.Mutex
+	var maxLevelBeforePrepared, maxLevelAfterPrepared float32
+	var sawPreparedWithLevels, clearedAfterPrepared bool
+	var sawNonZero bool
+	stopObs := make(chan struct{})
+	obsDone := make(chan struct{})
+	go func() {
+		defer close(obsDone)
+		for {
+			select {
+			case <-stopObs:
+				return
+			case snap, ok := <-sub:
+				if !ok {
+					return
+				}
+				cs := snap.Capsule
+				if cs.Phase != domain.CapsuleListening {
+					continue
+				}
+				var mx float32
+				for _, v := range cs.Levels {
+					if v > mx {
+						mx = v
+					}
+				}
+				obsMu.Lock()
+				if mx > 0.01 {
+					sawNonZero = true
+				}
+				if cs.PreparedChunks == 0 {
+					if mx > maxLevelBeforePrepared {
+						maxLevelBeforePrepared = mx
+					}
+				} else {
+					if mx > maxLevelAfterPrepared {
+						maxLevelAfterPrepared = mx
+					}
+					if mx > 0.01 {
+						sawPreparedWithLevels = true
+					} else if sawNonZero {
+						clearedAfterPrepared = true
+					}
+				}
+				obsMu.Unlock()
+			}
+		}
+	}()
+
+	done := make(chan struct {
+		res     domain.ComputeResult
+		outcome domain.RemoteInjectOutcome
+		err     error
+	}, 1)
+	go func() {
+		res, out, err := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{DeviceName: "MEIZU 21 Pro", SessionID: "meizu-pause-levels"},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks,
+			nil,
+			func(context.Context, string) (domain.InjectionResult, error) {
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			},
+		)
+		done <- struct {
+			res     domain.ComputeResult
+			outcome domain.RemoteInjectOutcome
+			err     error
+		}{res, out, err}
+	}()
+
+	// Stream 100ms PCM frames while letting the controller publish live levels & prepared chunks.
+	const stepBytes = 3200
+	for off := 0; off < len(allPCM); off += stepBytes {
+		end := min(off+stepBytes, len(allPCM))
+		chunks <- allPCM[off:end]
+		if off%(stepBytes*4) == 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctrl.Snapshot().Capsule.PreparedChunks >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cs := ctrl.Snapshot().Capsule
+	if cs.PreparedChunks < 1 {
+		close(chunks)
+		close(stopObs)
+		<-obsDone
+		t.Fatalf("expected PreparedChunks >= 1 before stop, got capsule=%+v", cs)
+	}
+	if cs.MicDeviceName != "MEIZU 21 Pro" || cs.AudioSource != "lan" || cs.STTRoute != "local" {
+		close(chunks)
+		close(stopObs)
+		<-obsDone
+		t.Fatalf("unexpected capsule metadata: %+v", cs)
+	}
+	// Push more audible frames after PreparedChunks >= 1 to verify levels keep flowing.
+	extra := makePauseTone(0.4, 0.05)
+	extraPCM := make([]byte, len(extra)*2)
+	for i, s := range extra {
+		binary.LittleEndian.PutUint16(extraPCM[i*2:], uint16(int16(s*32767)))
+	}
+	chunks <- extraPCM
+	time.Sleep(80 * time.Millisecond)
+
+	close(chunks)
+	out := <-done
+	close(stopObs)
+	<-obsDone
+
+	if out.err != nil || !out.outcome.Injected {
+		t.Fatalf("RunRemoteStream failed: %+v", out)
+	}
+	obsMu.Lock()
+	defer obsMu.Unlock()
+	if maxLevelBeforePrepared < 0.02 || maxLevelAfterPrepared < 0.02 || !sawPreparedWithLevels || clearedAfterPrepared {
+		t.Fatalf("levels lost or flat during pause-chunk listening: before=%.4f after=%.4f sawPreparedWithLevels=%v clearedAfterPrepared=%v",
+			maxLevelBeforePrepared, maxLevelAfterPrepared, sawPreparedWithLevels, clearedAfterPrepared)
+	}
+}
+

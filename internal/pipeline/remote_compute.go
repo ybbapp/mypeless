@@ -39,8 +39,11 @@ func (c *Controller) StartSharedStream(samples <-chan domain.AudioChunk) *domain
 		return nil
 	}
 	engine, err := c.deps.STT.Engine(cfg.Provider)
-	streaming, ok := engine.(domain.StreamingSTTEngine)
-	if err != nil || !ok {
+	if err != nil || engine == nil {
+		return nil
+	}
+	streaming, pauseChunks := dictationSTTPaths(settings, engine)
+	if streaming == nil && !pauseChunks {
 		return nil
 	}
 	opts := effectiveStreamOptions(settings, domain.TranscribeOptions{Config: cfg, ContextualStrings: c.KeyboardHints()})
@@ -53,6 +56,72 @@ func (c *Controller) StartSharedStream(samples <-chan domain.AudioChunk) *domain
 	c.workersWg.Add(1)
 	c.lifeMu.Unlock()
 	ctx, stop := context.WithCancel(parent)
+	c.warmDictationHarness(settings, domain.HotkeyPTT)
+	if pauseChunks {
+		var (
+			mu     sync.Mutex
+			latest string
+			pause  *pauseChunker
+			ready  = make(chan struct{})
+		)
+		var onPartial func(domain.PartialTranscript)
+		if settings.LiveStreamingEnabled() {
+			onPartial = func(p domain.PartialTranscript) {
+				if strings.TrimSpace(p.Text) == "" {
+					return
+				}
+				mu.Lock()
+				latest = p.Text
+				mu.Unlock()
+			}
+		}
+		go func() {
+			defer c.workersWg.Done()
+			if c.checkEndpoints(ctx, domain.Settings{STT: cfg}) != nil || ctx.Err() != nil {
+				stop()
+				close(ready)
+				return
+			}
+			p := newPauseChunker(ctx, engine, opts, samples, nil, onPartial)
+			mu.Lock()
+			pause = p
+			mu.Unlock()
+			close(ready)
+			<-p.done
+		}()
+		return &domain.SharedStream{
+			Engine: engine, Options: opts, Cancel: stop,
+			Preview: func() (string, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				return latest, ctx.Err() == nil
+			},
+			Finish: func(finishCtx context.Context, audio domain.AudioBuffer) (domain.Transcription, bool, bool) {
+				defer stop()
+				select {
+				case <-ready:
+				case <-finishCtx.Done():
+					return domain.Transcription{}, false, false
+				case <-ctx.Done():
+					return domain.Transcription{}, false, false
+				}
+				mu.Lock()
+				p := pause
+				mu.Unlock()
+				if p == nil {
+					return domain.Transcription{}, false, false
+				}
+				trans, err := p.finish(finishCtx, audio, nil)
+				if err == nil {
+					return trans, true, false
+				}
+				if errors.Is(err, domain.ErrNoSpeech) {
+					return domain.Transcription{}, true, false
+				}
+				return domain.Transcription{}, false, false
+			},
+		}
+	}
 	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
 	var latest string
 	go func() {
@@ -1158,8 +1227,8 @@ func (c *Controller) RunRemoteStream(
 			rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
 		}
 
-		streaming, isStreaming := engine.(domain.StreamingSTTEngine)
-		if isStreaming && !req.SkipPolish {
+		streaming, pauseChunks := dictationSTTPaths(settings, engine)
+		if settings.LiveStreamingEnabled() && (streaming != nil || pauseChunks) && !req.SkipPolish {
 			preparedCanvas = c.prepareLiveCanvas(levelsCtx, rec)
 		}
 
@@ -1209,9 +1278,9 @@ func (c *Controller) RunRemoteStream(
 		}
 		c.snapshot.Capsule = metadata
 
-		if isStreaming {
+		if streaming != nil || pauseChunks {
 			samplesCh = make(chan domain.AudioChunk, 512)
-			if !req.SkipPolish {
+			if !req.SkipPolish && settings.LiveStreamingEnabled() {
 				if preparedCanvas != nil {
 					c.attachLiveCanvasLocked(preparedCanvas)
 				} else {
@@ -1220,14 +1289,37 @@ func (c *Controller) RunRemoteStream(
 					c.startLivePolish(liveCtx, rec)
 				}
 			}
-			rec.stream = c.startDictationStream(
-				rec,
-				watchPartialStream{
+			if pauseChunks {
+				var onPartialFrame func(domain.PartialTranscript)
+				if onPartial != nil {
+					var lastMu sync.Mutex
+					var lastText string
+					onPartialFrame = func(frame domain.PartialTranscript) {
+						text := strings.TrimSpace(frame.Text)
+						if text == "" {
+							return
+						}
+						lastMu.Lock()
+						changed := text != lastText
+						if changed {
+							lastText = text
+						}
+						lastMu.Unlock()
+						if changed {
+							onPartial(text)
+						}
+					}
+				}
+				rec.stream = c.startPauseDictationLocked(rec, samplesCh, onPartialFrame)
+			} else {
+				rec.stream = c.startDictationStream(rec, watchPartialStream{
 					StreamingSTTEngine: paperStream{StreamingSTTEngine: streaming, rec: rec},
 					onPartial:          onPartial,
-				},
-				samplesCh,
-			)
+				}, samplesCh)
+			}
+		}
+		if !req.SkipPolish {
+			rec.polishSnapshot = c.preloadRecordingPolish(rec.target, rec.settings, rec.mode)
 		}
 		c.setExternalRecordingActive(true)
 		c.publishLocked()
@@ -1237,6 +1329,9 @@ func (c *Controller) RunRemoteStream(
 			preparedCanvas.startTickLoop(levelsCtx)
 		}
 		warmSTTEngine(engine, settings.STT)
+		if !req.SkipPolish {
+			c.warmDictationHarness(settings, domain.HotkeyPTT)
+		}
 		c.refreshModels(settings.LLM)
 		c.workersWg.Add(1)
 		go func() {
@@ -1528,8 +1623,11 @@ func (c *Controller) finishRemoteStreamPipeline(
 		return result, outcome, domain.ErrInvalidConfig
 	}
 	speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
-	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
-		rec.stream.cancel()
+	if rec.stream != nil && rec.stream.pause != nil {
+		trans, err = rec.stream.pause.finish(speechCtx, buf, func() {
+			setStage(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
+		})
+		streamed = true
 	} else if rec.stream != nil {
 		triedStream = true
 		trans, streamed, usedIncremental = rec.stream.finishWithMode(speechCtx, buf, canLLMJudge)
@@ -1604,7 +1702,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 			pReq.CanRequestFullASR = canReplay
 			if settings.ContextAdaptation {
 				if resolved.scene.Kind == domain.SceneSocialReply {
-					pReq.PersonalStyleExamples = c.styleExamples(procCtx, target)
+					pReq.PersonalStyleExamples = rec.recordingStyleExamples(procCtx, c)
 				}
 				pReq.RecentContext = c.recentContext(target, text)
 			}
@@ -1669,7 +1767,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 		rec.canvas.cancelAndReset()
 		polishStatus = domain.PolishSkipped
 	} else if rec.canvas != nil {
-		resolved := c.resolvePolishStructured(procCtx, target, settings)
+		resolved := rec.recordingPolish(procCtx, c)
 		resolvedScene := resolved.scene
 
 		if directRes, ok := rec.canvas.tryZeroLatencyCommit(rawText, settings, target, resolvedScene); ok {
@@ -1904,7 +2002,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 			}
 		}
 	} else if settings.AutoPolish && llmAvailable {
-		resolved := c.resolvePolishStructured(procCtx, target, settings)
+		resolved := rec.recordingPolish(procCtx, c)
 		resolvedScene, combinedInst := resolved.scene, resolved.instructions
 
 		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {

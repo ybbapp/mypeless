@@ -18,8 +18,9 @@ import (
 )
 
 type dictationStream struct {
-	stop context.CancelFunc
-	done chan struct{}
+	pause *pauseChunker
+	stop  context.CancelFunc
+	done  chan struct{}
 
 	mu      sync.Mutex
 	session domain.StreamingSTTSession
@@ -82,58 +83,7 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			c.mu.Unlock()
 		}
 		session, err := engine.StartStream(ctx, streamOpts, func(partial domain.PartialTranscript) {
-			if strings.TrimSpace(partial.Text) == "" {
-				return
-			}
-			stream.mu.Lock()
-			stream.longest = max(stream.longest, utf8.RuneCountInString(partial.Text))
-			stream.mu.Unlock()
-			var canvasTarget *canvasSession
-			var canvasText string
-			var canvasNow time.Time
-			c.mu.Lock()
-			if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
-				changed := partial.Text != rec.partial.Text
-				if changed {
-					now := c.now()
-					rec.partial.Text = partial.Text
-					rec.speechDetected = true
-					rec.lastSpeechAt = now
-					rec.lastPartialAt = now
-				}
-				if language := strings.TrimSpace(partial.Language); language != "" {
-					rec.partial.Language = language
-				}
-				if changed && !rec.stopping {
-					clearedStage := false
-					if c.snapshot.Capsule.Stage == domain.StageSTTWaiting || c.snapshot.Capsule.Stage == domain.StageSTTConnecting {
-						c.setCapsuleStageLocked(domain.StageNone, "")
-						clearedStage = true
-					}
-					if rec.canvas != nil {
-						canvasTarget = rec.canvas
-						canvasText = partial.Text
-						canvasNow = c.now()
-						if language := strings.TrimSpace(partial.Language); language != "" {
-							c.snapshot.Capsule.Language = language
-						}
-						if clearedStage {
-							c.publishLocked()
-						}
-					} else if rec.live != nil {
-						c.applyPartialLocked(rec)
-						c.publishLocked()
-						rec.live.notify()
-					} else if clearedStage {
-						c.applyPartialLocked(rec)
-						c.publishLocked()
-					}
-				}
-			}
-			c.mu.Unlock()
-			if canvasTarget != nil {
-				canvasTarget.onPartial(canvasText, canvasNow)
-			}
+			stream.publishPartial(c, ctx, rec, partial)
 		})
 		stream.mu.Lock()
 		if err != nil || session == nil || ctx.Err() != nil {
@@ -180,6 +130,105 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			}
 		}
 	}()
+	return stream
+}
+
+func (s *dictationStream) publishPartial(c *Controller, ctx context.Context, rec *recordingSession, partial domain.PartialTranscript) {
+	if strings.TrimSpace(partial.Text) == "" {
+		return
+	}
+	s.mu.Lock()
+	s.longest = max(s.longest, utf8.RuneCountInString(partial.Text))
+	s.mu.Unlock()
+	var canvasTarget *canvasSession
+	var canvasText string
+	var canvasNow time.Time
+	c.mu.Lock()
+	if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
+		changed := partial.Text != rec.partial.Text
+		if changed {
+			now := c.now()
+			rec.partial.Text = partial.Text
+			rec.speechDetected = true
+			rec.lastSpeechAt = now
+			rec.lastPartialAt = now
+		}
+		if language := strings.TrimSpace(partial.Language); language != "" {
+			rec.partial.Language = language
+		}
+		if changed && !rec.stopping {
+			clearedStage := false
+			if c.snapshot.Capsule.Stage == domain.StageSTTWaiting || c.snapshot.Capsule.Stage == domain.StageSTTConnecting {
+				c.setCapsuleStageLocked(domain.StageNone, "")
+				clearedStage = true
+			}
+			if rec.canvas != nil {
+				canvasTarget = rec.canvas
+				canvasText = partial.Text
+				canvasNow = c.now()
+				if language := strings.TrimSpace(partial.Language); language != "" {
+					c.snapshot.Capsule.Language = language
+				}
+				if clearedStage {
+					c.publishLocked()
+				}
+			} else if rec.live != nil {
+				c.applyPartialLocked(rec)
+				c.publishLocked()
+				rec.live.notify()
+			} else {
+				c.applyPartialLocked(rec)
+				c.publishLocked()
+			}
+		}
+	}
+	c.mu.Unlock()
+	if canvasTarget != nil {
+		canvasTarget.onPartial(canvasText, canvasNow)
+	}
+}
+
+func dictationSTTPaths(settings domain.Settings, engine domain.STTEngine) (domain.StreamingSTTEngine, bool) {
+	if engine == nil {
+		return nil, false
+	}
+	if settings.LiveStreamingEnabled() {
+		streaming, ok := engine.(domain.StreamingSTTEngine)
+		if batch, ok := engine.(interface{ PreferBatch() bool }); ok && batch.PreferBatch() {
+			streaming = nil
+		}
+		if ok && streaming != nil {
+			return streaming, false
+		}
+	}
+	return nil, settings.PauseChunkASREnabled()
+}
+
+// startPauseDictationLocked starts preview work with the same lifetime as the native stream.
+func (c *Controller) startPauseDictationLocked(rec *recordingSession, samples <-chan domain.AudioChunk, onPartial func(domain.PartialTranscript)) *dictationStream {
+	ctx, stop := context.WithCancel(context.Background())
+	stream := &dictationStream{stop: stop}
+	var publish func(domain.PartialTranscript)
+	if rec.settings.LiveStreamingEnabled() {
+		publish = func(partial domain.PartialTranscript) {
+			rec.withPaperPartial(partial, func(frame domain.PartialTranscript) {
+				stream.publishPartial(c, ctx, rec, frame)
+				if onPartial != nil {
+					onPartial(frame)
+				}
+			})
+		}
+	}
+	stream.pause = newPauseChunker(ctx, rec.engine, effectiveStreamOptions(rec.settings, rec.options), samples, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.rec == rec && !rec.stopping && !rec.cancelled {
+			c.snapshot.Capsule.PreparedChunks++
+			c.snapshot.Capsule.PreparedChunkPulse++
+			c.publishLocked()
+		}
+	}, publish)
+	c.workersWg.Go(func() { <-stream.pause.done })
 	return stream
 }
 

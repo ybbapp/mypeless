@@ -329,8 +329,8 @@ func newDualSession(local, phone domain.AudioRecorder) *dualSession {
 				lvlMu.Lock()
 				lastLevels[idx] = lvl
 				peak := max(lastLevels[0], lastLevels[1])
-				lvlMu.Unlock()
 				sendLatest(ds.levels, peak)
+				lvlMu.Unlock()
 			}
 		}
 	}

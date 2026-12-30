@@ -151,7 +151,7 @@ func canvasTestFixture(
 		},
 	}, engine, func(s *domain.Settings) {
 		s.AutoPolish = true
-		s.LiveCanvas = true
+		s.LiveStreaming = true
 		s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 		if configure != nil {
 			configure(s)
@@ -177,7 +177,7 @@ func canvasTestFixture(
 }
 
 func TestLiveCanvasDisabledUsesLegacyPath(t *testing.T) {
-	var factoryCalled atomic.Int32
+	var factoryCalled, streamStarted atomic.Int32
 	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
 		factoryCalled.Add(1)
 		return &fakeCanvasDriverSession{name: "fake"}, nil
@@ -190,21 +190,42 @@ func TestLiveCanvasDisabledUsesLegacyPath(t *testing.T) {
 		replies:   make(chan string, 1),
 		cancelled: make(chan struct{}),
 	}
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{
+			id: domain.STTAppleSpeech,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "你好世界，今天天气真不错", Language: "zh-CN"}, nil
+			},
+		},
+		start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			streamStarted.Add(1)
+			return nil, errors.New("unexpected streaming start when LiveStreaming is false")
+		},
+	}
 	native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "com.example.editor"}}
-	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
-		s.LiveCanvas = false
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:               &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}},
+		Native:              native,
+		LLM:                 client,
+		CanvasDriverFactory: factory,
+	}, engine, func(s *domain.Settings) {
+		s.AutoPolish = true
+		s.LiveStreaming = false
 		s.DisablePolishFastPath = true
+		s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 	})
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
-	emit("你好世界，今天天气真不错")
 	if err := ctrl.StopRecording(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	awaitPhase(t, sub, domain.CapsuleSuccess)
 	if factoryCalled.Load() != 0 {
-		t.Fatalf("canvas driver must not be called when LiveCanvas is false")
+		t.Fatalf("canvas driver must not be called when LiveStreaming is false")
+	}
+	if streamStarted.Load() != 0 {
+		t.Fatalf("native stream must not start when LiveStreaming is false")
 	}
 	if len(native.injections) != 1 || native.injections[0].Text != "LEGACY:你好世界，今天天气真不错" {
 		t.Fatalf("unexpected injection: %+v", native.injections)
@@ -1531,6 +1552,7 @@ func TestLiveCanvasFollowsActiveLLMCandidateOnCooldown(t *testing.T) {
 	}
 	settings := domain.DefaultSettings()
 	settings.AutoPolish = true
+	settings.LiveStreaming = true
 	settings.LLM = primaryCodex
 
 	startOne := func(s domain.Settings) *canvasSession {
@@ -1597,7 +1619,7 @@ func TestLiveCanvasFollowsActiveLLMCandidateOnCooldown(t *testing.T) {
 	// 5. Third-party primary (LiveCanvas=true) cooling down -> switches to Codex fallback model.
 	thirdParty := domain.DefaultSettings()
 	thirdParty.AutoPolish = true
-	thirdParty.LiveCanvas = true
+	thirdParty.LiveStreaming = true
 	thirdParty.LLM = domain.LLMConfig{
 		Provider: "openai",
 		BaseURL:  "https://api.openai.com/v1",
@@ -1848,9 +1870,13 @@ func TestLivePaperEditThroughInjection(t *testing.T) {
 				polished <- req.Text
 				return "旧稿", nil
 			}}
+			var testFactory canvas.DriverFactory
+			if live {
+				testFactory = factory
+			}
 			native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "com.example.editor"}}
-			ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
-				s.LiveCanvas = live
+			ctrl, sub, emit := canvasTestFixture(t, testFactory, nil, native, client, func(s *domain.Settings) {
+				s.LiveStreaming = true
 				s.DisablePolishFastPath = true
 			})
 			if err := ctrl.ApplyLivePaperEdit(ctx, "idle"); !errors.Is(err, domain.ErrNotFound) {
@@ -1993,7 +2019,7 @@ func TestLiveCanvasNoSpeechSecondRecordingDoesNotDeadlock(t *testing.T) {
 			},
 		}, engine, func(s *domain.Settings) {
 			s.AutoPolish = true
-			s.LiveCanvas = true
+			s.LiveStreaming = true
 			s.CodexContextPolicy = domain.CodexContextReuse
 			s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 		})
@@ -2132,7 +2158,7 @@ func TestLiveCanvasNoSpeechSecondRecordingDoesNotDeadlock(t *testing.T) {
 			},
 		}, engine, func(s *domain.Settings) {
 			s.AutoPolish = true
-			s.LiveCanvas = true
+			s.LiveStreaming = true
 			s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 		})
 		_ = sub
@@ -2227,7 +2253,7 @@ func TestRemoteStreamLiveCanvasNoSpeechSecondRoundDoesNotDeadlock(t *testing.T) 
 		},
 	}, engine, func(s *domain.Settings) {
 		s.AutoPolish = true
-		s.LiveCanvas = true
+		s.LiveStreaming = true
 		s.CodexContextPolicy = domain.CodexContextReuse
 		s.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 	})
@@ -2365,7 +2391,7 @@ func TestLiveCanvasFinalSubsumedDedupAndReplaceAllPipeline(t *testing.T) {
 			}
 			native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
 			ctrl, sub, _ := canvasTestFixture(t, factory, nil, native, &fakePolishClient{}, func(s *domain.Settings) {
-				s.LiveCanvas = true
+				s.LiveStreaming = true
 				s.DisablePolishFastPath = true
 			})
 
@@ -2426,7 +2452,7 @@ func TestLiveCanvasFinalShrinkWarningLog(t *testing.T) {
 	}
 	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
 	ctrl, sub, _ := canvasTestFixture(t, factory, nil, native, &fakePolishClient{}, func(s *domain.Settings) {
-		s.LiveCanvas = true
+		s.LiveStreaming = true
 		s.DisablePolishFastPath = true
 	})
 
