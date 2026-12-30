@@ -345,9 +345,9 @@ func TestFullscreenTouchBarPreservesDualZoomAndSlateDarkTheme(t *testing.T) {
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":4,"codec":"hevc","zoom":2.2,"follow":true}`)
 	v.Frame()
 
-	// Dual zoom buttons ("缩放" + "2.2×") must remain intact and distinct.
+	// Dual zoom buttons ("缩放" + "满屏") must remain intact and distinct.
 	zoomToggle := v.bounds("缩放")
-	zoomLevel := v.bounds("2.2×")
+	zoomLevel := v.bounds("满屏")
 	if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
 		t.Fatalf("dual zoom controls regressed: toggle=%+v level=%+v", zoomToggle, zoomLevel)
 	}

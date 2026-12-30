@@ -80,6 +80,7 @@ type preferences struct {
 	FullscreenMirrorHand      bool    `json:"fullscreenMirrorHand,omitempty"`
 	ScreenZoom                float64 `json:"screenZoom,omitempty"`
 	ScreenZoomLevel           float64 `json:"screenZoomLevel,omitempty"`
+	ScreenZoomCustom          bool    `json:"screenZoomCustom,omitempty"`
 	ScreenQuality             string  `json:"screenQuality,omitempty"`
 	ScreenTransport           string  `json:"screenTransport,omitempty"`
 	KeepAlive                 bool    `json:"keepAlive"`

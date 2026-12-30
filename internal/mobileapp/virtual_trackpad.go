@@ -765,19 +765,7 @@ func (a *app) shouldHideVirtualTrackpad() bool {
 }
 
 func (a *app) vpadStageRect() ui.Rect {
-	if a.desktop.surface != nil {
-		b := a.desktop.surface.Bounds()
-		if b.W > 0 && b.H > 0 {
-			return ui.Rect{W: b.W, H: b.H}
-		}
-	}
-	if a.desktop.vpad.stageSize.Width > 0 && a.desktop.vpad.stageSize.Height > 0 {
-		return ui.Rect{W: a.desktop.vpad.stageSize.Width, H: a.desktop.vpad.stageSize.Height}
-	}
-	if a.desktop.viewportW > 0 && a.desktop.viewportH > 0 {
-		return ui.Rect{W: a.desktop.viewportW, H: a.desktop.viewportH}
-	}
-	return ui.Rect{}
+	return a.desktop.stageRect()
 }
 
 func (a *app) vpadLocalFromWindow(cx, cy float64) ui.Point {

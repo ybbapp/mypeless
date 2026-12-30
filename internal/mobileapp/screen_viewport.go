@@ -8,11 +8,57 @@ import (
 )
 
 const (
-	viewportPanThreshold   = 1.01
-	viewportSnapToOne      = 1.12
-	cursorFollowDeadzone   = 0.002
-	cursorComfortBoxMargin = 0.25
+	viewportPanThreshold      = 1.01
+	viewportSnapToOne         = 1.12
+	viewportMaxScale          = 4.0
+	fitZoomMinThreshold       = 1.15
+	fitZoomFallbackScale      = 2.2
+	fitZoomDeviationThreshold = 0.08
+	cursorFollowDeadzone      = 0.002
+	cursorComfortBoxMargin    = 0.25
 )
+
+func (v *desktopView) stageRect() ui.Rect {
+	if v.surface != nil {
+		b := v.surface.Bounds()
+		if b.W > 0 && b.H > 0 {
+			return ui.Rect{W: b.W, H: b.H}
+		}
+	}
+	if v.vpad.stageSize.Width > 0 && v.vpad.stageSize.Height > 0 {
+		return ui.Rect{W: v.vpad.stageSize.Width, H: v.vpad.stageSize.Height}
+	}
+	if v.viewportW > 0 && v.viewportH > 0 {
+		return ui.Rect{W: v.viewportW, H: v.viewportH}
+	}
+	return ui.Rect{}
+}
+
+func (v *desktopView) fitScreenZoomLevelForStage(stage ui.Rect) float64 {
+	frameW, frameH := v.frameSize()
+	if stage.W <= 0 || stage.H <= 0 || frameW <= 0 || frameH <= 0 {
+		return fitZoomFallbackScale
+	}
+	contain := containImageRect(stage, frameW, frameH)
+	if contain.W <= 0 || contain.H <= 0 {
+		return fitZoomFallbackScale
+	}
+	fill := max(float64(stage.W)/float64(contain.W), float64(stage.H)/float64(contain.H))
+	if math.IsNaN(fill) || math.IsInf(fill, 0) || fill <= fitZoomMinThreshold {
+		return fitZoomFallbackScale
+	}
+	if fill > viewportMaxScale {
+		return viewportMaxScale
+	}
+	return math.Round(fill*100) / 100
+}
+
+// fitScreenZoomLevel computes the largest zoom ratio that fills the current
+// stage with zero letterbox bars, falling back to 2.2 when the stage or frame
+// size is unavailable or already nearly matches the screen aspect (<= 1.15).
+func (v *desktopView) fitScreenZoomLevel() float64 {
+	return v.fitScreenZoomLevelForStage(v.stageRect())
+}
 
 func (v *desktopView) ensureViewportBadge() *ui.Signal[int] {
 	if v.viewportBadge == nil {
@@ -24,6 +70,9 @@ func (v *desktopView) ensureViewportBadge() *ui.Signal[int] {
 func (v *desktopView) resetViewport() {
 	v.cancelFallbackPinch()
 	v.followCursor = false
+	v.viewFitMode = false
+	v.lastFitStage = ui.Rect{}
+	v.lastFitFrameW, v.lastFitFrameH = 0, 0
 	v.setViewport(1, 0, 0)
 }
 
@@ -134,7 +183,7 @@ func (a *app) setLocalZoomCentered(scale float64) {
 	if v.notice != "" {
 		return
 	}
-	target := min(4, max(1, scale))
+	target := min(viewportMaxScale, max(1, scale))
 	if target <= viewportPanThreshold {
 		a.resetDesktopViewport()
 		a.refresh()
@@ -148,6 +197,9 @@ func (a *app) setLocalZoomCentered(scale float64) {
 	a.gestureGen++
 	v.cancelFallbackPinch()
 	v.followCursor = true
+	v.viewFitMode = false
+	v.lastFitStage = ui.Rect{}
+	v.lastFitFrameW, v.lastFitFrameH = 0, 0
 	nx, ny := 0.5, 0.5
 	if v.cursor.HasRemote {
 		nx, ny = v.cursor.PredX, v.cursor.PredY
@@ -155,6 +207,35 @@ func (a *app) setLocalZoomCentered(scale float64) {
 	x, y := v.centeredViewOffset(a.vpadStageRect(), target, nx, ny)
 	v.setViewport(target, x, y)
 	a.refresh()
+}
+
+func (a *app) syncFitViewport() bool {
+	return a.syncFitViewportForStage(a.vpadStageRect())
+}
+
+func (a *app) syncFitViewportForStage(stage ui.Rect) bool {
+	v := &a.desktop
+	if !v.open || !v.viewFitMode || a.prefs.ScreenZoomCustom || v.viewScale <= viewportPanThreshold {
+		return false
+	}
+	if stage.W <= 0 || stage.H <= 0 || a.twoFinger.isPinching() || v.pinchIdleCancel != nil {
+		return false
+	}
+	target := v.fitScreenZoomLevelForStage(stage)
+	frameW, frameH := v.frameSize()
+	scaleChanged := math.Abs(target-v.viewScale) > 0.005
+	geomChanged := stage != v.lastFitStage || frameW != v.lastFitFrameW || frameH != v.lastFitFrameH
+	if !scaleChanged && !geomChanged {
+		return false
+	}
+	v.lastFitStage = stage
+	v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+	nextX, nextY := v.clampedViewOffset(stage, target, v.viewOffsetX, v.viewOffsetY)
+	v.setViewport(target, nextX, nextY)
+	if v.cursor.HasRemote {
+		v.keepCursorInComfortBox(stage, v.cursor.PredX, v.cursor.PredY)
+	}
+	return true
 }
 
 func (v *desktopView) viewportFrameRect(stage ui.Rect) ui.Rect {
@@ -177,7 +258,7 @@ func (v *desktopView) panViewport(stage ui.Rect, dx, dy float64) {
 }
 
 func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale float64) {
-	scale = min(4, max(1, scale))
+	scale = min(viewportMaxScale, max(1, scale))
 	oldScale := max(1, v.viewScale)
 	oldX, oldY := v.clampedViewOffset(stage, oldScale, v.viewOffsetX, v.viewOffsetY)
 	center := stage.Center()
@@ -187,6 +268,11 @@ func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale floa
 	y := (oldY+center.Y-from.Y)*factor + to.Y - center.Y
 	x, y = v.clampedViewOffset(stage, scale, x, y)
 	v.followCursor = scale > viewportPanThreshold
+	if scale <= viewportPanThreshold {
+		v.viewFitMode = false
+	} else if v.viewFitMode && math.Abs(scale-v.fitScreenZoomLevelForStage(stage)) > fitZoomDeviationThreshold {
+		v.viewFitMode = false
+	}
 	v.setViewport(scale, x, y)
 }
 

@@ -65,13 +65,13 @@ func TestScreenQualityAndMetricsControlsAcrossFourFormFactors(t *testing.T) {
 					// Hard red line: BOTH independent zoom controls + quality button always present and within bounds.
 					back := v.bounds("返回触控板")
 					zoom := v.bounds("缩放")
-					ratio := v.bounds("2.2×")
+					ratio := v.bounds("满屏")
 					qual := v.bounds("画质")
 
 					for label, r := range map[string]struct{ x, y, w, h float32 }{
 						"返回触控板": {back.X, back.Y, back.W, back.H},
 						"缩放":    {zoom.X, zoom.Y, zoom.W, zoom.H},
-						"2.2×":  {ratio.X, ratio.Y, ratio.W, ratio.H},
+						"满屏":    {ratio.X, ratio.Y, ratio.W, ratio.H},
 						"画质":    {qual.X, qual.Y, qual.W, qual.H},
 					} {
 						if r.w < 24 || r.h < 24 {

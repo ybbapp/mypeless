@@ -144,6 +144,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 			if a.pad.size == (point{}) && r.W > 0 && r.H > 0 {
 				a.pad.size = point{float64(r.W), float64(r.H)}
 			}
+			a.syncFitViewportForStage(r)
 			img := v.viewportFrameRect(r)
 			if v.texture != nil {
 				p.Image(v.texture, img, ui.FillBox)
@@ -158,53 +159,12 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		})
 		area.OnPinch(func(p ui.Pinch) { a.handlePinchFallback(p, ctx.Now()) })
 		a.fullscreenPad(area)
-		a.renderViewportReset(ctx)
 		a.renderScreenNotice()
 		a.renderScreenToast()
 		a.screenMetricsHUDOverlay()
 		a.fullscreenFocusBanner()
 		a.renderFullscreenCmdSubbar()
 		a.captionSlot(nil)
-	})
-}
-
-func (a *app) renderViewportReset(ctx *ui.Context) {
-	v := &a.desktop
-	level := v.ensureViewportBadge()
-	ui.DynamicOn(func() string {
-		a.revision.Get()
-		if a.fullscreenKeyboardOpen() {
-			return ""
-		}
-		lang := a.resolveLocale(ctx)
-		switch tenths := level.Get(); tenths {
-		case 0:
-			return ""
-		case 10:
-			return i18n.T(lang, "screen.viewport.reset")
-		default:
-			return i18n.T(lang, "screen.viewport.resetScale", float64(tenths)/10)
-		}
-	}, func(label string) {
-		if label == "" {
-			return
-		}
-		ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Top(8), s.Left(10)).Children(func() {
-			ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
-				a.lastActivity = ctx.Now()
-				a.resetDesktopViewport()
-				if a.pad.haptic != nil {
-					a.pad.haptic.Selection()
-				}
-			}).Style(
-				s.Height(28), s.Padding(0, 10), s.Radius(radiusPill),
-				s.Background(s.Hex("#0F172A").Alpha(0.88)),
-				s.BorderWidth(1), s.BorderColor(s.Hex("#60A5FA").Alpha(0.36)),
-				s.Align(s.Center), s.Justify(s.Center), s.Pressed(s.Scale(.96)),
-			).Children(func() {
-				ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#F8FAFC")), s.SingleLine(true))
-			})
-		})
 	})
 }
 
@@ -406,28 +366,52 @@ func (a *app) fullscreenClipboardBtn(width, height float32) {
 }
 
 func (a *app) fullscreenZoomToggleBtn(onClick func(), width, height float32) {
+	ctx := ui.Current()
+	type tKey struct {
+		active bool
+		lang   domain.Language
+	}
 	badge := a.desktop.ensureViewportBadge()
-	ui.DynamicOn(func() bool {
+	ui.DynamicOn(func() tKey {
 		a.revision.Get()
-		badge.Get()
-		return a.desktop.viewScale > viewportPanThreshold
-	}, func(active bool) {
-		a.fullscreenDarkTextBtn("缩放", onClick, width, height, active)
+		return tKey{
+			active: badge.Get() > 0,
+			lang:   a.resolveLocale(ctx),
+		}
+	}, func(tk tKey) {
+		key := "screen.zoom.toggle"
+		if tk.active {
+			key = "screen.zoom.reset"
+		}
+		a.fullscreenDarkTextBtn(i18n.T(tk.lang, key), onClick, width, height, tk.active)
 	})
 }
 
 func (a *app) fullscreenZoomLevelBtn(onClick func(), width, height float32) {
+	ctx := ui.Current()
 	type zKey struct {
 		active bool
+		fit    bool
 		level  float64
+		lang   domain.Language
 	}
 	badge := a.desktop.ensureViewportBadge()
 	ui.DynamicOn(func() zKey {
 		a.revision.Get()
 		badge.Get()
-		return zKey{active: a.desktop.viewScale > viewportPanThreshold, level: a.displayZoomLevel()}
+		return zKey{
+			active: a.desktop.viewScale > viewportPanThreshold,
+			fit:    a.isFitZoomDisplay(),
+			level:  a.displayZoomLevel(),
+			lang:   a.resolveLocale(ctx),
+		}
 	}, func(zk zKey) {
-		title := fmt.Sprintf("%.2g×", zk.level)
+		var title string
+		if zk.fit {
+			title = i18n.T(zk.lang, "screen.zoom.fit")
+		} else {
+			title = fmt.Sprintf("%.2g×", zk.level)
+		}
 		a.fullscreenDarkTextBtn(title, onClick, width, height, zk.active)
 	})
 }
