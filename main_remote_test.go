@@ -44,6 +44,28 @@ func TestPhoneDictation(t *testing.T) {
 	}
 }
 
+func TestStreamPhoneCaptionsForwardsPreparedChunkPulse(t *testing.T) {
+	service := phonemic.NewService()
+	defer service.Close()
+	var sent []phonemic.CaptionUpdate
+	trials := &trialRouter{send: func(u phonemic.CaptionUpdate) error {
+		sent = append(sent, u)
+		return nil
+	}}
+	updates := make(chan domain.AppSnapshot, 3)
+	updates <- domain.AppSnapshot{Capsule: domain.CapsuleState{Phase: domain.CapsuleListening}}
+	updates <- domain.AppSnapshot{Capsule: domain.CapsuleState{Phase: domain.CapsuleListening, PreparedChunks: 1, PreparedChunkPulse: 1}}
+	updates <- domain.AppSnapshot{Capsule: domain.CapsuleState{Phase: domain.CapsuleListening, PreparedChunks: 1, PreparedChunkPulse: 2}}
+	close(updates)
+	streamPhoneCaptions(updates, service, trials)
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 caption sends without dropping pulse increments, got %d: %+v", len(sent), sent)
+	}
+	if sent[1].PreparedChunks != 1 || sent[1].PreparedChunkPulse != 1 || sent[2].PreparedChunks != 1 || sent[2].PreparedChunkPulse != 2 {
+		t.Fatalf("unexpected forwarded prepared chunk fields: %+v", sent)
+	}
+}
+
 func TestPhoneRemoteSettings(t *testing.T) {
 	service := phonemic.NewService()
 	defer service.Close()
