@@ -155,10 +155,11 @@ func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 			t.Fatalf("portrait top bar must not contain removed button %q", forbidden)
 		}
 	}
-	// Dual zoom buttons remain independent and clickable, driving local viewport zoom with 0 remote action:zoom.
+	// Phone auto-enters comfort fit zoom ("还原" + "适应"); dual zoom buttons remain independent
+	// and clickable, driving local viewport zoom with 0 remote action:zoom (without Retina PixelLongEdge).
 	v.messages = nil
-	v.bounds("缩放")
-	v.click("满屏")
+	v.bounds("还原")
+	v.click("适应")
 	if v.remote.desktop.viewScale != 1.6 || !v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || len(v.messages) != 0 {
 		t.Fatalf("expected local zoom cycle from Fit to 1.6x in fullscreen, got scale=%g custom=%v follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.messages)
 	}
@@ -272,7 +273,7 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	if v.remote.desktop.viewScale != 2.2 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 {
 		t.Fatalf("expected zoom toggle on to enter fit mode (2.2x fallback), got scale=%v fitMode=%v custom=%v follow=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.remote.desktop.zoom)
 	}
-	v.click("满屏")
+	v.click("适应")
 	if v.remote.desktop.viewScale != 1.6 || !v.remote.prefs.ScreenZoomCustom || v.remote.prefs.ScreenZoomLevel != 1.6 {
 		t.Fatalf("expected ratio cycle Fit -> 1.6x, got scale=%v custom=%v level=%v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomCustom, v.remote.prefs.ScreenZoomLevel)
 	}
@@ -700,8 +701,9 @@ func TestDynamicIslandLandscapeFullscreenLayout(t *testing.T) {
 			t.Fatalf("%s: side wings collided with Bottom=%.1f Home Indicator: L=%+v R=%+v", name, safeB, leftWing, rightWing)
 		}
 		// Dual zoom controls (toggle + ratio) must BOTH stay present and distinct.
-		zoomToggle := v.bounds("缩放")
-		zoomLevel := v.bounds("满屏")
+		// Phone landscape auto-enters comfort fit zoom ("还原" + "适应").
+		zoomToggle := v.bounds("还原")
+		zoomLevel := v.bounds("适应")
 		if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
 			t.Fatalf("%s: dual zoom buttons overlapped or merged: toggle=%+v level=%+v", name, zoomToggle, zoomLevel)
 		}
@@ -931,9 +933,9 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 	v.remote.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":196}`))
 	v.Frame()
 
-	// 1. Hard Red Line #1: Top bar preserves BOTH "缩放" toggle and "满屏" ratio buttons.
+	// 1. Hard Red Line #1: Top bar preserves BOTH "缩放" toggle and "适应" ratio buttons.
 	zoomToggle := v.bounds("缩放")
-	zoomLevel := v.bounds("满屏")
+	zoomLevel := v.bounds("适应")
 	if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
 		t.Fatalf("dual zoom buttons overlapped or merged: toggle=%+v level=%+v", zoomToggle, zoomLevel)
 	}
@@ -1450,8 +1452,8 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 		})
 		v.Frame()
 
-		// Top bar has exact 4 keys: [<] [缩放] [满屏] [跨端剪贴板].
-		for _, want := range []string{"返回触控板", "缩放", "满屏", "跨端剪贴板"} {
+		// Top bar has exact 4 keys: [<] [还原] [适应] [跨端剪贴板] (phone auto-enters comfort fit zoom).
+		for _, want := range []string{"返回触控板", "还原", "适应", "跨端剪贴板"} {
 			v.bounds(want)
 		}
 		for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "取消静音", "触控板"} {
@@ -1472,8 +1474,8 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 			t.Fatal("top bar clipboard button must hide when keyboard control bar is open")
 		}
 		v.bounds("返回触控板")
-		v.bounds("缩放")
-		v.bounds("满屏")
+		v.bounds("还原")
+		v.bounds("适应")
 		v.click("收起键盘")
 
 		// Exiting to pure trackpad home restores TouchBarActionScreen in the Touch Bar.

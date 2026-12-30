@@ -79,14 +79,15 @@ func TestScreenSplit(t *testing.T) {
 		t.Fatal(state)
 	}
 	v.messages = nil
-	for _, z := range []string{"满屏", "1.6×", "2.2×", "3×", "4×"} {
+	// Phone auto-entered comfort fit zoom when 1280x720 frame arrived.
+	for _, z := range []string{"适应", "1.6×", "2.2×", "3×", "4×"} {
 		v.click(z)
 	}
 	wantFit := v.remote.desktop.fitScreenZoomLevel()
 	if v.remote.desktop.viewScale != wantFit || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 || len(v.messages) != 0 {
 		t.Fatalf("expected full cycle back to fit (%g) without remote zoom: scale=%g fitMode=%v custom=%v follow=%v zoom=%g msgs=%+v", wantFit, v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.remote.desktop.zoom, v.messages)
 	}
-	v.click("满屏")
+	v.click("适应")
 	if v.remote.desktop.viewScale != 1.6 || !v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 || len(v.messages) != 0 {
 		t.Fatalf("expected local cycle to 1.6x without remote zoom: scale=%g custom=%v follow=%v zoom=%g msgs=%+v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.remote.desktop.zoom, v.messages)
 	}
@@ -212,7 +213,7 @@ func TestScreenTransportRetiredAndLegacyPrefFallsBackToWebRTC(t *testing.T) {
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1280,"height":800,"fps":60,"tier":3,"codec":"hevc","zoom":2.2,"follow":true}`)
 
 	// 1. Narrow landscape pure screen (1-col wing): NO engineering transport or quality button in HUD,
-	// while BOTH zoom buttons ("缩放" + "满屏") remain preserved.
+	// while BOTH zoom buttons ("还原" + "适应" on phone auto-comfort) remain preserved.
 	v.Resize(667, 375)
 	v.Frame()
 	for _, forbidden := range []string{"WebRTC", "UDP·FEC", "屏幕传输", "桌面传输", "画质档位", "切换左右手", "收起或展开浮控"} {
@@ -220,8 +221,8 @@ func TestScreenTransportRetiredAndLegacyPrefFallsBackToWebRTC(t *testing.T) {
 			t.Fatalf("fullscreen HUD must not expose %q", forbidden)
 		}
 	}
-	v.bounds("缩放")
-	v.bounds("满屏")
+	v.bounds("还原")
+	v.bounds("适应")
 
 	// 2. Settings exposes Desktop Quality & Left-handed Desktop Controls, but NOT retired Desktop Transport.
 	v.click("返回触控板")
@@ -1066,16 +1067,21 @@ func TestFitZoomLegacyPreferencesUpgradeToFitDefault(t *testing.T) {
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
 	v.Frame()
 
-	// Verify tapping zoom in legacy prefs uses exact fit-screen zoom for the live stage.
+	// Verify legacy prefs auto-enter exact comfort fit zoom for the live stage on phone.
 	stage := v.bounds("桌面画面")
 	wantFit := v.remote.desktop.fitScreenZoomLevelForStage(stage)
-	v.click("缩放")
 	if math.Abs(v.remote.desktop.viewScale-wantFit) > 0.01 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom {
-		t.Fatalf("expected legacy user default toggle to use fit zoom %gx, got scale=%g fitMode=%v custom=%v", wantFit, v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom)
+		t.Fatalf("expected legacy user default to auto-enter fit zoom %gx, got scale=%g fitMode=%v custom=%v", wantFit, v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom)
 	}
 	assertStageFullyCovered(t, v.remote.desktop.viewportFrameRect(stage), stage, "legacy upgrade fit zoom")
 	v.bounds("还原")
-	v.bounds("满屏")
+	v.bounds("适应")
+	// Explicit reset back to 1x then tapping "适应" enters comfort fit zoom (never 1.6x).
+	v.click("还原")
+	v.click("适应")
+	if math.Abs(v.remote.desktop.viewScale-wantFit) > 0.01 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom {
+		t.Fatalf("expected tapping 适应 at 1x to enter fit zoom %gx, got scale=%g fitMode=%v custom=%v", wantFit, v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom)
+	}
 	if _, ok := v.Find("2.8× · 还原"); ok {
 		t.Fatal("floating reset capsule must not overlay desktop menu bar")
 	}

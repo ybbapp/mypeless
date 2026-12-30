@@ -612,6 +612,8 @@ type desktopView struct {
 	viewOffsetX, viewOffsetY  float32
 	followCursor              bool
 	viewFitMode               bool
+	userDismissedAutoZoom     bool
+	lastSentMaxEdge           int
 	lastFitStage              ui.Rect
 	lastCursorStage           ui.Rect
 	lastDrawStage             ui.Rect
@@ -736,6 +738,7 @@ func (a *app) exitScreenToHome(viewportLandscape bool) {
 	a.dismissKeyboard()
 	a.desktop.vpad.reset()
 	a.desktop.clearSavedViewport()
+	a.desktop.userDismissedAutoZoom = false
 	a.desktop.userExitedToHome = true
 	a.desktop.exitLandscape = a.shouldKeepExitLandscape(viewportLandscape)
 	a.closeScreen()
@@ -747,6 +750,7 @@ func (a *app) openScreen() {
 	}
 	a.desktop.exitLandscape = false
 	a.desktop.userExitedToHome = false
+	a.desktop.userDismissedAutoZoom = false
 	if !a.desktop.isTablet() && a.desktop.physicalOrientation == "landscape" {
 		a.desktop.forcedLandscape = true
 	} else {
@@ -996,6 +1000,8 @@ func (a *app) isManualScreenQuality() bool {
 	return a.screenQualityPreset() != screenQualityAuto
 }
 
+const autoZoomHighResThreshold = 1.5
+
 func (a *app) preferredMaxEdge() int {
 	switch a.screenQualityPreset() {
 	case screenQualityUltra:
@@ -1005,18 +1011,34 @@ func (a *app) preferredMaxEdge() int {
 	case screenQualitySmooth:
 		return 1600
 	default:
-		// Auto mode tiered by physical resolution:
+		// Auto mode tiered by physical resolution & zoom scale:
 		// - Tablets / iPads (logical short edge >= 560): unlock up to 3200 (Tier 5)
-		// - 2K / Retina phones (physical long edge >= 2400px): unlock up to 2560 (Tier 4)
+		// - 2K / Retina phones (physical long edge >= 2400px) when zoomed >= 1.5x: unlock up to 3200 (Tier 5)
+		// - 2K / Retina phones (physical long edge >= 2400px) at normal zoom: unlock up to 2560 (Tier 4)
 		// - Compact phones (e.g. iPhone SE 1334px or unknown low-res): keep 1920 (Tier 3)
 		if a.desktop.isLargeScreen() {
 			return 3200
 		}
 		if a.resolvedPixelLongEdge() >= autoHighDPILongEdge {
+			if a.desktop.viewScale >= autoZoomHighResThreshold {
+				return 3200
+			}
 			return 2560
 		}
 		return 1920
 	}
+}
+
+func (a *app) maybeSyncAutoZoomQuality() {
+	v := &a.desktop
+	if !v.open || v.notice != "" || a.screenQualityPreset() != screenQualityAuto {
+		return
+	}
+	nextEdge := a.preferredMaxEdge()
+	if nextEdge <= 0 || nextEdge == v.lastSentMaxEdge {
+		return
+	}
+	a.sendScreenQuality(nextEdge)
 }
 
 func (a *app) screenQualityLabel(lang domain.Language) string {
@@ -1112,6 +1134,7 @@ func (a *app) displayZoomLevel() float64 {
 
 func (a *app) enableFitZoom() {
 	v := &a.desktop
+	v.userDismissedAutoZoom = false
 	stage, hasLiveStage := v.liveStageRect()
 	frameW, frameH := v.frameSize()
 	target := fitZoomFallbackScale
@@ -1134,11 +1157,14 @@ func (a *app) enableFitZoom() {
 func (a *app) toggleScreenZoom() {
 	v := &a.desktop
 	if v.viewportBadgeLevel() > 0 {
+		v.userDismissedAutoZoom = true
 		v.clearSavedViewport()
 		a.resetDesktopViewport()
+		a.maybeSyncAutoZoomQuality()
 		a.refresh()
 		return
 	}
+	v.userDismissedAutoZoom = false
 	if a.prefs.ScreenZoomCustom {
 		a.setLocalZoomCentered(a.rememberedCustomZoomLevel())
 		return
@@ -1149,17 +1175,24 @@ func (a *app) toggleScreenZoom() {
 func (a *app) cycleScreenZoomLevel() {
 	v := &a.desktop
 	if !a.prefs.ScreenZoomCustom {
-		if v.viewScale > viewportPanThreshold && !v.viewFitMode {
+		if v.viewScale <= viewportPanThreshold {
+			// Tapping "Fit" while at 1x enters comfort fit zoom directly instead of jumping to 1.6x.
+			a.enableFitZoom()
+			return
+		}
+		if !v.viewFitMode {
 			// User free-pinched away from fit mode: continue cycling custom presets above current scale.
 			for _, level := range screenZoomPresets {
 				if level > v.viewScale+0.05 {
 					a.prefs.ScreenZoomCustom = true
 					a.prefs.ScreenZoomLevel = level
+					a.prefs.ScreenZoomVersion = currentScreenZoomVersion
 					a.savePreferences()
 					a.setLocalZoomCentered(level)
 					return
 				}
 			}
+			a.prefs.ScreenZoomVersion = currentScreenZoomVersion
 			a.savePreferences()
 			a.enableFitZoom()
 			return
@@ -1167,6 +1200,7 @@ func (a *app) cycleScreenZoomLevel() {
 		next := screenZoomPresets[0]
 		a.prefs.ScreenZoomCustom = true
 		a.prefs.ScreenZoomLevel = next
+		a.prefs.ScreenZoomVersion = currentScreenZoomVersion
 		a.savePreferences()
 		a.setLocalZoomCentered(next)
 		return
@@ -1176,12 +1210,14 @@ func (a *app) cycleScreenZoomLevel() {
 		if level > cur+0.05 {
 			a.prefs.ScreenZoomCustom = true
 			a.prefs.ScreenZoomLevel = level
+			a.prefs.ScreenZoomVersion = currentScreenZoomVersion
 			a.savePreferences()
 			a.setLocalZoomCentered(level)
 			return
 		}
 	}
 	a.prefs.ScreenZoomCustom = false
+	a.prefs.ScreenZoomVersion = currentScreenZoomVersion
 	a.savePreferences()
 	a.enableFitZoom()
 }
@@ -1238,11 +1274,12 @@ func (a *app) closeScreen() {
 	keepExitLandscape := a.shouldKeepExitLandscape(a.desktop.isLandscape())
 	a.pad.send(command{Type: "screen", Action: "stop"})
 	a.desktop = desktopView{
-		viewScale:           1,
-		state:               a.desktop.state,
-		autoOpened:          a.desktop.autoOpened,
-		userExitedToHome:    a.desktop.userExitedToHome,
-		exitLandscape:       keepExitLandscape,
+		viewScale:             1,
+		state:                 a.desktop.state,
+		autoOpened:            a.desktop.autoOpened,
+		userExitedToHome:      a.desktop.userExitedToHome,
+		userDismissedAutoZoom: a.desktop.userDismissedAutoZoom,
+		exitLandscape:         keepExitLandscape,
 		tabletKnown:         a.desktop.tabletKnown,
 		tablet:              a.desktop.tablet,
 		physicalOrientation: a.desktop.physicalOrientation,
@@ -1396,6 +1433,8 @@ func (a *app) screenZoom(action string, zoom float64) {
 		} else {
 			a.screenFailure("screen_unavailable")
 		}
+	} else if action == "start" {
+		v.lastSentMaxEdge = cmd.MaxEdge
 	}
 	a.refresh()
 }
@@ -1432,6 +1471,8 @@ func (a *app) startScreenAttempt(isRetry bool) {
 	v.state.Active = false
 	if saved != nil {
 		a.restoreViewport(saved)
+	} else if stage, ok := v.liveStageRect(); ok {
+		a.maybeAutoEnableComfortZoomForStage(stage)
 	}
 	a.syncPower()
 	a.handset.sync()

@@ -63,16 +63,21 @@ func TestScreenQualityAndMetricsControlsAcrossFourFormFactors(t *testing.T) {
 					v.Frame()
 
 					// Hard red line: BOTH independent zoom controls + quality button always present and within bounds.
+					// Phones auto-enter comfort fit zoom ("还原" + "适应"); tablets start at 1x ("缩放" + "适应").
 					back := v.bounds("返回触控板")
-					zoom := v.bounds("缩放")
-					ratio := v.bounds("满屏")
+					zoomLabel := "还原"
+					if ff.isTablet {
+						zoomLabel = "缩放"
+					}
+					zoom := v.bounds(zoomLabel)
+					ratio := v.bounds("适应")
 					qual := v.bounds("画质")
 
 					for label, r := range map[string]struct{ x, y, w, h float32 }{
-						"返回触控板": {back.X, back.Y, back.W, back.H},
-						"缩放":    {zoom.X, zoom.Y, zoom.W, zoom.H},
-						"满屏":    {ratio.X, ratio.Y, ratio.W, ratio.H},
-						"画质":    {qual.X, qual.Y, qual.W, qual.H},
+						"返回触控板":   {back.X, back.Y, back.W, back.H},
+						zoomLabel: {zoom.X, zoom.Y, zoom.W, zoom.H},
+						"适应":      {ratio.X, ratio.Y, ratio.W, ratio.H},
+						"画质":      {qual.X, qual.Y, qual.W, qual.H},
 					} {
 						if r.w < 24 || r.h < 24 {
 							t.Fatalf("%s button %q truncated: %+v", ff.name, label, r)

@@ -121,8 +121,7 @@ func (remote *app) view() {
 					remote.syncFitViewport()
 				}
 				if v.open && v.state.Active && remote.preferredMaxEdge() != prevEdge {
-					follow := false
-					remote.pad.send(command{Type: "screen", Action: "zoom", Zoom: 1, Follow: &follow, MaxEdge: remote.preferredMaxEdge()})
+					remote.sendScreenQuality(remote.preferredMaxEdge())
 				}
 			})
 			if sz := size.Get(); sz.Width > 0 && sz.Height > 0 {
