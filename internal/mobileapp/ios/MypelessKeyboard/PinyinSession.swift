@@ -204,9 +204,10 @@ struct PinyinSession {
 }
 
 enum UserLexiconBridge {
-    // Merges locally learned words for `raw` into full-consumption candidates and smoothly
-    // boosts user-preferred words via UserLexiconStore.boostCandidates without disturbing
-    // partial-consumption prefix candidates or leaking into secure fields.
+    // Merges locally learned words (exact full pinyin, short initials, and prefix completions)
+    // for `raw` into full-consumption candidates and smoothly boosts user-preferred words via
+    // UserLexiconStore.boostCandidates without disturbing partial-consumption prefix candidates
+    // or leaking into secure fields.
     static func apply(
         store: UserLexiconStore,
         raw: String,
@@ -215,13 +216,13 @@ enum UserLexiconBridge {
         secure: Bool = false
     ) -> [PinyinCandidate] {
         guard !secure, !raw.isEmpty else { return candidates }
-        let learned = store.learnedWords(forPinyin: raw, limit: 6)
-        guard !learned.isEmpty else { return candidates }
+        let matches = store.learnedMatches(forPinyin: raw, limit: 6)
+        guard !matches.isEmpty else { return candidates }
 
         let rawLen = raw.count
         var full = [PinyinCandidate]()
         var partial = [PinyinCandidate]()
-        full.reserveCapacity(candidates.count + learned.count)
+        full.reserveCapacity(candidates.count + matches.count)
         for item in candidates {
             if item.consumed == rawLen {
                 full.append(item)
@@ -233,7 +234,7 @@ enum UserLexiconBridge {
         let isRawFallbackOnly = full.count == 1 && full[0].text == raw
         var existingTexts = Set<String>(minimumCapacity: full.count)
         var scored = [(candidate: PinyinCandidate, baseScore: Int, order: Int)]()
-        scored.reserveCapacity(full.count + learned.count)
+        scored.reserveCapacity(full.count + matches.count)
 
         for (index, item) in full.enumerated() {
             guard existingTexts.insert(item.text).inserted else { continue }
@@ -241,12 +242,24 @@ enum UserLexiconBridge {
             scored.append((item, baseScore, scored.count))
         }
 
-        var injectedIndex = 0
-        for word in learned where existingTexts.insert(word).inserted {
-            let item = PinyinCandidate(text: word, consumed: rawLen, last: word, generation: generation)
-            let baseScore = 1000 - 16 - injectedIndex * 8
+        var injectedExact = 0
+        var injectedShort = 0
+        var injectedPrefix = 0
+        for match in matches where existingTexts.insert(match.text).inserted {
+            let item = PinyinCandidate(text: match.text, consumed: rawLen, last: match.text, generation: generation)
+            let baseScore: Int
+            switch match.kind {
+            case .exact:
+                baseScore = 1000 - 16 - injectedExact * 8
+                injectedExact += 1
+            case .short:
+                baseScore = isRawFallbackOnly ? (100 - injectedShort * 8) : (940 - injectedShort * 8)
+                injectedShort += 1
+            case .prefix:
+                baseScore = isRawFallbackOnly ? (50 - injectedPrefix * 8) : (860 - injectedPrefix * 8)
+                injectedPrefix += 1
+            }
             scored.append((item, baseScore, scored.count))
-            injectedIndex += 1
         }
 
         let boosted = store.boostCandidates(

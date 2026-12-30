@@ -4,7 +4,8 @@ import Darwin
 
 enum MPYError: Error { case invalid, stale, tooLarge, unavailable }
 
-// Shared by the host installer and the extension. Access on one serial queue.
+// Shared by the host installer and the extension.
+// Read-only mmap path is lock-free and safe for concurrent reads; pread fallback is locked.
 final class MPYFile {
     static let maxBaseSize = 40 * 1024 * 1024
     static let maxEnglishSize = 16 * 1024 * 1024
@@ -12,10 +13,14 @@ final class MPYFile {
     static let maxPersonalSize = 128 * 1024
 
     private let fd: Int32
+    private let mappedPtr: UnsafeRawPointer?
+    private let mappedLength: Int
     private let memory: Data?
     private let size: Int
     var byteSize: Int { size }
+    var isMemoryMapped: Bool { mappedPtr != nil }
     private let pageSize = 16384
+    private let fallbackLock = NSLock()
     private var pages = [(number: Int, data: Data)]()
     private(set) var words = 0, readings = 0, edges = 0
     private(set) var revision: UInt64 = 0
@@ -27,38 +32,86 @@ final class MPYFile {
 
     init(url: URL, personal: Bool, bundled: Bool = false) throws {
         memory = nil
-        fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
+        let fileDesc = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fileDesc >= 0 else {
+            fd = -1
+            mappedPtr = nil
+            mappedLength = 0
             size = 0
             throw MPYError.unavailable
         }
-        let end = lseek(fd, 0, SEEK_END)
+        let end = lseek(fileDesc, 0, SEEK_END)
         guard end >= 0 else {
+            close(fileDesc)
+            fd = -1
+            mappedPtr = nil
+            mappedLength = 0
             size = 0
             throw MPYError.unavailable
         }
-        size = Int(end)
-        try validate(personal, full: personal || !bundled)
+        let fileSize = Int(end)
+        size = fileSize
+        let fullValidate = personal || !bundled
+        if fileSize >= 96,
+           let ptr = Darwin.mmap(nil, fileSize, PROT_READ, MAP_PRIVATE, fileDesc, 0),
+           ptr != MAP_FAILED {
+            mappedPtr = UnsafeRawPointer(ptr)
+            mappedLength = fileSize
+            // The mapping retains its own vnode reference until munmap; release the FD immediately.
+            close(fileDesc)
+            fd = -1
+            if !fullValidate {
+                _ = Darwin.madvise(ptr, fileSize, MADV_RANDOM)
+            }
+        } else {
+            mappedPtr = nil
+            mappedLength = 0
+            fd = fileDesc
+        }
+        try validate(personal, full: fullValidate)
+        if fullValidate, let mappedPtr {
+            _ = Darwin.madvise(UnsafeMutableRawPointer(mutating: mappedPtr), mappedLength, MADV_RANDOM)
+        }
     }
 
     init(data: Data, personal: Bool = true) throws {
         fd = -1
+        mappedPtr = nil
+        mappedLength = 0
         memory = Data(data)
         size = data.count
         try validate(personal, full: true)
     }
 
-    deinit { if fd >= 0 { close(fd) } }
+    deinit {
+        if let mappedPtr, mappedLength > 0 {
+            Darwin.munmap(UnsafeMutableRawPointer(mutating: mappedPtr), mappedLength)
+        }
+        if fd >= 0 {
+            close(fd)
+        }
+    }
 
-    private func bytes(_ offset: Int, _ length: Int) throws -> Data {
+    private func withBytes<R>(_ offset: Int, _ length: Int, _ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
         guard offset >= 0, length >= 0, offset <= size - length else { throw MPYError.invalid }
-        if let memory { return memory[offset..<(offset + length)] }
+        if let mappedPtr {
+            return try body(UnsafeRawBufferPointer(start: mappedPtr.advanced(by: offset), count: length))
+        }
+        if let memory {
+            return try memory.withUnsafeBytes { raw in
+                try body(UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + length)]))
+            }
+        }
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
         let number = offset / pageSize
         let start = number * pageSize
         let local = offset - start
         if local + length > pageSize {
-            let split = pageSize - local
-            return try bytes(offset, split) + bytes(offset + split, length - split)
+            var buffer = Data(count: length)
+            let count = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, $0.count, off_t(offset)) }
+            guard count == length else { throw MPYError.unavailable }
+            return try buffer.withUnsafeBytes(body)
         }
         if pages.first?.number != number {
             if let hit = pages.firstIndex(where: { $0.number == number }) {
@@ -72,11 +125,17 @@ final class MPYFile {
                 pages.insert((number, data), at: 0)
             }
         }
-        return pages[0].data[local..<(local + length)]
+        return try pages[0].data.withUnsafeBytes { raw in
+            try body(UnsafeRawBufferPointer(rebasing: raw[local..<(local + length)]))
+        }
+    }
+
+    private func bytes(_ offset: Int, _ length: Int) throws -> Data {
+        try withBytes(offset, length) { Data($0) }
     }
 
     private func read(_ offset: Int, _ width: Int = 4) throws -> Int {
-        try bytes(offset, width).withUnsafeBytes { raw in
+        try withBytes(offset, width) { raw in
             switch width {
             case 1: return Int(raw[0])
             case 2: return Int(UInt16(littleEndian: raw.loadUnaligned(as: UInt16.self)))
@@ -86,12 +145,16 @@ final class MPYFile {
     }
 
     private func validate(_ personal: Bool, full: Bool) throws {
+        let magicOK = try withBytes(0, 4) { raw in
+            raw[0] == 0x4D && raw[1] == 0x50 && raw[2] == 0x59 && raw[3] == 0x31 // "MPY1"
+        }
+        let reservedOK = try withBytes(40, 24) { raw in raw.allSatisfy { $0 == 0 } }
         guard (96...(personal ? Self.maxPersonalSize : Self.maxBaseSize)).contains(size),
-              try bytes(0, 4) == Data("MPY1".utf8), try read(4, 2) == 1,
+              magicOK, try read(4, 2) == 1,
               try read(6, 1) == (personal ? 1 : 0), try read(7, 1) == 96,
               try read(8) == 1, try read(12) == size,
-              try bytes(40, 24).allSatisfy({ $0 == 0 }) else { throw MPYError.invalid }
-        revision = try bytes(16, 8).withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+              reservedOK else { throw MPYError.invalid }
+        revision = try withBytes(16, 8) { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
         words = try read(24)
         readings = try read(28)
         edges = try read(32)
@@ -102,10 +165,10 @@ final class MPYFile {
         sha = digest.map { String(format: "%02x", $0) }.joined()
         guard full else { return }
         var hash = SHA256()
-        hash.update(data: try bytes(0, 64))
+        try withBytes(0, 64) { hash.update(bufferPointer: $0) }
         hash.update(data: Data(count: 32))
         for start in stride(from: 96, to: size, by: pageSize) {
-            hash.update(data: try bytes(start, min(pageSize, size - start)))
+            try withBytes(start, min(pageSize, size - start)) { hash.update(bufferPointer: $0) }
         }
         guard Data(hash.finalize()) == digest else { throw MPYError.invalid }
         var cursor = 0, edge = 0
@@ -166,7 +229,7 @@ final class MPYFile {
         let row = 96 + id * 24
         let length = try read(row + 4, 2), flags = try read(row + 6, 2), freq = try read(row + 8)
         guard (1...144).contains(length), flags <= 1, (1...Int(Int32.max)).contains(freq),
-              let text = try String(data: bytes(pool + read(row), length), encoding: .utf8) else { throw MPYError.invalid }
+              let text = try withBytes(pool + read(row), length, { String(bytes: $0, encoding: .utf8) }) else { throw MPYError.invalid }
         return try Word(id: id, text: text, freq: freq, bonus: read(row + 18, 2), pinned: flags == 1)
     }
 
@@ -206,9 +269,10 @@ final class MPYFile {
         let row = readingStart + id * 16
         let length = try read(row + (short ? 13 : 12), 1)
         guard (1...64).contains(length) else { throw MPYError.invalid }
-        let data = try bytes(pool + read(row + (short ? 8 : 4)), length)
-        guard data.allSatisfy({ (97...122).contains($0) }) else { throw MPYError.invalid }
-        return String(decoding: data, as: UTF8.self)
+        return try withBytes(pool + read(row + (short ? 8 : 4)), length) { raw in
+            guard raw.allSatisfy({ (97...122).contains($0) }) else { throw MPYError.invalid }
+            return String(decoding: raw, as: UTF8.self)
+        }
     }
 
     typealias Rank = (Int, Int, Int, Int)

@@ -52,16 +52,19 @@ private final class KeyCellView: UIView {
     private let spaceCenterDash = UIView()
     private let spaceRightDot = UIView()
 
-    var fill: UIColor = .clear { didSet { updateFill() } }
-    var pressedFill: UIColor = .clear { didSet { updateFill() } }
+    var fill: UIColor = .clear { didSet { updateFill(animated: false) } }
+    var pressedFill: UIColor = .clear { didSet { updateFill(animated: false) } }
     var isLetterCap = false { didSet { if oldValue != isLetterCap { updateSurfaceDetails() } } }
-    var isPressed = false { didSet { if oldValue != isPressed { updateFill() } } }
-    var isEnabledCell = true { didSet { updateFill(); alpha = isEnabledCell ? 1 : 0.45 } }
+    var isNumpadCap = false
+    var isPressed = false { didSet { if oldValue != isPressed { updatePressedVisual(pressed: isPressed) } } }
+    var isEnabledCell = true { didSet { updateFill(animated: false); alpha = isEnabledCell ? 1 : 0.45 } }
     var normalIcon: UIImage? { didSet { updateIcon() } }
     var pressedIcon: UIImage? { didSet { updateIcon() } }
     var isCompoundKey = false { didSet { updateCompoundStyle(); setNeedsLayout() } }
     var isCompoundSwipedUp = false { didSet { if oldValue != isCompoundSwipedUp { updateCompoundStyle() } } }
     var showsSpaceIndicator = false { didSet { spaceIndicator.isHidden = !showsSpaceIndicator; setNeedsLayout() } }
+    private var baseShadowOpacity: Float = 0.12
+    private var releaseGeneration: UInt64 = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -113,8 +116,11 @@ private final class KeyCellView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     func resetContent() {
+        releaseGeneration &+= 1
+        resetVisualTransformAndAnimations()
         isPressed = false
         isLetterCap = false
+        isNumpadCap = false
         isEnabledCell = true
         isAccessibilityElement = true
         isCompoundKey = false
@@ -133,6 +139,20 @@ private final class KeyCellView: UIView {
         iconView.isHidden = true
     }
 
+    private func resetVisualTransformAndAnimations() {
+        face.layer.removeAllAnimations()
+        titleLabel.layer.removeAllAnimations()
+        secondaryLabel.layer.removeAllAnimations()
+        iconView.layer.removeAllAnimations()
+        spaceIndicator.layer.removeAllAnimations()
+        face.transform = .identity
+        titleLabel.transform = .identity
+        secondaryLabel.transform = .identity
+        iconView.transform = .identity
+        spaceIndicator.transform = .identity
+        face.layer.shadowOpacity = baseShadowOpacity
+    }
+
     func setDimmed(_ dimmed: Bool) {
         face.alpha = dimmed ? 0.25 : 1
         titleLabel.alpha = dimmed ? 0 : 1
@@ -147,6 +167,17 @@ private final class KeyCellView: UIView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
+
+            let savedFace = face.transform
+            let savedTitle = titleLabel.transform
+            let savedSecondary = secondaryLabel.transform
+            let savedIcon = iconView.transform
+            let savedSpace = spaceIndicator.transform
+            face.transform = .identity
+            titleLabel.transform = .identity
+            secondaryLabel.transform = .identity
+            iconView.transform = .identity
+            spaceIndicator.transform = .identity
 
             let compact = bounds.height < 51
             let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
@@ -192,6 +223,12 @@ private final class KeyCellView: UIView {
                 spaceRightDot.frame = CGRect(x: dotSize + gap + dashW + gap, y: 0, width: dotSize, height: dotSize)
                 spaceRightDot.layer.cornerRadius = dotSize / 2
             }
+
+            face.transform = savedFace
+            titleLabel.transform = savedTitle
+            secondaryLabel.transform = savedSecondary
+            iconView.transform = savedIcon
+            spaceIndicator.transform = savedSpace
         }
     }
 
@@ -202,8 +239,69 @@ private final class KeyCellView: UIView {
         }
     }
 
-    private func updateFill() {
-        face.backgroundColor = (isPressed && isEnabledCell) ? pressedFill : fill
+    private func applyCapTransform(_ transform: CGAffineTransform) {
+        face.transform = transform
+        titleLabel.transform = transform
+        secondaryLabel.transform = transform
+        iconView.transform = transform
+        spaceIndicator.transform = transform
+    }
+
+    private func updatePressedVisual(pressed: Bool) {
+        releaseGeneration &+= 1
+        guard isEnabledCell else {
+            updateFill(animated: false)
+            return
+        }
+        let targetColor = pressed ? pressedFill : fill
+        let pressScale: CGFloat = isNumpadCap ? 0.96 : 0.97
+        let targetTransform = pressed
+            ? CGAffineTransform(translationX: 0, y: 0.8).scaledBy(x: pressScale, y: pressScale)
+            : .identity
+        let targetShadow: Float = pressed ? (baseShadowOpacity * 0.4) : baseShadowOpacity
+
+        if pressed || UIAccessibility.isReduceMotionEnabled {
+            // Immediate 0ms press feedback, cancelling any in-flight release animation so rapid re-taps never stick.
+            face.layer.removeAllAnimations()
+            titleLabel.layer.removeAllAnimations()
+            secondaryLabel.layer.removeAllAnimations()
+            iconView.layer.removeAllAnimations()
+            spaceIndicator.layer.removeAllAnimations()
+            face.backgroundColor = targetColor
+            applyCapTransform(targetTransform)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            face.layer.shadowOpacity = targetShadow
+            CATransaction.commit()
+            updateIcon()
+            return
+        }
+
+        // Smooth 80ms easeOut release tail; immediately interrupted if pressed again.
+        let prevShadow = face.layer.presentation()?.shadowOpacity ?? face.layer.shadowOpacity
+        updateIcon()
+        UIView.animate(
+            withDuration: 0.080,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]
+        ) {
+            self.face.backgroundColor = targetColor
+            self.applyCapTransform(.identity)
+        }
+        let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
+        shadowAnim.fromValue = prevShadow
+        shadowAnim.toValue = targetShadow
+        shadowAnim.duration = 0.080
+        shadowAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        face.layer.shadowOpacity = targetShadow
+        face.layer.add(shadowAnim, forKey: "releaseShadow")
+    }
+
+    private func updateFill(animated: Bool) {
+        if !animated {
+            face.layer.removeAnimation(forKey: "backgroundColor")
+            face.backgroundColor = (isPressed && isEnabledCell) ? pressedFill : fill
+        }
         updateIcon()
     }
 
@@ -228,8 +326,9 @@ private final class KeyCellView: UIView {
 
     private func updateSurfaceDetails() {
         let dark = traitCollection.userInterfaceStyle == .dark
+        baseShadowOpacity = dark ? 0.18 : 0.12
         face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-        face.layer.shadowOpacity = dark ? 0.18 : 0.12
+        face.layer.shadowOpacity = (isPressed && isEnabledCell) ? (baseShadowOpacity * 0.4) : baseShadowOpacity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         topHighlight.isHidden = !(dark && isLetterCap)
@@ -241,8 +340,9 @@ private final class KeyCellView: UIView {
 // Kept as a real UIButton so system long-press input mode switcher keeps working via handleInputModeList(from:with:).
 private final class GlobeKeyButton: UIButton {
     let face = UIView()
-    var fill: UIColor = .clear { didSet { updateFill() } }
-    var pressedFill: UIColor = .clear { didSet { updateFill() } }
+    var fill: UIColor = .clear { didSet { updateFill(pressed: isHighlighted, immediate: true) } }
+    var pressedFill: UIColor = .clear { didSet { updateFill(pressed: isHighlighted, immediate: true) } }
+    private var baseShadowOpacity: Float = 0.12
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -268,7 +368,11 @@ private final class GlobeKeyButton: UIButton {
     }
 
     override var isHighlighted: Bool {
-        didSet { updateFill() }
+        didSet {
+            if oldValue != isHighlighted {
+                updateFill(pressed: isHighlighted, immediate: isHighlighted)
+            }
+        }
     }
 
     override func layoutSubviews() {
@@ -277,6 +381,11 @@ private final class GlobeKeyButton: UIButton {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
+
+            let savedFace = face.transform
+            let savedImage = imageView?.transform ?? .identity
+            face.transform = .identity
+            imageView?.transform = .identity
 
             let compact = bounds.height < 51
             let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
@@ -288,6 +397,9 @@ private final class GlobeKeyButton: UIButton {
             face.layer.cornerRadius = radius
             face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
             sendSubviewToBack(face)
+
+            face.transform = savedFace
+            imageView?.transform = savedImage
         }
     }
 
@@ -298,14 +410,50 @@ private final class GlobeKeyButton: UIButton {
         }
     }
 
-    private func updateFill() {
-        face.backgroundColor = isHighlighted ? pressedFill : fill
+    private func updateFill(pressed: Bool, immediate: Bool) {
+        let targetColor = pressed ? pressedFill : fill
+        let targetTransform = pressed
+            ? CGAffineTransform(translationX: 0, y: 0.8).scaledBy(x: 0.97, y: 0.97)
+            : .identity
+        let targetShadow: Float = pressed ? (baseShadowOpacity * 0.4) : baseShadowOpacity
+
+        if immediate || UIAccessibility.isReduceMotionEnabled {
+            face.layer.removeAllAnimations()
+            imageView?.layer.removeAllAnimations()
+            face.backgroundColor = targetColor
+            face.transform = targetTransform
+            imageView?.transform = targetTransform
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            face.layer.shadowOpacity = targetShadow
+            CATransaction.commit()
+            return
+        }
+
+        let prevShadow = face.layer.presentation()?.shadowOpacity ?? face.layer.shadowOpacity
+        UIView.animate(
+            withDuration: 0.080,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]
+        ) {
+            self.face.backgroundColor = targetColor
+            self.face.transform = .identity
+            self.imageView?.transform = .identity
+        }
+        let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
+        shadowAnim.fromValue = prevShadow
+        shadowAnim.toValue = targetShadow
+        shadowAnim.duration = 0.080
+        shadowAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        face.layer.shadowOpacity = targetShadow
+        face.layer.add(shadowAnim, forKey: "releaseShadow")
     }
 
     private func updateShadow() {
         let dark = traitCollection.userInterfaceStyle == .dark
+        baseShadowOpacity = dark ? 0.18 : 0.12
         face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-        face.layer.shadowOpacity = dark ? 0.18 : 0.12
+        face.layer.shadowOpacity = isHighlighted ? (baseShadowOpacity * 0.4) : baseShadowOpacity
     }
 }
 
@@ -392,31 +540,36 @@ final class KeyboardGrid: UIView {
     private var trackpadEdgeTimer: Timer?
     private var trackpadEdgeDir: Int = 0
 
-    // Pre-warmed haptics
-    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    // Pre-warmed tiered Taptic haptics
+    private let letterImpact = UIImpactFeedbackGenerator(style: .light)
+    private let modifierImpact = UIImpactFeedbackGenerator(style: .light)
+    private let actionImpact = UIImpactFeedbackGenerator(style: .rigid)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
     private let selectionFeedback = UISelectionFeedbackGenerator()
+    private var lastHapticPrepare: TimeInterval = 0
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
     // Native Liquid Glass translucent keycap palette:
     // Dark:  white/20% letter caps (+ white/10% top sheen), white/10% modifiers, translucent blue return
+    //        pressed: white/42% letter caps, white/28% modifiers
     // Light: white/92% letter caps, cool-slate/9% modifiers, crisp blue return
+    //        pressed: rgb(213,223,236)@0.96 letter caps, rgb(188,199,216)@0.94 modifiers (never flashes white)
     private static let modifier = Palette.adaptiveColor(
         light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.09),
         dark: UIColor.white.withAlphaComponent(0.10)
     )
     private static let modifierPressed = Palette.adaptiveColor(
-        light: UIColor.white.withAlphaComponent(0.92),
-        dark: UIColor.white.withAlphaComponent(0.22)
+        light: Palette.rgb(0xbcc7d8, alpha: 0.94),
+        dark: UIColor.white.withAlphaComponent(0.28)
     )
     private static let normal = Palette.adaptiveColor(
         light: UIColor.white.withAlphaComponent(0.92),
         dark: UIColor.white.withAlphaComponent(0.20)
     )
     private static let normalPressed = Palette.adaptiveColor(
-        light: UIColor(red: 0.86, green: 0.90, blue: 0.95, alpha: 0.94),
-        dark: UIColor.white.withAlphaComponent(0.34)
+        light: Palette.rgb(0xd5dfec, alpha: 0.96),
+        dark: UIColor.white.withAlphaComponent(0.42)
     )
     private static let action = Palette.adaptiveColor(
         light: Palette.rgb(0x2563eb, alpha: 0.94),
@@ -442,9 +595,12 @@ final class KeyboardGrid: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     func prepareHaptics() {
-        lightImpact.prepare()
+        letterImpact.prepare()
+        modifierImpact.prepare()
+        actionImpact.prepare()
         mediumImpact.prepare()
         selectionFeedback.prepare()
+        lastHapticPrepare = ProcessInfo.processInfo.systemUptime
     }
 
     var isLettersPage: Bool { page == .letters }
@@ -463,11 +619,15 @@ final class KeyboardGrid: UIView {
             configureLayout()
             syncAutoCapitalization()
         } else if composingChanged && page == .letters && chinese {
-            if composing && shift != .off {
+            let wasShifted = shift != .off
+            if composing && wasShifted {
                 shift = .off
                 autoShiftActive = false
             }
             updateRow2LeftKey()
+            if wasShifted && shift == .off {
+                updateCase()
+            }
         }
         if changed || composingChanged {
             updateReturnKey()
@@ -672,7 +832,18 @@ final class KeyboardGrid: UIView {
         guard cell.stroke != target else { return }
         cell.resetContent()
         configureCell(cell, stroke: target)
-        updateCase()
+        // Update only this single bottom-left key; never call full-keyboard updateCase().
+        if target == .shift {
+            let compact = bounds.height > 0 && bounds.height < 205
+            let shiftConfig = UIImage.SymbolConfiguration(pointSize: compact ? 15.5 : 17, weight: .medium)
+            let symbol = shift == .locked ? "capslock.fill" : shift == .once ? "shift.fill" : "shift"
+            cell.normalIcon = UIImage(systemName: symbol, withConfiguration: shiftConfig)
+            cell.pressedIcon = nil
+            cell.accessibilityLabel = shift == .locked ? "大写锁定" : "切换大小写"
+            cell.fill = shift == .off ? Self.modifier : Self.normal
+            cell.pressedFill = shift == .off ? Self.modifierPressed : Self.normalPressed
+            cell.isLetterCap = shift != .off
+        }
     }
 
     private static func letterFont(compact: Bool, extraTall: Bool, uppercase: Bool) -> UIFont {
@@ -704,6 +875,7 @@ final class KeyboardGrid: UIView {
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
             cell.isLetterCap = true
+            cell.isNumpadCap = page.isNumpad
             cell.titleLabel.text = text
             if page.isNumpad {
                 cell.titleLabel.font = text == "."
@@ -1048,6 +1220,22 @@ final class KeyboardGrid: UIView {
         return false
     }
 
+    private static func shouldSuppressFastBottomSwitch(
+        pointInKey: CGPoint,
+        keyBounds: CGRect,
+        elapsedSinceLastLetter: TimeInterval,
+        composing: Bool
+    ) -> Bool {
+        guard elapsedSinceLastLetter >= 0, elapsedSinceLastLetter < 0.09 else { return false }
+        guard keyBounds.width > 0, keyBounds.height > 0 else { return false }
+        let nx = (pointInKey.x - keyBounds.minX) / keyBounds.width
+        let ny = (pointInKey.y - keyBounds.minY) / keyBounds.height
+        if composing {
+            return nx < 0.14 || nx > 0.86 || ny < 0.22
+        }
+        return nx < 0.10 || nx > 0.90 || ny < 0.16
+    }
+
     // MARK: - Whole-Surface Multi-Touch Engine (Rollover + 0ms Feedback + Swipe-Up Punctuation + Trackpad)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1057,12 +1245,12 @@ final class KeyboardGrid: UIView {
             let point = touch.location(in: self)
             guard let target = cell(at: point) else { continue }
 
-            // Fast-typing mistouch guard (<180ms after last letter tap): suppress accidental thumb
-            // grazes on the edge/top of bottom-row switch keys (中/英, 123) while composing or burst typing.
+            // Tightened fast-typing mistouch guard (<90ms after last letter tap, extreme border only)
+            // so deliberate quick switches on 中/英 or 123 are never swallowed.
             if isProtectedBottomSwitch(target.stroke) {
                 let elapsed = lastLetterKeyTime > 0 ? (now - lastLetterKeyTime) : .greatestFiniteMagnitude
                 let localPoint = convert(point, to: target)
-                if TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+                if Self.shouldSuppressFastBottomSwitch(
                     pointInKey: localPoint,
                     keyBounds: target.bounds,
                     elapsedSinceLastLetter: elapsed,
@@ -1086,7 +1274,7 @@ final class KeyboardGrid: UIView {
                 other.committed = true
                 otherCell.isPressed = false
                 otherCell.isCompoundSwipedUp = false
-                popupOverlay?.dismiss(for: other.id, dwell: false)
+                popupOverlay?.dismiss(for: other.id, dwell: false, rollover: other.stroke.showsPopup)
                 commit(other.stroke, compoundSwipedUp: other.compoundSwipedUp)
             }
 
@@ -1276,9 +1464,24 @@ final class KeyboardGrid: UIView {
 
     private func playKeyFeedback(for stroke: KeyStroke) {
         UIDevice.current.playInputClick()
-        let intensity: CGFloat = stroke.showsPopup ? 0.45 : 0.60
-        lightImpact.impactOccurred(intensity: intensity)
-        lightImpact.prepare()
+        switch stroke {
+        case .delete, .enter:
+            actionImpact.impactOccurred(intensity: 0.48)
+        case .space, .shift, .page, .phoneSymbols, .language, .globe:
+            modifierImpact.impactOccurred(intensity: 0.78)
+        case .type, .compoundPunctuation:
+            letterImpact.impactOccurred(intensity: 0.65)
+        }
+        // Decouple prepare() from rapid continuous taps to avoid redundant Taptic XPC chatter.
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastHapticPrepare >= 0.45 {
+            lastHapticPrepare = now
+            DispatchQueue.main.async { [weak self] in
+                self?.letterImpact.prepare()
+                self?.modifierImpact.prepare()
+                self?.actionImpact.prepare()
+            }
+        }
     }
 
     private func showPopupIfNeeded(for id: ObjectIdentifier, cell: KeyCellView, overrideText: String? = nil) {
@@ -1303,8 +1506,7 @@ final class KeyboardGrid: UIView {
         track.deleteCount += 1
         UIDevice.current.playInputClick()
         if track.deleteCount <= 8 || track.deleteCount % 2 == 0 {
-            lightImpact.impactOccurred(intensity: 0.42)
-            lightImpact.prepare()
+            actionImpact.impactOccurred(intensity: 0.40)
         }
         commit(.delete)
         let interval: TimeInterval = track.deleteCount >= 9 ? 0.040 : 0.085

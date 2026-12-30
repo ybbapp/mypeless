@@ -2541,7 +2541,9 @@ do {
         encoding: .utf8
     )
     check(!kvcHapticSrc.contains("UIImpactFeedbackGenerator(style: .medium)"))
-    check(kvcHapticSrc.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)"))
+    check(!kvcHapticSrc.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred"))
+    check(kvcHapticSrc.contains("fireLightFeedback(intensity: 0.35)"))
+    check(kvcHapticSrc.contains("fireLightFeedback(intensity: 0.30)"))
 
     // 21.6 RevertToRawState ("✦ 已润色 · 用原稿") state machine
     let t0: TimeInterval = 500.0
@@ -3193,3 +3195,210 @@ do {
     check(ReturnAppRegistry.resolve(bundleID: teamBeta) == nil)
 }
 print("Team-scoped Bundle ID identity & isolation checks passed")
+
+// MARK: - 33. MPYFile mmap, Lock-Free Concurrent Reads & Boundary Checks
+
+do {
+    let mmapDir = FileManager.default.temporaryDirectory.appendingPathComponent("mypeless-mmap-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: mmapDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: mmapDir) }
+
+    let sampleRows: [Row] = [
+        ("北京", "beijing", "bj", 90000),
+        ("大学", "daxue", "dx", 85000),
+        ("向量数据库", "xiangliangshujuku", "xlsjk", 70000),
+        ("人工智能", "rengongzhineng", "rgzn", 95000),
+        ("键盘", "jianpan", "jp", 60000),
+    ]
+    let packData = pack(sampleRows, personal: false)
+    let packURL = mmapDir.appendingPathComponent("base-mmap.pack")
+    try packData.write(to: packURL)
+
+    let mapped = try MPYFile(url: packURL, personal: false, bundled: true)
+    check(mapped.isMemoryMapped)
+    check(mapped.words == sampleRows.count)
+    check(mapped.readings == sampleRows.count)
+    check(mapped.byteSize == packData.count)
+
+    // Out-of-bounds boundaries throw MPYError.invalid
+    check((try? mapped.word(-1)) == nil)
+    check((try? mapped.word(mapped.words)) == nil)
+    check((try? mapped.key(-1, false)) == nil)
+    check((try? mapped.key(mapped.readings, true)) == nil)
+    check((try? mapped.indexed(-1, false)) == nil)
+    check((try? mapped.indexed(mapped.readings, true)) == nil)
+
+    // Full-validated mmap file also works and verifies SHA-256
+    let fullMapped = try MPYFile(url: packURL, personal: false, bundled: false)
+    check(fullMapped.isMemoryMapped)
+    check(fullMapped.sha == mapped.sha)
+
+    // Lock-free concurrent reads across multiple threads must produce identical results
+    let errorLock = NSLock()
+    var failed = false
+    DispatchQueue.concurrentPerform(iterations: 64) { iter in
+        let id = iter % mapped.words
+        do {
+            let w = try mapped.word(id)
+            let kFull = try mapped.key(id, false)
+            let kShort = try mapped.key(id, true)
+            let owner = try mapped.wordID(id)
+            if w.text.isEmpty || kFull.isEmpty || kShort.isEmpty || owner < 0 || owner >= mapped.words {
+                errorLock.lock(); failed = true; errorLock.unlock()
+            }
+            let dec = PinyinDecoder(base: mapped, personal: nil)
+            let cands = try dec.decode("xiangliangshujuku", previous: "", generation: iter)
+            if cands.first?.text != "向量数据库" {
+                errorLock.lock(); failed = true; errorLock.unlock()
+            }
+        } catch {
+            errorLock.lock(); failed = true; errorLock.unlock()
+        }
+    }
+    check(!failed)
+
+    // Truncated / bad-magic files fail cleanly
+    let badURL = mmapDir.appendingPathComponent("bad.pack")
+    try Data("NOPE".utf8).write(to: badURL)
+    check((try? MPYFile(url: badURL, personal: false, bundled: true)) == nil)
+    var corrupted = packData
+    corrupted[corrupted.count - 1] ^= 0xFF
+    let corruptURL = mmapDir.appendingPathComponent("corrupt.pack")
+    try corrupted.write(to: corruptURL)
+    check((try? MPYFile(url: corruptURL, personal: false, bundled: false)) == nil)
+}
+print("MPYFile mmap, lock-free concurrency & boundary tests passed")
+
+// MARK: - 34. UserLexiconStore COW Snapshot, Debounced Flush, Short/Prefix Recall & Capacity
+
+do {
+    check(UserLexiconStore.maxWords == 10_000)
+    check(UserLexiconStore.maxBigrams == 20_000)
+    check(UserLexiconStore.deriveShort(from: "xiangliangshujuku") == "xlsjk")
+    check(UserLexiconStore.deriveShort(from: "xiang'liang'shu'ju'ku") == "xlsjk")
+    check(UserLexiconStore.deriveShort(from: "rengongzhineng") == "rgzn")
+    check(UserLexiconStore.deriveShort(from: "beijingdaxue") == "bjdx")
+
+    let cowDir = FileManager.default.temporaryDirectory.appendingPathComponent("mypeless-cow-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: cowDir) }
+    let learningFile = cowDir.appendingPathComponent("learning.json")
+
+    let store = UserLexiconStore(root: cowDir)
+    store.recordCommit(text: "向量数据库", pinyin: "xiangliangshujuku", prevContext: "部署", secure: false)
+    store.recordCommit(text: "向量数据库", pinyin: "xiangliangshujuku", prevContext: "部署", secure: false)
+
+    // Immediate in-memory COW visibility before debounced disk flush completes
+    check(store.learnedWords(forPinyin: "xiangliangshujuku", limit: 4) == ["向量数据库"])
+    check(store.learnedWords(forPinyin: "xlsjk", limit: 4) == ["向量数据库"])
+    check(store.learnedWords(forPinyin: "xiangliang", limit: 4) == ["向量数据库"])
+    check(store.learnedMatches(forPinyin: "xiangliangshujuku", limit: 4).first == .init(text: "向量数据库", kind: .exact))
+    check(store.learnedMatches(forPinyin: "xlsjk", limit: 4).first == .init(text: "向量数据库", kind: .short))
+    check(store.learnedMatches(forPinyin: "xiangliang", limit: 4).first == .init(text: "向量数据库", kind: .prefix))
+    check(store.associations(after: "今天部署", limit: 4) == ["向量数据库"])
+
+    // Debounced write must not have synchronously blocked/written the file yet
+    check(!FileManager.default.fileExists(atPath: learningFile.path))
+
+    // Picking via short or prefix must NOT clobber full learned pinyin
+    store.recordCommit(text: "向量数据库", pinyin: "xlsjk", prevContext: nil, secure: false)
+    store.recordCommit(text: "向量数据库", pinyin: "xiangliang", prevContext: nil, secure: false)
+    check(store.learnedWords(forPinyin: "xiangliangshujuku", limit: 4) == ["向量数据库"])
+
+    // Prefix recall surfaces completion WITHOUT hijacking #1 from exact dictionary word
+    let exactBase = [PinyinCandidate(text: "向量", consumed: 10, last: "向量", generation: 1)]
+    let prefixMerged = UserLexiconBridge.apply(store: store, raw: "xiangliang", candidates: exactBase, generation: 1)
+    check(prefixMerged.first?.text == "向量")
+    check(prefixMerged.contains { $0.text == "向量数据库" && $0.consumed == 10 })
+
+    // Short recall surfaces "向量数据库" as #1 on raw fallback
+    let shortFallback = [PinyinCandidate(text: "xlsjk", consumed: 5, last: "", generation: 2)]
+    let shortMerged = UserLexiconBridge.apply(store: store, raw: "xlsjk", candidates: shortFallback, generation: 2)
+    check(shortMerged.first?.text == "向量数据库" && shortMerged.first?.consumed == 5)
+
+    // Explicit flush() persists everything immediately for restart
+    store.flush()
+    check(FileManager.default.fileExists(atPath: learningFile.path))
+    let reloaded = UserLexiconStore(root: cowDir)
+    check(reloaded.learnedWords(forPinyin: "xiangliangshujuku", limit: 4) == ["向量数据库"])
+    check(reloaded.learnedWords(forPinyin: "xlsjk", limit: 4) == ["向量数据库"])
+    check(reloaded.learnedWords(forPinyin: "xiangliang", limit: 4) == ["向量数据库"])
+    check(reloaded.associations(after: "部署", limit: 4) == ["向量数据库"])
+
+    // Concurrent readers + writers never deadlock or corrupt state
+    let group = DispatchGroup()
+    let bgQueue = DispatchQueue(label: "mypeless.cow.test", attributes: .concurrent)
+    for i in 0..<8 {
+        group.enter()
+        bgQueue.async {
+            for j in 0..<40 {
+                if i % 2 == 0 {
+                    store.recordCommit(text: "词条\(i)\(j)", pinyin: "citiao", prevContext: "测试", secure: false)
+                } else {
+                    _ = store.learnedWords(forPinyin: "xiangliang", limit: 6)
+                    _ = store.learnedWords(forPinyin: "xlsjk", limit: 6)
+                    _ = store.associations(after: "测试", limit: 6)
+                    _ = store.boostCandidates(pinyin: "xiangliangshujuku", base: [("向量数据库", 100)])
+                }
+            }
+            group.leave()
+        }
+    }
+    check(group.wait(timeout: .now() + 5) == .success)
+    store.flush()
+}
+print("UserLexiconStore COW snapshot, debounce flush & short/prefix recall tests passed")
+
+// MARK: - 35. Rapid Typing / Rollover Session Ordering Without Blocking
+
+do {
+    var session = PinyinSession()
+    for ch in "nihao" { _ = session.send(.type(String(ch))) }
+    check(session.composing && session.raw == "nihao")
+    // Space with no fresh candidates commits raw preedit cleanly without dropping keys
+    let spaceActions = session.send(.space)
+    check(spaceActions == [.insert("nihao")])
+    check(!session.composing && session.raw.isEmpty)
+    // Immediate next word starts cleanly with zero dropped letters
+    for ch in "shijie" { _ = session.send(.type(String(ch))) }
+    check(session.composing && session.raw == "shijie")
+
+    // Source regression checks for UIKit keyboard feel & anti-stall invariants
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let gridSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardGrid.swift"), encoding: .utf8)
+    let popupSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyPopupView.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+
+    // 4-slot popup pool + enter/dwell/fade animations + rollover soft fade
+    check(popupSrc.contains("static let poolSize = 4"))
+    check(popupSrc.contains("enterDuration: TimeInterval = 0.045"))
+    check(popupSrc.contains("dwellDuration: TimeInterval = 0.045"))
+    check(popupSrc.contains("fadeOutDuration: TimeInterval = 0.065"))
+    check(gridSrc.contains("popupOverlay?.dismiss(for: other.id, dwell: false, rollover: other.stroke.showsPopup)"))
+
+    // Keycap pressed palette, micro-scale, 80ms release easeOut, single-key update, 90ms guard, tiered haptics
+    check(gridSrc.contains("0xbcc7d8"))
+    check(gridSrc.contains("0xd5dfec"))
+    check(gridSrc.contains("withAlphaComponent(0.42)"))
+    check(gridSrc.contains("withAlphaComponent(0.28)"))
+    check(gridSrc.contains("withDuration: 0.080"))
+    check(gridSrc.contains("elapsedSinceLastLetter < 0.09"))
+    check(gridSrc.contains("UIImpactFeedbackGenerator(style: .rigid)"))
+    check(gridSrc.contains("intensity: 0.65"))
+    check(gridSrc.contains("intensity: 0.78"))
+    check(gridSrc.contains("intensity: 0.48"))
+    check(!gridSrc.contains("var wait = !queued.isEmpty"))
+
+    // Head-of-line elimination (60ms watchdog), assoc merge, flush & EmbeddedKeyboard parity
+    check(kvcSrc.contains("deadline: .now() + 0.06"))
+    check(kvcSrc.contains("flushUserLexiconAsync()"))
+    check(kvcSrc.contains("seenAssoc.insert(word).inserted"))
+    check(embSrc.contains("deadline: .now() + 0.06"))
+    check(embSrc.contains("keyboardGrid.prepareHaptics()"))
+    check(embSrc.contains("englishSuggestions.lexiconLookup"))
+    check(embSrc.contains("flushUserLexiconAsync()"))
+    check(!embSrc.contains("var wait = !queuedEvents.isEmpty"))
+}
+print("Rapid typing rollover & non-blocking commit ordering tests passed")
