@@ -212,6 +212,14 @@ func TestRouterClientRoutesByProvider(t *testing.T) {
 	codexCfg := domain.LLMConfig{Provider: string(domain.LLMCodex)}
 	openaiCfg := domain.LLMConfig{Provider: "openai", BaseURL: srv.URL + "/v1", Model: "gpt-4o-mini"}
 
+	// Silent Warmup prepares Codex without hitting OpenAI HTTP server.
+	if err := router.Warmup(t.Context(), codexCfg); err != nil {
+		t.Fatalf("router codex Warmup = %v", err)
+	}
+	if err := router.Warmup(t.Context(), openaiCfg); err != nil {
+		t.Fatalf("router openai Warmup = %v", err)
+	}
+
 	// Codex routes to CodexClient without hitting OpenAI HTTP server.
 	got, err := router.Polish(t.Context(), codexCfg, domain.PolishRequest{Text: "hi"})
 	if err != nil || got != "Hello World" {

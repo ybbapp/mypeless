@@ -1699,6 +1699,8 @@
   "cli.field.llm.endpoint": "AI endpoint category. Addresses are private.",
   "cli.field.llm.cachedModelAvailable": "An automatically discovered model is cached",
   "cli.field.audioDevice": "Use default or a microphone reference from devices while Mypeless is open.",
+  "cli.field.disablePauseChunkAsr": "Disable automatic pause-based chunk recognition during recording",
+  "cli.field.liveStreaming": "Stream live transcription and polish while speaking",
   "cli.field.autoPolish": "Automatically polish dictated text with the chosen AI service",
   "cli.field.disablePolishFastPath": "Disable the local shortcut for clean, short phrases",
   "cli.field.polishMinChars": "Minimum characters for polish. 0 uses 20. -1 bypasses the length check.",

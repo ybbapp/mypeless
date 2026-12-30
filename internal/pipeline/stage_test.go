@@ -120,6 +120,7 @@ func TestDictationStageTransitionsFullLifecycleAndFallback(t *testing.T) {
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
 		settings.AutoPolish = true
+		settings.LiveStreaming = true
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "deepseek", BaseURL: "http://localhost/v1", Model: "deepseek-chat"}
 	})

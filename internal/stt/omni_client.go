@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -299,7 +297,7 @@ func (e *Omni) transcribeFinal(ctx context.Context, leasePtr **omniLease, spec O
 		}
 		parts = append(parts, text)
 	}
-	return joinOmniParts(parts), configValue(langHint, firstDetected), nil
+	return JoinTranscriptParts(parts), configValue(langHint, firstDetected), nil
 }
 
 func (e *Omni) doFinalWithRetry(ctx context.Context, leasePtr **omniLease, modelID string, req omniFinalRequest) (omniFinalResult, error) {
@@ -586,73 +584,11 @@ func splitOmniChunks(pcm []byte) []omniAudioChunk {
 		to := min(total-search, end+search)
 		cut := end
 		if to-from > window {
-			cut = omniQuietestSample(pcm, from, to, window)
+			cut = QuietestSample(pcm, from, to, window)
 		}
 		cut = max(cut, start+omniSampleRate)
 		out = append(out, omniAudioChunk{pcm: padded(start, min(cut, total)), offset: at(start)})
 		start = cut
 	}
 	return out
-}
-
-func omniQuietestSample(pcm []byte, from, to, window int) int {
-	if to <= from || len(pcm) < 2 {
-		return from
-	}
-	to = min(to, len(pcm)/2)
-	window = max(min(window, to-from), 1)
-	sample := func(i int) float64 {
-		return float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
-	}
-	var sum float64
-	for i := from; i < from+window; i++ {
-		s := sample(i)
-		sum += s * s
-	}
-	best, bestAt := sum, 0
-	for off := 1; off <= to-from-window; off++ {
-		leaving, entering := sample(from+off-1), sample(from+off+window-1)
-		sum += entering*entering - leaving*leaving
-		if sum < best {
-			best, bestAt = sum, off
-		}
-	}
-	return from + bestAt + window/2
-}
-
-var omniUnspacedScripts = [][2]rune{
-	{0x0E00, 0x0EFF}, {0x1000, 0x109F}, {0x1780, 0x17FF}, {0x2E80, 0x303F},
-	{0x3040, 0x30FF}, {0x3400, 0x9FFF}, {0xF900, 0xFAFF}, {0xFF00, 0xFFEF},
-	{0x20000, 0x2FA1F},
-}
-
-func omniSpacedRune(r rune) bool {
-	if r == utf8.RuneError || strings.ContainsRune(" \t\n\r\v\f 　", r) {
-		return false
-	}
-	for _, u := range omniUnspacedScripts {
-		if r >= u[0] && r <= u[1] {
-			return false
-		}
-	}
-	return true
-}
-
-func joinOmniParts(parts []string) string {
-	var b strings.Builder
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		if b.Len() > 0 {
-			last, _ := utf8.DecodeLastRuneInString(b.String())
-			first, _ := utf8.DecodeRuneInString(p)
-			if omniSpacedRune(last) && omniSpacedRune(first) {
-				b.WriteByte(' ')
-			}
-		}
-		b.WriteString(p)
-	}
-	return b.String()
 }

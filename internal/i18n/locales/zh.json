@@ -1699,6 +1699,8 @@
   "cli.field.llm.endpoint": "AI 服务地址类型，隐藏实际地址。",
   "cli.field.llm.cachedModelAvailable": "已缓存自动发现的模型",
   "cli.field.audioDevice": "填 default 使用默认输入，或在应用打开时填入 devices 列出的麦克风代号。",
+  "cli.field.disablePauseChunkAsr": "关闭录音期间的停顿自动分段识别",
+  "cli.field.liveStreaming": "开启边说边出的实时流式转写与润色",
   "cli.field.autoPolish": "用所选 AI 服务自动润色听写文本",
   "cli.field.disablePolishFastPath": "关闭简短清晰语句的本地快速处理",
   "cli.field.polishMinChars": "润色最少字数。0 使用默认 20 字，-1 跳过长度检查。",

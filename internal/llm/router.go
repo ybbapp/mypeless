@@ -92,6 +92,17 @@ func (r *RouterClient) ClearAllModelCooldowns() {
 	r.cooldowns.ClearAll()
 }
 
+// Warmup prepares the Harness only when Codex is the selected provider.
+func (r *RouterClient) Warmup(ctx context.Context, config domain.LLMConfig) error {
+	if !config.IsCodex() {
+		return nil
+	}
+	if r == nil {
+		return codexrpc.ErrCodexUnavailable
+	}
+	return r.codex.Warmup(ctx)
+}
+
 func (r *RouterClient) clientFor(config domain.LLMConfig) (domain.StreamingLLMClient, error) {
 	if config.IsCodex() {
 		if r == nil || r.codex == nil {

@@ -186,6 +186,8 @@ var fields = []field{
 		s.AudioDeviceID = ""
 		return true
 	}},
+	boolean("disablePauseChunkAsr", func(s *settings) *bool { return &s.DisablePauseChunkASR }),
+	boolean("liveStreaming", func(s *settings) *bool { return &s.LiveStreaming }),
 	boolean("autoPolish", func(s *settings) *bool { return &s.AutoPolish }),
 	boolean("disablePolishFastPath", func(s *settings) *bool { return &s.DisablePolishFastPath }),
 	integer("polishMinChars", -1, 200, func(s *settings) *int { return &s.PolishMinChars }),

@@ -37,6 +37,7 @@ func portableEndpoint(address, key, group string) bool {
 func portable(settings *domain.Settings) map[string]any {
 	fields := map[string]any{
 		"language": &settings.Language, "theme": &settings.Theme, "hideCapsuleWhenIdle": &settings.HideCapsuleWhenIdle,
+		"disablePauseChunkAsr": &settings.DisablePauseChunkASR, "liveStreaming": &settings.LiveStreaming,
 		"maxRecordingDuration": &settings.MaxRecordingDuration, "autoPolish": &settings.AutoPolish, "disablePolishFastPath": &settings.DisablePolishFastPath,
 		"polishMinChars": &settings.PolishMinChars, "autoStopOnSilence": &settings.AutoStopOnSilence, "autoInject": &settings.AutoInject, "outputMethod": &settings.OutputMethod,
 		"protectClipboard": &settings.ProtectClipboard, "defaultSceneId": &settings.DefaultSceneID, "polishInstructions": &settings.PolishInstructions,

@@ -640,6 +640,7 @@ func TestRemoteStreamLiveWaveformPartialsPolishAndInject(t *testing.T) {
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		settings.AutoPolish = true
+		settings.LiveStreaming = true
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
 	})
@@ -781,7 +782,7 @@ func TestRemoteStreamWithLiveCanvasAndPaperEdit(t *testing.T) {
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		settings.AutoPolish = true
-		settings.LiveCanvas = true
+		settings.LiveStreaming = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
 	})
 

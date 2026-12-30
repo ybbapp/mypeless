@@ -746,3 +746,56 @@ func (c *Controller) publishAIDelta(ctx context.Context, procGen uint64, attempt
 		publish()
 	}
 }
+
+// recordingPolishSnapshot is immutable once done is closed.
+type recordingPolishSnapshot struct {
+	done     chan struct{}
+	resolved resolvedPolish
+	examples []string
+	ready    bool
+}
+
+func (c *Controller) preloadRecordingPolish(target domain.ActiveAppContext, settings domain.Settings, mode domain.HotkeyMode) *recordingPolishSnapshot {
+	if mode != domain.HotkeyPTT || !settings.AutoPolish || c.deps.LLM == nil {
+		return nil
+	}
+	snapshot := &recordingPolishSnapshot{done: make(chan struct{})}
+	c.workersWg.Go(func() {
+		defer close(snapshot.done)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		snapshot.resolved = c.resolvePolishStructured(ctx, target, settings)
+		if settings.ContextAdaptation && snapshot.resolved.scene.Kind == domain.SceneSocialReply {
+			snapshot.examples = c.styleExamples(ctx, target)
+		}
+		snapshot.ready = ctx.Err() == nil
+	})
+	return snapshot
+}
+
+func (rec *recordingSession) preloadedPolish(ctx context.Context) *recordingPolishSnapshot {
+	if snapshot := rec.polishSnapshot; snapshot != nil {
+		select {
+		case <-ctx.Done():
+		case <-snapshot.done:
+			if snapshot.ready {
+				return snapshot
+			}
+		}
+	}
+	return nil
+}
+
+func (rec *recordingSession) recordingPolish(ctx context.Context, c *Controller) resolvedPolish {
+	if snapshot := rec.preloadedPolish(ctx); snapshot != nil {
+		return snapshot.resolved
+	}
+	return c.resolvePolishStructured(ctx, rec.target, rec.settings)
+}
+
+func (rec *recordingSession) recordingStyleExamples(ctx context.Context, c *Controller) []string {
+	if snapshot := rec.preloadedPolish(ctx); snapshot != nil {
+		return snapshot.examples
+	}
+	return c.styleExamples(ctx, rec.target)
+}

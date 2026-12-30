@@ -331,67 +331,67 @@ func TrackpadDragModeFor(threeFinger, doubleTap bool) RemoteTrackpadDragMode {
 type Settings struct {
 	Providers       []ProviderProfile `json:"providers,omitempty"`
 	MigrationNotice string            `json:"migrationNotice,omitempty"`
-	GlobalDictation FeatureIntent    `json:"globalDictation"`
-	CostSafety      CostSafetyConfig `json:"costSafety,omitempty"`
+	GlobalDictation FeatureIntent     `json:"globalDictation"`
+	CostSafety      CostSafetyConfig  `json:"costSafety,omitempty"`
 
-	AgentCLI               AgentCLIConfig           `json:"agentCli,omitempty"`
-	ProfileMaintenance     ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
-	Sync                   SyncSettings             `json:"sync"`
-	DisablePhoneRemote     bool                     `json:"disablePhoneRemote,omitempty"`
-	PhoneTrackpad          RemoteTrackpadSettings   `json:"phoneTrackpad,omitempty"`
-	TouchBar               TouchBarSettings         `json:"touchBar,omitempty"`
-	ClipboardSync          ClipboardSyncSettings    `json:"clipboardSync,omitempty"`
-	Language               Language                 `json:"language"`
-	Theme                  Theme                    `json:"theme"`
-	Hotkeys                HotkeyConfig             `json:"hotkeys"`
-	STT                    STTConfig                `json:"stt"`
-	LLM                    LLMConfig                `json:"llm"`
-	AudioDeviceID          string                   `json:"audioDeviceId,omitempty"`
-	PhoneMicID             string                   `json:"phoneMicId,omitempty"`
-	MaxRecordingDuration   time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
-	AutoPolish             bool                     `json:"autoPolish"`
-	LiveCanvas             bool                     `json:"liveCanvas,omitempty"`
-	CodexDisableLiveCanvas bool                     `json:"codexDisableLiveCanvas,omitempty"`
-	CodexContextPolicy     CodexContextPolicy       `json:"codexContextPolicy,omitempty"`
-	LiveCanvasDriver       CanvasDriver             `json:"liveCanvasDriver,omitempty"`      // Deprecated: ignored; live canvas follows LLM.Provider.
-	DisablePolishFastPath  bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
-	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
-	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
+	AgentCLI                AgentCLIConfig           `json:"agentCli,omitempty"`
+	ProfileMaintenance      ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
+	Sync                    SyncSettings             `json:"sync"`
+	DisablePhoneRemote      bool                     `json:"disablePhoneRemote,omitempty"`
+	PhoneTrackpad           RemoteTrackpadSettings   `json:"phoneTrackpad,omitempty"`
+	TouchBar                TouchBarSettings         `json:"touchBar,omitempty"`
+	ClipboardSync           ClipboardSyncSettings    `json:"clipboardSync,omitempty"`
+	Language                Language                 `json:"language"`
+	Theme                   Theme                    `json:"theme"`
+	Hotkeys                 HotkeyConfig             `json:"hotkeys"`
+	STT                     STTConfig                `json:"stt"`
+	LLM                     LLMConfig                `json:"llm"`
+	AudioDeviceID           string                   `json:"audioDeviceId,omitempty"`
+	PhoneMicID              string                   `json:"phoneMicId,omitempty"`
+	MaxRecordingDuration    time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
+	AutoPolish              bool                     `json:"autoPolish"`
+	DisablePauseChunkASR    bool                     `json:"disablePauseChunkAsr,omitempty"`
+	LiveStreaming           bool                     `json:"liveStreaming,omitempty"`
+	LiveCanvas              bool                     `json:"liveCanvas,omitempty"`
+	CodexDisableLiveCanvas  bool                     `json:"codexDisableLiveCanvas,omitempty"`
+	CodexContextPolicy      CodexContextPolicy       `json:"codexContextPolicy,omitempty"`
+	LiveCanvasDriver        CanvasDriver             `json:"liveCanvasDriver,omitempty"`      // Deprecated: ignored; live canvas follows LLM.Provider.
+	DisablePolishFastPath   bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
+	PolishMinChars          int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
+	AutoStopOnSilence       bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
 	AutoInject              bool                     `json:"autoInject"`
 	VoiceBufferMode         bool                     `json:"voiceBufferMode,omitempty"`
 	BufferKeepOpenAfterSend bool                     `json:"bufferKeepOpenAfterSend,omitempty"`
 	OutputMethod            OutputMethod             `json:"outputMethod"`
-	ProtectClipboard      bool                     `json:"protectClipboard"`
-	OpenAtLogin           bool                     `json:"openAtLogin"`
-	StartMinimized        bool                     `json:"startMinimized"`
+	ProtectClipboard        bool                     `json:"protectClipboard"`
+	OpenAtLogin             bool                     `json:"openAtLogin"`
+	StartMinimized          bool                     `json:"startMinimized"`
 	HideCapsuleWhenIdle     bool                     `json:"hideCapsuleWhenIdle"`
 	HideCaptionTelemetry    bool                     `json:"hideCaptionTelemetry,omitempty"`
 	HideTrayIcon            bool                     `json:"hideTrayIcon,omitempty"`
 	VisualSelectHintSeen    bool                     `json:"visualSelectHintSeen,omitempty"`
 	DevMode                 bool                     `json:"devMode,omitempty"`
 	DefaultSceneID          string                   `json:"defaultSceneId,omitempty"`
-	PolishInstructions    string                   `json:"polishInstructions,omitempty"`
-	ContextAdaptation     bool                     `json:"contextAdaptation"`
-	UseSelectedText       bool                     `json:"useSelectedText"`
-	TranslationLanguage   string                   `json:"translationLanguage,omitempty"`
-	TranslationTargets    []string                 `json:"translationTargets,omitempty"`
-	History               HistoryRetention         `json:"history"`
-	OnboardingComplete    bool                     `json:"onboardingComplete"`
+	PolishInstructions      string                   `json:"polishInstructions,omitempty"`
+	ContextAdaptation       bool                     `json:"contextAdaptation"`
+	UseSelectedText         bool                     `json:"useSelectedText"`
+	TranslationLanguage     string                   `json:"translationLanguage,omitempty"`
+	TranslationTargets      []string                 `json:"translationTargets,omitempty"`
+	History                 HistoryRetention         `json:"history"`
+	OnboardingComplete      bool                     `json:"onboardingComplete"`
 }
 
 // DefaultPolishMinChars is the default minimum character count required before
 // AI polish runs. Shorter utterances skip AI polish directly to avoid latency.
 const DefaultPolishMinChars = 20
 
-// LiveCanvasEnabled reports whether live subtitle calibration should run for
-// the active AI service. Codex enables it by default unless explicitly opted
-// out via CodexDisableLiveCanvas; third-party providers opt in via LiveCanvas.
-func (s Settings) LiveCanvasEnabled() bool {
-	if s.LLM.IsCodex() {
-		return !s.CodexDisableLiveCanvas
-	}
-	return s.LiveCanvas
-}
+// PauseChunkASREnabled reports whether dictation can prepare speech segments during capture.
+func (s Settings) PauseChunkASREnabled() bool { return !s.DisablePauseChunkASR }
+
+// LiveStreamingEnabled reports whether dictation publishes live transcription and polish.
+func (s Settings) LiveStreamingEnabled() bool { return s.LiveStreaming }
+
+func (s Settings) LiveCanvasEnabled() bool { return s.LiveStreamingEnabled() }
 
 // CaptionTelemetryEnabled reports whether the subtle caption telemetry bar is shown.
 func (s Settings) CaptionTelemetryEnabled() bool {
@@ -434,9 +434,20 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 	next.GlobalDictation = ""
 	next.Sync.Enabled = true
 	next.ContextAdaptation = true
-	if err := json.Unmarshal(data, &next); err != nil {
+	decoded := struct {
+		*stored
+		LiveStreaming *bool `json:"liveStreaming"`
+		LiveCanvas    bool  `json:"liveCanvas"`
+	}{stored: &next}
+	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
+	next.LiveStreaming = decoded.LiveCanvas
+	if decoded.LiveStreaming != nil {
+		next.LiveStreaming = *decoded.LiveStreaming
+	}
+	// Consume the legacy flag so saving an omitted false cannot re-enable it.
+	next.LiveCanvas = false
 	if next.GlobalDictation == "" {
 		next.GlobalDictation = IntentUnselected
 		if next.OnboardingComplete || len(next.Hotkeys.Bindings) > 0 && !reflect.DeepEqual(next.Hotkeys, DefaultSettings().Hotkeys) {

@@ -1186,3 +1186,24 @@ func TestEarlyExitTokenWatermarkEstimationCalibrationAndHistory(t *testing.T) {
 		t.Fatalf("harness turn 4 mismatch: got %+v want input=%d", byIdx[4], r4.ContextTokens)
 	}
 }
+
+func TestCodexPoolWarmupStartsProcessWithoutTurn(t *testing.T) {
+	report := t.TempDir() + "/events.log"
+	t.Setenv("MYPELESS_FAKE_CODEXRPC_MODE", "smart_catalog")
+	t.Setenv("MYPELESS_FAKE_CODEXRPC_REPORT", report)
+	pool := NewCodexPool(CodexConfig{
+		BinaryPath:   os.Args[0],
+		Args:         []string{"-test.run=^TestHelperFakeCodexRPC$"},
+		StartTimeout: 3 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	})
+	defer pool.Close()
+
+	if err := pool.Warmup(t.Context()); err != nil {
+		t.Fatalf("Warmup failed: %v", err)
+	}
+	if _, err := os.Stat(report); !errors.Is(err, os.ErrNotExist) {
+		data, _ := os.ReadFile(report)
+		t.Fatalf("Warmup must not start any thread or turn, got events:\n%s", data)
+	}
+}

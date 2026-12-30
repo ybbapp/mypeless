@@ -71,6 +71,14 @@ func NewCodexClient(pool *codexrpc.CodexPool) *CodexClient {
 	return &CodexClient{pool: pool}
 }
 
+// Warmup starts the Harness process without opening a conversation.
+func (c *CodexClient) Warmup(ctx context.Context) error {
+	if c == nil || c.pool == nil {
+		return codexrpc.ErrCodexUnavailable
+	}
+	return c.pool.Warmup(ctx)
+}
+
 func (c *CodexClient) clock() time.Time {
 	if c != nil && c.now != nil {
 		return c.now()

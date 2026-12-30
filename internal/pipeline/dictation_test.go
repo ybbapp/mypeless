@@ -755,6 +755,7 @@ func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
 	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: native}, engine, func(settings *domain.Settings) {
 		settings.AudioDeviceID = "phone"
 		settings.STT.Language = ""
+		settings.LiveStreaming = true
 	})
 	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
@@ -809,7 +810,7 @@ func TestStreamingDictationRejectsPartialAfterBatchFailure(t *testing.T) {
 			return &fakeStreamSession{cancel: func() {}}, nil
 		},
 	}
-	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}, SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) { return "/tmp/failed.caf", nil }}, engine, func(*domain.Settings) {})
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}, SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) { return "/tmp/failed.caf", nil }}, engine, func(settings *domain.Settings) { settings.LiveStreaming = true })
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
@@ -850,6 +851,7 @@ func TestStreamingDictationPreservesPartialOnBackendFinalizeError(t *testing.T) 
 		SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) { return "/tmp/partial-saved.caf", nil },
 	}, engine, func(settings *domain.Settings) {
 		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Language: "zh"}
+		settings.LiveStreaming = true
 	})
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
@@ -916,6 +918,7 @@ func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 			ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(settings *domain.Settings) {
 				settings.STT.BaseURL = "http://[::1]:8080/v1"
 				settings.STT.Language = "en-US"
+				settings.LiveStreaming = true
 			})
 			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 				t.Fatal(err)
@@ -974,7 +977,7 @@ func TestCancelStreamingDictationDoesNotFallBack(t *testing.T) {
 					}, nil
 				},
 			}
-			ctrl, sub := dictationFixture(t, Deps{Audio: audio}, engine, func(*domain.Settings) {})
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio}, engine, func(settings *domain.Settings) { settings.LiveStreaming = true })
 			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 				t.Fatal(err)
 			}
@@ -1447,7 +1450,7 @@ func TestStreamingPushFailureLogsError(t *testing.T) {
 			}, nil
 		},
 	}
-	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(settings *domain.Settings) { settings.LiveStreaming = true })
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
@@ -1643,6 +1646,7 @@ func TestIncrementalFinishHighQualityStreamZeroReplay(t *testing.T) {
 	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
 		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = true
+		s.LiveStreaming = true
 		s.DisablePolishFastPath = true
 		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 	})
@@ -1765,6 +1769,7 @@ func TestPolishModelRequestsFullAudioReplay(t *testing.T) {
 			ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
 				s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 				s.AutoPolish = true
+				s.LiveStreaming = true
 				s.DisablePolishFastPath = true
 				s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 			})
@@ -1911,6 +1916,7 @@ func TestAutoPolishDisabledUsesConservativeFinish(t *testing.T) {
 	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native}, engine, func(s *domain.Settings) {
 		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = false
+		s.LiveStreaming = true
 	})
 
 	ctx := t.Context()
@@ -2010,7 +2016,7 @@ func TestLiveCanvasDirectPolishSupportsFullASRReplay(t *testing.T) {
 	}, engine, func(s *domain.Settings) {
 		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = true
-		s.LiveCanvas = true
+		s.LiveStreaming = true
 		s.DisablePolishFastPath = true
 		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 	})
@@ -2145,7 +2151,7 @@ func TestLiveCanvasActiveAgentFullASRReplayUnified(t *testing.T) {
 		}, engine, func(s *domain.Settings) {
 			s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 			s.AutoPolish = true
-			s.LiveCanvas = true
+			s.LiveStreaming = true
 			s.DisablePolishFastPath = true
 			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 		})
@@ -2263,7 +2269,7 @@ func TestLiveCanvasActiveAgentFullASRReplayUnified(t *testing.T) {
 		}, engine, func(s *domain.Settings) {
 			s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 			s.AutoPolish = true
-			s.LiveCanvas = true
+			s.LiveStreaming = true
 			s.DisablePolishFastPath = true
 			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 		})
@@ -2375,7 +2381,7 @@ func TestLiveCanvasActiveAgentFullASRReplayUnified(t *testing.T) {
 		}, engine, func(s *domain.Settings) {
 			s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 			s.AutoPolish = true
-			s.LiveCanvas = true
+			s.LiveStreaming = true
 			s.DisablePolishFastPath = false
 			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
 		})

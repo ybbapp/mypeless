@@ -215,37 +215,39 @@ type VisualAnchor struct {
 }
 
 type CapsuleState struct {
-	LiveRevision      *LiveRevision     `json:"liveRevision,omitempty"`
-	Canvas            *SubtitleCanvas   `json:"canvas,omitempty"`
-	Telemetry         *CaptionTelemetry `json:"telemetry,omitempty"`
-	Phase             CapsulePhase
-	Stage             CapsuleStage `json:"stage,omitempty"`
-	StageStartedAt    time.Time    `json:"stageStartedAt,omitempty"`
-	StageDetail       string       `json:"stageDetail,omitempty"`
-	Mode              HotkeyMode
-	Levels            []float32 // chronological normalized energies, oldest first
-	Message           Message
-	Duration          time.Duration
-	PartialText       string // live transcript, when supported by STT
-	ResultText        string
-	PolishedText      string
-	AIModel           string
-	AIProvider        string
-	STTModel          string
-	NeedsManualCopy   bool
-	CopiedToClipboard bool
-	FocusDrifted      bool
-	ReturnAppName     string
-	CanSkipPolish     bool                // true during CapsulePolishing
-	Language          string              // effective recognition language (e.g. "auto", "zh-CN", "en-US")
-	AudioSource       string              // "local" or "lan"
-	MicDeviceName     string              `json:"micDeviceName,omitempty"`
-	STTRoute          string              // "local" or "cloud"
-	VisualCount       int                 `json:"visualCount,omitempty"`
-	VisualThumbs      []VisualThumb       `json:"visualThumbs,omitempty"`
-	VisualSelect      *VisualSelectBanner `json:"visualSelect,omitempty"`
-	VisualNotice      Message             `json:"visualNotice,omitempty"`
-	OCRContextReady   bool                `json:"ocrContextReady,omitempty"`
+	PreparedChunks     int               `json:"preparedChunks,omitempty"`
+	PreparedChunkPulse int               `json:"preparedChunkPulse,omitempty"`
+	LiveRevision       *LiveRevision     `json:"liveRevision,omitempty"`
+	Canvas             *SubtitleCanvas   `json:"canvas,omitempty"`
+	Telemetry          *CaptionTelemetry `json:"telemetry,omitempty"`
+	Phase              CapsulePhase
+	Stage              CapsuleStage `json:"stage,omitempty"`
+	StageStartedAt     time.Time    `json:"stageStartedAt,omitempty"`
+	StageDetail        string       `json:"stageDetail,omitempty"`
+	Mode               HotkeyMode
+	Levels             []float32 // chronological normalized energies, oldest first
+	Message            Message
+	Duration           time.Duration
+	PartialText        string // live transcript, when supported by STT
+	ResultText         string
+	PolishedText       string
+	AIModel            string
+	AIProvider         string
+	STTModel           string
+	NeedsManualCopy    bool
+	CopiedToClipboard  bool
+	FocusDrifted       bool
+	ReturnAppName      string
+	CanSkipPolish      bool                // true during CapsulePolishing
+	Language           string              // effective recognition language (e.g. "auto", "zh-CN", "en-US")
+	AudioSource        string              // "local" or "lan"
+	MicDeviceName      string              `json:"micDeviceName,omitempty"`
+	STTRoute           string              // "local" or "cloud"
+	VisualCount        int                 `json:"visualCount,omitempty"`
+	VisualThumbs       []VisualThumb       `json:"visualThumbs,omitempty"`
+	VisualSelect       *VisualSelectBanner `json:"visualSelect,omitempty"`
+	VisualNotice       Message             `json:"visualNotice,omitempty"`
+	OCRContextReady    bool                `json:"ocrContextReady,omitempty"`
 }
 
 const MaxVisualCaptures = 3
