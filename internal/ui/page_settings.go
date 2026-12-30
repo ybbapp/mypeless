@@ -795,7 +795,6 @@ func codexDisplayNameForModel(catalog codexrpc.ModelCatalog, modelID string) str
 }
 
 func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain.Settings, catalog codexrpc.ModelCatalog) string {
-	canvasOn := !cfg.CodexDisableLiveCanvas
 	policyTag := t(tr, lang, "settings.llmCodexPolicyTagReuse")
 	if cfg.EffectiveCodexContextPolicy() == domain.CodexContextPerDictation {
 		policyTag = t(tr, lang, "settings.llmCodexPolicyTagFresh")
@@ -806,22 +805,13 @@ func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain
 	}
 	if explicitModel != "" {
 		name := codexDisplayNameForModel(catalog, explicitModel)
-		if canvasOn {
-			return t(tr, lang, "settings.llmCodexReadyCustom", name, policyTag)
-		}
-		return t(tr, lang, "settings.llmCodexReadyCustomNoCanvas", name)
+		return t(tr, lang, "settings.llmCodexReadyCustom", name, policyTag)
 	}
 	autoName := codexDisplayNameForModel(catalog, "")
 	if autoName != "" {
-		if canvasOn {
-			return t(tr, lang, "settings.llmCodexReadyAuto", autoName, policyTag)
-		}
-		return t(tr, lang, "settings.llmCodexReadyAutoNoCanvas", autoName)
+		return t(tr, lang, "settings.llmCodexReadyAuto", autoName, policyTag)
 	}
-	if canvasOn {
-		return t(tr, lang, "settings.llmCodexReadyPending", policyTag)
-	}
-	return t(tr, lang, "settings.llmCodexReadyPendingNoCanvas")
+	return t(tr, lang, "settings.llmCodexReadyPending", policyTag)
 }
 
 func codexContextPolicyOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
@@ -1047,8 +1037,11 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	codexAvailable := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
 
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
-	liveCanvas := mygoui.NewSignal(draft.LiveCanvas)
-	codexLiveCanvas := mygoui.NewSignal(!draft.CodexDisableLiveCanvas)
+	initPace := 0
+	if draft.LiveStreamingEnabled() {
+		initPace = 1
+	}
+	paceIdx := mygoui.NewSignal(initPace)
 	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
 	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
 	advancedOpen := mygoui.NewSignal(false)
@@ -1095,12 +1088,14 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoPolish = v; return c })
 		s.settingsDirty.Set(true)
 	})
-	watchChange(liveCanvas.Get, func(v bool) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LiveCanvas = v; return c })
-		s.settingsDirty.Set(true)
-	})
-	watchChange(codexLiveCanvas.Get, func(v bool) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.CodexDisableLiveCanvas = !v; return c })
+	watchChange(paceIdx.Get, func(idx int) {
+		live := idx == 1
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+			c.LiveStreaming = live
+			c.LiveCanvas = false
+			c.CodexDisableLiveCanvas = false
+			return c
+		})
 		s.settingsDirty.Set(true)
 	})
 	watchChange(fastPathEnabled.Get, func(v bool) {
@@ -1424,16 +1419,32 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			mygoui.Divider()
 			renderSettingsAIFallbackSection(s, lang, codexAvailable, codexCatalog, codexCatalogRev, probeCodex)
 
-			// 3. Live caption calibration switch on main card for non-Codex providers
-			mygoui.Show(func() bool { return !s.settingsDraft.Get().LLM.IsCodex() }, func() {
-				mygoui.Column().Style(style.Width(style.Fill), style.Gap(14)).Children(func() {
-					mygoui.Divider()
-					settingSwitchRow(
-						t(s.tr, lang, "settings.liveCanvas"),
-						t(s.tr, lang, "settings.liveCanvasDesc"),
-						liveCanvas,
-					)
+			// 3. Unified output pace mode selector + mini animated capsule preview (shared by Codex and third-party LLM).
+			mygoui.Divider()
+			mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
+					style.Wrap(true),
+				).Children(func() {
+					mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(2)).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.outputPace.title")).Style(style.FontSize(13.5), style.FontWeight(style.Medium))
+						mygoui.Text(func() string {
+							if paceIdx.Get() == 1 {
+								return t(s.tr, lang, "settings.outputPace.liveDesc")
+							}
+							return t(s.tr, lang, "settings.outputPace.fastDesc")
+						}).Style(mutedTextStyle)
+					})
+					mygoui.Segmented(
+						paceIdx,
+						t(s.tr, lang, "settings.outputPace.fast"),
+						t(s.tr, lang, "settings.outputPace.live"),
+					).Label(t(s.tr, lang, "settings.outputPace.title")).Style(style.NoShrink(true))
 				})
+				renderOutputPacePreview(s, lang, func() bool { return paceIdx.Get() == 1 })
 			})
 
 			// 4. Collapsible Advanced Polish Settings
@@ -1551,11 +1562,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 										mygoui.Text(t(s.tr, lang, "settings.llmCodexContextPolicy")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.NoShrink(true))
 										mygoui.Select(policySel, optionLabels(policyOpts)).Label(t(s.tr, lang, "settings.llmCodexContextPolicy"))
 									})
-									settingSwitchRow(
-										t(s.tr, lang, "settings.liveCanvas"),
-										t(s.tr, lang, "settings.liveCanvasDesc"),
-										codexLiveCanvas,
-									)
 									mygoui.Divider()
 								})
 							})
