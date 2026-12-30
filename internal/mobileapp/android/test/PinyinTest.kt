@@ -2108,6 +2108,9 @@ fun main(args: Array<String>) {
 
                 // Secure mode must never persist learned words or bigrams
                 store.recordCommit(text = "绝密词", pinyin = "juemici", prevContext = "周末", secure = true)
+
+                // Explicit flush persists debounced writes synchronously before simulating restart
+                store.flush()
             }
 
             // Phase 2: Reconstruct UserLexiconStore from disk (simulating process restart)
@@ -2178,6 +2181,150 @@ fun main(args: Array<String>) {
             println("UserLexiconStore end-to-end learning, boost, association & sync tests passed")
         } finally {
             lexDir.deleteRecursively()
+        }
+    }
+
+    // Zero-copy PinyinPack.compareKeyAt consistency & UserLexiconStore COW concurrency, short/prefix recall, debounce + flush tests
+    run {
+        val zeroPackBytes = buildMpy1(
+            personal = false,
+            revision = 1L,
+            inputWords = listOf(
+                BuildWord("向量数据库", 50000, listOf("xiangliangshujuku" to "xlsjk")),
+                BuildWord("想", 90000, listOf("xiang" to "x")),
+                BuildWord("北京", 80000, listOf("beijing" to "bj")),
+                BuildWord("北京大学", 75000, listOf("beijingdaxue" to "bjdx")),
+                BuildWord("北极", 60000, listOf("beiji" to "bj")),
+                BuildWord("西安", 70000, listOf("xian" to "xa")),
+                BuildWord("先", 85000, listOf("xian" to "x"))
+            )
+        )
+        val zeroPack = PinyinPack(ByteBuffer.wrap(zeroPackBytes), personal = false)
+        // Verify compareKeyAt ordering matches expected exact/prefix/missing lookups for both full and short tables
+        val xiangBytes = "xiang".toByteArray(Charsets.US_ASCII)
+        val beijBytes = "beij".toByteArray(Charsets.US_ASCII)
+        val zzzBytes = "zzz".toByteArray(Charsets.US_ASCII)
+        val bjBytes = "bj".toByteArray(Charsets.US_ASCII)
+        check(zeroPack.compareKeyAt(0, zzzBytes, abbreviated = false) < 0)
+        check(zeroPack.lookup("beijing", false).exact.map { it.text } == listOf("北京"))
+        check(zeroPack.lookup("beij", false).exact.isEmpty())
+        check(zeroPack.lookup("beij", false).prefix.map { it.text }.toSet() == setOf("北京", "北京大学", "北极"))
+        check(zeroPack.lookup("bj", true).exact.map { it.text }.toSet() == setOf("北京", "北极"))
+        check(zeroPack.lookup("bj", true).prefix.map { it.text } == listOf("北京大学"))
+        check(zeroPack.lookup("bj", true, complete = false).prefix.isEmpty())
+        check(zeroPack.lookup("", false).exact.isEmpty() && zeroPack.lookup("", false).prefix.size == 7)
+        check(zeroPack.lookup("nonexistent", false).let { !it.exists && it.exact.isEmpty() && it.prefix.isEmpty() })
+        check(zeroPack.lookup("beij\u00e9", false).let { !it.exists && it.exact.isEmpty() && it.prefix.isEmpty() })
+        // Direct compareKeyAt check against matching prefix slice without copying buffer
+        var foundExactBeij = false
+        for (i in 0 until 7) {
+            if (zeroPack.compareKeyAt(i, beijBytes, abbreviated = false) == 0) foundExactBeij = true
+        }
+        check(!foundExactBeij)
+        var foundExactXiang = false
+        for (i in 0 until 7) {
+            if (zeroPack.compareKeyAt(i, xiangBytes, abbreviated = false) == 0) foundExactXiang = true
+        }
+        check(foundExactXiang)
+        var foundShortBj = 0
+        for (i in 0 until 7) {
+            if (zeroPack.compareKeyAt(i, bjBytes, abbreviated = true) == 0) foundShortBj++
+        }
+        check(foundShortBj == 2)
+        // Cross-check zero-copy lookup against the fixture base pack for dozens of queries
+        val zeroDec = PinyinDecoder(base, null)
+        for (q in listOf("nihao", "nh", "beij", "beijing", "bjdx", "ceshi", "daxue", "gyy", "z", "zz", "a")) {
+            val m = base.lookup(q, q.length <= 4)
+            check(m.exists == (m.exact.isNotEmpty() || m.prefix.isNotEmpty()))
+            if (q == "nihao") check(m.exact.any { it.text == "你好" })
+        }
+        check(zeroDec.decode("nihao", 1).first().text == "你好")
+
+        val cowDir = Files.createTempDirectory("mypeless-userlex-cow").toFile()
+        try {
+            val store = UserLexiconStore(cowDir)
+            // Short (简拼) & prefix recall: learn "xiangliangshujuku" -> "向量数据库"
+            store.recordCommit("向量数据库", "xiangliangshujuku", prevContext = "部署", secure = false)
+            store.recordCommit("向量数据库", "xiangliangshujuku", prevContext = "部署", secure = false)
+            check(store.learnedExactWords("xiangliangshujuku", 4) == listOf("向量数据库"))
+            check(store.learnedShortWords("xlsjk", 4) == listOf("向量数据库"))
+            check(store.learnedPrefixWords("xiangliang", 4) == listOf("向量数据库"))
+            check(store.learnedWords("xlsjk", 4) == listOf("向量数据库"))
+            check(store.learnedWords("xiangliang", 4) == listOf("向量数据库"))
+            check(store.associations("部署", 4) == listOf("向量数据库"))
+
+            // Apostrophe-separated reading yields initials "xa"
+            store.recordCommit("西安", "xi'an", prevContext = null, secure = false)
+            check(store.learnedShortWords("xa", 4) == listOf("西安"))
+
+            // Verify UserLexiconBridge injects short/prefix hits cleanly without hijacking #1 exact match
+            val bridgedShort = UserLexiconBridge.apply(store, "xlsjk", emptyList(), generation = 5L)
+            check(bridgedShort.firstOrNull()?.text == "向量数据库" && bridgedShort.first().consumed == 5)
+            val bridgedPrefix = UserLexiconBridge.apply(
+                store,
+                "xiang",
+                listOf(Candidate("想", 5, "想", 5L), Candidate("香", 5, "香", 5L)),
+                generation = 5L
+            )
+            check(bridgedPrefix.first().text == "想") { "Prefix hit must not hijack #1 exact match: $bridgedPrefix" }
+            check(bridgedPrefix.any { it.text == "向量数据库" && it.consumed == 5 })
+
+            // Verify explicit flush persists immediately
+            store.flush()
+            val reloaded = UserLexiconStore(cowDir)
+            check(reloaded.learnedExactWords("xiangliangshujuku", 4) == listOf("向量数据库"))
+            check(reloaded.learnedShortWords("xlsjk", 4) == listOf("向量数据库"))
+            check(reloaded.learnedPrefixWords("xiangliang", 4) == listOf("向量数据库"))
+            check(reloaded.learnedShortWords("xa", 4) == listOf("西安"))
+
+            // Verify 800ms debounce auto-writes to disk without manual flush()
+            store.recordCommit("防抖词", "fangdouci", prevContext = null, secure = false)
+            val immediateReload = UserLexiconStore(cowDir)
+            check(immediateReload.learnedExactWords("fangdouci", 4).isEmpty())
+            Thread.sleep(1150L)
+            val afterDebounce = UserLexiconStore(cowDir)
+            check(afterDebounce.learnedExactWords("fangdouci", 4) == listOf("防抖词"))
+            check(afterDebounce.learnedShortWords("fdc", 4) == listOf("防抖词"))
+
+            // Concurrent COW stress test: 6 readers + 2 writers hammering lock-free snapshot & flush
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+            val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+            val readers = (0 until 6).map { idx ->
+                Thread {
+                    try {
+                        while (!stop.get()) {
+                            store.learnedWords("xlsjk", 4)
+                            store.learnedWords("xiangliang", 4)
+                            store.boostCandidates("xiangliangshujuku", listOf("向量数据库" to 100, "其他" to 90))
+                            store.associations("部署", 4)
+                            if (idx == 0) Thread.yield()
+                        }
+                    } catch (t: Throwable) {
+                        errors.add(t)
+                    }
+                }.apply { start() }
+            }
+            val writers = (0 until 2).map { wIdx ->
+                Thread {
+                    try {
+                        repeat(60) { i ->
+                            store.recordCommit("并发词${wIdx}_$i", "bingfaci", prevContext = "部署", secure = false)
+                            if (i % 15 == 0) store.flush()
+                        }
+                    } catch (t: Throwable) {
+                        errors.add(t)
+                    }
+                }.apply { start() }
+            }
+            writers.forEach { it.join() }
+            stop.set(true)
+            readers.forEach { it.join() }
+            store.flush()
+            check(errors.isEmpty()) { "COW concurrency errors: $errors" }
+            check(store.learnedExactWords("bingfaci", 200).size == 120)
+            println("PinyinPack zero-copy lookup & UserLexiconStore COW/short/prefix/debounce tests passed")
+        } finally {
+            cowDir.deleteRecursively()
         }
     }
 
