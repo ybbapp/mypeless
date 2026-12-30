@@ -796,3 +796,165 @@ func TestParseControlManualQuality(t *testing.T) {
 		t.Fatal("expected non-bool manualQuality to be rejected")
 	}
 }
+
+type controlledScreen struct {
+	fakeScreen
+	mu       sync.Mutex
+	onSample func(domain.ScreenSample)
+}
+
+func (f *controlledScreen) Start(_ context.Context, codec domain.ScreenCodec, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
+	f.mu.Lock()
+	f.onSample = onSample
+	f.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 720, FPS: 60, Tier: 2}
+	f.notify = onStatus
+	st := f.status
+	f.mu.Unlock()
+	onStatus(st)
+	return nil
+}
+
+func (f *controlledScreen) Stop() error {
+	f.stops.Add(1)
+	f.mu.Lock()
+	f.onSample = nil
+	f.status = domain.ScreenStreamStatus{}
+	notify := f.notify
+	st := f.status
+	f.mu.Unlock()
+	if notify != nil {
+		notify(st)
+	}
+	return nil
+}
+
+func (f *controlledScreen) emit(sample domain.ScreenSample) {
+	f.mu.Lock()
+	fn := f.onSample
+	f.mu.Unlock()
+	if fn != nil {
+		fn(sample)
+	}
+}
+
+func TestScreenLoopbackResumeSRTP(t *testing.T) {
+	fake := &controlledScreen{fakeScreen: fakeScreen{keys: make(chan bool, 4)}}
+	fake.permission.Store(true)
+	loop, phone := setupScreenPeer(t, fake)
+
+	tracks := make(chan *webrtc.TrackRemote, 1)
+	phone.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		tracks <- track
+	})
+
+	states := make(chan bool, 32)
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var msg struct {
+			Type   string `json:"type"`
+			Active bool   `json:"active"`
+		}
+		if json.Unmarshal(data.Data, &msg) == nil && msg.Type == "screen-state" {
+			states <- msg.Active
+		}
+	})
+	waitActive := func(want bool) {
+		t.Helper()
+		for {
+			if got := receive(t, loop.ctx, states); got == want {
+				return
+			}
+		}
+	}
+
+	const (
+		rounds          = 8
+		packetsPerRound = 80
+		frameDuration   = 16 * time.Millisecond
+		frameTicks      = uint32(1440) // 16ms * 90000Hz
+	)
+	// Single small H.265 NAL (< MTU) produces exactly 1 RTP packet per sample.
+	nal := make([]byte, 128)
+	copy(nal, []byte{0, 0, 0, 1, 0x02, 0x01})
+
+	var (
+		track          *webrtc.TrackRemote
+		havePrev       bool
+		prevSeq        uint16
+		prevTS         uint32
+		initialSSRC    webrtc.SSRC
+		gotFirstPacket bool
+	)
+
+	for round := 1; round <= rounds; round++ {
+		if err := phone.control.SendText(`{"type":"screen","action":"start"}`); err != nil {
+			t.Fatal(err)
+		}
+		waitActive(true)
+
+		// Emit frames after start so the first round also triggers OnTrack.
+		sendDone := make(chan struct{})
+		go func() {
+			defer close(sendDone)
+			for i := 0; i < packetsPerRound; i++ {
+				fake.emit(domain.ScreenSample{
+					Data:     nal,
+					Duration: frameDuration,
+					Keyframe: i == 0,
+				})
+				time.Sleep(250 * time.Microsecond)
+			}
+		}()
+
+		if track == nil {
+			track = receive(t, loop.ctx, tracks)
+			initialSSRC = track.SSRC()
+		} else if track.SSRC() != initialSSRC {
+			t.Fatalf("round %d: expected same SSRC %d, got %d", round, initialSSRC, track.SSRC())
+		}
+
+		if err := track.SetReadDeadline(time.Now().Add(1500 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		received := 0
+		var readErr error
+		for received < packetsPerRound {
+			pkt, _, err := track.ReadRTP()
+			if err != nil {
+				readErr = err
+				break
+			}
+			received++
+			if !gotFirstPacket {
+				gotFirstPacket = true
+				prevSeq = pkt.SequenceNumber
+				prevTS = pkt.Timestamp
+				havePrev = true
+				continue
+			}
+			if havePrev {
+				wantSeq := prevSeq + 1
+				if pkt.SequenceNumber != wantSeq {
+					t.Errorf("round %d pkt %d: RTP SequenceNumber jump: got %d, want %d (prev=%d)",
+						round, received, pkt.SequenceNumber, wantSeq, prevSeq)
+				}
+				tsDelta := pkt.Timestamp - prevTS
+				if tsDelta != frameTicks {
+					t.Errorf("round %d pkt %d: RTP Timestamp delta=%d, want %d (prev=%d cur=%d)",
+						round, received, tsDelta, frameTicks, prevTS, pkt.Timestamp)
+				}
+			}
+			prevSeq = pkt.SequenceNumber
+			prevTS = pkt.Timestamp
+		}
+		<-sendDone
+
+		if received != packetsPerRound {
+			t.Fatalf("round %d: received %d/%d RTP packets (readErr=%v)", round, received, packetsPerRound, readErr)
+		}
+
+		if err := phone.control.SendText(`{"type":"screen","action":"stop"}`); err != nil {
+			t.Fatal(err)
+		}
+		waitActive(false)
+	}
+}

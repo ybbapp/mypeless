@@ -2,6 +2,7 @@ package phonemic
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -53,12 +54,43 @@ type pacedFrame struct {
 	bytes    int
 }
 
+// screenRTPClock persists the 90kHz RTP timestamp across screenPacer restarts
+// on a single TrackLocalStaticRTP / SSRC so timestamps never reset or regress.
+type screenRTPClock struct {
+	mu          sync.Mutex
+	next        uint32
+	hasSent     bool
+	lastSamples uint32
+}
+
+func newScreenRTPClock() *screenRTPClock {
+	return &screenRTPClock{next: rand.Uint32()}
+}
+
+func (c *screenRTPClock) nextTimestamp() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hasSent && c.lastSamples == 0 {
+		c.next++
+	}
+	return c.next
+}
+
+func (c *screenRTPClock) advance(lastPacketTS, samples uint32) {
+	c.mu.Lock()
+	c.next = lastPacketTS + samples
+	c.hasSent = true
+	c.lastSamples = samples
+	c.mu.Unlock()
+}
+
 // screenPacer smooths large IDR/high-motion video frames into tight sub-ms
 // micro-bursts so Wi-Fi AP TX queues never overflow on 15-35 Mbps streams,
 // while letting tiny delta frames pass straight through with zero latency.
 type screenPacer struct {
 	track      *webrtc.TrackLocalStaticRTP
 	packetizer rtp.Packetizer
+	rtpClock   *screenRTPClock
 	onOverflow func()
 
 	mu        sync.Mutex
@@ -71,14 +103,22 @@ type screenPacer struct {
 	done  chan struct{}
 }
 
-func newScreenPacer(ctx context.Context, track *webrtc.TrackLocalStaticRTP, codec domain.ScreenCodec, onOverflow func()) *screenPacer {
+func newScreenPacer(ctx context.Context, track *webrtc.TrackLocalStaticRTP, codec domain.ScreenCodec, sequencer rtp.Sequencer, rtpClock *screenRTPClock, onOverflow func()) *screenPacer {
 	var payloader rtp.Payloader = &codecs.H264Payloader{}
 	if codec == domain.ScreenCodecHEVC {
 		payloader = &codecs.H265Payloader{}
 	}
+	if sequencer == nil {
+		sequencer = rtp.NewRandomSequencer()
+	}
+	var opts []rtp.PacketizerOption
+	if rtpClock != nil {
+		opts = append(opts, rtp.WithTimestamp(rtpClock.nextTimestamp()))
+	}
 	p := &screenPacer{
 		track:      track,
-		packetizer: rtp.NewPacketizer(screenRTPMTU, 0, 0, payloader, rtp.NewRandomSequencer(), screenRTPClockRate),
+		packetizer: rtp.NewPacketizerWithOptions(screenRTPMTU, payloader, sequencer, screenRTPClockRate, opts...),
+		rtpClock:   rtpClock,
 		onOverflow: onOverflow,
 		targetBps:  40_000_000,
 		queue:      make(chan pacedFrame, screenPacerQueueCap),
@@ -125,6 +165,9 @@ func (p *screenPacer) Send(sample domain.ScreenSample) {
 	if len(packets) == 0 {
 		p.mu.Unlock()
 		return
+	}
+	if p.rtpClock != nil {
+		p.rtpClock.advance(packets[len(packets)-1].Timestamp, samples)
 	}
 	// Fast path: small P-frames bypass the pacer goroutine whenever the queue
 	// is already drained, adding zero scheduling jitter.
