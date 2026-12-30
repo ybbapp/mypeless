@@ -184,6 +184,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private let lexiconQueue = DispatchQueue(label: "mypeless.ime.lexicon", qos: .utility, target: .global(qos: .utility))
     private let userLexicon = UserLexiconBox()
     private let syncedClipboard = SyncedClipboardBox()
+    private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
     private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
     private var dismissedAssocTail: String?
@@ -452,6 +453,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         NotificationCenter.default.addObserver(self, selector: #selector(handleConfigUpdatedNotification), name: .imeConfigUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyResponseNotification), name: .imeProxyResponse, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyStateUpdatedNotification), name: .imeProxyStateUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleHostDidEnterBackground), name: .NSExtensionHostDidEnterBackground, object: nil)
+        lightFeedback.prepare()
         loadSupplementaryLexicon()
     }
 
@@ -500,6 +503,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
 
         grid.prepareHaptics()
+        lightFeedback.prepare()
         resetTyping(newField: true)
         grid.reset(preferredLayout: fieldProfile.preferredLayout)
         // Shield initial slide-up transition from spurious host selectionDidChange wiping first keystroke.
@@ -647,7 +651,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         autofillDismissedInDocument = false
         clearSyncedClipboardDisplay()
         clearClipboardDisplay()
+        flushUserLexiconAsync()
         super.viewWillDisappear(animated)
+    }
+
+    @objc private func handleHostDidEnterBackground() {
+        flushUserLexiconAsync()
+    }
+
+    private func flushUserLexiconAsync() {
+        guard let store = userLexicon.current() else { return }
+        lexiconQueue.async {
+            store.flush()
+        }
     }
 
     private func saveCachedHeightPreset(_ preset: KeyboardHeightPreset) {
@@ -1005,7 +1021,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard oneHandedMode != next else { return }
         oneHandedMode = next
         sharedDefaults.set(next.rawValue, forKey: oneHandedDefaultsKey)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        fireLightFeedback(intensity: 0.5)
         refreshDrawerCardState()
         if !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
@@ -1082,6 +1098,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return false
     }
 
+    private func fireLightFeedback(intensity: CGFloat = 1.0) {
+        lightFeedback.impactOccurred(intensity: intensity)
+    }
+
     private func cancelDecodeWatchdog() {
         decodeWatchdog?.cancel()
         decodeWatchdog = nil
@@ -1095,7 +1115,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.decodeWatchdog = nil
             guard self.visible, self.activeDecodeID == expectedDecodeID,
                   self.decoding != nil, !self.queued.isEmpty else { return }
-            // Safety valve: never allow queued keystrokes to stall indefinitely if worker is delayed.
+            // Safety valve (60ms): never allow queued commit events to stall typing.
             self.decoding?.cancel()
             self.decoding = nil
             let pendingEvents = self.queued
@@ -1103,7 +1123,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             for event in pendingEvents { self.handle(event) }
         }
         decodeWatchdog = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
     }
 
     private func cancelTyping() {
@@ -1260,11 +1280,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let task = Task.detached(priority: priority) { [weak self, worker] in
             var extraAssoc = [String]()
             if current.raw.isEmpty && !isSecure && !current.previous.isEmpty {
+                var seenAssoc = Set<String>()
                 if let store = lexBox.current() {
-                    extraAssoc = store.associations(after: current.previous, limit: 16)
+                    for word in store.associations(after: current.previous, limit: 16)
+                    where seenAssoc.insert(word).inserted {
+                        extraAssoc.append(word)
+                    }
                 }
                 if let externalExtra {
-                    extraAssoc = externalExtra(current.previous, 16)
+                    for word in externalExtra(current.previous, 16)
+                    where seenAssoc.insert(word).inserted {
+                        extraAssoc.append(word)
+                        if extraAssoc.count == 16 { break }
+                    }
                 }
             }
             var values = (try? await worker.query(current, limit: limit, extraAssociations: extraAssoc)) ?? []
@@ -1336,15 +1364,34 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if drawerOpen {
             setDrawerOpen(false)
         }
-        // A fast space or punctuation must use the current query, never stale candidates.
-        if decoding != nil && session.composing {
-            var wait = !queued.isEmpty
-            switch event {
-            case .space, .toggle, .numbers: wait = true
-            case .type(let s): wait = wait || (s != "'" && s.first?.isLetter != true)
-            default: break
+        // Letters never head-of-line block on `queued` or an in-flight decode.
+        // Only space/punctuation/mode-switch waits briefly (<= 60ms watchdog) when composing with no fresh candidates yet.
+        let isComposingKeyEvent: Bool
+        switch event {
+        case .type(let s): isComposingKeyEvent = (s == "'" || s.first?.isLetter == true)
+        case .delete: isComposingKeyEvent = true
+        default: isComposingKeyEvent = false
+        }
+        if isComposingKeyEvent {
+            if !queued.isEmpty {
+                // Flush any queued commit event immediately with current best/preedit so key order is preserved without stalling.
+                decoding?.cancel()
+                decoding = nil
+                cancelDecodeWatchdog()
+                let pendingEvents = queued
+                queued = []
+                for pendingEvent in pendingEvents {
+                    handle(pendingEvent)
+                }
             }
-            if wait {
+        } else if decoding != nil && session.composing && session.candidates.isEmpty {
+            let shouldWait: Bool
+            switch event {
+            case .space, .toggle, .numbers: shouldWait = true
+            case .type: shouldWait = true
+            default: shouldWait = false
+            }
+            if shouldWait {
                 queued.append(event)
                 armDecodeWatchdogIfNeeded()
                 return
@@ -1803,7 +1850,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func switchToSystemKeyboardForAutofill() {
         guard visible, !secure else { return }
         UIDevice.current.playInputClick()
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+        fireLightFeedback(intensity: 0.55)
         grid.suspend()
         resetTyping()
         advanceToNextInputMode()
@@ -1943,7 +1990,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if session.composing { _ = session.send(.reset) }
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
         textDocumentProxy.insertText(offer.text)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
+        fireLightFeedback(intensity: 0.35)
         rememberDocument()
         grid.syncAutoCapitalization()
         if !session.enabled {
@@ -2156,7 +2203,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if session.composing { _ = session.send(.reset) }
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
         textDocumentProxy.insertText(text)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        fireLightFeedback(intensity: 0.5)
         rememberDocument()
         grid.syncAutoCapitalization()
         if !session.enabled {
@@ -2174,7 +2221,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if session.composing { _ = session.send(.reset) }
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
         textDocumentProxy.insertText(text)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        fireLightFeedback(intensity: 0.5)
         let latestCount = UIPasteboard.general.changeCount
         lastDismissedClipCount = latestCount
         lastProbedClipCount = latestCount
@@ -3193,7 +3240,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func dismissBackgroundMicGuide() {
         hasSeenBgMicGuide = true
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        fireLightFeedback(intensity: 0.5)
         render()
     }
 
@@ -3611,7 +3658,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func triggerSoftVoiceHaptic() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.30)
+        fireLightFeedback(intensity: 0.30)
     }
 
     private func currentInlineSyncText() -> String {
@@ -3891,7 +3938,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let count = UIPasteboard.general.changeCount
         lastDismissedClipCount = count
         lastProbedClipCount = count
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        fireLightFeedback()
         reject()
     }
 

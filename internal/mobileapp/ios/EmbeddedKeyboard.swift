@@ -26,6 +26,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private let packLoader = ExternalPackLoader()
     private let lexiconQueue = DispatchQueue(label: "mypeless.embedded.lexicon", qos: .utility)
     private var lexiconStore: UserLexiconStore?
+    private var supplementaryLexicon = SupplementaryLexicon.empty
+    private var backgroundObserver: NSObjectProtocol?
 
     private var session = PinyinSession()
     private var heightPreset: KeyboardHeightPreset = .standard
@@ -40,6 +42,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private var expandedCandidates = false
     private var hitLimit = false
     private var decodeTask: Task<Void, Never>?
+    private var activeDecodeID = 0
+    private var decodeWatchdog: DispatchWorkItem?
     private var queuedEvents = [PinyinSession.Event]()
     private var lastReportedHeight: CGFloat = -1
 
@@ -89,6 +93,10 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         englishSuggestions.offlineSuggest = { [weak self] word in
             guard let self else { return [] }
             return await self.worker.suggestEnglish(word)
+        }
+        englishSuggestions.lexiconLookup = { [weak self] word in
+            guard let self else { return .empty }
+            return self.supplementaryLexicon.match(word, secure: self.secureField)
         }
         englishSuggestions.pick = { [weak self] word, prefix in
             self?.applyEnglishSuggestion(word, prefix: prefix)
@@ -153,6 +161,13 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         dismissSwipe.delegate = self
         addGestureRecognizer(dismissSwipe)
 
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.flushUserLexiconAsync()
+        }
         lexiconQueue.async { [weak self] in
             let store = UserLexiconStore()
             DispatchQueue.main.async {
@@ -163,6 +178,56 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             await worker.prewarmBundledPacks()
             await packLoader.refreshPacks(shared: true, into: worker)
         }
+    }
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+    }
+
+    func setSupplementaryLexicon(_ items: [LexiconItem]) {
+        let built = SupplementaryLexicon(items: items)
+        supplementaryLexicon = built
+        Task.detached(priority: .utility) { [worker] in
+            await worker.setLexicon(built)
+        }
+        if !secureField && !session.effectiveChinese && !isHidden {
+            refreshEnglishSuggestions(force: true)
+        }
+    }
+
+    private func flushUserLexiconAsync() {
+        guard let store = lexiconStore else { return }
+        lexiconQueue.async {
+            store.flush()
+        }
+    }
+
+    private func cancelDecodeWatchdog() {
+        decodeWatchdog?.cancel()
+        decodeWatchdog = nil
+    }
+
+    private func armDecodeWatchdogIfNeeded() {
+        guard decodeTask != nil, !queuedEvents.isEmpty, decodeWatchdog == nil else { return }
+        let expectedDecodeID = activeDecodeID
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.decodeWatchdog = nil
+            guard self.activeDecodeID == expectedDecodeID,
+                  self.decodeTask != nil, !self.queuedEvents.isEmpty else { return }
+            // Safety valve (60ms): never stall subsequent typing behind an in-flight decode.
+            self.decodeTask?.cancel()
+            self.decodeTask = nil
+            let pending = self.queuedEvents
+            self.queuedEvents.removeAll()
+            for ev in pending {
+                self.handleSessionEvent(ev)
+            }
+        }
+        decodeWatchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -312,6 +377,10 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    func prepareHapticsForShow() {
+        keyboardGrid.prepareHaptics()
+    }
+
     func resetForShow() {
         expandedCandidates = false
         hitLimit = false
@@ -319,9 +388,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         englishSuggestions.cancel()
         decodeTask?.cancel()
         decodeTask = nil
+        cancelDecodeWatchdog()
         queuedEvents.removeAll()
         _ = session.send(.reset)
         keyboardGrid.reset(preferredLayout: .letters)
+        keyboardGrid.prepareHaptics()
         keyboardGrid.show(session)
         refreshCandidates()
         syncStripVisibility()
@@ -332,6 +403,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     func suspendForHide() {
         decodeTask?.cancel()
         decodeTask = nil
+        cancelDecodeWatchdog()
         queuedEvents.removeAll()
         directEnglishBuffer = ""
         englishSuggestions.cancel()
@@ -341,6 +413,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         hitLimit = false
         _ = session.send(.reset)
         lastReportedHeight = -1
+        flushUserLexiconAsync()
     }
 
     private static func isPadLandscapeContainer(_ size: CGSize) -> Bool {
@@ -480,15 +553,35 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func handleSessionEvent(_ event: PinyinSession.Event) {
-        if decodeTask != nil && session.composing {
-            var wait = !queuedEvents.isEmpty
-            switch event {
-            case .space, .toggle, .numbers: wait = true
-            case .type(let s): wait = wait || (s != "'" && s.first?.isLetter != true)
-            default: break
+        // Letters never head-of-line block on `queuedEvents` or an in-flight decode.
+        // Only space/punctuation/mode-switch waits briefly (<= 60ms watchdog) when composing with no fresh candidates yet.
+        let isComposingKeyEvent: Bool
+        switch event {
+        case .type(let s): isComposingKeyEvent = (s == "'" || s.first?.isLetter == true)
+        case .delete: isComposingKeyEvent = true
+        default: isComposingKeyEvent = false
+        }
+        if isComposingKeyEvent {
+            if !queuedEvents.isEmpty {
+                decodeTask?.cancel()
+                decodeTask = nil
+                cancelDecodeWatchdog()
+                let pending = queuedEvents
+                queuedEvents.removeAll()
+                for pendingEvent in pending {
+                    handleSessionEvent(pendingEvent)
+                }
             }
-            if wait {
+        } else if decodeTask != nil && session.composing && session.candidates.isEmpty {
+            let shouldWait: Bool
+            switch event {
+            case .space, .toggle, .numbers: shouldWait = true
+            case .type: shouldWait = true
+            default: shouldWait = false
+            }
+            if shouldWait {
                 queuedEvents.append(event)
+                armDecodeWatchdogIfNeeded()
                 return
             }
         }
@@ -556,6 +649,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         } else {
             decodeTask?.cancel()
             decodeTask = nil
+            cancelDecodeWatchdog()
             refreshEnglishSuggestions()
         }
         syncStripVisibility()
@@ -563,6 +657,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
     private func scheduleDecode(expanded: Bool) {
         decodeTask?.cancel()
+        cancelDecodeWatchdog()
+        activeDecodeID &+= 1
+        let decodeID = activeDecodeID
         let snapshot = session
         let generation = snapshot.generation
         let raw = snapshot.raw
@@ -591,7 +688,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                 let finalResults = results
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.decodeTask = nil
+                    if self.activeDecodeID == decodeID {
+                        self.decodeTask = nil
+                        self.cancelDecodeWatchdog()
+                    }
+                    guard self.session.generation == generation else { return }
                     self.session.receive(finalResults, generation: generation)
                     self.refreshCandidates()
                     self.syncStripVisibility()
@@ -605,8 +706,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    if self.session.generation == generation {
+                    if self.activeDecodeID == decodeID {
                         self.decodeTask = nil
+                        self.cancelDecodeWatchdog()
                         let pending = self.queuedEvents
                         self.queuedEvents.removeAll()
                         for ev in pending {
@@ -615,6 +717,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                     }
                 }
             }
+        }
+        if !queuedEvents.isEmpty {
+            armDecodeWatchdogIfNeeded()
         }
     }
 
@@ -638,6 +743,7 @@ final class EmbeddedKeyboardManager {
     private var contextBefore = ""
     private var returnKeyTitle = "换行"
     private var returnKeyIsAction = false
+    private var supplementaryItems: [LexiconItem]?
     private var orientationObserver: NSObjectProtocol?
 
     init() {
@@ -691,6 +797,12 @@ final class EmbeddedKeyboardManager {
         if let v = args["contextBefore"] as? String { contextBefore = v }
         if let v = args["returnKeyTitle"] as? String { returnKeyTitle = v }
         if let v = args["returnKeyIsAction"] as? Bool { returnKeyIsAction = v }
+        if let rawItems = args["supplementaryLexicon"] as? [[String: String]] {
+            supplementaryItems = rawItems.compactMap { entry in
+                guard let userInput = entry["userInput"], let documentText = entry["documentText"] else { return nil }
+                return LexiconItem(userInput: userInput, documentText: documentText)
+            }
+        }
     }
 
     private func ensureContainer(in window: UIWindow) -> EmbeddedKeyboardHostView {
@@ -754,6 +866,12 @@ final class EmbeddedKeyboardManager {
         )
         if !wasVisible {
             view.resetForShow()
+        } else {
+            view.prepareHapticsForShow()
+        }
+        if let items = supplementaryItems {
+            view.setSupplementaryLexicon(items)
+            supplementaryItems = nil
         }
         let contentH = view.preferredContentHeight(in: window.bounds.size)
         let totalH = contentH + window.safeAreaInsets.bottom
