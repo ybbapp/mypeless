@@ -1779,7 +1779,7 @@ func TestDynamicIslandPortraitAndDeviceRegressions(t *testing.T) {
 	fsStage := v.bounds("桌面画面")
 	fsDeck := v.bounds("全屏下控区")
 	fsZoom := v.bounds("缩放")
-	fsRatio := v.bounds("2.2×")
+	fsRatio := v.bounds("满屏")
 	if fsTop.Y < 59 || fsZoom.Y < 59 || fsRatio.Y < 59 || fsStage.Y < fsTop.Y+fsTop.H-0.5 || fsDeck.Y+fsDeck.H > 874-34+0.5 {
 		t.Fatalf("iPhone 17 portrait pure screen violated safe area: top=%+v stage=%+v deck=%+v", fsTop, fsStage, fsDeck)
 	}

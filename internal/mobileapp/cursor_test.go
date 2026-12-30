@@ -355,7 +355,7 @@ func TestActiveDisplayLogicalSizeAvoidsRetinaEncodedPixelDrift(t *testing.T) {
 	}
 }
 
-func TestPredictCursorDeltaCentersZoomedViewportZeroLag(t *testing.T) {
+func TestPredictCursorDeltaComfortBoxZeroLag(t *testing.T) {
 	now := time.Unix(4000, 0)
 	a := newApp(nil, func(command) bool { return true })
 	a.now = func() time.Time { return now }
@@ -373,15 +373,38 @@ func TestPredictCursorDeltaCentersZoomedViewportZeroLag(t *testing.T) {
 	a.desktop.cursor.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.5, Y: 0.5, Visible: true}, now)
 	a.desktop.setViewport(3, 0, 0)
 	a.desktop.followCursor = false
-	a.predictCursorDelta(-160, 0)
+	stage := a.vpadStageRect()
+
+	// Small move stays inside comfort box [200, 600]: resumes follow with 0 viewport shake.
+	a.predictCursorDelta(-80, 0)
 	if !a.desktop.followCursor {
 		t.Fatal("expected predictCursorDelta to enable followCursor when zoomed")
 	}
+	if math.Abs(a.desktop.cursor.PredX-0.45) > 1e-6 {
+		t.Fatalf("expected PredX=0.45, got %g", a.desktop.cursor.PredX)
+	}
+	if a.desktop.viewOffsetX != 0 || a.desktop.viewOffsetY != 0 {
+		t.Fatalf("expected 0 viewport shift inside comfort box, got (%g,%g)", a.desktop.viewOffsetX, a.desktop.viewOffsetY)
+	}
+
+	// Pushing past the 25% left comfort-box boundary shifts minimally to keep cursor at x=200.
+	a.predictCursorDelta(-80, 0)
 	if math.Abs(a.desktop.cursor.PredX-0.4) > 1e-6 {
 		t.Fatalf("expected PredX=0.4, got %g", a.desktop.cursor.PredX)
 	}
-	cx, _ := cursorScreenPoint(a.desktop.viewportFrameRect(a.vpadStageRect()), a.desktop.cursor.PredX, a.desktop.cursor.PredY, nil)
-	if math.Abs(float64(cx-400)) > 0.01 {
-		t.Fatalf("expected cursor centered at x=400 with zero lag, got %.2f", cx)
+	cx, _ := cursorScreenPoint(a.desktop.viewportFrameRect(stage), a.desktop.cursor.PredX, a.desktop.cursor.PredY, nil)
+	if math.Abs(float64(cx-200)) > 0.01 {
+		t.Fatalf("expected cursor pushed at comfort-box edge x=200 with zero lag, got %.2f", cx)
+	}
+
+	// Large jump outside visible stage recenters cursor (clamped to left edge so no black border).
+	a.predictCursorDelta(-400, 0)
+	wantX, wantY := a.desktop.centeredViewOffset(stage, a.desktop.viewScale, a.desktop.cursor.PredX, a.desktop.cursor.PredY)
+	if math.Abs(float64(a.desktop.viewOffsetX-wantX)) > 0.01 || math.Abs(float64(a.desktop.viewOffsetY-wantY)) > 0.01 {
+		t.Fatalf("expected out-of-stage cursor jump to recenter to (%g,%g), got (%g,%g)", wantX, wantY, a.desktop.viewOffsetX, a.desktop.viewOffsetY)
+	}
+	frame := a.desktop.viewportFrameRect(stage)
+	if frame.X > stage.X+0.01 {
+		t.Fatalf("expected no left black border after recenter: frame=%+v stage=%+v", frame, stage)
 	}
 }

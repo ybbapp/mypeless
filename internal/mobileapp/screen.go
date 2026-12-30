@@ -600,6 +600,10 @@ type desktopView struct {
 	viewScale                 float64
 	viewOffsetX, viewOffsetY  float32
 	followCursor              bool
+	viewFitMode               bool
+	lastFitStage              ui.Rect
+	lastFitFrameW             int
+	lastFitFrameH             int
 	viewportBadge             *ui.Signal[int]
 	pinchIdleCancel           func()
 	pinchCenter               ui.Point
@@ -888,7 +892,10 @@ func (a *app) selectDisplay(id uint32) {
 	}
 	a.cancelSoloDisplayConfirm()
 	if id != a.activeDisplayID() {
-		a.resetDesktopViewport()
+		v := &a.desktop
+		if !(v.viewFitMode && !a.prefs.ScreenZoomCustom && v.viewScale > viewportPanThreshold) {
+			a.resetDesktopViewport()
+		}
 	}
 	a.pad.send(command{Type: "screen", Action: "select-display", DisplayID: id})
 	if a.pad.haptic != nil {
@@ -1049,50 +1056,105 @@ func (a *app) cycleScreenQuality() {
 
 var screenZoomPresets = [...]float64{1.6, 2.2, 3, 4}
 
-func (a *app) rememberedZoomLevel() float64 {
-	if a.prefs.ScreenZoomLevel >= 1.2 && a.prefs.ScreenZoomLevel <= 4 {
+func (a *app) rememberedCustomZoomLevel() float64 {
+	if a.prefs.ScreenZoomLevel >= 1.2 && a.prefs.ScreenZoomLevel <= viewportMaxScale {
 		return a.prefs.ScreenZoomLevel
 	}
-	if a.prefs.ScreenZoom > 1.05 && a.prefs.ScreenZoom <= 4 {
+	if a.prefs.ScreenZoom > 1.05 && a.prefs.ScreenZoom <= viewportMaxScale {
 		return a.prefs.ScreenZoom
 	}
-	return 2.2
+	return fitZoomFallbackScale
+}
+
+func (a *app) targetZoomLevel() float64 {
+	if a.prefs.ScreenZoomCustom {
+		return a.rememberedCustomZoomLevel()
+	}
+	return a.desktop.fitScreenZoomLevel()
+}
+
+func (a *app) isFitZoomDisplay() bool {
+	if a.prefs.ScreenZoomCustom {
+		return false
+	}
+	if a.desktop.viewScale > viewportPanThreshold && !a.desktop.viewFitMode {
+		return false
+	}
+	return true
 }
 
 func (a *app) displayZoomLevel() float64 {
 	if a.desktop.viewScale > viewportPanThreshold {
 		return a.desktop.viewScale
 	}
-	return a.rememberedZoomLevel()
+	return a.targetZoomLevel()
+}
+
+func (a *app) enableFitZoom() {
+	v := &a.desktop
+	stage := a.vpadStageRect()
+	target := v.fitScreenZoomLevelForStage(stage)
+	frameW, frameH := v.frameSize()
+	a.setLocalZoomCentered(target)
+	if v.notice == "" && v.viewScale > viewportPanThreshold {
+		v.viewFitMode = true
+		v.lastFitStage = stage
+		v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+	}
 }
 
 func (a *app) toggleScreenZoom() {
 	v := &a.desktop
-	if v.viewScale > viewportPanThreshold {
-		level := math.Round(v.viewScale*10) / 10
-		if level >= 1.2 && level <= 4 && a.prefs.ScreenZoomLevel != level {
-			a.prefs.ScreenZoomLevel = level
-			a.savePreferences()
-		}
+	if v.viewportBadgeLevel() > 0 {
 		a.resetDesktopViewport()
 		a.refresh()
 		return
 	}
-	a.setLocalZoomCentered(a.rememberedZoomLevel())
+	if a.prefs.ScreenZoomCustom {
+		a.setLocalZoomCentered(a.rememberedCustomZoomLevel())
+		return
+	}
+	a.enableFitZoom()
 }
 
 func (a *app) cycleScreenZoomLevel() {
+	v := &a.desktop
+	if !a.prefs.ScreenZoomCustom {
+		if v.viewScale > viewportPanThreshold && !v.viewFitMode {
+			// User free-pinched away from fit mode: continue cycling custom presets above current scale.
+			for _, level := range screenZoomPresets {
+				if level > v.viewScale+0.05 {
+					a.prefs.ScreenZoomCustom = true
+					a.prefs.ScreenZoomLevel = level
+					a.savePreferences()
+					a.setLocalZoomCentered(level)
+					return
+				}
+			}
+			a.savePreferences()
+			a.enableFitZoom()
+			return
+		}
+		next := screenZoomPresets[0]
+		a.prefs.ScreenZoomCustom = true
+		a.prefs.ScreenZoomLevel = next
+		a.savePreferences()
+		a.setLocalZoomCentered(next)
+		return
+	}
 	cur := a.displayZoomLevel()
-	next := screenZoomPresets[0]
 	for _, level := range screenZoomPresets {
 		if level > cur+0.05 {
-			next = level
-			break
+			a.prefs.ScreenZoomCustom = true
+			a.prefs.ScreenZoomLevel = level
+			a.savePreferences()
+			a.setLocalZoomCentered(level)
+			return
 		}
 	}
-	a.prefs.ScreenZoomLevel = next
+	a.prefs.ScreenZoomCustom = false
 	a.savePreferences()
-	a.setLocalZoomCentered(next)
+	a.enableFitZoom()
 }
 
 func (a *app) resolvedStartZoom() float64 {
@@ -1243,7 +1305,13 @@ func (a *app) updateScreen(state screenState) {
 	prevDisplay := a.activeDisplayID()
 	v.state = state
 	if v.open && prevDisplay != 0 && a.activeDisplayID() != prevDisplay {
-		a.resetDesktopViewport()
+		if v.viewFitMode && !a.prefs.ScreenZoomCustom && v.viewScale > viewportPanThreshold {
+			a.syncFitViewport()
+		} else {
+			a.resetDesktopViewport()
+		}
+	} else if v.open && (state.Width != prevW || state.Height != prevH) {
+		a.syncFitViewport()
 	}
 	a.bumpTouchBar()
 	if v.feed != nil && state.Active {

@@ -1410,7 +1410,7 @@ func (remote *app) receive(message event) {
 					remote.desktop.followCursor = true
 				}
 				if remote.desktop.followCursor && (remoteMoved || predMoved || !prevHas) {
-					remote.desktop.centerViewportOnCursor(remote.vpadStageRect(), cur.PredX, cur.PredY)
+					remote.desktop.keepCursorInComfortBox(remote.vpadStageRect(), cur.PredX, cur.PredY)
 				}
 			}
 			if remote.desktop.surface != nil {

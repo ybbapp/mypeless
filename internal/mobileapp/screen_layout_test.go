@@ -158,9 +158,9 @@ func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 	// Dual zoom buttons remain independent and clickable, driving local viewport zoom with 0 remote action:zoom.
 	v.messages = nil
 	v.bounds("缩放")
-	v.click("2.2×")
-	if v.remote.desktop.viewScale != 3 || !v.remote.desktop.followCursor || len(v.messages) != 0 {
-		t.Fatalf("expected local zoom cycle to 3x in fullscreen, got scale=%g follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.messages)
+	v.click("满屏")
+	if v.remote.desktop.viewScale != 1.6 || !v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || len(v.messages) != 0 {
+		t.Fatalf("expected local zoom cycle from Fit to 1.6x in fullscreen, got scale=%g custom=%v follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.messages)
 	}
 
 	// 2. Rotate to iPhone SE landscape (667x375 -> centered stage + pared-down left/right wings, zero overlap).
@@ -265,20 +265,25 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	}
 	v.bounds("侧边控轨")
 
-	// User toggles local zoom on (restores default 2.2x), cycles ratio to 3x, toggles off (1x),
-	// and toggles back on -> restores remembered 3x, with zero remote action:zoom commands!
+	// User toggles local zoom on (default Fit mode, fallback 2.2x on near-16:10 iPad stage),
+	// cycles Fit -> 1.6x -> 2.2x -> 3x, toggles off (1x), and toggles back on -> restores remembered 3x!
 	v.messages = nil
 	v.click("缩放")
-	if v.remote.desktop.viewScale != 2.2 || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 {
-		t.Fatalf("expected zoom toggle on to restore local 2.2x, got scale=%v follow=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.desktop.zoom)
+	if v.remote.desktop.viewScale != 2.2 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 {
+		t.Fatalf("expected zoom toggle on to enter fit mode (2.2x fallback), got scale=%v fitMode=%v custom=%v follow=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom, v.remote.desktop.followCursor, v.remote.desktop.zoom)
 	}
+	v.click("满屏")
+	if v.remote.desktop.viewScale != 1.6 || !v.remote.prefs.ScreenZoomCustom || v.remote.prefs.ScreenZoomLevel != 1.6 {
+		t.Fatalf("expected ratio cycle Fit -> 1.6x, got scale=%v custom=%v level=%v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomCustom, v.remote.prefs.ScreenZoomLevel)
+	}
+	v.click("1.6×")
 	v.click("2.2×")
 	if v.remote.desktop.viewScale != 3 || v.remote.prefs.ScreenZoomLevel != 3 {
 		t.Fatalf("expected ratio cycle to 3x, got scale=%v level=%v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomLevel)
 	}
-	v.click("缩放")
-	if v.remote.desktop.viewScale != 1 || v.remote.desktop.followCursor || v.remote.prefs.ScreenZoomLevel != 3 {
-		t.Fatalf("expected zoom toggle off to 1x while remembering 3x, got scale=%v follow=%v level=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.prefs.ScreenZoomLevel)
+	v.click("还原")
+	if v.remote.desktop.viewScale != 1 || v.remote.desktop.followCursor || !v.remote.prefs.ScreenZoomCustom || v.remote.prefs.ScreenZoomLevel != 3 {
+		t.Fatalf("expected zoom toggle off to 1x while remembering custom 3x, got scale=%v follow=%v custom=%v level=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.prefs.ScreenZoomCustom, v.remote.prefs.ScreenZoomLevel)
 	}
 	// Adjusting ratio while zoom is OFF auto-enables local zoom to the next preset (4x).
 	v.click("3×")
@@ -286,7 +291,7 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 		t.Fatalf("expected ratio click while off to auto-enable local zoom at 4x, got scale=%v follow=%v level=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.prefs.ScreenZoomLevel)
 	}
 	// Toggle off then on again -> restores 4x.
-	v.click("缩放")
+	v.click("还原")
 	v.click("缩放")
 	if v.remote.desktop.viewScale != 4 || !v.remote.desktop.followCursor {
 		t.Fatalf("expected second toggle on to restore remembered 4x, got scale=%v follow=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor)
@@ -696,7 +701,7 @@ func TestDynamicIslandLandscapeFullscreenLayout(t *testing.T) {
 		}
 		// Dual zoom controls (toggle + ratio) must BOTH stay present and distinct.
 		zoomToggle := v.bounds("缩放")
-		zoomLevel := v.bounds("2.2×")
+		zoomLevel := v.bounds("满屏")
 		if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
 			t.Fatalf("%s: dual zoom buttons overlapped or merged: toggle=%+v level=%+v", name, zoomToggle, zoomLevel)
 		}
@@ -926,9 +931,9 @@ func TestIPadLandscapeCompactKeyboardNoClippingAndDualZoomPreserved(t *testing.T
 	v.remote.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":196}`))
 	v.Frame()
 
-	// 1. Hard Red Line #1: Top bar preserves BOTH "缩放" toggle and "2.2×" ratio buttons.
+	// 1. Hard Red Line #1: Top bar preserves BOTH "缩放" toggle and "满屏" ratio buttons.
 	zoomToggle := v.bounds("缩放")
-	zoomLevel := v.bounds("2.2×")
+	zoomLevel := v.bounds("满屏")
 	if zoomToggle.X+zoomToggle.W > zoomLevel.X+0.5 {
 		t.Fatalf("dual zoom buttons overlapped or merged: toggle=%+v level=%+v", zoomToggle, zoomLevel)
 	}
@@ -1445,8 +1450,8 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 		})
 		v.Frame()
 
-		// Top bar has exact 4 keys: [<] [缩放] [2.2×] [跨端剪贴板].
-		for _, want := range []string{"返回触控板", "缩放", "2.2×", "跨端剪贴板"} {
+		// Top bar has exact 4 keys: [<] [缩放] [满屏] [跨端剪贴板].
+		for _, want := range []string{"返回触控板", "缩放", "满屏", "跨端剪贴板"} {
 			v.bounds(want)
 		}
 		for _, forbidden := range []string{"收起或展开浮控", "画质档位", "静音", "取消静音", "触控板"} {
@@ -1468,7 +1473,7 @@ func TestSimplifiedControlsTopBarSideRailDualWingAndSettings(t *testing.T) {
 		}
 		v.bounds("返回触控板")
 		v.bounds("缩放")
-		v.bounds("2.2×")
+		v.bounds("满屏")
 		v.click("收起键盘")
 
 		// Exiting to pure trackpad home restores TouchBarActionScreen in the Touch Bar.
