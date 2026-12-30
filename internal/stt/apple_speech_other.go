@@ -20,6 +20,8 @@ func (*AppleSpeech) StartStream(ctx context.Context, _ domain.TranscribeOptions,
 	return nil, unavailableSpeech(ctx)
 }
 
+func defaultSpeechHelperPath() string { return "" }
+
 func unavailableSpeech(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -141,7 +141,37 @@ func speechHelper() string {
 	return ""
 }
 
-func (*AppleSpeech) PreferBatch() bool { return speechHelper() != "" }
+func defaultSpeechHelperPath() string { return speechHelper() }
+
+func (*AppleSpeech) PreferBatch() bool { return false }
+
+func analyzeSpeechDaemon(ctx context.Context, client *speechDaemonClient, wav []byte, opts domain.TranscribeOptions, audioDur time.Duration) (domain.Transcription, bool) {
+	if client == nil || len(wav) <= wavHeaderSize {
+		return domain.Transcription{}, false
+	}
+	started := time.Now()
+	resp, pid, err := client.TranscribePCM(ctx, wav[wavHeaderSize:], wavRate, 1, appleRecognitionLocale(opts.Config), opts.ContextualStrings)
+	if err != nil || !resp.OK || strings.TrimSpace(resp.Text) == "" {
+		return domain.Transcription{}, false
+	}
+	took := time.Since(started)
+	memMB, memPeakMB := SampleProcessMemoryMB(pid)
+	domain.EmitSTTMetrics(ctx, domain.STTMetrics{
+		Engine:          "Apple Speech",
+		Backend:         "On-Device",
+		Model:           "SpeechAnalyzer",
+		ComputeHost:     "local",
+		AudioDurationMS: audioDur.Milliseconds(),
+		LatencyMS:       took.Milliseconds(),
+		RTF:             computeRTF(took, audioDur),
+		MemMB:           memMB,
+		MemPeakMB:       memPeakMB,
+	})
+	return domain.Transcription{
+		Text:     strings.TrimSpace(resp.Text),
+		Language: strings.ReplaceAll(resp.Language, "_", "-"),
+	}, true
+}
 
 func analyzeSpeech(ctx context.Context, helper, path string, opts domain.TranscribeOptions, audioDur time.Duration) (domain.Transcription, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -188,7 +218,7 @@ func analyzeSpeech(ctx context.Context, helper, path string, opts domain.Transcr
 	return domain.Transcription{Text: strings.TrimSpace(result.Text), Language: strings.ReplaceAll(result.Language, "_", "-")}, true
 }
 
-func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+func (e *AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
 	ctx, cancel := context.WithTimeout(ctx, TranscriptionTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -205,6 +235,14 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 	// The native permission flow requests authorization before transcription.
 	if objc.Send[int](objc.ID(classes.recognizer), appleSelector("authorizationStatus")) != speechAuthorized {
 		return domain.Transcription{}, domain.ErrPermissionRequired
+	}
+	if e != nil && e.daemon != nil && e.daemon.available() {
+		if result, ok := analyzeSpeechDaemon(ctx, e.daemon, wav, opts, audio.Duration); ok {
+			return result, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return domain.Transcription{}, err
+		}
 	}
 	path, err := writeTemporaryWAV(wav)
 	if err != nil {
@@ -254,7 +292,7 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 	}
 }
 
-func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+func (e *AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -264,6 +302,13 @@ func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptio
 	}
 	if objc.Send[int](objc.ID(classes.recognizer), appleSelector("authorizationStatus")) != speechAuthorized {
 		return nil, domain.ErrPermissionRequired
+	}
+	if e != nil && e.daemon != nil && e.daemon.available() {
+		if session, err := e.daemon.StartStream(ctx, opts, onPartial); err == nil {
+			return session, nil
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
 	if _, err := loadSpeechAudio(); err != nil {
 		return nil, err
