@@ -165,6 +165,11 @@ class MypelessIME : InputMethodService() {
     private lateinit var imeRoot: FrameLayout
     private lateinit var keyboard: IMEKeyboard
     private var imeInsets = ImeInsets(0, 0, 0)
+    private var lastWindowInsets: WindowInsetsCompat? = null
+    private var observedDecorView: View? = null
+    private val imeInsetsLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        updateStandaloneImeInsets(lastWindowInsets)
+    }
     private lateinit var preview: TextView
     private lateinit var scroll: ScrollView
 
@@ -427,20 +432,67 @@ class MypelessIME : InputMethodService() {
         // Attach on imeRoot inside mInputFrame (not decorView) so OEMs with
         // mImeDrawsImeNavBar=true that already consume navigationBars.bottom do not double-pad.
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            val next = IMELayoutSpec.resolveImeInsets(
-                navLeftPx = nav.left,
-                navRightPx = nav.right,
-                navBottomPx = nav.bottom,
-                cutoutLeftPx = cutout.left,
-                cutoutRightPx = cutout.right,
-                cutoutBottomPx = cutout.bottom
-            )
-            applyImeInsets(next)
+            lastWindowInsets = insets
+            updateStandaloneImeInsets(insets)
             insets
         }
+        root.addOnLayoutChangeListener(imeInsetsLayoutListener)
         return root
+    }
+
+    private fun ensureDecorLayoutListener() {
+        val decor = window?.window?.decorView ?: return
+        if (observedDecorView === decor) return
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = decor
+        decor.addOnLayoutChangeListener(imeInsetsLayoutListener)
+    }
+
+    private fun updateStandaloneImeInsets(insets: WindowInsetsCompat?) {
+        if (!::imeRoot.isInitialized) return
+        if (insets != null) {
+            lastWindowInsets = insets
+        }
+        ensureDecorLayoutListener()
+        val resolved = insets ?: lastWindowInsets ?: ViewCompat.getRootWindowInsets(imeRoot)
+        val nav = resolved?.getInsets(WindowInsetsCompat.Type.navigationBars())
+        val navIgnoringVis = resolved?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+        val cutout = resolved?.getInsets(WindowInsetsCompat.Type.displayCutout())
+        val tappable = resolved?.getInsets(WindowInsetsCompat.Type.tappableElement())
+        val mandatoryGesture = resolved?.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures())
+
+        val decor = window?.window?.decorView
+        val parent = imeRoot.parent as? View
+        val consumedByHostBottomPx = if (decor != null && parent != null && decor.height > 0 && parent.height > 0) {
+            val parentLoc = IntArray(2)
+            parent.getLocationInWindow(parentLoc)
+            val parentBottomInWindow = parentLoc[1] + parent.height
+            (decor.height - parentBottomInWindow).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val isLandscape = if (::keyboard.isInitialized) {
+            keyboard.landscape
+        } else {
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+        val next = IMELayoutSpec.resolveStandaloneImeInsets(
+            navLeftPx = nav?.left ?: 0,
+            navRightPx = nav?.right ?: 0,
+            navBottomPx = nav?.bottom ?: 0,
+            navIgnoringVisBottomPx = navIgnoringVis?.bottom ?: 0,
+            cutoutLeftPx = cutout?.left ?: 0,
+            cutoutRightPx = cutout?.right ?: 0,
+            cutoutBottomPx = cutout?.bottom ?: 0,
+            tappableBottomPx = tappable?.bottom ?: 0,
+            mandatoryGestureBottomPx = mandatoryGesture?.bottom ?: 0,
+            consumedByHostBottomPx = consumedByHostBottomPx,
+            isLandscape = isLandscape,
+            density = resources.displayMetrics.density
+        )
+        if (next != imeInsets) {
+            applyImeInsets(next)
+        }
     }
 
     private fun applyImeInsets(next: ImeInsets) {
@@ -494,6 +546,7 @@ class MypelessIME : InputMethodService() {
         }
         if (!::imeRoot.isInitialized || freshRoot) {
             if (::imeRoot.isInitialized) {
+                imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
                 imeRoot.removeAllViews()
             }
             imeRoot = createImeRoot()
@@ -517,6 +570,7 @@ class MypelessIME : InputMethodService() {
             setInputView(imeRoot)
         }
         syncImeRootLayout()
+        updateStandaloneImeInsets(lastWindowInsets)
         ViewCompat.requestApplyInsets(imeRoot)
     }
 
@@ -539,6 +593,7 @@ class MypelessIME : InputMethodService() {
 
     private fun syncImeWindowSystemBars() {
         val win = window?.window ?: return
+        ensureDecorLayoutListener()
         val dark = if (::keyboard.isInitialized) {
             keyboard.dark
         } else {
@@ -581,6 +636,7 @@ class MypelessIME : InputMethodService() {
         super.onWindowShown()
         syncImeWindowSystemBars()
         if (::imeRoot.isInitialized) {
+            updateStandaloneImeInsets(lastWindowInsets)
             ViewCompat.requestApplyInsets(imeRoot)
         }
     }
@@ -618,6 +674,7 @@ class MypelessIME : InputMethodService() {
         }
         syncImeWindowSystemBars()
         if (::imeRoot.isInitialized) {
+            updateStandaloneImeInsets(lastWindowInsets)
             ViewCompat.requestApplyInsets(imeRoot)
         }
     }
@@ -653,6 +710,12 @@ class MypelessIME : InputMethodService() {
         dismissVoiceRevertOffer(refresh = false)
         inlineSessionId++
         clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         currentProfile = InputFieldProfile.classify(info.inputType)
         if (currentProfile.secure) {
             clearSensitiveClipCache()
@@ -819,6 +882,12 @@ class MypelessIME : InputMethodService() {
 
     override fun onFinishInput() {
         clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         clearComposingText(erase = true)
         dismissVoiceRevertOffer(refresh = false)
         main.removeCallbacks(syncedClipExpiryRunnable)
@@ -847,6 +916,12 @@ class MypelessIME : InputMethodService() {
         oneHandedMode = OneHandedMode.fromPref(prefs.getString("oneHandedMode", null))
         if (restarting || inlineViewsSessionId != inlineSessionId) {
             clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         }
         keyboard.reset(info, currentProfile, oneHandedMode)
         keyboard.setSecureCollapsed(
@@ -882,6 +957,12 @@ class MypelessIME : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
         clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         clearComposingText(erase = true)
         dismissVoiceRevertOffer(refresh = false)
         main.removeCallbacks(syncedClipExpiryRunnable)
@@ -916,6 +997,12 @@ class MypelessIME : InputMethodService() {
         main.removeCallbacks(voiceRevertExpiryRunnable)
         voiceRevertOffer = null
         clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(configPrefListener) }
         HostComputeBridge.removeListener(hostBridgeListener)
@@ -1757,6 +1844,12 @@ class MypelessIME : InputMethodService() {
         // Clear stale inline autofill views immediately once Chinese pinyin composing begins
         if (session.composing && inlineViews.isNotEmpty()) {
             clearInlineSuggestions(refresh = false)
+        observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        observedDecorView = null
+        if (::imeRoot.isInitialized) {
+            imeRoot.removeOnLayoutChangeListener(imeInsetsLayoutListener)
+        }
+        lastWindowInsets = null
         }
         keyboard.syncComposingState()
         if (candidateExpanded) {

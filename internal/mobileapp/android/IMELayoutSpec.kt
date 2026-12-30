@@ -111,6 +111,10 @@ internal object IMELayoutSpec {
     const val LANDSCAPE_BODY_DP = LANDSCAPE_KEY_ROW_DP * 4 + LANDSCAPE_BODY_BOTTOM_PAD_DP // 182dp
     const val LANDSCAPE_TOTAL_DP = LANDSCAPE_TOP_STRIP_DP + LANDSCAPE_BODY_DP // 220dp
 
+    // Minimum safe bottom chin for standalone system IME in portrait gesture-nav OEM ROMs
+    // (Flyme/ColorOS report nav.bottom == 0 while floating ~42-48dp corner icons at screen bottom).
+    const val STANDALONE_MIN_BOTTOM_CHIN_DP = 48f
+
     // Subtle top edge corner radius for seamless transition into host app content
     const val KEYBOARD_TOP_CORNER_RADIUS_DP = 12
 
@@ -258,6 +262,54 @@ internal object IMELayoutSpec {
         right = maxOf(0, navRightPx, cutoutRightPx),
         bottom = maxOf(0, navBottomPx, cutoutBottomPx)
     )
+
+    /**
+     * Resolves safe-area insets exclusively for the standalone system IME (MypelessIME).
+     * Never used by EmbeddedKeyboardController, so the in-app keyboard keeps its original
+     * shared [resolveImeInsets] behavior with zero extra bottom chin.
+     *
+     * On gesture-nav OEM ROMs (e.g. Flyme / ColorOS), navigationBars.bottom is reported as
+     * 0px even though ~42-48dp corner icons and gesture pills float over the screen bottom.
+     * In portrait, guarantees the combined host-consumed offset plus bottom inset reaches at
+     * least [STANDALONE_MIN_BOTTOM_CHIN_DP] without double-padding 3-button nav or AOSP/Pixel
+     * system-drawn IME nav bars. Landscape keeps raw insets only to preserve vertical space.
+     */
+    fun resolveStandaloneImeInsets(
+        navLeftPx: Int,
+        navRightPx: Int,
+        navBottomPx: Int,
+        navIgnoringVisBottomPx: Int,
+        cutoutLeftPx: Int,
+        cutoutRightPx: Int,
+        cutoutBottomPx: Int,
+        tappableBottomPx: Int,
+        mandatoryGestureBottomPx: Int,
+        consumedByHostBottomPx: Int,
+        isLandscape: Boolean,
+        density: Float
+    ): ImeInsets {
+        val left = maxOf(0, navLeftPx, cutoutLeftPx)
+        val right = maxOf(0, navRightPx, cutoutRightPx)
+        val rawBottom = maxOf(
+            0,
+            navBottomPx,
+            navIgnoringVisBottomPx,
+            cutoutBottomPx,
+            tappableBottomPx,
+            mandatoryGestureBottomPx
+        )
+        if (isLandscape) {
+            return ImeInsets(left = left, right = right, bottom = rawBottom)
+        }
+        val consumed = consumedByHostBottomPx.coerceAtLeast(0)
+        val minChinPx = (STANDALONE_MIN_BOTTOM_CHIN_DP * density.coerceAtLeast(1f)).roundToInt()
+        val bottom = if (consumed + rawBottom < minChinPx) {
+            maxOf(rawBottom, (minChinPx - consumed).coerceAtLeast(0))
+        } else {
+            rawBottom
+        }
+        return ImeInsets(left = left, right = right, bottom = bottom)
+    }
 
     /**
      * Computes bottom-anchored left/right system gesture exclusion bands for API 29+.
