@@ -12,6 +12,8 @@ final class PhotoPickerManager: NSObject,
     private var pendingReply: PluginReply?
     private var cameraPresented = false
     private let onCameraDismissed: (() -> Void)?
+    private var keyboardFrameInScreen: CGRect = .zero
+    private var keyboardObservers: [NSObjectProtocol] = []
 
     private static let maxLongEdge: CGFloat = 2048
     private static let jpegQuality: CGFloat = 0.85
@@ -20,6 +22,31 @@ final class PhotoPickerManager: NSObject,
     init(onCameraDismissed: (() -> Void)? = nil) {
         self.onCameraDismissed = onCameraDismissed
         super.init()
+        let center = NotificationCenter.default
+        let willChange = center.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            if let rect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                self?.keyboardFrameInScreen = rect
+            }
+        }
+        let willHide = center.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.keyboardFrameInScreen = .zero
+        }
+        keyboardObservers = [willChange, willHide]
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in keyboardObservers {
+            center.removeObserver(token)
+        }
     }
 
     func pick(args: [String: Any], reply: @escaping PluginReply) {
@@ -38,13 +65,15 @@ final class PhotoPickerManager: NSObject,
             let cameraTitle = Self.nonEmptyTitle(args["cameraTitle"], fallback: "拍照")
             let libraryTitle = Self.nonEmptyTitle(args["libraryTitle"], fallback: "从相册选取")
             let cancelTitle = Self.nonEmptyTitle(args["cancelTitle"], fallback: "取消")
+            let anchorRect = Self.extractAnchorRect(from: args)
 
             if allowCamera && UIImagePickerController.isSourceTypeAvailable(.camera) {
                 self.presentSourceSheet(
                     limit: selectionLimit,
                     cameraTitle: cameraTitle,
                     libraryTitle: libraryTitle,
-                    cancelTitle: cancelTitle
+                    cancelTitle: cancelTitle,
+                    anchorRect: anchorRect
                 )
             } else {
                 self.openLibrary(limit: selectionLimit)
@@ -56,7 +85,8 @@ final class PhotoPickerManager: NSObject,
         limit: Int,
         cameraTitle: String,
         libraryTitle: String,
-        cancelTitle: String
+        cancelTitle: String,
+        anchorRect: CGRect?
     ) {
         let alert = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: cameraTitle, style: .default) { [weak self] _ in
@@ -68,19 +98,84 @@ final class PhotoPickerManager: NSObject,
         alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { [weak self] _ in
             self?.finishReply(.success(["paths": [String]()]))
         })
-        Self.presentFromTop(alert) { presenter in
+        Self.presentFromTop(alert) { [weak self] presenter in
             if let popover = alert.popoverPresentationController, let view = presenter.view {
                 popover.sourceView = view
-                let bounds = view.bounds
-                popover.sourceRect = CGRect(
-                    x: bounds.midX,
-                    y: max(bounds.maxY - 24, bounds.midY),
-                    width: 1,
-                    height: 1
+                let keyboardHeight = self?.keyboardOverlapHeight(in: view) ?? 0
+                popover.sourceRect = Self.resolvePopoverSourceRect(
+                    bounds: view.bounds,
+                    safeAreaInsets: view.safeAreaInsets,
+                    keyboardHeight: keyboardHeight,
+                    anchorRect: anchorRect
                 )
-                popover.permittedArrowDirections = []
+                popover.permittedArrowDirections = anchorRect != nil ? [.down, .up] : []
             }
         }
+    }
+
+    private func keyboardOverlapHeight(in view: UIView) -> CGFloat {
+        guard !keyboardFrameInScreen.isEmpty else { return 0 }
+        let converted: CGRect
+        if let window = view.window {
+            let inWindow = window.convert(keyboardFrameInScreen, from: nil)
+            converted = view.convert(inWindow, from: window)
+        } else {
+            converted = view.convert(keyboardFrameInScreen, from: nil)
+        }
+        let overlap = view.bounds.intersection(converted)
+        guard !overlap.isNull, !overlap.isEmpty else { return 0 }
+        if overlap.maxY >= view.bounds.maxY - 2 {
+            return max(0, view.bounds.maxY - overlap.minY)
+        }
+        return 0
+    }
+
+    private static func extractAnchorRect(from args: [String: Any]) -> CGRect? {
+        func numeric(_ key: String) -> CGFloat? {
+            if let v = args[key] as? CGFloat { return v }
+            if let v = args[key] as? Double { return CGFloat(v) }
+            if let v = args[key] as? Int { return CGFloat(v) }
+            if let v = args[key] as? NSNumber { return CGFloat(v.doubleValue) }
+            return nil
+        }
+        guard let x = numeric("anchorX"),
+              let y = numeric("anchorY"),
+              let w = numeric("anchorW"),
+              let h = numeric("anchorH"),
+              w > 0, h > 0
+        else {
+            return nil
+        }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    static func resolvePopoverSourceRect(
+        bounds: CGRect,
+        safeAreaInsets: UIEdgeInsets,
+        keyboardHeight: CGFloat,
+        anchorRect: CGRect?
+    ) -> CGRect {
+        let edgePad: CGFloat = 16
+        let bottomClearance: CGFloat = 24
+        let bottomObstruction = max(max(0, safeAreaInsets.bottom), max(0, keyboardHeight))
+
+        let safeMinX = min(bounds.minX + max(0, safeAreaInsets.left) + edgePad, bounds.midX)
+        let safeMaxX = max(bounds.maxX - max(0, safeAreaInsets.right) - edgePad, safeMinX)
+        let safeMinY = min(bounds.minY + max(0, safeAreaInsets.top) + edgePad, bounds.midY)
+        let safeMaxY = max(bounds.maxY - bottomObstruction - bottomClearance, safeMinY)
+
+        if let anchor = anchorRect, anchor.width > 0, anchor.height > 0 {
+            let maxW = max(1, safeMaxX - safeMinX)
+            let maxH = max(1, safeMaxY - safeMinY)
+            let w = min(anchor.width, maxW)
+            let h = min(anchor.height, maxH)
+            let x = min(max(anchor.minX, safeMinX), max(safeMinX, safeMaxX - w))
+            let y = min(max(anchor.minY, safeMinY), max(safeMinY, safeMaxY - h))
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+
+        let centerX = (safeMinX + safeMaxX) * 0.5
+        return CGRect(x: centerX, y: safeMaxY, width: 1, height: 1)
     }
 
     private func openLibrary(limit: Int) {

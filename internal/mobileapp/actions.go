@@ -378,7 +378,7 @@ func (remote *app) actions() {
 			})
 		})
 		ui.DynamicOn(remote.toolsSig.Get, func(tool string) {
-			if tool == "" {
+			if tool == "" || tool == "传图/文件" {
 				return
 			}
 			enter := ui.NewAnimated(0, ui.Animation{Duration: 130 * time.Millisecond})
@@ -567,18 +567,6 @@ func (remote *app) actions() {
 								remote.pad.haptic.Selection()
 							})
 						}
-						subClose()
-					})
-				case "传图/文件":
-					row(func() {
-						button(t("photos"), func() {
-							remote.setTools("")
-							remote.transfer(true)
-						})
-						button(t("files"), func() {
-							remote.setTools("")
-							remote.transfer(false)
-						})
 						subClose()
 					})
 				}

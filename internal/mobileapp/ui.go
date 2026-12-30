@@ -147,7 +147,9 @@ func (remote *app) view() {
 				}
 			})
 			remote.volumeHUDOverlay()
+			remote.hostDropdown(size)
 			remote.clipboardBannerOverlay()
+			remote.attachSheetOverlay()
 			remote.clipboardSheetOverlay()
 			remote.screenQualityMenuOverlay()
 			return
@@ -227,7 +229,6 @@ func (remote *app) toggleHostMenu() {
 func (remote *app) content() {
 	context := ui.Current()
 	remote.lastActivity = context.Now()
-	size := context.Size()
 	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
 		gap, pad := float32(8), float32(10)
 		if remote.keyboardOpen.Get() {
@@ -591,7 +592,6 @@ func (remote *app) content() {
 			}
 		})
 		remote.debugFooter()
-		remote.hostDropdown(size)
 	})
 }
 
@@ -2382,38 +2382,62 @@ func (remote *app) preparedChunksDots(darkSurface bool, rowH float32) {
 	})
 }
 
+func hostDropdownTopInset(safeTop float32, keyboardOpen bool) float32 {
+	contentPad := float32(10)
+	if keyboardOpen {
+		contentPad = 8
+	}
+	const topBarH float32 = 40
+	const gap float32 = 6
+	return max(float32(0), safeTop) + contentPad + topBarH + gap
+}
+
 func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 	ctx := ui.Current()
 	safeArea := ctx.SafeArea()
 	watch(remote, func() bool {
-		return remote.hostMenuOpen && !remote.settings && !remote.blackout
+		return remote.hostMenuOpen && !remote.settings && !remote.blackout && !remote.desktop.open
 	}, func() {
-		if !remote.hostMenuOpen || remote.settings || remote.blackout {
+		if !remote.hostMenuOpen || remote.settings || remote.blackout || remote.desktop.open {
 			return
 		}
-		ui.Box().KeepFocus().Label("收起设备列表").OnClick(func() {
-			remote.lastActivity = ctx.Now()
-			remote.closeHostMenu()
-		}).Style(
-			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
-			s.ZIndex(30),
-		)
 		enter := ui.NewAnimated(0, ui.Animation{Duration: 140 * time.Millisecond})
 		enter.Set(1)
-		ui.Column().KeepFocus().Label("设备切换弹窗").Style(
-			s.Position(s.Absolute), s.Top(56), s.Left(12), s.Right(12),
-			s.ZIndex(40), s.Padding(6), s.Radius(radiusSubrow), s.BorderWidth(1), s.Gap(2),
+		ui.Box().KeepFocus().Style(
+			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+			s.ZIndex(40),
+			s.Align(s.Start), s.Justify(s.Start),
 			s.Dynamic(func() s.Attr {
-				th := remotePalette(ctx.Theme().Dark)
-				v := enter.Get()
 				in := safeArea.Get()
-				maxH := float32(340)
-				if h := size.Get().Height - in.Top - in.Bottom; h > 0 {
-					maxH = max(120, min(maxH, h-68))
-				}
-				return s.Of(s.Background(th.FloatingBg), s.BorderColor(th.BorderStrong), s.Shadow(th.ShadowFloat), s.MaxHeight(maxH), s.Opacity(v), s.Translate(0, -6*(1-v)))
+				topPad := hostDropdownTopInset(in.Top, remote.keyboardOpen.Get())
+				rightPad := max(float32(0), in.Right) + 12
+				bottomPad := max(float32(12), in.Bottom+12)
+				leftPad := max(float32(0), in.Left) + 12
+				return s.Padding(topPad, rightPad, bottomPad, leftPad)
 			}),
 		).Children(func() {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label("收起设备列表").OnClick(func() {
+				remote.lastActivity = ctx.Now()
+				remote.closeHostMenu()
+			}).Style(
+				s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+			)
+			ui.Column().KeepFocus().Label("设备切换弹窗").Style(
+				s.Width(s.Fill), s.MaxWidth(360),
+				s.Padding(6), s.Radius(radiusSubrow), s.BorderWidth(1), s.Gap(2),
+				s.Dynamic(func() s.Attr {
+					th := remotePalette(ctx.Theme().Dark)
+					v := enter.Get()
+					in := safeArea.Get()
+					topPad := hostDropdownTopInset(in.Top, remote.keyboardOpen.Get())
+					bottomPad := max(float32(12), in.Bottom+12)
+					maxH := float32(340)
+					if availH := size.Get().Height - topPad - bottomPad; availH > 0 {
+						maxH = max(120, min(maxH, availH))
+					}
+					return s.Of(s.Background(th.FloatingBg), s.BorderColor(th.BorderStrong), s.Shadow(th.ShadowFloat), s.MaxHeight(maxH), s.Opacity(v), s.Translate(0, -6*(1-v)))
+				}),
+			).Children(func() {
 			ui.ScrollView().KeepFocus().Style(s.Width(s.Fill), s.Shrink(1)).Children(func() {
 				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 					th := remotePalette(ctx.Theme().Dark)
@@ -2617,6 +2641,132 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 						})
 						ui.Text("配对新电脑").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
 					})
+				})
+			})
+		})
+		})
+	})
+}
+
+func (remote *app) attachSheetOverlay() {
+	ctx := ui.Current()
+	safeArea := ctx.SafeArea()
+	size := ctx.Size()
+	type sheetKey struct {
+		open     bool
+		blackout bool
+		dark     bool
+		lang     domain.Language
+	}
+	ui.DynamicOn(func() sheetKey {
+		remote.revision.Get()
+		open := remote.toolsSig != nil && remote.toolsSig.Get() == "传图/文件"
+		return sheetKey{
+			open:     open,
+			blackout: remote.blackout,
+			dark:     ctx.Theme().Dark,
+			lang:     remote.resolveLocale(ctx),
+		}
+	}, func(st sheetKey) {
+		if !st.open || st.blackout {
+			return
+		}
+		t := composerStrings(ctx)
+		th := remotePalette(st.dark)
+		enter := ui.NewAnimated(0, ui.Animation{Duration: 150 * time.Millisecond})
+		enter.Set(1)
+
+		extraBottom := func() float32 {
+			if remote.isBuiltinKeyboardActive() && remote.builtinKbdHeight != nil {
+				return max(float32(0), remote.builtinKbdHeight.Get())
+			}
+			return 0
+		}
+
+		ui.Box().KeepFocus().Style(
+			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+			s.ZIndex(68),
+			s.Background(s.Hex("#000000").Alpha(0.38)),
+			s.Align(s.Center), s.Justify(s.End),
+			s.Dynamic(func() s.Attr {
+				top, right, bottom, left := standardBottomSheetInsets(safeArea.Get(), extraBottom())
+				return s.Padding(top, right, bottom, left)
+			}),
+		).Children(func() {
+			// Backdrop tap closes sheet without stealing keyboard focus.
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label("关闭传图选择").OnClick(func() {
+				remote.lastActivity = ctx.Now()
+				remote.setTools("")
+				if remote.pad.haptic != nil {
+					remote.pad.haptic.Selection()
+				}
+			}).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0))
+
+			ui.Column().KeepFocus().Label("传图与文件面板").Style(
+				s.Width(s.Fill), s.MaxWidth(420), s.Padding(14), s.Gap(10),
+				s.Background(th.FloatingBg), s.BorderWidth(1), s.BorderColor(th.BorderStrong),
+				s.Radius(radiusStage), s.Shadow(th.ShadowFloat),
+				s.Dynamic(func() s.Attr {
+					v := enter.Get()
+					top, _, bottom, _ := standardBottomSheetInsets(safeArea.Get(), extraBottom())
+					availH := size.Get().Height - top - bottom
+					maxH := float32(320)
+					if availH > 0 {
+						maxH = min(maxH, max(float32(140), availH))
+					}
+					return s.Of(s.MaxHeight(maxH), s.Opacity(v), s.Translate(0, 12*(1-v)))
+				}),
+			).Children(func() {
+				// Header row: title + close button.
+				ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+					ui.Text(t("attach")).Style(
+						s.Grow(1), s.FontSize(15.5), s.FontWeight(s.Bold), s.TextColor(th.Text), s.MaxLines(1),
+					)
+					ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("close")).OnClick(func() {
+						remote.lastActivity = ctx.Now()
+						remote.setTools("")
+						if remote.pad.haptic != nil {
+							remote.pad.haptic.Selection()
+						}
+					}).Style(
+						s.Width(30), s.Height(30), s.Radius(radiusPill),
+						s.Background(th.ControlActive), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.92)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Draw(func(p *ui.Painter, r ui.Rect) {
+						drawIcon(p, r, "close", th.TextMuted)
+					})
+				})
+
+				// Primary choice buttons: Photos & Files.
+				actionRow := func(title, icon string, onClick func()) {
+					ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
+						remote.lastActivity = ctx.Now()
+						remote.setTools("")
+						onClick()
+					}).Style(
+						s.Width(s.Fill), s.Height(48), s.Padding(0, 12), s.Gap(10),
+						s.Radius(radiusControl), s.Background(th.ControlBg),
+						s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+						s.Align(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.98)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Box().Style(
+							s.Width(32), s.Height(32), s.Radius(10),
+							s.Background(th.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, icon, th.AccentText)
+						})
+						ui.Text(title).Style(
+							s.Grow(1), s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1),
+						)
+					})
+				}
+
+				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
+					actionRow(t("photos"), "photo", func() { remote.transfer(true) })
+					actionRow(t("files"), "folder", func() { remote.transfer(false) })
 				})
 			})
 		})
@@ -3190,6 +3340,61 @@ func (remote *app) drawPadAppSwitcherOverlay(painter *ui.Painter, ctx *ui.Contex
 	drawAppSwitcherHUD(painter, ctx, rect, th, st)
 }
 
+const (
+	appSwitcherHUDMaxW float32 = 420
+	appSwitcherHUDMinW float32 = 180
+	appSwitcherHUDPad  float32 = 16
+)
+
+func appSwitcherHUDCardRect(rect ui.Rect, winSize ui.Size, safe ui.Insets, cardH float32) ui.Rect {
+	minX := rect.X
+	minY := rect.Y
+	maxX := rect.X + rect.W
+	maxY := rect.Y + rect.H
+	if winSize.Width > 0 {
+		safeMinX := max(float32(0), safe.Left)
+		safeMaxX := winSize.Width - max(float32(0), safe.Right)
+		if safeMaxX > safeMinX {
+			minX = max(minX, safeMinX)
+			maxX = min(maxX, safeMaxX)
+		}
+	}
+	if winSize.Height > 0 {
+		safeMinY := max(float32(0), safe.Top)
+		safeMaxY := winSize.Height - max(float32(0), safe.Bottom)
+		if safeMaxY > safeMinY {
+			minY = max(minY, safeMinY)
+			maxY = min(maxY, safeMaxY)
+		}
+	}
+	if maxX <= minX {
+		minX, maxX = rect.X, rect.X+rect.W
+	}
+	if maxY <= minY {
+		minY, maxY = rect.Y, rect.Y+rect.H
+	}
+
+	safeW := max(float32(0), maxX-minX)
+	safeH := max(float32(0), maxY-minY)
+	availW := max(float32(0), safeW-appSwitcherHUDPad*2)
+	availH := max(float32(0), safeH-appSwitcherHUDPad*2)
+
+	cardW := min(appSwitcherHUDMaxW, availW)
+	if cardW < appSwitcherHUDMinW && safeW > 0 {
+		cardW = min(max(float32(0), safeW-8), max(cardW, min(appSwitcherHUDMinW, safeW)))
+	}
+	h := cardH
+	if availH < cardH {
+		h = min(cardH, max(float32(0), safeH-8))
+	}
+	return ui.Rect{
+		X: minX + (safeW-cardW)/2,
+		Y: minY + (safeH-h)/2,
+		W: cardW,
+		H: h,
+	}
+}
+
 func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th remoteTheme, st appSwitcherHUDState) {
 	cancelP := float32(min(1, max(0, st.cancelProgress)))
 	if st.cancelActive {
@@ -3204,13 +3409,17 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 	painter.Border(ui.Rect{X: rect.X + 1, Y: rect.Y + 1, W: rect.W - 2, H: rect.H - 2}, ringColor.Alpha(.72), 1.5, radiusStage-1)
 
 	cardH := float32(90)
-	cardW := max(float32(180), rect.W-32)
-	card := ui.Rect{
-		X: rect.X + (rect.W-cardW)/2,
-		Y: rect.Y + (rect.H-cardH)/2,
-		W: cardW,
-		H: cardH,
+	var winSize ui.Size
+	var safe ui.Insets
+	if ctx != nil {
+		if s := ctx.Size(); s != nil {
+			winSize = s.Get()
+		}
+		if sa := ctx.SafeArea(); sa != nil {
+			safe = sa.Get()
+		}
 	}
+	card := appSwitcherHUDCardRect(rect, winSize, safe, cardH)
 	// Frosted floating pill card.
 	painter.Fill(card, cardBg, 18)
 	painter.Border(card, ringColor.Alpha(.52), 1.2, 18)
@@ -3876,7 +4085,7 @@ func (remote *app) remoteActions() {
 			})
 		})
 		ui.DynamicOn(remote.toolsSig.Get, func(tool string) {
-			if tool == "" {
+			if tool == "" || tool == "传图/文件" {
 				return
 			}
 			enter := ui.NewAnimated(0, ui.Animation{Duration: 130 * time.Millisecond})
@@ -4080,18 +4289,6 @@ func (remote *app) remoteActions() {
 								remote.pad.haptic.Selection()
 							})
 						}
-						subClose()
-					})
-				case "传图/文件":
-					subRow(func() {
-						subIconText(t("photos"), "photo", 1, func() {
-							remote.setTools("")
-							remote.transfer(true)
-						})
-						subIconText(t("files"), "folder", 1, func() {
-							remote.setTools("")
-							remote.transfer(false)
-						})
 						subClose()
 					})
 				}
