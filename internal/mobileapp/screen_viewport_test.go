@@ -204,6 +204,114 @@ func TestCenterViewportOnCursorAndEdgeClamping(t *testing.T) {
 	}
 }
 
+func TestKeepCursorInComfortBox(t *testing.T) {
+	v := desktopView{state: screenState{Width: 1600, Height: 800}}
+	stage := ui.Rect{X: 100, Y: 50, W: 800, H: 800}
+	// At 3x, fitted frame is 2400x1200. Comfort box is X:[300,700], Y:[250,650].
+	v.setViewport(3, 0, 0)
+	v.centerViewportOnCursor(stage, 0.5, 0.5)
+	if v.viewOffsetX != 0 || v.viewOffsetY != 0 {
+		t.Fatalf("initial centered offset = (%g,%g), want (0,0)", v.viewOffsetX, v.viewOffsetY)
+	}
+
+	// Case 1: Repeated moves inside the central 50% comfort box keep viewport strictly still.
+	minX := stage.X + cursorComfortBoxMargin*stage.W
+	maxX := stage.X + (1-cursorComfortBoxMargin)*stage.W
+	minY := stage.Y + cursorComfortBoxMargin*stage.H
+	maxY := stage.Y + (1-cursorComfortBoxMargin)*stage.H
+	for _, pt := range [][2]float64{{0.42, 0.35}, {0.58, 0.65}, {0.50, 0.50}, {0.42, 0.65}} {
+		if changed := v.keepCursorInComfortBox(stage, pt[0], pt[1]); changed {
+			t.Fatalf("cursor %v inside comfort box unexpectedly moved viewport to (%g,%g)", pt, v.viewOffsetX, v.viewOffsetY)
+		}
+		if v.viewOffsetX != 0 || v.viewOffsetY != 0 {
+			t.Fatalf("expected 0px shake for %v, got (%g,%g)", pt, v.viewOffsetX, v.viewOffsetY)
+		}
+	}
+
+	// Case 2: Pushing past right (75%) and bottom (75%) comfort-box edges pans minimally
+	// so the cursor stays pinned on maxX/maxY without snapping back to center.
+	if !v.keepCursorInComfortBox(stage, 0.62, 0.72) {
+		t.Fatal("expected push past right/bottom comfort-box edge to move viewport")
+	}
+	px, py := cursorScreenPoint(v.viewportFrameRect(stage), 0.62, 0.72, nil)
+	if math.Abs(float64(px-maxX)) > 0.01 || math.Abs(float64(py-maxY)) > 0.01 {
+		t.Fatalf("expected cursor pinned at (%g,%g), got (%g,%g)", maxX, maxY, px, py)
+	}
+
+	// Continuing to the extreme right/bottom clamps tightly with zero black borders.
+	for _, pt := range [][2]float64{{0.66, 0.76}, {0.72, 0.82}, {0.80, 0.90}} {
+		v.keepCursorInComfortBox(stage, pt[0], pt[1])
+		frame := v.viewportFrameRect(stage)
+		if frame.X > stage.X+0.01 || frame.Y > stage.Y+0.01 ||
+			frame.X+frame.W < stage.X+stage.W-0.01 || frame.Y+frame.H < stage.Y+stage.H-0.01 {
+			t.Fatalf("cursor %v exposed black border: frame=%+v stage=%+v", pt, frame, stage)
+		}
+	}
+
+	// Case 3: Pushing back past left (25%) and top (25%) edges pans minimally to minX/minY.
+	v.centerViewportOnCursor(stage, 0.5, 0.5)
+	if !v.keepCursorInComfortBox(stage, 0.38, 0.28) {
+		t.Fatal("expected push past left/top comfort-box edge to move viewport")
+	}
+	px, py = cursorScreenPoint(v.viewportFrameRect(stage), 0.38, 0.28, nil)
+	if math.Abs(float64(px-minX)) > 0.01 || math.Abs(float64(py-minY)) > 0.01 {
+		t.Fatalf("expected cursor pinned at (%g,%g), got (%g,%g)", minX, minY, px, py)
+	}
+
+	// Case 4: Jumping far outside visible stage recenters cursor so it is never lost.
+	v.centerViewportOnCursor(stage, 0.5, 0.5)
+	for _, pt := range [][2]float64{{0.95, 0.5}, {0.05, 0.5}, {0.5, 0.98}, {0.5, 0.02}} {
+		if !v.keepCursorInComfortBox(stage, pt[0], pt[1]) {
+			t.Fatalf("expected out-of-stage jump %v to move viewport", pt)
+		}
+		wantX, wantY := v.centeredViewOffset(stage, v.viewScale, pt[0], pt[1])
+		if math.Abs(float64(v.viewOffsetX-wantX)) > 0.01 || math.Abs(float64(v.viewOffsetY-wantY)) > 0.01 {
+			t.Fatalf("out-of-stage jump %v got offset (%g,%g), want centered (%g,%g)", pt, v.viewOffsetX, v.viewOffsetY, wantX, wantY)
+		}
+		v.centerViewportOnCursor(stage, 0.5, 0.5)
+	}
+
+	// Case 5: Letterboxed axis remains centered.
+	v.setViewport(1.5, 0, 0)
+	v.keepCursorInComfortBox(stage, 0.1, 0.1)
+	if v.viewOffsetY != 0 {
+		t.Fatalf("letterboxed axis must stay centered, got y=%g", v.viewOffsetY)
+	}
+}
+
+func TestInitialZoomCentersThenComfortBoxHoldsStill(t *testing.T) {
+	v := renderIPadFullscreen(t, nil)
+	a := v.remote
+	d := &a.desktop
+	d.state.CursorSep = true
+	d.state.Displays = []domain.ScreenDisplay{{ID: 1, Active: true, Width: 1600, Height: 1000}}
+	now := a.now()
+	d.cursor.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.35, Y: 0.40, Visible: true}, now)
+	stage := v.bounds("桌面画面")
+
+	// First activation via "缩放" still centers the cursor.
+	v.click("缩放")
+	if d.viewScale != 2.2 || !d.followCursor {
+		t.Fatalf("expected 2.2x follow mode, got scale=%g follow=%v", d.viewScale, d.followCursor)
+	}
+	cx, cy := cursorScreenPoint(d.viewportFrameRect(stage), 0.35, 0.40, nil)
+	if math.Abs(float64(cx-stage.Center().X)) > 0.01 || math.Abs(float64(cy-stage.Center().Y)) > 0.01 {
+		t.Fatalf("first zoom did not center cursor: got (%g,%g), stage center (%g,%g)", cx, cy, stage.Center().X, stage.Center().Y)
+	}
+
+	// Small back-and-forth movement inside comfort box causes strictly 0 viewport shift.
+	lockedX, lockedY := d.viewOffsetX, d.viewOffsetY
+	for _, pt := range [][2]float64{{0.37, 0.42}, {0.33, 0.38}, {0.36, 0.41}, {0.35, 0.40}} {
+		a.receive(event{
+			Type:   "screen-cursor",
+			Cursor: &domain.ScreenCursorState{DisplayID: 1, X: pt[0], Y: pt[1], Visible: true},
+		})
+		if d.viewOffsetX != lockedX || d.viewOffsetY != lockedY {
+			t.Fatalf("comfort-box move %v shifted viewport from (%g,%g) to (%g,%g)", pt, lockedX, lockedY, d.viewOffsetX, d.viewOffsetY)
+		}
+	}
+}
+
 func TestZoomCursorFollowStateMachine(t *testing.T) {
 	v := renderIPadFullscreen(t, nil)
 	a := v.remote
@@ -254,21 +362,46 @@ func TestZoomCursorFollowStateMachine(t *testing.T) {
 		t.Fatalf("expected remote follow offset (%g,%g), got (%g,%g)", wantX, wantY, d.viewOffsetX, d.viewOffsetY)
 	}
 
-	// 5. Pan again, then local drag immediately resumes followCursor with zero lag.
-	d.panViewport(a.vpadStageRect(), 50, 30)
+	// 5. Pan slightly so cursor stays inside comfort box; resuming follow on move must NOT jump.
+	stageRect := a.vpadStageRect()
+	d.panViewport(stageRect, 10, 8)
+	manualX, manualY = d.viewOffsetX, d.viewOffsetY
 	if d.followCursor {
 		t.Fatal("expected panViewport to pause followCursor")
 	}
-	a.predictCursorDelta(-200, -100)
+	v.message(`{"type":"screen-cursor","displayId":1,"x":0.76,"y":0.71,"visible":true}`)
+	if !d.followCursor {
+		t.Fatal("expected remote move inside comfort box to resume followCursor")
+	}
+	if d.viewOffsetX != manualX || d.viewOffsetY != manualY {
+		t.Fatalf("resuming follow inside comfort box jumped viewport: got (%g,%g), want (%g,%g)", d.viewOffsetX, d.viewOffsetY, manualX, manualY)
+	}
+
+	// 6. Pan again, then local drag stays in comfort box (no jump) and then pushes edge smoothly.
+	d.panViewport(stageRect, 15, 10)
+	manualX, manualY = d.viewOffsetX, d.viewOffsetY
+	if d.followCursor {
+		t.Fatal("expected panViewport to pause followCursor")
+	}
+	a.predictCursorDelta(-20, -10)
 	if !d.followCursor {
 		t.Fatal("expected local cursor drag to resume followCursor")
 	}
-	wantX, wantY = d.centeredViewOffset(a.vpadStageRect(), d.viewScale, d.cursor.PredX, d.cursor.PredY)
-	if math.Abs(float64(d.viewOffsetX-wantX)) > 0.01 || math.Abs(float64(d.viewOffsetY-wantY)) > 0.01 {
-		t.Fatalf("expected zero-lag local follow offset (%g,%g), got (%g,%g)", wantX, wantY, d.viewOffsetX, d.viewOffsetY)
+	if d.viewOffsetX != manualX || d.viewOffsetY != manualY {
+		t.Fatalf("small local drag inside comfort box jumped viewport: got (%g,%g), want (%g,%g)", d.viewOffsetX, d.viewOffsetY, manualX, manualY)
 	}
 
-	// 6. Pinch-pan + cursor follow never emitted a single remote screen/zoom message.
+	// Move further so cursor pushes past left/top comfort-box edge (still inside stage):
+	// viewport must shift minimally to pin cursor on the comfort-box edge, NOT jump to center.
+	minX := stageRect.X + cursorComfortBoxMargin*stageRect.W
+	minY := stageRect.Y + cursorComfortBoxMargin*stageRect.H
+	a.predictCursorDelta(-400, -250)
+	px, py := cursorScreenPoint(d.viewportFrameRect(stageRect), d.cursor.PredX, d.cursor.PredY, nil)
+	if math.Abs(float64(px-minX)) > 0.01 || math.Abs(float64(py-minY)) > 0.01 {
+		t.Fatalf("expected pushed cursor on comfort-box edge (%g,%g), got (%g,%g)", minX, minY, px, py)
+	}
+
+	// 7. Pinch-pan + cursor follow never emitted a single remote screen/zoom message.
 	for _, msg := range v.messages {
 		if msg.Type == "screen" && msg.Action == "zoom" {
 			t.Fatalf("unexpected remote screen/zoom command: %+v", msg)

@@ -277,8 +277,9 @@ func (a *app) predictCursorDelta(dx, dy float64) {
 	a.desktop.cursor.applyLocalDelta(dx, dy, w, h, a.now())
 	if a.desktop.viewScale > viewportPanThreshold && a.desktop.cursor.HasRemote && (dx != 0 || dy != 0) {
 		a.desktop.followCursor = true
-		a.desktop.centerViewportOnCursor(a.vpadStageRect(), a.desktop.cursor.PredX, a.desktop.cursor.PredY)
-		return
+		if a.desktop.keepCursorInComfortBox(a.vpadStageRect(), a.desktop.cursor.PredX, a.desktop.cursor.PredY) {
+			return
+		}
 	}
 	if a.desktop.surface != nil {
 		a.desktop.surface.Repaint()

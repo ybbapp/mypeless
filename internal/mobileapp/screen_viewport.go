@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	viewportPanThreshold = 1.01
-	viewportSnapToOne    = 1.12
-	cursorFollowDeadzone = 0.002
+	viewportPanThreshold   = 1.01
+	viewportSnapToOne      = 1.12
+	cursorFollowDeadzone   = 0.002
+	cursorComfortBoxMargin = 0.25
 )
 
 func (v *desktopView) ensureViewportBadge() *ui.Signal[int] {
@@ -80,6 +81,52 @@ func (v *desktopView) centerViewportOnCursor(stage ui.Rect, nx, ny float64) {
 	}
 	x, y := v.centeredViewOffset(stage, v.viewScale, nx, ny)
 	v.setViewport(v.viewScale, x, y)
+}
+
+// keepCursorInComfortBox keeps the enlarged viewport completely still while the
+// cursor stays inside the central comfort box (25% inset on each edge of stage),
+// pushes only by the minimal overflow past a comfort-box edge, and recenters if
+// the cursor jumps outside the visible stage. It reports whether the viewport
+// offset changed.
+func (v *desktopView) keepCursorInComfortBox(stage ui.Rect, nx, ny float64) bool {
+	if v.viewScale <= viewportPanThreshold || stage.W <= 0 || stage.H <= 0 {
+		return false
+	}
+	curX, curY := v.clampedViewOffset(stage, v.viewScale, v.viewOffsetX, v.viewOffsetY)
+	frame := v.viewportFrameRect(stage)
+	px, py := cursorScreenPoint(frame, nx, ny, nil)
+	if px < stage.X || px > stage.X+stage.W || py < stage.Y || py > stage.Y+stage.H {
+		nextX, nextY := v.centeredViewOffset(stage, v.viewScale, nx, ny)
+		if nextX == v.viewOffsetX && nextY == v.viewOffsetY {
+			return false
+		}
+		v.setViewport(v.viewScale, nextX, nextY)
+		return true
+	}
+	minX := stage.X + cursorComfortBoxMargin*stage.W
+	maxX := stage.X + (1-cursorComfortBoxMargin)*stage.W
+	minY := stage.Y + cursorComfortBoxMargin*stage.H
+	maxY := stage.Y + (1-cursorComfortBoxMargin)*stage.H
+	var dx, dy float32
+	if px < minX {
+		dx = minX - px
+	} else if px > maxX {
+		dx = maxX - px
+	}
+	if py < minY {
+		dy = minY - py
+	} else if py > maxY {
+		dy = maxY - py
+	}
+	if dx == 0 && dy == 0 {
+		return false
+	}
+	nextX, nextY := v.clampedViewOffset(stage, v.viewScale, curX+dx, curY+dy)
+	if nextX == v.viewOffsetX && nextY == v.viewOffsetY {
+		return false
+	}
+	v.setViewport(v.viewScale, nextX, nextY)
+	return true
 }
 
 func (a *app) setLocalZoomCentered(scale float64) {
