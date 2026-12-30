@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -317,9 +318,69 @@ func filterSingleChars(ziRows map[string]map[string]int, jichuChars map[rune]boo
 	return out
 }
 
+//go:embed modern_supplement.tsv
+var modernSupplementTSV string
+
+// Soft size ceiling for base-zh.pack so it stays safely below imepack.MaxBase (40 MiB)
+// even with full libime-lm edge fusion enabled.
+const (
+	baseSoftLimit   = 36 << 20
+	jichuQuotaLimit = 400000
+)
+
+func parseModernSupplement(raw string) ([]entry, map[string]int, error) {
+	var out []entry
+	floors := map[string]int{}
+	seen := map[string]bool{}
+	for lineNo, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		f := strings.Split(trimmed, "\t")
+		if len(f) != 3 {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: expected 3 columns, got %d", lineNo+1, len(f))
+		}
+		text, spelling, weight := f[0], f[1], f[2]
+		if !norm.NFC.IsNormalString(text) || len(text) == 0 || len(text) > 144 || !bmpHanOnly(text) {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: invalid text %q", lineNo+1, text)
+		}
+		if seen[text] {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: duplicate text %q", lineNo+1, text)
+		}
+		seen[text] = true
+		freq, err := strconv.Atoi(weight)
+		if err != nil || freq < 1 || freq > 2147483647 {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: invalid freq %q", lineNo+1, weight)
+		}
+		parts := strings.Split(spelling, " ")
+		if len(parts) != utf8.RuneCountInString(text) {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: syllable count mismatch for %q: %q", lineNo+1, text, spelling)
+		}
+		for _, p := range parts {
+			if !imepack.Letters(p) {
+				return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: non-MPY1 syllable %q for %q", lineNo+1, p, text)
+			}
+		}
+		x, err := chinese(text, spelling, freq)
+		if err != nil {
+			return nil, nil, fmt.Errorf("modern_supplement.tsv:%d: %w", lineNo+1, err)
+		}
+		out = append(out, x)
+		if freq > floors[text] {
+			floors[text] = freq
+		}
+	}
+	return out, floors, nil
+}
+
 // Rank compact raw rows before allocating readings for the retained quota.
 func (src sources) entries(aosp []entry, lm *languageModel) ([]entry, []entry, map[string][]entry, error) {
 	var zh, en []entry
+	supplement, suppFloors, err := parseModernSupplement(modernSupplementTSV)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	ziReadings := map[string]map[string]int{}
 	addZi := func(ch, py string, freq int) {
 		if !bmpHanOnly(ch) || utf8.RuneCountInString(ch) != 1 || freq < 1 {
@@ -386,16 +447,19 @@ func (src sources) entries(aosp []entry, lm *languageModel) ([]entry, []entry, m
 		}
 	}
 
-	// Apply everyday mobile/conversational frequency floors before ranking jichu top-K.
+	// Apply everyday and modern supplement frequency floors before ranking jichu top-K.
 	for i := range jichuRows {
 		if floor, ok := everydayFreqFloor[jichuRows[i].text]; ok && floor > jichuRows[i].freq {
+			jichuRows[i].freq = floor
+		}
+		if floor, ok := suppFloors[jichuRows[i].text]; ok && floor > jichuRows[i].freq {
 			jichuRows[i].freq = floor
 		}
 	}
 	slices.SortFunc(jichuRows, func(a, b row) int {
 		return cmp.Or(cmp.Compare(b.freq, a.freq), strings.Compare(a.text, b.text), strings.Compare(a.code, b.code))
 	})
-	jichuRows = jichuRows[:min(len(jichuRows), 265000)]
+	jichuRows = jichuRows[:min(len(jichuRows), jichuQuotaLimit)]
 
 	jichuChars := make(map[rune]bool, 6000)
 	for _, r := range jichuRows {
@@ -419,13 +483,15 @@ func (src sources) entries(aosp []entry, lm *languageModel) ([]entry, []entry, m
 		zh = append(zh, x)
 	}
 	zh = append(zh, filterSingleChars(ziReadings, jichuChars, lm)...)
+	zh = append(zh, supplement...)
 
 	domains := map[string][]entry{}
 	for line := range strings.Lines(string(src["terms"])) {
-		if strings.HasPrefix(line, "#") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		f := strings.Split(strings.TrimSpace(line), "\t")
+		f := strings.Split(trimmed, "\t")
 		if len(f) < 3 || len(f) > 4 {
 			return nil, nil, nil, fmt.Errorf("invalid term %q", line)
 		}
@@ -475,7 +541,7 @@ func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
 		return nil, err
 	}
 	files := map[string][]byte{}
-	words := dictionaryWithLM(sorted(zh), imepack.MaxBase, lm)
+	words := dictionaryWithLM(sorted(zh), baseSoftLimit, lm)
 	files["base-zh.pack"], err = imepack.Encode(false, 1, words)
 	if err != nil {
 		return nil, err

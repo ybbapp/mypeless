@@ -85,3 +85,375 @@ tech-semi-ee	extra	Chiplet
 tech-semi-ee	extra	FPGA
 tech-semi-ee	extra	RISC-V	risc v
 tech-semi-ee	extra	Verilog
+common	base	citywalk
+common	base	iPad
+common	base	MacBook
+common	base	AirPods
+common	base	Apple
+common	base	Apple Watch
+common	base	Apple TV
+common	base	Google
+common	base	YouTube
+common	base	Spotify
+common	base	Netflix
+common	base	Notion
+common	base	Figma
+common	base	Slack
+common	base	Discord
+common	base	Telegram
+common	base	Zoom
+common	base	Excel
+common	base	Word
+common	base	PPT
+common	base	PDF
+common	base	WiFi
+common	base	Android
+common	base	iOS
+common	base	macOS
+common	base	Linux
+common	base	Windows
+common	base	Coffee
+common	base	OKR
+common	base	KPI
+common	base	PRD
+common	base	ROI
+common	base	GMV
+common	base	DAU
+common	base	MAU
+common	base	ARPU
+common	base	LTV
+common	base	CAC
+common	base	SOP
+common	base	KOL
+common	base	KOC
+common	base	UGC
+common	base	PGC
+common	base	SEO
+common	base	SEM
+common	base	CRM
+common	base	ERP
+common	base	SaaS
+common	base	PaaS
+common	base	IaaS
+common	base	AIGC
+common	base	yyds
+common	base	i人	i ren
+common	base	e人	e ren
+common	base	MBTI
+common	base	OOTD
+common	base	BGM
+common	base	DIY
+common	base	VIP
+common	base	SVIP
+common	base	APP
+common	base	CEO
+common	base	CTO
+common	base	CFO
+common	base	COO
+common	base	HRBP
+common	base	LPR
+common	base	GDP
+common	base	CPI
+common	base	ETF
+common	base	IPO
+common	base	SUV
+common	base	MPV
+common	base	HUD
+common	base	OTA
+common	base	ABS
+common	base	NFC
+common	base	GPS
+common	base	UWB
+common	base	OLED
+common	base	MiniLED
+common	base	MicroLED
+common	base	LTPO
+common	base	HDR
+common	base	eSIM
+common	base	USB
+common	base	TypeC
+common	base	Thunderbolt
+common	base	Bluetooth
+common	base	HDMI
+common	base	LCD
+common	base	SSD
+common	base	HDD
+common	base	RAM
+common	base	ROM
+common	base	NVMe
+common	base	PCIe
+tech-ai-dev	base	Anthropic
+tech-ai-dev	base	Claude
+tech-ai-dev	base	Gemini
+tech-ai-dev	base	DeepSeek
+tech-ai-dev	base	Qwen
+tech-ai-dev	base	Llama
+tech-ai-dev	base	Mistral
+tech-ai-dev	base	Codex
+tech-ai-dev	base	Cursor
+tech-ai-dev	base	Copilot
+tech-ai-dev	base	Windsurf
+tech-ai-dev	base	Agent
+tech-ai-dev	base	Agent Loop
+tech-ai-dev	base	Prompt
+tech-ai-dev	base	Token
+tech-ai-dev	base	Embedding
+tech-ai-dev	base	Rerank
+tech-ai-dev	base	Workflow
+tech-ai-dev	base	MCP
+tech-ai-dev	base	ASR
+tech-ai-dev	base	TTS
+tech-ai-dev	base	OCR
+tech-ai-dev	base	VLM
+tech-ai-dev	base	RLHF
+tech-ai-dev	base	DPO
+tech-ai-dev	base	SFT
+tech-ai-dev	base	GRPO
+tech-ai-dev	base	vLLM
+tech-ai-dev	base	Ollama
+tech-ai-dev	base	ONNX
+tech-ai-dev	base	TensorRT
+tech-ai-dev	base	CoreML
+tech-ai-dev	base	MLX
+tech-ai-dev	base	Metal
+tech-ai-dev	base	Vulkan
+tech-ai-dev	base	WebGPU
+tech-ai-dev	base	FlashAttention
+tech-ai-dev	base	PagedAttention
+tech-ai-dev	base	RoPE
+tech-ai-dev	base	BPE
+tech-ai-dev	base	QLoRA
+tech-ai-dev	base	PEFT
+tech-ai-dev	base	DeepSpeed
+tech-ai-dev	base	Triton
+tech-ai-dev	base	HuggingFace
+tech-ai-dev	base	LangChain
+tech-ai-dev	base	LangGraph
+tech-ai-dev	base	LlamaIndex
+tech-ai-dev	base	Milvus
+tech-ai-dev	base	Qdrant
+tech-ai-dev	base	FAISS
+tech-ai-dev	base	Chroma
+tech-ai-dev	base	API
+tech-ai-dev	base	SDK
+tech-ai-dev	base	CLI
+tech-ai-dev	extra	GUI
+tech-ai-dev	base	IDE
+tech-ai-dev	base	VS Code
+tech-ai-dev	base	Xcode
+tech-ai-dev	base	Linear
+tech-ai-dev	base	Jira
+tech-ai-dev	base	GitLab
+tech-ai-dev	base	Vercel
+tech-ai-dev	base	Cloudflare
+tech-ai-dev	base	AWS
+tech-ai-dev	base	GCP
+tech-ai-dev	base	Azure
+tech-ai-dev	base	Terraform
+tech-ai-dev	base	Helm
+tech-ai-dev	base	Istio
+tech-ai-dev	base	Prometheus
+tech-ai-dev	base	Grafana
+tech-ai-dev	base	OpenTelemetry
+tech-ai-dev	base	Sentry
+tech-ai-dev	base	DevOps
+tech-ai-dev	base	GitOps
+tech-ai-dev	base	SRE
+tech-ai-dev	base	SLA
+tech-ai-dev	base	SLO
+tech-ai-dev	base	SLI
+tech-ai-dev	base	QPS
+tech-ai-dev	base	TPS
+tech-ai-dev	base	RPM
+tech-ai-dev	base	TPM
+tech-ai-dev	base	TTFT
+tech-ai-dev	base	Swift
+tech-ai-dev	base	Kotlin
+tech-ai-dev	base	Golang
+tech-ai-dev	base	Java
+tech-ai-dev	base	JavaScript
+tech-ai-dev	base	React
+tech-ai-dev	base	Vue
+tech-ai-dev	base	NextJS
+tech-ai-dev	base	NodeJS
+tech-ai-dev	base	Tailwind
+tech-ai-dev	base	PostgreSQL
+tech-ai-dev	base	MySQL
+tech-ai-dev	base	SQLite
+tech-ai-dev	base	Redis
+tech-ai-dev	base	Kafka
+tech-ai-dev	base	RabbitMQ
+tech-ai-dev	base	Nginx
+tech-ai-dev	base	ClickHouse
+tech-ai-dev	base	Elasticsearch
+tech-ai-dev	base	CDN
+tech-ai-dev	base	DNS
+tech-ai-dev	base	HTTP
+tech-ai-dev	base	HTTPS
+tech-ai-dev	base	TLS
+tech-ai-dev	base	SSL
+tech-ai-dev	base	SSH
+tech-ai-dev	base	VPN
+tech-ai-dev	base	gRPC
+tech-ai-dev	base	WebRTC
+tech-ai-dev	base	WebSocket
+tech-ai-dev	base	GraphQL
+tech-ai-dev	base	REST
+tech-ai-dev	base	JSON
+tech-ai-dev	base	YAML
+tech-ai-dev	base	TOML
+tech-ai-dev	base	SQL
+tech-ai-dev	base	NoSQL
+tech-ai-dev	base	OAuth
+tech-ai-dev	base	JWT
+tech-ai-dev	base	RBAC
+tech-ai-dev	base	XSS
+tech-ai-dev	base	CSRF
+tech-ai-dev	base	SSO
+tech-ai-dev	base	MFA
+tech-ai-dev	base	Webhook
+tech-ai-dev	base	Markdown
+tech-ai-dev	base	Regex
+tech-ai-dev	base	Protobuf
+tech-ai-dev	base	Docker Compose
+tech-ai-dev	base	GitHub Actions
+tech-ai-dev	base	API网关	api wang guan
+tech-ai-dev	base	AB测试	ab ce shi
+tech-ai-dev	base	CI流水线	ci liu shui xian
+tech-ai-dev	base	AI助手	ai zhu shou
+tech-ai-dev	base	AI编程	ai bian cheng
+tech-ai-dev	base	AI搜索	ai sou suo
+tech-ai-dev	base	AI应用	ai ying yong
+tech-ai-dev	base	AI绘画	ai hui hua
+tech-ai-dev	base	AI视频	ai shi pin
+tech-ai-dev	base	AI语音	ai yu yin
+tech-ai-dev	base	AI眼镜	ai yan jing
+tech-ai-dev	base	AI手机	ai shou ji
+tech-ai-dev	base	LLM应用	llm ying yong
+tech-ai-dev	base	RAG架构	rag jia gou
+tech-ai-dev	base	MCP协议	mcp xie yi
+tech-ai-dev	base	GPU集群	gpu ji qun
+tech-ai-dev	base	GPU算力	gpu suan li
+tech-ai-dev	base	NPU芯片	npu xin pian
+tech-ai-dev	base	App商店	app shang dian
+tech-ai-dev	base	SaaS平台	saas ping tai
+tech-ai-dev	base	ToB业务	to b ye wu
+tech-ai-dev	base	ToC产品	to c chan pin
+tech-ai-dev	base	Go代码	go dai ma
+tech-ai-dev	base	Rust语言	rust yu yan
+tech-ai-dev	base	Python脚本	python jiao ben
+tech-ai-dev	base	SQL查询	sql cha xun
+tech-semi-ee	base	GPU
+tech-semi-ee	base	CPU
+tech-semi-ee	base	NPU
+tech-semi-ee	base	TPU
+tech-semi-ee	base	ASIC
+tech-semi-ee	base	DSP
+tech-semi-ee	base	MCU
+tech-semi-ee	base	DDR
+tech-semi-ee	base	LPDDR
+tech-semi-ee	base	SRAM
+tech-semi-ee	base	DRAM
+tech-semi-ee	base	NAND
+tech-semi-ee	base	TSV
+tech-semi-ee	base	SiC
+tech-semi-ee	extra	GaN
+tech-semi-ee	base	IGBT
+tech-semi-ee	base	LiDAR
+tech-semi-ee	base	CMOS
+tech-semi-ee	base	MEMS
+tech-semi-ee	base	PMIC
+tech-semi-ee	base	ADC
+tech-semi-ee	base	DAC
+tech-semi-ee	base	PLL
+tech-semi-ee	base	GPIO
+tech-semi-ee	base	UART
+tech-semi-ee	base	PCI
+tech-semi-ee	base	JTAG
+tech-semi-ee	base	SWD
+tech-semi-ee	base	DMA
+tech-semi-ee	base	ISR
+tech-semi-ee	base	EDA
+tech-semi-ee	extra	碳化硅	tan hua gui
+tech-semi-ee	extra	氮化镓	dan hua jia
+tech-semi-ee	extra	硅光子	gui guang zi
+tech-semi-ee	extra	光模块	guang mo kuai
+tech-semi-ee	extra	封装测试	feng zhuang ce shi
+tech-semi-ee	extra	晶圆代工	jing yuan dai gong
+tech-semi-ee	extra	光掩模	guang yan mo
+tech-semi-ee	extra	薄膜沉积	bo mo chen ji
+tech-semi-ee	extra	化学机械抛光	hua xue ji xie pao guang
+tech-semi-ee	extra	离子注入	li zi zhu ru
+tech-semi-ee	extra	片上系统	pian shang xi tong
+tech-semi-ee	extra	存算一体	cun suan yi ti
+tech-semi-ee	extra	近存计算	jin cun ji suan
+tech-semi-ee	extra	电源管理芯片	dian yuan guan li xin pian
+tech-semi-ee	extra	射频前端	she pin qian duan
+tech-semi-ee	extra	基带芯片	ji dai xin pian
+tech-semi-ee	extra	模拟芯片	mo ni xin pian
+tech-semi-ee	extra	数字芯片	shu zi xin pian
+tech-semi-ee	extra	功率器件	gong lv qi jian
+tech-semi-ee	extra	微控制器	wei kong zhi qi
+tech-semi-ee	extra	示波器	shi bo qi
+tech-semi-ee	extra	逻辑分析仪	luo ji fen xi yi
+tech-semi-ee	extra	信号完整性	xin hao wan zheng xing
+tech-semi-ee	extra	电源完整性	dian yuan wan zheng xing
+tech-semi-ee	extra	电磁兼容	dian ci jian rong
+tech-semi-ee	extra	差分信号	cha fen xin hao
+tech-semi-ee	extra	时钟树	shi zhong shu
+tech-semi-ee	extra	静态时序分析	jing tai shi xu fen xi
+tech-semi-ee	extra	低功耗设计	di gong hao she ji
+tech-semi-ee	extra	门电路	men dian lu
+tech-semi-ee	extra	触发器	chu fa qi
+tech-semi-ee	extra	锁存器	suo cun qi
+tech-semi-ee	extra	稳压器	wen ya qi
+tech-semi-ee	extra	开关电源	kai guan dian yuan
+tech-semi-ee	extra	线性稳压	xian xing wen ya
+tech-semi-ee	extra	反激变换器	fan ji bian huan qi
+tech-semi-ee	extra	贴片电阻	tie pian dian zu
+tech-semi-ee	extra	贴片电容	tie pian dian rong
+tech-semi-ee	extra	电感磁珠	dian gan ci zhu
+tech-semi-ee	extra	焊盘	han pan
+tech-semi-ee	extra	过孔	guo kong
+tech-semi-ee	extra	回流焊	hui liu han
+tech-semi-ee	extra	波峰焊	bo feng han
+tech-ai-dev	extra	提示词模板	ti shi ci mu ban
+tech-ai-dev	extra	智能体框架	zhi neng ti kuang jia
+tech-ai-dev	extra	多智能体	duo zhi neng ti
+tech-ai-dev	extra	知识库问答	zhi shi ku wen da
+tech-ai-dev	extra	语义相似度	yu yi xiang si du
+tech-ai-dev	extra	重排模型	chong pai mo xing
+tech-ai-dev	extra	文本分块	wen ben fen kuai
+tech-ai-dev	extra	混合检索	hun he jian suo
+tech-ai-dev	extra	稀疏检索	xi shu jian suo
+tech-ai-dev	extra	稠密检索	chou mi jian suo
+tech-ai-dev	extra	微调数据集	wei tiao shu ju ji
+tech-ai-dev	extra	模型评估	mo xing ping gu
+tech-ai-dev	extra	模型部署	mo xing bu shu
+tech-ai-dev	extra	模型推理	mo xing tui li
+tech-ai-dev	extra	模型微调	mo xing wei tiao
+tech-ai-dev	extra	模型训练	mo xing xun lian
+tech-ai-dev	extra	模型压缩	mo xing ya suo
+tech-ai-dev	extra	模型对齐	mo xing dui qi
+tech-ai-dev	extra	模型路由	mo xing lu you
+tech-ai-dev	extra	对话历史	dui hua li shi
+tech-ai-dev	extra	系统提示词	xi tong ti shi ci
+tech-ai-dev	extra	用户提示词	yong hu ti shi ci
+tech-ai-dev	extra	结构化输出	jie gou hua shu chu
+tech-ai-dev	extra	代码生成	dai ma sheng cheng
+tech-ai-dev	extra	代码补全	dai ma bu quan
+tech-ai-dev	extra	代码重构	dai ma chong gou
+tech-ai-dev	extra	单元测试生成	dan yuan ce shi sheng cheng
+tech-ai-dev	extra	工作流编排	gong zuo liu bian pai
+tech-ai-dev	extra	容器镜像	rong qi jing xiang
+tech-ai-dev	extra	无状态服务	wu zhuang tai fu wu
+tech-ai-dev	extra	有状态服务	you zhuang tai fu wu
+tech-ai-dev	extra	服务熔断	fu wu rong duan
+tech-ai-dev	extra	服务降级	fu wu jiang ji
+tech-ai-dev	extra	混沌工程	hun dun gong cheng
+tech-ai-dev	extra	蓝绿发布	lan lv fa bu
+tech-ai-dev	extra	全链路压测	quan lian lu ya ce
+tech-ai-dev	extra	异地多活	yi di duo huo
+tech-ai-dev	extra	同城双活	tong cheng shuang huo
+tech-ai-dev	extra	零信任	ling xin ren
+tech-ai-dev	extra	端到端加密	duan dao duan jia mi

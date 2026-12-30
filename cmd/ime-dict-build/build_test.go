@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf16"
 
 	"github.com/ybbapp/mypeless/internal/imepack"
+	"golang.org/x/text/unicode/norm"
 )
 
 func TestBuild(t *testing.T) {
@@ -225,6 +227,106 @@ func TestBaseRanking(t *testing.T) {
 		got := d.Decode(tc[0], "", 5)
 		if !slices.ContainsFunc(got, func(c imepack.Candidate) bool { return c.Text == tc[1] && c.Consumed == len(tc[0]) }) {
 			t.Fatalf("%s: missing %s in top-5: %v", tc[0], tc[1], got)
+		}
+	}
+}
+
+func TestModernSupplementAndTermsValidation(t *testing.T) {
+	entries, floors, err := parseModernSupplement(modernSupplementTSV)
+	if err != nil {
+		t.Fatalf("parseModernSupplement failed: %v", err)
+	}
+	if len(entries) < 800 {
+		t.Fatalf("expected >= 800 supplement entries, got %d", len(entries))
+	}
+	seenSupp := make(map[string]bool, len(entries))
+	for _, x := range entries {
+		if seenSupp[x.text] {
+			t.Fatalf("duplicate supplement word %q", x.text)
+		}
+		seenSupp[x.text] = true
+		if !imepack.Letters(x.key.Full) || !imepack.Letters(x.key.Short) {
+			t.Fatalf("invalid MPY1 reading for %q: %+v", x.text, x.key)
+		}
+		if !norm.NFC.IsNormalString(x.text) {
+			t.Fatalf("non-NFC word %q", x.text)
+		}
+	}
+
+	rawTerms, err := os.ReadFile(filepath.Join("..", "..", "third_party", "tech-glossary", "terms.tsv"))
+	if err != nil {
+		t.Fatalf("read terms.tsv: %v", err)
+	}
+	seenTerms := map[string]bool{}
+	termCount := 0
+	for lineNo, line := range strings.Split(string(rawTerms), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		f := strings.Split(trimmed, "\t")
+		if len(f) < 3 || len(f) > 4 {
+			t.Fatalf("terms.tsv:%d invalid column count %d: %q", lineNo+1, len(f), line)
+		}
+		if f[0] != "common" && f[0] != "tech-ai-dev" && f[0] != "tech-semi-ee" {
+			t.Fatalf("terms.tsv:%d unexpected domain %q", lineNo+1, f[0])
+		}
+		if f[1] != "base" && f[1] != "extra" {
+			t.Fatalf("terms.tsv:%d unexpected scope %q", lineNo+1, f[1])
+		}
+		if !norm.NFC.IsNormalString(f[2]) {
+			t.Fatalf("terms.tsv:%d non-NFC text %q", lineNo+1, f[2])
+		}
+		if seenTerms[f[2]] {
+			t.Fatalf("terms.tsv:%d duplicate term %q", lineNo+1, f[2])
+		}
+		seenTerms[f[2]] = true
+		if len(f) == 3 {
+			x := english(f[2], 1)
+			if !imepack.Letters(x.key.Full) || !imepack.Letters(x.key.Short) {
+				t.Fatalf("terms.tsv:%d invalid English MPY1 key for %q: %+v", lineNo+1, f[2], x.key)
+			}
+		} else {
+			x, err := chinese(f[2], f[3], 1)
+			if err != nil || !imepack.Letters(x.key.Full) || !imepack.Letters(x.key.Short) {
+				t.Fatalf("terms.tsv:%d invalid reading for %q (%q): %v", lineNo+1, f[2], f[3], err)
+			}
+			for _, part := range strings.Split(f[3], " ") {
+				if !imepack.Letters(part) {
+					t.Fatalf("terms.tsv:%d non-MPY1 syllable %q for %q", lineNo+1, part, f[2])
+				}
+			}
+		}
+		termCount++
+	}
+	if termCount < 300 {
+		t.Fatalf("expected >= 300 tech glossary terms, got %d", termCount)
+	}
+
+	// Verify all 32 R74 missing words (31 Han + citywalk) and 28 R74 low-freq words.
+	r74Missing := []string{
+		"松弛感", "情绪价值", "搭子", "显眼包", "班味", "提示词", "向量数据库", "灰度发布",
+		"压测", "大模型应用", "推理加速", "冒烟测试", "新能源汽车", "扫地机器人", "轻食", "citywalk",
+		"具身智能", "低空经济", "智驾", "闪充", "私域", "公域", "整挺好", "掉键",
+		"防误触", "快打", "邻键", "模糊音", "简拼", "全拼", "候选词", "上屏",
+	}
+	for _, w := range r74Missing {
+		if !seenSupp[w] && !seenTerms[w] {
+			t.Fatalf("missing R74 required word %q in supplement/terms", w)
+		}
+		if seenSupp[w] && floors[w] < 20000 {
+			t.Fatalf("R74 word %q floor too low: %d", w, floors[w])
+		}
+	}
+	r74Low := []string{
+		"联调", "剪贴板", "抓手", "容错", "智能体", "词库", "排期", "润色",
+		"摆烂", "卡顿", "大模型", "工作流", "上下文", "提示工程", "微服务", "热更新",
+		"冷启动", "高并发", "低延迟", "端到端", "自回归", "多模态", "语音识别", "快捷键",
+		"悬浮窗", "触控板", "自适应", "分辨率",
+	}
+	for _, w := range r74Low {
+		if !seenSupp[w] || floors[w] < 20000 {
+			t.Fatalf("R74 low-freq word %q missing or floor too low (%d)", w, floors[w])
 		}
 	}
 }

@@ -1,0 +1,1206 @@
+# Mypeless curated modern Chinese supplement (text\tpinyin\tfreq).
+# Licensed as part of Mypeless (no GPL-3.0 / rime-ice sources).
+# All spellings are lowercase ASCII syllables compatible with MPY1.
+# --- R74 missing & low-freq core modern/IME/AI words (freq=60000) ---
+大模型	da mo xing	60000
+人工智能	ren gong zhi neng	60000
+智能体	zhi neng ti	60000
+词库	ci ku	60000
+输入法	shu ru fa	60000
+剪贴板	jian tie ban	60000
+快捷键	kuai jie jian	60000
+语音识别	yu yin shi bie	60000
+语音输入	yu yin shu ru	60000
+上下文	shang xia wen	60000
+工作流	gong zuo liu	60000
+提示词	ti shi ci	60000
+松弛感	song chi gan	60000
+情绪价值	qing xu jia zhi	60000
+搭子	da zi	60000
+新能源汽车	xin neng yuan qi che	60000
+多模态	duo mo tai	60000
+分辨率	fen bian lv	60000
+自适应	zi shi ying	60000
+联调	lian tiao	60000
+排期	pai qi	60000
+容错	rong cuo	60000
+抓手	zhua shou	60000
+润色	run se	60000
+卡顿	ka dun	60000
+摆烂	bai lan	60000
+微服务	wei fu wu	60000
+热更新	re geng xin	60000
+冷启动	leng qi dong	60000
+高并发	gao bing fa	60000
+低延迟	di yan chi	60000
+端到端	duan dao duan	60000
+自回归	zi hui gui	60000
+触控板	chu kong ban	60000
+悬浮窗	xuan fu chuang	60000
+向量数据库	xiang liang shu ju ku	60000
+灰度发布	hui du fa bu	60000
+压测	ya ce	60000
+大模型应用	da mo xing ying yong	60000
+推理加速	tui li jia su	60000
+冒烟测试	mao yan ce shi	60000
+提示工程	ti shi gong cheng	60000
+扫地机器人	sao di ji qi ren	60000
+轻食	qing shi	60000
+具身智能	ju shen zhi neng	60000
+低空经济	di kong jing ji	60000
+智驾	zhi jia	60000
+闪充	shan chong	60000
+私域	si yu	60000
+公域	gong yu	60000
+整挺好	zheng ting hao	60000
+显眼包	xian yan bao	60000
+班味	ban wei	60000
+掉键	diao jian	60000
+防误触	fang wu chu	60000
+快打	kuai da	60000
+邻键	lin jian	60000
+模糊音	mo hu yin	60000
+简拼	jian pin	60000
+全拼	quan pin	60000
+候选词	hou xuan ci	60000
+上屏	shang ping	60000
+# --- High-freq modern workplace, product, colloquial, apps, devices (freq=35000) ---
+性价比	xing jia bi	35000
+仪式感	yi shi gan	35000
+颗粒度	ke li du	35000
+对齐	dui qi	35000
+复盘	fu pan	35000
+闭环	bi huan	35000
+拉通	la tong	35000
+赋能	fu neng	35000
+沉淀	chen dian	35000
+链路	lian lu	35000
+埋点	mai dian	35000
+漏斗	lou dou	35000
+留存	liu cun	35000
+转化率	zhuan hua lv	35000
+复购	fu gou	35000
+获客	huo ke	35000
+种草	zhong cao	35000
+拔草	ba cao	35000
+出圈	chu quan	35000
+破圈	po quan	35000
+爆款	bao kuan	35000
+团建	tuan jian	35000
+加班费	jia ban fei	35000
+年终奖	nian zhong jiang	35000
+述职	shu zhi	35000
+转正	zhuan zheng	35000
+试用期	shi yong qi	35000
+绩效	ji xiao	35000
+汇报	hui bao	35000
+背锅	bei guo	35000
+甩锅	shuai guo	35000
+摸鱼	mo yu	35000
+划水	hua shui	35000
+内卷	nei juan	35000
+躺平	tang ping	35000
+上岸	shang an	35000
+上头	shang tou	35000
+下头	xia tou	35000
+裁员	cai yuan	35000
+降本增效	jiang ben zeng xiao	35000
+扁平化	bian ping hua	35000
+里程碑	li cheng bei	35000
+迭代	die dai	35000
+上线	shang xian	35000
+发版	fa ban	35000
+回滚	hui gun	35000
+需求池	xu qiu chi	35000
+评审	ping shen	35000
+走查	zou cha	35000
+排障	pai zhang	35000
+兜底	dou di	35000
+护城河	hu cheng he	35000
+天花板	tian hua ban	35000
+风口	feng kou	35000
+赛道	sai dao	35000
+痛点	tong dian	35000
+卖点	mai dian	35000
+心智	xin zhi	35000
+调性	diao xing	35000
+打法	da fa	35000
+壁垒	bi lei	35000
+协同	xie tong	35000
+透传	tou chuan	35000
+收口	shou kou	35000
+拆解	chai jie	35000
+落地	luo di	35000
+跟进	gen jin	35000
+推进	tui jin	35000
+同步	tong bu	35000
+拉齐	la qi	35000
+纠偏	jiu pian	35000
+止损	zhi sun	35000
+增量	zeng liang	35000
+存量	cun liang	35000
+红利	hong li	35000
+刚需	gang xu	35000
+中台	zhong tai	35000
+商业化	shang ye hua	35000
+变现	bian xian	35000
+长尾	chang wei	35000
+破冰	po bing	35000
+打卡	da ka	35000
+通勤	tong qin	35000
+远程办公	yuan cheng ban gong	35000
+混合办公	hun he ban gong	35000
+工位	gong wei	35000
+会议室	hui yi shi	35000
+日程	ri cheng	35000
+待办	dai ban	35000
+周报	zhou bao	35000
+月报	yue bao	35000
+日报	ri bao	35000
+纪要	ji yao	35000
+脑暴	nao bao	35000
+立项	li xiang	35000
+交付	jiao fu	35000
+验收	yan shou	35000
+报销	bao xiao	35000
+发票	fa piao	35000
+差旅	chai lv	35000
+社保卡	she bao ka	35000
+医保卡	yi bao ka	35000
+公积金	gong ji jin	35000
+五险一金	wu xian yi jin	35000
+个税	ge shui	35000
+退税	tui shui	35000
+年假	nian jia	35000
+病假	bing jia	35000
+调休	tiao xiu	35000
+薪资	xin zi	35000
+涨薪	zhang xin	35000
+期权	qi quan	35000
+分红	fen hong	35000
+离职	li zhi	35000
+入职	ru zhi	35000
+内推	nei tui	35000
+猎头	lie tou	35000
+面试官	mian shi guan	35000
+背调	bei diao	35000
+校招	xiao zhao	35000
+社招	she zhao	35000
+实习生	shi xi sheng	35000
+应届生	ying jie sheng	35000
+秋招	qiu zhao	35000
+春招	chun zhao	35000
+破防	po fang	35000
+真香	zhen xiang	35000
+社死	she si	35000
+社恐	she kong	35000
+社牛	she niu	35000
+焦虑	jiao lv	35000
+内耗	nei hao	35000
+精神内耗	jing shen nei hao	35000
+情绪稳定	qing xu wen ding	35000
+边界感	bian jie gan	35000
+分寸感	fen cun gan	35000
+钝感力	dun gan li	35000
+配得感	pei de gan	35000
+安全感	an quan gan	35000
+归属感	gui shu gan	35000
+存在感	cun zai gan	35000
+氛围感	fen wei gan	35000
+高级感	gao ji gan	35000
+幸福感	xing fu gan	35000
+烟火气	yan huo qi	35000
+人情味	ren qing wei	35000
+饭搭子	fan da zi	35000
+干饭	gan fan	35000
+打工人	da gong ren	35000
+熬夜	ao ye	35000
+养生	yang sheng	35000
+佛系	fo xi	35000
+绷不住	beng bu zhu	35000
+无语	wu yu	35000
+有一说一	you yi shuo yi	35000
+说实话	shuo shi hua	35000
+老实说	lao shi shuo	35000
+大佬	da lao	35000
+小白	xiao bai	35000
+学霸	xue ba	35000
+人间清醒	ren jian qing xing	35000
+吃瓜	chi gua	35000
+塌房	ta fang	35000
+翻车	fan che	35000
+逆袭	ni xi	35000
+封神	feng shen	35000
+踩雷	cai lei	35000
+避雷	bi lei	35000
+避坑	bi keng	35000
+踩坑	cai keng	35000
+入坑	ru keng	35000
+安利	an li	35000
+回购	hui gou	35000
+平替	ping ti	35000
+国货	guo huo	35000
+智商税	zhi shang shui	35000
+治愈	zhi yu	35000
+暖心	nuan xin	35000
+走心	zou xin	35000
+扎心	zha xin	35000
+贴心	tie xin	35000
+省心	sheng xin	35000
+放心	fang xin	35000
+安心	an xin	35000
+舒心	shu xin	35000
+开心	kai xin	35000
+担心	dan xin	35000
+丝滑	si hua	35000
+流畅	liu chang	35000
+清爽	qing shuang	35000
+靠谱	kao pu	35000
+离谱	li pu	35000
+没毛病	mei mao bing	35000
+有道理	you dao li	35000
+挺好的	ting hao de	35000
+差不多	cha bu duo	35000
+顺手	shun shou	35000
+好用	hao yong	35000
+难用	nan yong	35000
+微信支付	wei xin zhi fu	35000
+支付宝	zhi fu bao	35000
+云闪付	yun shan fu	35000
+小红书	xiao hong shu	35000
+哔哩哔哩	bi li bi li	35000
+豆包	dou bao	35000
+通义千问	tong yi qian wen	35000
+文心一言	wen xin yi yan	35000
+千问	qian wen	35000
+剪映	jian ying	35000
+飞书	fei shu	35000
+钉钉	ding ding	35000
+企业微信	qi ye wei xin	35000
+腾讯会议	teng xun hui yi	35000
+高德地图	gao de di tu	35000
+百度地图	bai du di tu	35000
+滴滴出行	di di chu xing	35000
+美团	mei tuan	35000
+饿了么	e le me	35000
+大众点评	da zhong dian ping	35000
+携程	xie cheng	35000
+去哪儿	qu na er	35000
+飞猪	fei zhu	35000
+京东	jing dong	35000
+淘宝	tao bao	35000
+天猫	tian mao	35000
+拼多多	pin duo duo	35000
+闲鱼	xian yu	35000
+得物	de wu	35000
+山姆	shan mu	35000
+盒马	he ma	35000
+知乎	zhi hu	35000
+微博	wei bo	35000
+豆瓣	dou ban	35000
+快手	kuai shou	35000
+视频号	shi pin hao	35000
+公众号	gong zhong hao	35000
+朋友圈	peng you quan	35000
+表情包	biao qing bao	35000
+聊天记录	liao tian ji lu	35000
+语音通话	yu yin tong hua	35000
+视频通话	shi pin tong hua	35000
+群聊	qun liao	35000
+私聊	si liao	35000
+免打扰	mian da rao	35000
+收藏夹	shou cang jia	35000
+实名认证	shi ming ren zheng	35000
+人脸识别	ren lian shi bie	35000
+指纹解锁	zhi wen jie suo	35000
+面容解锁	mian rong jie suo	35000
+付款码	fu kuan ma	35000
+收款码	shou kuan ma	35000
+乘车码	cheng che ma	35000
+二维码	er wei ma	35000
+验证码	yan zheng ma	35000
+苹果手机	ping guo shou ji	35000
+安卓手机	an zhuo shou ji	35000
+鸿蒙系统	hong meng xi tong	35000
+充电宝	chong dian bao	35000
+降噪耳机	jiang zao er ji	35000
+无线充	wu xian chong	35000
+折叠屏	zhe die ping	35000
+高刷屏	gao shua ping	35000
+全面屏	quan mian ping	35000
+液态玻璃	ye tai bo li	35000
+灵动岛	ling dong dao	35000
+高铁票	gao tie piao	35000
+网约车	wang yue che	35000
+外卖员	wai mai yuan	35000
+快递柜	kuai di gui	35000
+菜鸟驿站	cai niao yi zhan	35000
+上门取件	shang men qu jian	35000
+双拼	shuang pin	35000
+五笔	wu bi	35000
+错别字	cuo bie zi	35000
+纠错	jiu cuo	35000
+联想词	lian xiang ci	35000
+词频	ci pin	35000
+热词	re ci	35000
+生僻字	sheng pi zi	35000
+多音字	duo yin zi	35000
+误触	wu chu	35000
+盲打	mang da	35000
+连打	lian da	35000
+悬浮球	xuan fu qiu	35000
+剪切板	jian qie ban	35000
+粘贴板	zhan tie ban	35000
+触摸板	chu mo ban	35000
+暗黑模式	an hei mo shi	35000
+深色模式	shen se mo shi	35000
+刷新率	shua xin lv	35000
+帧率	zhen lv	35000
+掉帧	diao zhen	35000
+闪退	shan tui	35000
+崩溃	beng kui	35000
+无响应	wu xiang ying	35000
+改写	gai xie	35000
+扩写	kuo xie	35000
+缩写	suo xie	35000
+续写	xu xie	35000
+逐字稿	zhu zi gao	35000
+字幕	zi mu	35000
+实时字幕	shi shi zi mu	35000
+降噪	jiang zao	35000
+# --- Modern AI/LLM, SE, cloud, IME, EV, hardware, food, travel, health, finance (freq=20000) ---
+拓客	tuo ke	20000
+矩阵	ju zhen	20000
+达人	da ren	20000
+博主	bo zhu	20000
+主播	zhu bo	20000
+带货	dai huo	20000
+答疑	da yi	20000
+值班	zhi ban	20000
+爽点	shuang dian	20000
+痒点	yang dian	20000
+买点	mai dian	20000
+钩子	gou zi	20000
+势能	shi neng	20000
+联动	lian dong	20000
+复利	fu li	20000
+标品	biao pin	20000
+非标	fei biao	20000
+前台	qian tai	20000
+后台	hou tai	20000
+生态	sheng tai	20000
+私域流量	si yu liu liang	20000
+公域流量	gong yu liu liang	20000
+增量市场	zeng liang shi chang	20000
+存量市场	cun liang shi chang	20000
+下沉市场	xia chen shi chang	20000
+破局	po ju	20000
+跃迁	yue qian	20000
+体感	ti gan	20000
+体感温度	ti gan wen du	20000
+人效	ren xiao	20000
+坪效	ping xiao	20000
+人设	ren she	20000
+口碑	kou bei	20000
+舆情	yu qing	20000
+公关	gong guan	20000
+投放	tou fang	20000
+买量	mai liang	20000
+自然流量	zi ran liu liang	20000
+付费流量	fu fei liu liang	20000
+冷启	leng qi	20000
+结项	jie xiang	20000
+签收	qian shou	20000
+汇算清缴	hui suan qing jiao	20000
+弹性工作	tan xing gong zuo	20000
+降薪	jiang xin	20000
+竞业	jing ye	20000
+管培生	guan pei sheng	20000
+试错成本	shi cuo cheng ben	20000
+情绪劳动	qing xu lao dong	20000
+酒搭子	jiu da zi	20000
+健身搭子	jian shen da zi	20000
+旅游搭子	lv you da zi	20000
+学习搭子	xue xi da zi	20000
+摸鱼搭子	mo yu da zi	20000
+上班搭子	shang ban da zi	20000
+聊天搭子	liao tian da zi	20000
+咖啡搭子	ka fei da zi	20000
+运动搭子	yun dong da zi	20000
+早八人	zao ba ren	20000
+干饭人	gan fan ren	20000
+夜猫子	ye mao zi	20000
+爆肝	bao gan	20000
+秃头	tu tou	20000
+脱发	tuo fa	20000
+咸鱼	xian yu	20000
+锦鲤	jin li	20000
+上瘾	shang yin	20000
+真离谱	zhen li pu	20000
+离大谱	li da pu	20000
+笑死	xiao si	20000
+哭死	ku si	20000
+气死	qi si	20000
+服了	fu le	20000
+绝了	jue le	20000
+太卷了	tai juan le	20000
+太难了	tai nan le	20000
+太香了	tai xiang le	20000
+太绝了	tai jue le	20000
+太离谱	tai li pu	20000
+真不错	zhen bu cuo	20000
+还不错	hai bu cuo	20000
+挺好	ting hao	20000
+还行吧	hai xing ba	20000
+还好吧	hai hao ba	20000
+没问题	mei wen ti	20000
+说得对	shuo de dui	20000
+确实是	que shi shi	20000
+有点东西	you dian dong xi	20000
+讲真	jiang zhen	20000
+老铁	lao tie	20000
+宝子	bao zi	20000
+姐妹	jie mei	20000
+兄弟	xiong di	20000
+大神	da shen	20000
+萌新	meng xin	20000
+菜鸟	cai niao	20000
+学渣	xue zha	20000
+冤种	yuan zhong	20000
+大冤种	da yuan zhong	20000
+恋爱脑	lian ai nao	20000
+事业脑	shi ye nao	20000
+杠精	gang jing	20000
+键盘侠	jian pan xia	20000
+瓜田	gua tian	20000
+拉胯	la kua	20000
+拉垮	la kua	20000
+绝绝子	jue jue zi	20000
+退坑	tui keng	20000
+回坑	hui keng	20000
+白月光	bai yue guang	20000
+朱砂痣	zhu sha zhi	20000
+救赎	jiu shu	20000
+闹心	nao xin	20000
+糟心	zao xin	20000
+伤心	shang xin	20000
+操心	cao xin	20000
+专心	zhuan xin	20000
+耐心	nai xin	20000
+细心	xi xin	20000
+放心吧	fang xin ba	20000
+别急	bie ji	20000
+慢慢来	man man lai	20000
+早点睡	zao dian shui	20000
+多喝水	duo he shui	20000
+记得吃饭	ji de chi fan	20000
+早点休息	zao dian xiu xi	20000
+路上小心	lu shang xiao xin	20000
+辛苦了	xin ku le	20000
+麻烦了	ma fan le	20000
+不好说	bu hao shuo	20000
+不一定	bu yi ding	20000
+不至于	bu zhi yu	20000
+不客气	bu ke qi	20000
+别客气	bie ke qi	20000
+没必要	mei bi yao	20000
+无所谓	wu suo wei	20000
+算了吧	suan le ba	20000
+就这样	jiu zhe yang	20000
+挺方便	ting fang bian	20000
+好麻烦	hao ma fan	20000
+真方便	zhen fang bian	20000
+别扭	bie niu	20000
+整洁	zheng jie	20000
+靠谱吗	kao pu ma	20000
+咋办	za ban	20000
+咋整	za zheng	20000
+啥意思	sha yi si	20000
+干啥呢	gan sha ne	20000
+吃啥呢	chi sha ne	20000
+睡了吗	shui le ma	20000
+在忙吗	zai mang ma	20000
+有空吗	you kong ma	20000
+方便吗	fang bian ma	20000
+可以吗	ke yi ma	20000
+好不好	hao bu hao	20000
+是不是	shi bu shi	20000
+对不对	dui bu dui	20000
+行不行	xing bu xing	20000
+能不能	neng bu neng	20000
+要不要	yao bu yao	20000
+有没有	you mei you	20000
+少女感	shao nv gan	20000
+少年感	shao nian gan	20000
+破碎感	po sui gan	20000
+违和感	wei he gan	20000
+窒息感	zhi xi gan	20000
+压迫感	ya po gan	20000
+爽感	shuang gan	20000
+新鲜感	xin xian gan	20000
+满足感	man zu gan	20000
+获得感	huo de gan	20000
+幸福指数	xing fu zhi shu	20000
+自我安慰	zi wo an wei	20000
+避雷指南	bi lei zhi nan	20000
+保姆级	bao mu ji	20000
+一站式	yi zhan shi	20000
+向量检索	xiang liang jian suo	20000
+语义检索	yu yi jian suo	20000
+语义搜索	yu yi sou suo	20000
+知识库	zhi shi ku	20000
+知识图谱	zhi shi tu pu	20000
+思维链	si wei lian	20000
+上下文长度	shang xia wen chang du	20000
+上下文窗口	shang xia wen chuang kou	20000
+长文本	chang wen ben	20000
+长上下文	chang shang xia wen	20000
+注意力机制	zhu yi li ji zhi	20000
+自注意力	zi zhu yi li	20000
+交叉注意力	jiao cha zhu yi li	20000
+多头注意力	duo tou zhu yi li	20000
+位置编码	wei zhi bian ma	20000
+词元	ci yuan	20000
+词表	ci biao	20000
+分词器	fen ci qi	20000
+嵌入向量	qian ru xiang liang	20000
+微调	wei tiao	20000
+指令微调	zhi ling wei tiao	20000
+全量微调	quan liang wei tiao	20000
+参数高效微调	can shu gao xiao wei tiao	20000
+低秩适配	di zhi shi pei	20000
+强化学习	qiang hua xue xi	20000
+人类反馈	ren lei fan kui	20000
+奖励模型	jiang li mo xing	20000
+偏好对齐	pian hao dui qi	20000
+蒸馏	zheng liu	20000
+模型蒸馏	mo xing zheng liu	20000
+量化	liang hua	20000
+模型量化	mo xing liang hua	20000
+剪枝	jian zhi	20000
+模型剪枝	mo xing jian zhi	20000
+推理引擎	tui li yin qing	20000
+推理框架	tui li kuang jia	20000
+推理服务	tui li fu wu	20000
+投机解码	tou ji jie ma	20000
+批处理	pi chu li	20000
+动态批处理	dong tai pi chu li	20000
+连续批处理	lian xu pi chu li	20000
+流式输出	liu shi shu chu	20000
+首字延迟	shou zi yan chi	20000
+吞吐量	tun tu liang	20000
+显存	xian cun	20000
+显存优化	xian cun you hua	20000
+显存占用	xian cun zhan yong	20000
+算子	suan zi	20000
+融合算子	rong he suan zi	20000
+算力	suan li	20000
+算力调度	suan li diao du	20000
+训练集群	xun lian ji qun	20000
+分布式训练	fen bu shi xun lian	20000
+张量并行	zhang liang bing xing	20000
+流水线并行	liu shui xian bing xing	20000
+数据并行	shu ju bing xing	20000
+专家并行	zhuan jia bing xing	20000
+混合精度	hun he jing du	20000
+预训练	yu xun lian	20000
+后训练	hou xun lian	20000
+续训	xu xun	20000
+视觉语言	shi jue yu yan	20000
+文生图	wen sheng tu	20000
+图生图	tu sheng tu	20000
+文生视频	wen sheng shi pin	20000
+图生视频	tu sheng shi pin	20000
+语音合成	yu yin he cheng	20000
+语音转文字	yu yin zhuan wen zi	20000
+文字转语音	wen zi zhuan yu yin	20000
+实时转写	shi shi zhuan xie	20000
+离线转写	li xian zhuan xie	20000
+声纹识别	sheng wen shi bie	20000
+唤醒词	huan xing ci	20000
+降噪算法	jiang zao suan fa	20000
+端侧模型	duan ce mo xing	20000
+本地部署	ben di bu shu	20000
+私有化部署	si you hua bu shu	20000
+幻觉	huan jue	20000
+模型幻觉	mo xing huan jue	20000
+评测集	ping ce ji	20000
+基准测试	ji zhun ce shi	20000
+编排	bian pai	20000
+函数调用	han shu diao yong	20000
+工具调用	gong ju diao yong	20000
+记忆机制	ji yi ji zhi	20000
+长期记忆	chang qi ji yi	20000
+短期记忆	duan qi ji yi	20000
+提示词工程	ti shi ci gong cheng	20000
+回声消除	hui sheng xiao chu	20000
+增益控制	zeng yi kong zhi	20000
+中译英	zhong yi ying	20000
+英译中	ying yi zhong	20000
+金丝雀发布	jin si que fa bu	20000
+蓝绿部署	lan lv bu shu	20000
+滚动发布	gun dong fa bu	20000
+滚动更新	gun dong geng xin	20000
+双活	shuang huo	20000
+多活	duo huo	20000
+灾备	zai bei	20000
+高可用	gao ke yong	20000
+低功耗	di gong hao	20000
+高吞吐	gao tun tu	20000
+高可靠	gao ke kao	20000
+弹性伸缩	tan xing shen suo	20000
+自动扩缩	zi dong kuo suo	20000
+负载均衡	fu zai jun heng	20000
+服务发现	fu wu fa xian	20000
+服务治理	fu wu zhi li	20000
+服务网格	fu wu wang ge	20000
+单体架构	dan ti jia gou	20000
+云原生	yun yuan sheng	20000
+无服务器	wu fu wu qi	20000
+容器化	rong qi hua	20000
+镜像仓库	jing xiang cang ku	20000
+配置中心	pei zhi zhong xin	20000
+注册中心	zhu ce zhong xin	20000
+网关	wang guan	20000
+限流	xian liu	20000
+熔断	rong duan	20000
+降级	jiang ji	20000
+雪崩	xue beng	20000
+重试	chong shi	20000
+幂等	mi deng	20000
+幂等性	mi deng xing	20000
+分布式锁	fen bu shi suo	20000
+消息队列	xiao xi dui lie	20000
+异步解耦	yi bu jie ou	20000
+背压	bei ya	20000
+链路追踪	lian lu zhui zong	20000
+可观测性	ke guan ce xing	20000
+日志采集	ri zhi cai ji	20000
+监控告警	jian kong gao jing	20000
+仪表盘	yi biao pan	20000
+热修复	re xiu fu	20000
+热部署	re bu shu	20000
+热启动	re qi dong	20000
+预热	yu re	20000
+内存泄漏	nei cun xie lou	20000
+内存溢出	nei cun yi chu	20000
+空指针	kong zhi zhen	20000
+死锁	si suo	20000
+竞态条件	jing tai tiao jian	20000
+并发安全	bing fa an quan	20000
+线程安全	xian cheng an quan	20000
+压力测试	ya li ce shi	20000
+负载测试	fu zai ce shi	20000
+回归测试	hui gui ce shi	20000
+单元测试	dan yuan ce shi	20000
+集成测试	ji cheng ce shi	20000
+接口测试	jie kou ce shi	20000
+端到端测试	duan dao duan ce shi	20000
+自动化测试	zi dong hua ce shi	20000
+性能测试	xing neng ce shi	20000
+渗透测试	shen tou ce shi	20000
+模糊测试	mo hu ce shi	20000
+覆盖率	fu gai lv	20000
+自测	zi ce	20000
+提测	ti ce	20000
+封板	feng ban	20000
+重构	chong gou	20000
+解耦	jie ou	20000
+封装	feng zhuang	20000
+抽象	chou xiang	20000
+复用	fu yong	20000
+容错率	rong cuo lv	20000
+兜底策略	dou di ce lve	20000
+鲁棒性	lu bang xing	20000
+泛化能力	fan hua neng li	20000
+可扩展性	ke kuo zhan xing	20000
+可维护性	ke wei hu xing	20000
+可读性	ke du xing	20000
+一致性	yi zhi xing	20000
+最终一致性	zui zhong yi zhi xing	20000
+强一致性	qiang yi zhi xing	20000
+事务	shi wu	20000
+分布式事务	fen bu shi shi wu	20000
+分库分表	fen ku fen biao	20000
+读写分离	du xie fen li	20000
+索引优化	suo yin you hua	20000
+慢查询	man cha xun	20000
+缓存穿透	huan cun chuan tou	20000
+缓存击穿	huan cun ji chuan	20000
+缓存雪崩	huan cun xue beng	20000
+双写一致	shuang xie yi zhi	20000
+序列化	xu lie hua	20000
+反序列化	fan xu lie hua	20000
+编解码	bian jie ma	20000
+跨平台	kua ping tai	20000
+跨端	kua duan	20000
+原生应用	yuan sheng ying yong	20000
+小程序	xiao cheng xu	20000
+快应用	kuai ying yong	20000
+客户端	ke hu duan	20000
+服务端	fu wu duan	20000
+前端	qian duan	20000
+后端	hou duan	20000
+全栈	quan zhan	20000
+测试开发	ce shi kai fa	20000
+运维	yun wei	20000
+安全工程师	an quan gong cheng shi	20000
+算法工程师	suan fa gong cheng shi	20000
+架构师	jia gou shi	20000
+产品经理	chan pin jing li	20000
+项目经理	xiang mu jing li	20000
+设计师	she ji shi	20000
+交互设计	jiao hu she ji	20000
+视觉设计	shi jue she ji	20000
+用户体验	yong hu ti yan	20000
+用户界面	yong hu jie mian	20000
+组件库	zu jian ku	20000
+设计规范	she ji gui fan	20000
+浅色模式	qian se mo shi	20000
+响应式	xiang ying shi	20000
+闪烁	shan shuo	20000
+抖动	dou dong	20000
+撕裂	si lie	20000
+黑屏	hei ping	20000
+白屏	bai ping	20000
+拼音输入法	pin yin shu ru fa	20000
+手写输入	shou xie shu ru	20000
+候选栏	hou xuan lan	20000
+候选框	hou xuan kuang	20000
+自动纠错	zi dong jiu cuo	20000
+智能纠错	zhi neng jiu cuo	20000
+拼写检查	pin xie jian cha	20000
+个人词库	ge ren ci ku	20000
+用户词库	yong hu ci ku	20000
+云词库	yun ci ku	20000
+领域词库	ling yu ci ku	20000
+专业词库	zhuan ye ci ku	20000
+漏键	lou jian	20000
+按键音	an jian yin	20000
+键盘音	jian pan yin	20000
+震动反馈	zhen dong fan kui	20000
+触觉反馈	chu jue fan kui	20000
+线性马达	xian xing ma da	20000
+浮窗	fu chuang	20000
+分屏	fen ping	20000
+画中画	hua zhong hua	20000
+热键	re jian	20000
+组合键	zu he jian	20000
+手势	shou shi	20000
+手势操作	shou shi cao zuo	20000
+侧滑返回	ce hua fan hui	20000
+下拉刷新	xia la shua xin	20000
+上拉加载	shang la jia zai	20000
+长按	chang an	20000
+双击	shuang ji	20000
+拖拽	tuo zhuai	20000
+缩放	suo fang	20000
+纯电动	chun dian dong	20000
+增程式	zeng cheng shi	20000
+插电混动	cha dian hun dong	20000
+混动	hun dong	20000
+燃油车	ran you che	20000
+智能驾驶	zhi neng jia shi	20000
+自动驾驶	zi dong jia shi	20000
+辅助驾驶	fu zhu jia shi	20000
+智能座舱	zhi neng zuo cang	20000
+车机	che ji	20000
+激光雷达	ji guang lei da	20000
+毫米波雷达	hao mi bo lei da	20000
+超充	chao chong	20000
+快充	kuai chong	20000
+慢充	man chong	20000
+反向充电	fan xiang chong dian	20000
+换电站	huan dian zhan	20000
+充电桩	chong dian zhuang	20000
+续航里程	xu hang li cheng	20000
+里程焦虑	li cheng jiao lv	20000
+热泵空调	re beng kong tiao	20000
+空气悬架	kong qi xuan jia	20000
+底盘	di pan	20000
+一体压铸	yi ti ya zhu	20000
+固态电池	gu tai dian chi	20000
+半固态电池	ban gu tai dian chi	20000
+刀片电池	dao pian dian chi	20000
+磷酸铁锂	lin suan tie li	20000
+三元锂	san yuan li	20000
+无人机	wu ren ji	20000
+人形机器人	ren xing ji qi ren	20000
+机器狗	ji qi gou	20000
+工业机器人	gong ye ji qi ren	20000
+协作机器人	xie zuo ji qi ren	20000
+洗地机	xi di ji	20000
+空气净化器	kong qi jing hua qi	20000
+除湿机	chu shi ji	20000
+加湿器	jia shi qi	20000
+新风系统	xin feng xi tong	20000
+投影仪	tou ying yi	20000
+智能门锁	zhi neng men suo	20000
+智能音箱	zhi neng yin xiang	20000
+智能手表	zhi neng shou biao	20000
+智能手环	zhi neng shou huan	20000
+智能眼镜	zhi neng yan jing	20000
+运动相机	yun dong xiang ji	20000
+微单	wei dan	20000
+云台	yun tai	20000
+稳定器	wen ding qi	20000
+移动电源	yi dong dian yuan	20000
+数据线	shu ju xian	20000
+拓展坞	tuo zhan wu	20000
+扩展坞	kuo zhan wu	20000
+读卡器	du ka qi	20000
+固态硬盘	gu tai ying pan	20000
+机械硬盘	ji xie ying pan	20000
+移动硬盘	yi dong ying pan	20000
+内存条	nei cun tiao	20000
+显卡	xian ka	20000
+主板	zhu ban	20000
+电源	dian yuan	20000
+机箱	ji xiang	20000
+散热器	san re qi	20000
+水冷	shui leng	20000
+风冷	feng leng	20000
+硅脂	gui zhi	20000
+机械键盘	ji xie jian pan	20000
+矮轴	ai zhou	20000
+静音轴	jing yin zhou	20000
+客制化	ke zhi hua	20000
+无线鼠标	wu xian shu biao	20000
+蓝牙耳机	lan ya er ji	20000
+骨传导	gu chuan dao	20000
+开放式耳机	kai fang shi er ji	20000
+入耳式	ru er shi	20000
+头戴式	tou dai shi	20000
+空间音频	kong jian yin pin	20000
+主动降噪	zhu dong jiang zao	20000
+通透模式	tong tou mo shi	20000
+大折叠	da zhe die	20000
+小折叠	xiao zhe die	20000
+三折叠	san zhe die	20000
+直板机	zhi ban ji	20000
+护眼屏	hu yan ping	20000
+曲面屏	qu mian ping	20000
+直屏	zhi ping	20000
+微曲屏	wei qu ping	20000
+刘海屏	liu hai ping	20000
+挖孔屏	wa kong ping	20000
+钛金属	tai jin shu	20000
+陶瓷背板	tao ci bei ban	20000
+素皮	su pi	20000
+卫星通信	wei xing tong xin	20000
+防水防尘	fang shui fang chen	20000
+潜望长焦	qian wang chang jiao	20000
+广角	guang jiao	20000
+超广角	chao guang jiao	20000
+主摄	zhu she	20000
+防抖	fang dou	20000
+光学防抖	guang xue fang dou	20000
+计算摄影	ji suan she ying	20000
+澎湃系统	peng pai xi tong	20000
+鸿蒙	hong meng	20000
+平板电脑	ping ban dian nao	20000
+笔记本电脑	bi ji ben dian nao	20000
+台式机	tai shi ji	20000
+一体机	yi ti ji	20000
+路由器	lu you qi	20000
+光猫	guang mao	20000
+交换机	jiao huan ji	20000
+千兆	qian zhao	20000
+万兆	wan zhao	20000
+光纤	guang xian	20000
+蓝牙	lan ya	20000
+近场通信	jin chang tong xin	20000
+芯片	xin pian	20000
+光刻机	guang ke ji	20000
+晶圆	jing yuan	20000
+算力卡	suan li ka	20000
+服务器	fu wu qi	20000
+工作站	gong zuo zhan	20000
+机房	ji fang	20000
+数据中心	shu ju zhong xin	20000
+智算中心	zhi suan zhong xin	20000
+液冷	ye leng	20000
+变频	bian pin	20000
+节能	jie neng	20000
+低碳	di tan	20000
+碳中和	tan zhong he	20000
+光伏	guang fu	20000
+储能	chu neng	20000
+微电网	wei dian wang	20000
+氢能	qing neng	20000
+量子计算	liang zi ji suan	20000
+脑机接口	nao ji jie kou	20000
+基因编辑	ji yin bian ji	20000
+合成生物	he cheng sheng wu	20000
+减脂餐	jian zhi can	20000
+健身餐	jian shen can	20000
+低卡	di ka	20000
+无糖	wu tang	20000
+零糖	ling tang	20000
+零卡	ling ka	20000
+代糖	dai tang	20000
+控糖	kong tang	20000
+轻断食	qing duan shi	20000
+生酮	sheng tong	20000
+蛋白质	dan bai zhi	20000
+膳食纤维	shan shi xian wei	20000
+益生菌	yi sheng jun	20000
+维他命	wei ta ming	20000
+叶黄素	ye huang su	20000
+鱼油	yu you	20000
+褪黑素	tui hei su	20000
+咖啡因	ka fei yin	20000
+美式	mei shi	20000
+拿铁	na tie	20000
+冰美式	bing mei shi	20000
+生椰拿铁	sheng ye na tie	20000
+澳白	ao bai	20000
+手冲	shou chong	20000
+冷萃	leng cui	20000
+果茶	guo cha	20000
+奶茶	nai cha	20000
+抹茶	mo cha	20000
+气泡水	qi pao shui	20000
+乌龙茶	wu long cha	20000
+普洱茶	pu er cha	20000
+茉莉花茶	mo li hua cha	20000
+早午餐	zao wu can	20000
+下午茶	xia wu cha	20000
+夜宵	ye xiao	20000
+火锅	huo guo	20000
+烧烤	shao kao	20000
+麻辣烫	ma la tang	20000
+冒菜	mao cai	20000
+酸菜鱼	suan cai yu	20000
+烤鱼	kao yu	20000
+小龙虾	xiao long xia	20000
+日料	ri liao	20000
+韩餐	han can	20000
+粤菜	yue cai	20000
+川菜	chuan cai	20000
+湘菜	xiang cai	20000
+东北菜	dong bei cai	20000
+本帮菜	ben bang cai	20000
+西北菜	xi bei cai	20000
+私房菜	si fang cai	20000
+预制菜	yu zhi cai	20000
+半成品	ban cheng pin	20000
+骑手	qi shou	20000
+配送费	pei song fei	20000
+打包费	da bao fei	20000
+满减	man jian	20000
+优惠券	you hui quan	20000
+代金券	dai jin quan	20000
+消费券	xiao fei quan	20000
+秒杀	miao sha	20000
+凑单	cou dan	20000
+拼单	pin dan	20000
+团购	tuan gou	20000
+拼团	pin tuan	20000
+预售	yu shou	20000
+尾款	wei kuan	20000
+定金	ding jin	20000
+退货	tui huo	20000
+换货	huan huo	20000
+退换货	tui huan huo	20000
+运费险	yun fei xian	20000
+七天无理由	qi tian wu li you	20000
+价保	jia bao	20000
+保价	bao jia	20000
+售后	shou hou	20000
+客服	ke fu	20000
+差评	cha ping	20000
+好评	hao ping	20000
+中评	zhong ping	20000
+追评	zhui ping	20000
+晒单	shai dan	20000
+开箱	kai xiang	20000
+测评	ce ping	20000
+横评	heng ping	20000
+攻略	gong lve	20000
+动车票	dong che piao	20000
+火车票	huo che piao	20000
+机票	ji piao	20000
+登机牌	deng ji pai	20000
+值机	zhi ji	20000
+安检	an jian	20000
+行李额	xing li e	20000
+托运	tuo yun	20000
+改签	gai qian	20000
+退票	tui piao	20000
+候补	hou bu	20000
+检票口	jian piao kou	20000
+候车室	hou che shi	20000
+航站楼	hang zhan lou	20000
+接机	jie ji	20000
+送机	song ji	20000
+顺风车	shun feng che	20000
+拼车	pin che	20000
+代驾	dai jia	20000
+出租车	chu zu che	20000
+地铁站	di tie zhan	20000
+公交车	gong jiao che	20000
+共享单车	gong xiang dan che	20000
+电瓶车	dian ping che	20000
+电动车	dian dong che	20000
+头盔	tou kui	20000
+停车费	ting che fei	20000
+停车场	ting che chang	20000
+充电费	chong dian fei	20000
+高速费	gao su fei	20000
+过路费	guo lu fei	20000
+自驾游	zi jia you	20000
+露营	lu ying	20000
+徒步	tu bu	20000
+爬山	pa shan	20000
+骑行	qi xing	20000
+飞盘	fei pan	20000
+匹克球	pi ke qiu	20000
+羽毛球	yu mao qiu	20000
+乒乓球	ping pang qiu	20000
+网球	wang qiu	20000
+游泳	you yong	20000
+瑜伽	yu jia	20000
+普拉提	pu la ti	20000
+力量训练	li liang xun lian	20000
+有氧运动	you yang yun dong	20000
+无氧运动	wu yang yun dong	20000
+热身	re shen	20000
+拉伸	la shen	20000
+筋膜枪	jin mo qiang	20000
+体检	ti jian	20000
+体检报告	ti jian bao gao	20000
+挂号	gua hao	20000
+预约挂号	yu yue gua hao	20000
+复诊	fu zhen	20000
+急诊	ji zhen	20000
+门诊	men zhen	20000
+住院	zhu yuan	20000
+化验单	hua yan dan	20000
+处方药	chu fang yao	20000
+非处方药	fei chu fang yao	20000
+过敏	guo min	20000
+流感	liu gan	20000
+支原体	zhi yuan ti	20000
+布洛芬	bu luo fen	20000
+退烧药	tui shao yao	20000
+创可贴	chuang ke tie	20000
+生理盐水	sheng li yan shui	20000
+核酸	he suan	20000
+抗原	kang yuan	20000
+疫苗	yi miao	20000
+牙医	ya yi	20000
+洗牙	xi ya	20000
+补牙	bu ya	20000
+智齿	zhi chi	20000
+近视	jin shi	20000
+散光	san guang	20000
+隐形眼镜	yin xing yan jing	20000
+美瞳	mei tong	20000
+防蓝光	fang lan guang	20000
+护肤	hu fu	20000
+防晒霜	fang shai shuang	20000
+洁面	jie mian	20000
+精华	jing hua	20000
+面霜	mian shuang	20000
+面膜	mian mo	20000
+口红	kou hong	20000
+粉底	fen di	20000
+卸妆	xie zhuang	20000
+香水	xiang shui	20000
+洗衣液	xi yi ye	20000
+柔顺剂	rou shun ji	20000
+纸巾	zhi jin	20000
+湿巾	shi jin	20000
+垃圾袋	la ji dai	20000
+驿站	yi zhan	20000
+寄件	ji jian	20000
+运费	yun fei	20000
+到付	dao fu	20000
+智谱清言	zhi pu qing yan	20000
+讯飞星火	xun fei xing huo	20000
+腾讯元宝	teng xun yuan bao	20000
+混元	hun yuan	20000
+阶跃星辰	jie yue xing chen	20000
+月之暗面	yue zhi an mian	20000
+金山文档	jin shan wen dang	20000
+石墨文档	shi mo wen dang	20000
+语雀	yu que	20000
+叮咚买菜	ding dong mai cai	20000
+唯品会	wei pin hui	20000
+网易云音乐	wang yi yun yin yue	20000
+酷狗音乐	ku gou yin yue	20000
+喜马拉雅	xi ma la ya	20000
+爱奇艺	ai qi yi	20000
+优酷	you ku	20000
+腾讯视频	teng xun shi pin	20000
+贴吧	tie ba	20000
+百度网盘	bai du wang pan	20000
+阿里云盘	a li yun pan	20000
+夸克网盘	kua ke wang pan	20000
+夸克	kua ke	20000
+今日头条	jin ri tou tiao	20000
+西瓜视频	xi gua shi pin	20000
+撤回	che hui	20000
+转发	zhuan fa	20000
+历史记录	li shi ji lu	20000
+浏览记录	liu lan ji lu	20000
+置顶	zhi ding	20000
+折叠	zhe die	20000
+拉黑	la hei	20000
+屏蔽	ping bi	20000
+举报	ju bao	20000
+投诉	tou su	20000
+申诉	shen su	20000
+扫码	sao ma	20000
+短信验证码	duan xin yan zheng ma	20000
+动态口令	dong tai kou ling	20000
+双因素	shuang yin su	20000
+二次验证	er ci yan zheng	20000
+通行密钥	tong xing mi yao	20000
+房贷	fang dai	20000
+车贷	che dai	20000
+还款	huan kuan	20000
+逾期	yu qi	20000
+征信	zheng xin	20000
+理财	li cai	20000
+基金	ji jin	20000
+定投	ding tou	20000
+国债	guo zhai	20000
+定期存款	ding qi cun kuan	20000
+活期存款	huo qi cun kuan	20000
+货币基金	huo bi ji jin	20000
+余额宝	yu e bao	20000
+利息	li xi	20000
+利率	li lv	20000
+年化	nian hua	20000
+汇率	hui lv	20000
+通胀	tong zhang	20000
+通缩	tong suo	20000
+降息	jiang xi	20000
+加息	jia xi	20000
+社保	she bao	20000
+医保	yi bao	20000
+统筹	tong chou	20000
+自费	zi fei	20000
+报销比例	bao xiao bi li	20000
+起付线	qi fu xian	20000
+封顶线	feng ding xian	20000
+养老金	yang lao jin	20000
+退休金	tui xiu jin	20000
+延迟退休	yan chi tui xiu	20000
+租房	zu fang	20000
+押金	ya jin	20000
+中介费	zhong jie fei	20000
+物业费	wu ye fei	20000
+水电费	shui dian fei	20000
+燃气费	ran qi fei	20000
+暖气费	nuan qi fei	20000
+宽带	kuan dai	20000
+流量	liu liang	20000
+漫游	man you	20000
+话费	hua fei	20000
+携号转网	xie hao zhuan wang	20000
+副卡	fu ka	20000
+流量包	liu liang bao	20000
+装维	zhuang wei	20000
