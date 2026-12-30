@@ -108,13 +108,36 @@ func (a *app) builtinMirrorContextBefore() string {
 	return string(runes[start:caret])
 }
 
+func (a *app) builtinKeyboardDark() bool {
+	return a.dark || a.desktop.open
+}
+
+func (a *app) builtinKeyboardReturnKey() (title string, isAction bool) {
+	if a.isMirrorActive() && a.mirror.state.Secure {
+		return "发送", true
+	}
+	if a.isMirrorEditing() {
+		if a.text != nil && a.text.Peek() != "" {
+			return "发送", true
+		}
+		return "换行", false
+	}
+	if a.builtinLastSent != nil && a.builtinLastSent.Peek() != "" {
+		return "发送", true
+	}
+	return "换行", false
+}
+
 func (a *app) builtinKeyboardPayload() map[string]any {
+	returnTitle, returnIsAction := a.builtinKeyboardReturnKey()
 	return map[string]any{
-		"dark":          a.dark,
-		"heightPreset":  normalizeKeyboardHeight(a.prefs.KeyboardHeight),
-		"secure":        a.isMirrorActive() && a.mirror.state.Secure,
-		"mirrorMode":    a.isMirrorEditing(),
-		"contextBefore": a.builtinMirrorContextBefore(),
+		"dark":              a.builtinKeyboardDark(),
+		"heightPreset":      normalizeKeyboardHeight(a.prefs.KeyboardHeight),
+		"secure":            a.isMirrorActive() && a.mirror.state.Secure,
+		"mirrorMode":        a.isMirrorEditing(),
+		"contextBefore":     a.builtinMirrorContextBefore(),
+		"returnKeyTitle":    returnTitle,
+		"returnKeyIsAction": returnIsAction,
 	}
 }
 
@@ -416,7 +439,11 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 			return
 		}
 		if a.sendDirectTextChunks(text) {
+			wasEmpty := a.builtinLastSent == nil || a.builtinLastSent.Peek() == ""
 			a.setBuiltinLastSent(text)
+			if wasEmpty && a.builtinLastSent != nil && a.builtinLastSent.Peek() != "" {
+				a.syncBuiltinKeyboardState()
+			}
 		}
 		return
 	case "delete":

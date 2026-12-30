@@ -34,6 +34,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private var mirrorMode = false
     private var secureField = false
     private var contextBefore = ""
+    private var returnKeyTitle = "换行"
+    private var returnKeyIsAction = false
     private var directEnglishBuffer = ""
     private var expandedCandidates = false
     private var hitLimit = false
@@ -59,13 +61,12 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
         oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
 
-        blurView.layer.cornerRadius = 18
-        blurView.layer.cornerCurve = .continuous
-        blurView.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        blurView.layer.cornerRadius = 0
         blurView.clipsToBounds = true
         addSubview(blurView)
 
         topHairline.backgroundColor = Palette.divider
+        topHairline.alpha = 0.35
         topHairline.isUserInteractionEnabled = false
         addSubview(topHairline)
 
@@ -107,8 +108,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         keyboardGrid.embeddedContextBefore = { [weak self] in
             self?.effectiveEnglishContext()
         }
-        keyboardGrid.embeddedReturnKeyDisplay = {
-            InputFieldProfile.ReturnKeyDisplay(title: "换行", isAction: false)
+        keyboardGrid.embeddedReturnKeyDisplay = { [weak self] in
+            guard let self else {
+                return InputFieldProfile.ReturnKeyDisplay(title: "换行", isAction: false)
+            }
+            return InputFieldProfile.ReturnKeyDisplay(title: self.returnKeyTitle, isAction: self.returnKeyIsAction)
         }
         keyboardGrid.onDoubleSpacePeriod = { [weak self] in
             guard let self else { return }
@@ -253,12 +257,24 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         candidateBar.isHidden = showEnglish
     }
 
-    func configure(dark: Bool, heightPreset rawPreset: String?, secure: Bool, mirrorMode: Bool, contextBefore: String) {
+    func configure(
+        dark: Bool,
+        heightPreset rawPreset: String?,
+        secure: Bool,
+        mirrorMode: Bool,
+        contextBefore: String,
+        returnKeyTitle: String = "换行",
+        returnKeyIsAction: Bool = false
+    ) {
         self.isDark = dark
         self.heightPreset = KeyboardHeightPreset.parse(rawPreset)
         self.mirrorMode = mirrorMode
         self.contextBefore = contextBefore
+        let trimmedReturnTitle = returnKeyTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.returnKeyTitle = trimmedReturnTitle.isEmpty ? "换行" : trimmedReturnTitle
+        self.returnKeyIsAction = returnKeyIsAction
         overrideUserInterfaceStyle = dark ? .dark : .light
+        topHairline.alpha = dark ? 0.30 : 0.40
 
         let savedOneHanded = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
         if savedOneHanded != oneHandedMode {
@@ -595,7 +611,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func refreshCandidates() {
-        candidateBar.show(session, limit: hitLimit, expanded: expandedCandidates, showInlinePreedit: true)
+        candidateBar.show(session, limit: hitLimit, expanded: expandedCandidates, showInlinePreedit: false)
         if expandedCandidates {
             candidateGrid.update(candidates: session.displayCandidates, composing: session.composing, preserveOffset: false)
         }
@@ -612,6 +628,8 @@ final class EmbeddedKeyboardManager {
     private var secure = false
     private var mirrorMode = false
     private var contextBefore = ""
+    private var returnKeyTitle = "换行"
+    private var returnKeyIsAction = false
     private var orientationObserver: NSObjectProtocol?
 
     init() {
@@ -663,6 +681,8 @@ final class EmbeddedKeyboardManager {
         if let v = args["secure"] as? Bool { secure = v }
         if let v = args["mirrorMode"] as? Bool { mirrorMode = v }
         if let v = args["contextBefore"] as? String { contextBefore = v }
+        if let v = args["returnKeyTitle"] as? String { returnKeyTitle = v }
+        if let v = args["returnKeyIsAction"] as? Bool { returnKeyIsAction = v }
     }
 
     private func ensureContainer(in window: UIWindow) -> EmbeddedKeyboardHostView {
@@ -702,7 +722,15 @@ final class EmbeddedKeyboardManager {
         let wasVisible = isVisible
         isVisible = true
         window.bringSubviewToFront(view)
-        view.configure(dark: dark, heightPreset: heightPreset, secure: secure, mirrorMode: mirrorMode, contextBefore: contextBefore)
+        view.configure(
+            dark: dark,
+            heightPreset: heightPreset,
+            secure: secure,
+            mirrorMode: mirrorMode,
+            contextBefore: contextBefore,
+            returnKeyTitle: returnKeyTitle,
+            returnKeyIsAction: returnKeyIsAction
+        )
         if !wasVisible {
             view.resetForShow()
         }
@@ -728,7 +756,15 @@ final class EmbeddedKeyboardManager {
     private func updateOnMain(args: [String: Any]) {
         applyArgs(args)
         guard isVisible, PluginHost.window != nil, let view = container else { return }
-        view.configure(dark: dark, heightPreset: heightPreset, secure: secure, mirrorMode: mirrorMode, contextBefore: contextBefore)
+        view.configure(
+            dark: dark,
+            heightPreset: heightPreset,
+            secure: secure,
+            mirrorMode: mirrorMode,
+            contextBefore: contextBefore,
+            returnKeyTitle: returnKeyTitle,
+            returnKeyIsAction: returnKeyIsAction
+        )
         updateFrameIfVisible()
     }
 
