@@ -8,16 +8,19 @@ import (
 )
 
 const (
-	viewportPanThreshold      = 1.01
-	viewportSnapToOne         = 1.12
-	viewportMaxScale          = 4.0
-	viewportMaxFitScale       = 8.0
-	fitZoomMinThreshold       = 1.15
-	fitZoomFallbackScale      = 2.2
-	fitZoomDeviationThreshold = 0.08
-	fitZoomRoundEpsilon       = 1e-4
-	cursorFollowDeadzone      = 0.002
-	cursorComfortBoxMargin    = 0.25
+	viewportPanThreshold            = 1.01
+	viewportSnapToOne               = 1.12
+	viewportMaxScale                = 4.0
+	viewportMaxFitScale             = 8.0
+	viewportComfortMaxScale         = 4.5
+	comfortMacPtPerPhonePtPortrait  = 1.60
+	comfortMacPtPerPhonePtLandscape = 1.65
+	fitZoomMinThreshold             = 1.15
+	fitZoomFallbackScale            = 2.2
+	fitZoomDeviationThreshold       = 0.08
+	fitZoomRoundEpsilon             = 1e-4
+	cursorFollowDeadzone            = 0.002
+	cursorComfortBoxMargin          = 0.25
 )
 
 // liveStageRect returns the currently mounted stage size (from surface bounds
@@ -49,8 +52,42 @@ func (v *desktopView) stageRect() ui.Rect {
 	return ui.Rect{}
 }
 
-func (v *desktopView) fitScreenZoomLevelForStage(stage ui.Rect) float64 {
+func (v *desktopView) macLogicalSizeForComfort() (float64, float64) {
+	for _, d := range v.state.Displays {
+		if d.Active {
+			if d.LogicalWidth > 0 && d.LogicalHeight > 0 {
+				return float64(d.LogicalWidth), float64(d.LogicalHeight)
+			}
+			if d.Width > 0 && d.Height > 0 {
+				w, h := float64(d.Width), float64(d.Height)
+				if max(w, h) > 2200 {
+					w /= 2
+					h /= 2
+				}
+				return w, h
+			}
+		}
+	}
+	fw, fh := v.frameSize()
+	if fw > 0 && fh > 0 {
+		w, h := float64(fw), float64(fh)
+		if max(w, h) > 2200 {
+			w /= 2
+			h /= 2
+		}
+		return w, h
+	}
+	return 0, 0
+}
+
+// comfortZoomLevelForStage computes a zero-letterbox zoom ratio that also keeps
+// Mac text comfortably readable on phones (~8pt phone text for 13pt Mac text).
+// Tablets stay on geometric fill with a 2.2x fallback when already near full-bleed.
+func (v *desktopView) comfortZoomLevelForStage(stage ui.Rect, macLogicalW, macLogicalH float64) float64 {
 	frameW, frameH := v.frameSize()
+	if frameW <= 0 && macLogicalW > 0 && macLogicalH > 0 {
+		frameW, frameH = int(math.Round(macLogicalW)), int(math.Round(macLogicalH))
+	}
 	if stage.W <= 0 || stage.H <= 0 || frameW <= 0 || frameH <= 0 {
 		return fitZoomFallbackScale
 	}
@@ -59,23 +96,69 @@ func (v *desktopView) fitScreenZoomLevelForStage(stage ui.Rect) float64 {
 		return fitZoomFallbackScale
 	}
 	fill := max(float64(stage.W)/float64(contain.W), float64(stage.H)/float64(contain.H))
-	if math.IsNaN(fill) || math.IsInf(fill, 0) || fill <= fitZoomMinThreshold {
+	if math.IsNaN(fill) || math.IsInf(fill, 0) {
 		return fitZoomFallbackScale
 	}
-	if fill > viewportMaxFitScale {
+	if v.isLargeScreen() {
+		if fill <= fitZoomMinThreshold {
+			return fitZoomFallbackScale
+		}
+		if fill > viewportMaxFitScale {
+			return viewportMaxFitScale
+		}
+		rounded := math.Ceil((fill+fitZoomRoundEpsilon)*100) / 100
+		return min(viewportMaxFitScale, rounded)
+	}
+
+	// Use device orientation (viewportW/H) rather than stage aspect so opening
+	// the keyboard in portrait never changes target reading density.
+	landscape := v.isLandscape()
+	if v.viewportW <= 0 || v.viewportH <= 0 {
+		landscape = stage.W > stage.H
+	}
+	density := comfortMacPtPerPhonePtPortrait
+	if landscape {
+		density = comfortMacPtPerPhonePtLandscape
+	}
+
+	target := fill
+	if macLogicalW <= 0 || math.IsNaN(macLogicalW) || math.IsInf(macLogicalW, 0) {
+		w := float64(frameW)
+		if max(frameW, frameH) > 2200 {
+			w /= 2
+		}
+		macLogicalW = w
+	}
+	if macLogicalW > 0 && !math.IsNaN(macLogicalW) && !math.IsInf(macLogicalW, 0) {
+		comfort := macLogicalW / (float64(contain.W) * density)
+		if !math.IsNaN(comfort) && !math.IsInf(comfort, 0) {
+			maxCap := max(viewportComfortMaxScale, fill)
+			comfort = min(maxCap, comfort)
+			target = max(target, comfort)
+		}
+	}
+	if target > viewportMaxFitScale {
 		return viewportMaxFitScale
 	}
+	if target <= 1 {
+		return 1
+	}
 	// Round up so float32 frame scaling never leaves a 1-3px letterbox seam.
-	rounded := math.Ceil((fill+fitZoomRoundEpsilon)*100) / 100
+	rounded := math.Ceil((target+fitZoomRoundEpsilon)*100) / 100
 	if rounded > viewportMaxFitScale {
 		return viewportMaxFitScale
 	}
 	return rounded
 }
 
-// fitScreenZoomLevel computes the largest zoom ratio that fills the current
-// stage with zero letterbox bars, falling back to 2.2 when the stage or frame
-// size is unavailable or already nearly matches the screen aspect (<= 1.15).
+func (v *desktopView) fitScreenZoomLevelForStage(stage ui.Rect) float64 {
+	macW, macH := v.macLogicalSizeForComfort()
+	return v.comfortZoomLevelForStage(stage, macW, macH)
+}
+
+// fitScreenZoomLevel computes the zero-letterbox comfort zoom ratio for the
+// current stage, falling back to 2.2 when the stage or frame size is missing
+// (or on large screens when the frame already nearly matches the stage aspect).
 func (v *desktopView) fitScreenZoomLevel() float64 {
 	return v.fitScreenZoomLevelForStage(v.stageRect())
 }
@@ -308,7 +391,9 @@ func (a *app) setLocalZoomCenteredWithLimit(scale, maxScale float64) {
 	}
 	target := min(maxScale, max(1, scale))
 	if target <= viewportPanThreshold {
+		v.userDismissedAutoZoom = true
 		a.resetDesktopViewport()
+		a.maybeSyncAutoZoomQuality()
 		a.refresh()
 		return
 	}
@@ -321,6 +406,7 @@ func (a *app) setLocalZoomCenteredWithLimit(scale, maxScale float64) {
 	v.cancelFallbackPinch()
 	v.followCursor = true
 	v.viewFitMode = false
+	v.userDismissedAutoZoom = false
 	v.lastFitStage = ui.Rect{}
 	v.lastFitFrameW, v.lastFitFrameH = 0, 0
 	nx, ny := 0.5, 0.5
@@ -329,13 +415,62 @@ func (a *app) setLocalZoomCenteredWithLimit(scale, maxScale float64) {
 	}
 	x, y := v.centeredViewOffset(a.vpadStageRect(), target, nx, ny)
 	v.setViewport(target, x, y)
+	a.maybeSyncAutoZoomQuality()
 	a.refresh()
+}
+
+func (a *app) canAutoEnableComfortZoom() bool {
+	v := &a.desktop
+	return v.open &&
+		!v.isLargeScreen() &&
+		!a.prefs.ScreenZoomCustom &&
+		!v.userDismissedAutoZoom &&
+		!v.viewFitMode &&
+		v.viewScale <= viewportPanThreshold &&
+		v.notice == "" &&
+		v.savedViewport == nil &&
+		!a.twoFinger.isPinching() &&
+		v.pinchIdleCancel == nil
+}
+
+func (a *app) maybeAutoEnableComfortZoomForStage(stage ui.Rect) bool {
+	if !a.canAutoEnableComfortZoom() {
+		return false
+	}
+	v := &a.desktop
+	frameW, frameH := v.frameSize()
+	if stage.W <= 0 || stage.H <= 0 || frameW <= 0 || frameH <= 0 {
+		return false
+	}
+	normStage := ui.Rect{W: stage.W, H: stage.H}
+	target := v.fitScreenZoomLevelForStage(normStage)
+	if target <= viewportPanThreshold {
+		return false
+	}
+	v.viewFitMode = true
+	v.followCursor = true
+	v.lastFitStage = normStage
+	v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+	nx, ny := 0.5, 0.5
+	if v.cursor.HasRemote {
+		nx, ny = v.cursor.PredX, v.cursor.PredY
+		v.hasResumeCursor = false
+	} else if v.hasResumeCursor {
+		nx, ny = v.resumeCursorX, v.resumeCursorY
+	}
+	x, y := v.centeredViewOffset(stage, target, nx, ny)
+	v.setViewport(target, x, y)
+	a.maybeSyncAutoZoomQuality()
+	return true
 }
 
 func (a *app) syncFitViewport() bool {
 	stage, ok := a.desktop.liveStageRect()
 	if !ok {
 		return false
+	}
+	if a.maybeAutoEnableComfortZoomForStage(stage) {
+		return true
 	}
 	return a.syncFitViewportForStage(stage)
 }
@@ -366,14 +501,18 @@ func (a *app) syncFitViewportForStage(stage ui.Rect) bool {
 	} else if v.hasResumeCursor {
 		v.keepCursorInComfortBox(stage, v.resumeCursorX, v.resumeCursorY)
 	}
+	a.maybeSyncAutoZoomQuality()
 	return true
 }
 
-// syncViewportForStage aligns either fit-screen zoom (recomputing fill ratio)
-// or custom zoom (keeping scale strictly unchanged while clamping offsets and
-// keeping the followed cursor inside the visible comfort box) when stage size
-// changes (e.g. keyboard open/close, rotation, or foreground resume).
+// syncViewportForStage auto-enables comfort zoom on phones when eligible and
+// aligns either fit-screen zoom (recomputing comfort fill ratio) or custom zoom
+// (keeping scale strictly unchanged while clamping offsets and keeping the
+// followed cursor inside the visible comfort box) when stage size changes.
 func (a *app) syncViewportForStage(stage ui.Rect) bool {
+	if a.maybeAutoEnableComfortZoomForStage(stage) {
+		return true
+	}
 	if a.syncFitViewportForStage(stage) {
 		return true
 	}
@@ -457,6 +596,7 @@ func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale floa
 
 func (v *desktopView) finishViewportPinch() {
 	if v.viewScale <= viewportSnapToOne {
+		v.userDismissedAutoZoom = true
 		v.clearSavedViewport()
 		v.resetViewport()
 	} else {
@@ -490,10 +630,12 @@ func (a *app) handlePinchFallback(p ui.Pinch, now time.Time) {
 	v.pinchCenter = center
 	v.vpad.reset()
 	v.scaleViewport(stage, previous, center, max(1, v.viewScale)*scale)
+	a.maybeSyncAutoZoomQuality()
 	if schedule := a.blurAfterFn(nil); schedule != nil {
 		v.pinchIdleCancel = schedule(160*time.Millisecond, func() {
 			v.pinchIdleCancel = nil
 			v.finishViewportPinch()
+			a.maybeSyncAutoZoomQuality()
 		})
 	}
 }

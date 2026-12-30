@@ -40,10 +40,11 @@ func normalizeKeyboardHeight(raw string) string {
 }
 
 const (
-	screenQualityAuto   = "auto"
-	screenQualitySmooth = "smooth"
-	screenQualityHD     = "hd"
-	screenQualityUltra  = "ultra"
+	screenQualityAuto        = "auto"
+	screenQualitySmooth      = "smooth"
+	screenQualityHD          = "hd"
+	screenQualityUltra       = "ultra"
+	currentScreenZoomVersion = 2
 )
 
 const (
@@ -81,6 +82,7 @@ type preferences struct {
 	ScreenZoom                float64 `json:"screenZoom,omitempty"`
 	ScreenZoomLevel           float64 `json:"screenZoomLevel,omitempty"`
 	ScreenZoomCustom          bool    `json:"screenZoomCustom,omitempty"`
+	ScreenZoomVersion         int     `json:"screenZoomVersion,omitempty"`
 	ScreenQuality             string  `json:"screenQuality,omitempty"`
 	ScreenTransport           string  `json:"screenTransport,omitempty"`
 	KeepAlive                 bool    `json:"keepAlive"`
@@ -128,7 +130,14 @@ func decodePreferences(data []byte) preferences {
 	defaults := preferences{FullscreenVirtualTrackpad: true, Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
+		defaults.ScreenZoomVersion = currentScreenZoomVersion
 		return defaults
+	}
+	if prefs.ScreenZoomVersion < currentScreenZoomVersion {
+		if prefs.ScreenZoomCustom && math.Abs(prefs.ScreenZoomLevel-1.6) < 0.05 {
+			prefs.ScreenZoomCustom = false
+		}
+		prefs.ScreenZoomVersion = currentScreenZoomVersion
 	}
 	if prefs.Theme != "dark" && prefs.Theme != "light" {
 		prefs.Theme = "auto"
@@ -171,6 +180,7 @@ func (remote *app) savePreferences() {
 	remote.prefs.KeyboardHeight = normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
 	remote.prefs.ScreenQuality = normalizeScreenQuality(remote.prefs.ScreenQuality)
 	remote.prefs.ScreenTransport = normalizeScreenTransport(remote.prefs.ScreenTransport)
+	remote.prefs.ScreenZoomVersion = currentScreenZoomVersion
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
@@ -531,6 +541,7 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 			to := remote.vpadLocalFromWindow(cx, cy)
 			v.vpad.reset()
 			v.scaleViewport(stage, from, to, action.previewZoom)
+			remote.maybeSyncAutoZoomQuality()
 		case twoFingerActionScroll:
 			if remote.twoFinger.localPan {
 				if arbitrating {
@@ -570,6 +581,7 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 			remote.pad.twoFingers(point{}, true)
 		case twoFingerActionPinchEnd:
 			v.finishViewportPinch()
+			remote.maybeSyncAutoZoomQuality()
 		case twoFingerActionScrollEnd:
 			if remote.twoFinger.localPan {
 				return
@@ -587,6 +599,7 @@ func (remote *app) handleTwoFingerGesture(now time.Time, phase string, cx, cy, s
 func (remote *app) cancelTwoFingerGesture(now time.Time) {
 	if remote.twoFinger.isPinching() {
 		remote.desktop.finishViewportPinch()
+		remote.maybeSyncAutoZoomQuality()
 	}
 	remote.twoFinger.end(now, true)
 }

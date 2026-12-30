@@ -243,16 +243,21 @@ func cursorScreenPoint(frame ui.Rect, nx, ny float64, lens *domain.ScreenCursorL
 }
 
 func (a *app) activeDisplayLogicalSize() (float64, float64) {
-	// Prefer the active display's logical point dimensions when available so
-	// Retina 2x encoded pixel sizes never skew cursor prediction step lengths.
+	// Prefer the active display's explicit logical point dimensions when reported
+	// by newer Macs; fall back to pixel dimensions with >2200 halving for legacy hosts.
 	for _, d := range a.desktop.state.Displays {
-		if d.Active && d.Width > 0 && d.Height > 0 {
-			w, h := float64(d.Width), float64(d.Height)
-			if max(w, h) > 2200 {
-				w /= 2
-				h /= 2
+		if d.Active {
+			if d.LogicalWidth > 0 && d.LogicalHeight > 0 {
+				return float64(d.LogicalWidth), float64(d.LogicalHeight)
 			}
-			return w, h
+			if d.Width > 0 && d.Height > 0 {
+				w, h := float64(d.Width), float64(d.Height)
+				if max(w, h) > 2200 {
+					w /= 2
+					h /= 2
+				}
+				return w, h
+			}
 		}
 	}
 	if a.pad.screen.x > 0 && a.pad.screen.y > 0 {

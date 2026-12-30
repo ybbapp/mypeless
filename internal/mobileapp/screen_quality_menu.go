@@ -233,10 +233,12 @@ func (a *app) sendScreenQuality(maxEdge int) {
 	// Keep the remote floating magnifier disabled; zooming is handled locally by the viewport.
 	follow := false
 	manual := a.isManualScreenQuality()
-	a.pad.send(command{
+	if a.pad.send(command{
 		Type: "screen", Action: "zoom", MaxEdge: maxEdge, ManualQuality: &manual,
 		Zoom: 1, Follow: &follow,
-	})
+	}) {
+		a.desktop.lastSentMaxEdge = maxEdge
+	}
 }
 
 // readScreenMetricsForHUD adapts live screen telemetry from u47's

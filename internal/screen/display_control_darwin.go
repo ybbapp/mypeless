@@ -128,15 +128,21 @@ func (service *streamer) listDisplaysLocked(activeID uint32) []domain.ScreenDisp
 			name = "内屏"
 		}
 		pw, ph := displayPixelSize(d.ID, int(d.Bounds.Width), int(d.Bounds.Height))
+		var lw, lh int
+		if d.Bounds.Width > 0 && d.Bounds.Height > 0 {
+			lw, lh = int(d.Bounds.Width), int(d.Bounds.Height)
+		}
 		out = append(out, domain.ScreenDisplay{
-			ID:      d.ID,
-			Name:    name,
-			Main:    d.ID == mainID,
-			Builtin: builtin,
-			Enabled: true,
-			Active:  activeID != 0 && d.ID == activeID,
-			Width:   pw,
-			Height:  ph,
+			ID:            d.ID,
+			Name:          name,
+			Main:          d.ID == mainID,
+			Builtin:       builtin,
+			Enabled:       true,
+			Active:        activeID != 0 && d.ID == activeID,
+			Width:         pw,
+			Height:        ph,
+			LogicalWidth:  lw,
+			LogicalHeight: lh,
 		})
 	}
 	for id, saved := range service.disabledDisplays {

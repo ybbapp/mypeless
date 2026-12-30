@@ -1,6 +1,8 @@
 package screen
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +110,47 @@ func TestCloneCursorLensIsolation(t *testing.T) {
 	orig.SrcX = 0.9
 	if cp.SrcX != 0.1 {
 		t.Fatalf("clone mutated with original: got SrcX=%v", cp.SrcX)
+	}
+}
+
+func TestScreenDisplayLogicalDimensionsJSONCompat(t *testing.T) {
+	hiDPI := domain.ScreenDisplay{
+		ID:            1,
+		Name:          "内屏",
+		Main:          true,
+		Builtin:       true,
+		Enabled:       true,
+		Active:        true,
+		Width:         3840,
+		Height:        2160,
+		LogicalWidth:  1920,
+		LogicalHeight: 1080,
+	}
+	data, err := json.Marshal(hiDPI)
+	if err != nil {
+		t.Fatalf("marshal hiDPI display: %v", err)
+	}
+	var decoded domain.ScreenDisplay
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal hiDPI display: %v", err)
+	}
+	if decoded.LogicalWidth != 1920 || decoded.LogicalHeight != 1080 || decoded.Width != 3840 || decoded.Height != 2160 {
+		t.Fatalf("unexpected round-trip display: %+v", decoded)
+	}
+
+	legacy := domain.ScreenDisplay{ID: 2, Name: "屏1", Enabled: true, Width: 2560, Height: 1440}
+	legacyBytes, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy display: %v", err)
+	}
+	if strings.Contains(string(legacyBytes), "logicalWidth") || strings.Contains(string(legacyBytes), "logicalHeight") {
+		t.Fatalf("zero logical dimensions must be omitted for backward compat: %s", string(legacyBytes))
+	}
+	var legacyDecoded domain.ScreenDisplay
+	if err := json.Unmarshal(legacyBytes, &legacyDecoded); err != nil {
+		t.Fatalf("unmarshal legacy display: %v", err)
+	}
+	if legacyDecoded.LogicalWidth != 0 || legacyDecoded.LogicalHeight != 0 {
+		t.Fatalf("expected zero logical dimensions for legacy host, got %+v", legacyDecoded)
 	}
 }

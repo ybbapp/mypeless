@@ -334,20 +334,46 @@ func TestActiveDisplayLogicalSizeAvoidsRetinaEncodedPixelDrift(t *testing.T) {
 	a := newApp(nil, func(command) bool { return true })
 	a.pad.screen = point{0, 0}
 
-	// Active display reports 2880x1800 Retina dimensions -> normalized to logical 1440x900.
+	// Explicit LogicalWidth/LogicalHeight takes precedence over pixel dimensions (4K HiDPI 1920x1080).
 	a.desktop.state = screenState{
-		Width:  2880,
-		Height: 1800,
+		Width:  3840,
+		Height: 2160,
 		Displays: []domain.ScreenDisplay{
-			{ID: 1, Name: "Built-in", Active: true, Enabled: true, Width: 1512, Height: 982},
+			{ID: 1, Name: "4K HiDPI", Active: true, Enabled: true, Width: 3840, Height: 2160, LogicalWidth: 1920, LogicalHeight: 1080},
 		},
 	}
 	w, h := a.activeDisplayLogicalSize()
+	if w != 1920 || h != 1080 {
+		t.Fatalf("expected explicit logical size 1920x1080, got %.0fx%.0f", w, h)
+	}
+
+	// Native logical 2560x1440 must NOT be mis-halved when LogicalWidth/LogicalHeight is reported.
+	a.desktop.state.Displays = []domain.ScreenDisplay{
+		{ID: 1, Name: "2K External", Active: true, Enabled: true, Width: 2560, Height: 1440, LogicalWidth: 2560, LogicalHeight: 1440},
+	}
+	w, h = a.activeDisplayLogicalSize()
+	if w != 2560 || h != 1440 {
+		t.Fatalf("expected explicit logical size 2560x1440, got %.0fx%.0f", w, h)
+	}
+
+	// Legacy Mac without LogicalWidth/LogicalHeight falls back to Width/Height (with >2200 halving).
+	a.desktop.state.Displays = []domain.ScreenDisplay{
+		{ID: 1, Name: "Built-in", Active: true, Enabled: true, Width: 1512, Height: 982},
+	}
+	w, h = a.activeDisplayLogicalSize()
 	if w != 1512 || h != 982 {
-		t.Fatalf("expected active display logical size 1512x982, got %.0fx%.0f", w, h)
+		t.Fatalf("expected active display fallback size 1512x982, got %.0fx%.0f", w, h)
+	}
+	a.desktop.state.Displays = []domain.ScreenDisplay{
+		{ID: 1, Name: "Legacy Retina", Active: true, Enabled: true, Width: 2880, Height: 1800},
+	}
+	w, h = a.activeDisplayLogicalSize()
+	if w != 1440 || h != 900 {
+		t.Fatalf("expected legacy Retina display halved to 1440x900, got %.0fx%.0f", w, h)
 	}
 
 	// When Displays is empty and pad.screen is unset, Retina encoded >2200 is halved rather than mixing 2x pixels.
+	a.desktop.state.Width, a.desktop.state.Height = 2880, 1800
 	a.desktop.state.Displays = nil
 	w, h = a.activeDisplayLogicalSize()
 	if w != 1440 || h != 900 {

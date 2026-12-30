@@ -27,14 +27,16 @@ type ScreenClientStats struct {
 }
 
 type ScreenDisplay struct {
-	ID      uint32 `json:"id"`
-	Name    string `json:"name"`
-	Main    bool   `json:"main,omitempty"`
-	Builtin bool   `json:"builtin,omitempty"`
-	Enabled bool   `json:"enabled"`
-	Active  bool   `json:"active,omitempty"`
-	Width   int    `json:"width,omitempty"`
-	Height  int    `json:"height,omitempty"`
+	ID            uint32 `json:"id"`
+	Name          string `json:"name"`
+	Main          bool   `json:"main,omitempty"`
+	Builtin       bool   `json:"builtin,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	Active        bool   `json:"active,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	LogicalWidth  int    `json:"logicalWidth,omitempty"`
+	LogicalHeight int    `json:"logicalHeight,omitempty"`
 }
 
 type ScreenStreamStatus struct {

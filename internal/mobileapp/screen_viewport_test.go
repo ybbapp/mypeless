@@ -448,7 +448,7 @@ func TestViewportResetAcrossFullscreenLayouts(t *testing.T) {
 			a := v.remote
 			d := &a.desktop
 			v.bounds("缩放")
-			v.bounds("满屏")
+			v.bounds("适应")
 			if _, ok := v.Find("还原"); ok {
 				t.Fatal("default viewport should show 缩放, not 还原")
 			}
@@ -507,17 +507,19 @@ func TestDualZoomButtonsLocalAcrossAllFourLayouts(t *testing.T) {
 			d := &a.desktop
 			v.messages = nil
 
-			// 1. Tap "缩放" -> local fit zoom centered on cursor, toggle button switches to "还原", 0 action:"zoom".
+			// 1. Tablets start at 1x -> tap "缩放" to enter fit zoom. Phones auto-enter comfort fit zoom.
 			wantFit := d.fitScreenZoomLevel()
-			v.click("缩放")
+			if tc.tablet {
+				v.click("缩放")
+			}
 			if d.viewScale != wantFit || !d.viewFitMode || a.prefs.ScreenZoomCustom || !d.followCursor || d.zoom > 1.01 {
 				t.Fatalf("expected fit (%g) local follow, got scale=%g fitMode=%v custom=%v follow=%v loupe=%g", wantFit, d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom, d.followCursor, d.zoom)
 			}
 			v.bounds("还原")
-			v.bounds("满屏")
+			v.bounds("适应")
 
-			// 2. Tap "满屏" -> cycles to 1.6x custom, stays centered, 0 action:"zoom".
-			v.click("满屏")
+			// 2. Tap "适应" while in fit mode -> cycles to 1.6x custom, stays centered, 0 action:"zoom".
+			v.click("适应")
 			if d.viewScale != 1.6 || d.viewFitMode || !a.prefs.ScreenZoomCustom || !d.followCursor {
 				t.Fatalf("expected 1.6x custom follow, got scale=%g fitMode=%v custom=%v follow=%v", d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom, d.followCursor)
 			}
@@ -555,7 +557,7 @@ func TestDualZoomButtonsLocalAcrossAllFourLayouts(t *testing.T) {
 				t.Fatalf("expected wrap back to fit (%g), got scale=%g fitMode=%v custom=%v follow=%v", wantFit, d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom, d.followCursor)
 			}
 			v.bounds("还原")
-			v.bounds("满屏")
+			v.bounds("适应")
 			// 7. Tap "还原" button -> resets locally to 1x while keeping fit mode selected.
 			v.click("还原")
 			if d.viewScale != 1 || d.viewOffsetX != 0 || d.viewOffsetY != 0 || d.followCursor || a.prefs.ScreenZoomCustom {
@@ -696,7 +698,6 @@ func TestExportZoomCursorFollowScreenshots(t *testing.T) {
 	vp.remote.desktop.bitmap = makeBitmap(1280, 800)
 	vp.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1280,"height":800,"fps":60,"zoom":1,"follow":false}`)
 	vp.message(`{"type":"screen-cursor","displayId":1,"x":0.25,"y":0.30,"visible":true,"shape":"arrow"}`)
-	vp.click("缩放")
 	vp.Frame()
 	save(vp, "03-phone-portrait-2.2x.png")
 }
@@ -708,11 +709,11 @@ func TestFitScreenZoomLevelBounds(t *testing.T) {
 		frameW, frameH int
 		want           float64
 	}{
-		{"portrait phone 16:9 zero-bar fill", 390, 620, 1920, 1080, 2.83},
-		{"portrait phone 1600x900 rounds up", 360, 640, 1600, 900, 3.17},
-		{"near 16:9 landscape falls back", 1280, 720, 1920, 1080, 2.2},
+		{"portrait phone 16:9 comfort reading wins over fill", 390, 620, 1920, 1080, 3.08},
+		{"portrait phone 1600x900 fill wins over comfort", 360, 640, 1600, 900, 3.17},
+		{"near 16:9 tablet landscape falls back", 1280, 720, 1920, 1080, 2.2},
 		{"ipad 16:10 fill <= 1.15 falls back", 1133, 744, 2560, 1600, 2.2},
-		{"exact 1.15 threshold falls back", 1150, 1150, 1150, 1000, 2.2},
+		{"exact 1.15 threshold on large screen falls back", 1150, 1150, 1150, 1000, 2.2},
 		{"just above 1.15 uses fit rounded up", 1200, 1000, 1200, 833, 1.21},
 		{"ultra tall phone fills beyond 4x", 300, 1000, 1920, 1080, 5.93},
 		{"super ultrawide 32:9 fills beyond 4x", 390, 620, 5120, 1440, 5.66},
@@ -747,12 +748,11 @@ func TestFitZoomPinchShowsMeasuredRatioThenCyclesCustom(t *testing.T) {
 	stage := v.bounds("桌面画面")
 	cx, cy := float64(stage.Center().X), float64(stage.Center().Y)
 
-	// Start in fit mode on portrait phone.
-	v.click("缩放")
+	// Phone auto-enters comfort fit mode when frame arrives.
 	if !d.viewFitMode || a.prefs.ScreenZoomCustom {
 		t.Fatalf("expected fit mode active, got fitMode=%v custom=%v", d.viewFitMode, a.prefs.ScreenZoomCustom)
 	}
-	v.bounds("满屏")
+	v.bounds("适应")
 
 	// Two-finger pinch to 1.9x (clearly away from fit ratio) displays measured "1.9×".
 	now := a.now()
@@ -803,16 +803,14 @@ func TestFitZoomAdaptsOnRotationAndDisplayChange(t *testing.T) {
 	a := v.remote
 	d := &a.desktop
 
-	// Enter fit zoom in portrait.
-	v.click("缩放")
-	v.Frame()
+	// Phone auto-enters comfort fit zoom in portrait.
 	portraitFit := d.viewScale
 	if !d.viewFitMode || portraitFit <= 1.15 {
 		t.Fatalf("expected portrait fit zoom > 1.15, got scale=%g fitMode=%v", portraitFit, d.viewFitMode)
 	}
-	v.bounds("满屏")
+	v.bounds("适应")
 
-	// Rotate to landscape (near-16:9 stage -> fallback 2.2x) while cursor stays in comfort box.
+	// Rotate to landscape (comfort reading density 1.65) while cursor stays in comfort box.
 	v.Resize(844, 390)
 	v.Frame()
 	v.Frame()
@@ -990,8 +988,6 @@ func TestExportFitZoomFillScreenshots(t *testing.T) {
 			v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":` +
 				itoa(tc.frameW) + `,"height":` + itoa(tc.frameH) + `,"fps":60,"zoom":1,"follow":false}`)
 			v.Frame()
-			v.click("缩放")
-			v.Frame()
 			stage := v.bounds("桌面画面")
 			frame := v.remote.desktop.viewportFrameRect(stage)
 			assertStageFullyCovered(t, frame, stage, tc.name)
@@ -1114,15 +1110,13 @@ func TestKeyboardTogglePreservesCustomAndFitZoom(t *testing.T) {
 		a := v.remote
 		d := &a.desktop
 
-		v.click("缩放")
-		v.Frame()
 		fullStage := v.bounds("桌面画面")
 		fullFit := d.viewScale
 		if !d.viewFitMode || math.Abs(fullFit-d.fitScreenZoomLevelForStage(fullStage)) > 0.01 {
 			t.Fatalf("expected fit mode active at %g, got scale=%g fit=%v", d.fitScreenZoomLevelForStage(fullStage), fullFit, d.viewFitMode)
 		}
 
-		// Open keyboard -> stays in fit mode and recomputes fill for shorter stage.
+		// Open keyboard -> stays in fit mode and keeps identical comfort reading scale without shrinking.
 		a.setComposerMode("keyboard", true)
 		a.builtinKbdHeight.Set(260)
 		v.Frame()
@@ -1131,6 +1125,9 @@ func TestKeyboardTogglePreservesCustomAndFitZoom(t *testing.T) {
 		wantKbdFit := d.fitScreenZoomLevelForStage(kbdStage)
 		if !d.viewFitMode || math.Abs(d.viewScale-wantKbdFit) > 0.01 {
 			t.Fatalf("expected fit zoom to adapt to keyboard stage %g, got scale=%g fit=%v", wantKbdFit, d.viewScale, d.viewFitMode)
+		}
+		if math.Abs(d.viewScale-fullFit) > 0.01 {
+			t.Fatalf("opening keyboard in portrait must not shrink comfort reading zoom: full=%g kbd=%g", fullFit, d.viewScale)
 		}
 		assertStageFullyCovered(t, d.viewportFrameRect(kbdStage), kbdStage, "fit with keyboard open")
 
@@ -1166,11 +1163,9 @@ func TestBackgroundResumeRestoresFitAndCustomZoom(t *testing.T) {
 
 	t.Run("fit mode resumes from background", func(t *testing.T) {
 		v, a, d := setup(t)
-		v.click("缩放")
-		v.Frame()
 		wantFit := d.viewScale
 		if !d.viewFitMode || wantFit <= viewportPanThreshold {
-			t.Fatalf("expected fit mode > 1, got scale=%g fit=%v", wantFit, d.viewFitMode)
+			t.Fatalf("expected auto fit mode > 1, got scale=%g fit=%v", wantFit, d.viewFitMode)
 		}
 
 		// Background -> closes screen but keeps savedViewport.
@@ -1264,7 +1259,548 @@ func TestBackgroundResumeRestoresFitAndCustomZoom(t *testing.T) {
 		}
 		a.startScreen()
 		if d.viewScale != 1 || d.viewFitMode {
-			t.Fatalf("after exitScreenToHome, startScreen should start at 1x: scale=%g fit=%v", d.viewScale, d.viewFitMode)
+			t.Fatalf("after exitScreenToHome, startScreen should start at 1x before live frame: scale=%g fit=%v", d.viewScale, d.viewFitMode)
 		}
 	})
+}
+
+func TestComfortZoomLevelForStageMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		viewportW      float32
+		viewportH      float32
+		stage          ui.Rect
+		frameW, frameH int
+		macW, macH     float64
+		wantScale      float64
+		wantMinPhonePt float64
+		wantMaxPhonePt float64
+		checkZeroBar   bool
+	}{
+		{
+			name: "iPhone 17 portrait 1920x1080",
+			viewportW: 402, viewportH: 874, stage: ui.Rect{W: 390, H: 542},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 3.08, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone 17 portrait keyboard open 1920x1080 (no shrink)",
+			viewportW: 402, viewportH: 874, stage: ui.Rect{W: 390, H: 256},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 3.08, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone 17 landscape 1920x1080",
+			viewportW: 874, viewportH: 402, stage: ui.Rect{W: 677, H: 381},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 1.72, wantMinPhonePt: 7.7, wantMaxPhonePt: 8.1, checkZeroBar: true,
+		},
+		{
+			name: "iPhone 17 portrait vertical display 1080x1920",
+			viewportW: 402, viewportH: 874, stage: ui.Rect{W: 390, H: 542},
+			frameW: 1080, frameH: 1920, macW: 1080, macH: 1920,
+			wantScale: 2.22, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone 17 portrait 2560x1440",
+			viewportW: 402, viewportH: 874, stage: ui.Rect{W: 390, H: 542},
+			frameW: 2560, frameH: 1440, macW: 2560, macH: 1440,
+			wantScale: 4.11, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone 17 portrait 1440x900",
+			viewportW: 402, viewportH: 874, stage: ui.Rect{W: 390, H: 542},
+			frameW: 1440, frameH: 900, macW: 1440, macH: 900,
+			wantScale: 2.31, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone SE portrait keyboard open 1920x1080 stays readable",
+			viewportW: 375, viewportH: 667, stage: ui.Rect{W: 363, H: 165},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 4.10, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPhone SE portrait 1920x1080",
+			viewportW: 375, viewportH: 667, stage: ui.Rect{W: 363, H: 410},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 3.31, wantMinPhonePt: 7.9, wantMaxPhonePt: 8.3, checkZeroBar: true,
+		},
+		{
+			name: "iPad landscape keeps 2.2x fallback on near-aspect stage",
+			viewportW: 1133, viewportH: 744, stage: ui.Rect{W: 1133, H: 744},
+			frameW: 2560, frameH: 1600, macW: 1280, macH: 800,
+			wantScale: 2.20, checkZeroBar: false,
+		},
+		{
+			name: "iPad landscape fills cleanly when fill > 1.15",
+			viewportW: 1133, viewportH: 744, stage: ui.Rect{W: 980, H: 680},
+			frameW: 1920, frameH: 1080, macW: 1920, macH: 1080,
+			wantScale: 1.24, checkZeroBar: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := desktopView{
+				viewportW: tc.viewportW,
+				viewportH: tc.viewportH,
+				state: screenState{
+					Width:  tc.frameW,
+					Height: tc.frameH,
+					Displays: []domain.ScreenDisplay{{
+						ID: 1, Active: true, Enabled: true,
+						Width: tc.frameW, Height: tc.frameH,
+						LogicalWidth: int(tc.macW), LogicalHeight: int(tc.macH),
+					}},
+				},
+			}
+			got := d.comfortZoomLevelForStage(tc.stage, tc.macW, tc.macH)
+			if math.Abs(got-tc.wantScale) > 0.005 {
+				t.Fatalf("comfortZoomLevelForStage = %.2f, want %.2f", got, tc.wantScale)
+			}
+			if viaFit := d.fitScreenZoomLevelForStage(tc.stage); math.Abs(viaFit-got) > 0.005 {
+				t.Fatalf("fitScreenZoomLevelForStage = %.2f, want %.2f", viaFit, got)
+			}
+			d.setViewport(got, 0, 0)
+			frame := d.viewportFrameRect(tc.stage)
+			if tc.checkZeroBar {
+				assertStageFullyCovered(t, frame, tc.stage, tc.name)
+				if tc.wantMaxPhonePt > 0 {
+					// Equivalent rendered size of 13pt Mac system text on phone.
+					mac13PhonePt := 13.0 * (float64(frame.W) / tc.macW)
+					if mac13PhonePt < tc.wantMinPhonePt || mac13PhonePt > tc.wantMaxPhonePt {
+						t.Fatalf("13pt Mac text rendered at %.2fpt on phone, want [%.2f, %.2f]", mac13PhonePt, tc.wantMinPhonePt, tc.wantMaxPhonePt)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFitButtonAt1xEntersComfortFitNot16x(t *testing.T) {
+	v := render(t, nil)
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":3840,"height":2160,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.Frame()
+	a := v.remote
+	d := &a.desktop
+
+	stage := v.bounds("桌面画面")
+	wantFit := d.fitScreenZoomLevelForStage(stage)
+	if !d.viewFitMode || math.Abs(d.viewScale-wantFit) > 0.01 || wantFit < 2.5 {
+		t.Fatalf("expected phone auto comfort fit >=2.5x (%g), got scale=%g fitMode=%v", wantFit, d.viewScale, d.viewFitMode)
+	}
+
+	// Reset to 1x, then click "适应" -> MUST enter comfort fit (NOT 1.6x custom!).
+	v.click("还原")
+	if d.viewScale != 1 || d.viewFitMode || a.prefs.ScreenZoomCustom {
+		t.Fatalf("expected reset to 1x fit-default, got scale=%g fit=%v custom=%v", d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom)
+	}
+	v.click("适应")
+	if !d.viewFitMode || a.prefs.ScreenZoomCustom || math.Abs(d.viewScale-wantFit) > 0.01 {
+		t.Fatalf("clicking 适应 at 1x must enter comfort fit (%g), got scale=%g fit=%v custom=%v", wantFit, d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom)
+	}
+
+	// Only clicking "适应" while already in fit zoom enters custom 1.6x cycle.
+	v.click("适应")
+	if d.viewFitMode || !a.prefs.ScreenZoomCustom || d.viewScale != 1.6 || a.prefs.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("clicking 适应 while in fit mode must enter custom 1.6x v2, got scale=%g fit=%v custom=%v ver=%d", d.viewScale, d.viewFitMode, a.prefs.ScreenZoomCustom, a.prefs.ScreenZoomVersion)
+	}
+}
+
+func TestPhoneAutoEnablesComfortZoomAndRespectsDismissOnResume(t *testing.T) {
+	v := render(t, nil)
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.Frame()
+	a := v.remote
+	d := &a.desktop
+
+	// 1. Auto-enabled on entry.
+	stage := v.bounds("桌面画面")
+	wantFit := d.fitScreenZoomLevelForStage(stage)
+	if !d.viewFitMode || math.Abs(d.viewScale-wantFit) > 0.01 {
+		t.Fatalf("expected phone auto-comfort zoom %g, got scale=%g fit=%v", wantFit, d.viewScale, d.viewFitMode)
+	}
+
+	// 2. Explicit reset ("还原") -> background hide -> foreground resume stays at 1x!
+	v.click("还原")
+	if d.viewScale != 1 || !d.userDismissedAutoZoom {
+		t.Fatalf("expected reset to set userDismissedAutoZoom=true, got scale=%g dismissed=%v", d.viewScale, d.userDismissedAutoZoom)
+	}
+	a.handleHide()
+	a.backgrounded = false
+	a.resetAutoOpenOnForeground()
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.Frame()
+	if d.viewScale != 1 || d.viewFitMode {
+		t.Fatalf("foreground resume after manual reset must stay 1x, got scale=%g fit=%v", d.viewScale, d.viewFitMode)
+	}
+
+	// 3. Exiting to home and re-entering desktop clears dismissal and auto-enables comfort zoom again.
+	a.exitScreenToHome(false)
+	if d.userDismissedAutoZoom {
+		t.Fatal("exitScreenToHome must clear userDismissedAutoZoom")
+	}
+	a.openScreen()
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.Frame()
+	if !d.viewFitMode || math.Abs(d.viewScale-wantFit) > 0.01 {
+		t.Fatalf("re-entering desktop from home must auto-enable comfort zoom %g, got scale=%g fit=%v", wantFit, d.viewScale, d.viewFitMode)
+	}
+
+	// 4. iPad stays at 1.0x on entry.
+	ipad := renderIPadFullscreen(t, nil)
+	ipad.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+	ipad.Frame()
+	if ipad.remote.desktop.viewScale != 1 || ipad.remote.desktop.viewFitMode {
+		t.Fatalf("iPad must start at 1x overview, got scale=%g fit=%v", ipad.remote.desktop.viewScale, ipad.remote.desktop.viewFitMode)
+	}
+}
+
+func TestScreenZoomVersionMigration(t *testing.T) {
+	// v0.3.210 polluted 1.6x without version -> reset to fit default, bump to v2.
+	p1 := decodePreferences([]byte(`{"screenZoomCustom":true,"screenZoomLevel":1.6}`))
+	if p1.ScreenZoomCustom || p1.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("legacy 1.6x trap must reset to fit default v2: %+v", p1)
+	}
+
+	// Explicit v1 polluted 1.6x -> reset to fit default, bump to v2.
+	p2 := decodePreferences([]byte(`{"screenZoomCustom":true,"screenZoomLevel":1.6,"screenZoomVersion":1}`))
+	if p2.ScreenZoomCustom || p2.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("v1 1.6x trap must reset to fit default v2: %+v", p2)
+	}
+
+	// Deliberate v2 1.6x choice -> preserved permanently.
+	p3 := decodePreferences([]byte(`{"screenZoomCustom":true,"screenZoomLevel":1.6,"screenZoomVersion":2}`))
+	if !p3.ScreenZoomCustom || p3.ScreenZoomLevel != 1.6 || p3.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("deliberate v2 1.6x choice must be preserved: %+v", p3)
+	}
+
+	// Non-1.6x legacy custom level (e.g. 3.0x) -> preserved while bumping version to v2.
+	p4 := decodePreferences([]byte(`{"screenZoomCustom":true,"screenZoomLevel":3.0}`))
+	if !p4.ScreenZoomCustom || p4.ScreenZoomLevel != 3.0 || p4.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("legacy custom 3.0x must be preserved while upgrading version: %+v", p4)
+	}
+
+	// Corrupt JSON returns defaults with currentScreenZoomVersion.
+	p5 := decodePreferences([]byte(`{invalid`))
+	if p5.ScreenZoomCustom || p5.ScreenZoomVersion != currentScreenZoomVersion {
+		t.Fatalf("corrupt prefs should return clean v2 defaults: %+v", p5)
+	}
+}
+
+func TestAutoZoomUnlocks3200MaxEdgeWithDedupe(t *testing.T) {
+	v, _ := renderWithBuiltinKeyboard(t, func(a *app) {
+		a.prefs.ScreenQuality = screenQualityAuto
+		a.desktop.videoCaps = mobileVideoCaps{PixelLongEdge: 2622}
+		a.desktop.videoCapsLoaded = true
+	})
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	a := v.remote
+
+	// Initial start on Retina phone at 1x requests 2560.
+	start := v.last()
+	if start.Action != "start" || start.MaxEdge != 2560 {
+		t.Fatalf("expected Retina phone auto start maxEdge=2560, got %+v", start)
+	}
+	v.messages = nil
+
+	// First 1920x1080 frame triggers auto comfort zoom (~3x) -> sends ONE MaxEdge=3200 zoom command.
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.Frame()
+	zoomMsgs := func() []command {
+		var out []command
+		for _, m := range v.messages {
+			if m.Type == "screen" && m.Action == "zoom" {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	got := zoomMsgs()
+	if len(got) != 1 || got[0].MaxEdge != 3200 || got[0].Zoom != 1 || got[0].Follow == nil || *got[0].Follow || got[0].ManualQuality == nil || *got[0].ManualQuality {
+		t.Fatalf("expected single auto zoom maxEdge=3200 manual=false zoom=1 follow=false, got %+v", got)
+	}
+
+	// Opening keyboard keeps >=1.5x -> 0 duplicate messages.
+	v.messages = nil
+	a.setComposerMode("keyboard", true)
+	a.builtinKbdHeight.Set(260)
+	v.Frame()
+	v.Frame()
+	if dup := zoomMsgs(); len(dup) != 0 {
+		t.Fatalf("expected 0 duplicate zoom quality commands while zoomed, got %+v", dup)
+	}
+
+	// Reset to 1x -> drops back to MaxEdge=2560 exactly once.
+	v.messages = nil
+	v.click("还原")
+	got = zoomMsgs()
+	if len(got) != 1 || got[0].MaxEdge != 2560 || got[0].Zoom != 1 || got[0].Follow == nil || *got[0].Follow || got[0].ManualQuality == nil || *got[0].ManualQuality {
+		t.Fatalf("expected single reset zoom maxEdge=2560 manual=false zoom=1 follow=false, got %+v", got)
+	}
+
+	// Compact/unknown phone (PixelLongEdge < 2400) never upgrades beyond 1920 when zoomed.
+	v2 := render(t, func(a *app) {
+		a.prefs.ScreenQuality = screenQualityAuto
+		a.desktop.videoCaps = mobileVideoCaps{PixelLongEdge: 1334}
+		a.desktop.videoCapsLoaded = true
+	})
+	v2.Resize(375, 667)
+	v2.Frame()
+	v2.message(availableScreen)
+	v2.messages = nil
+	v2.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+	v2.Frame()
+	if len(v2.messages) != 0 {
+		t.Fatalf("compact phone must stay at 1920 with 0 zoom quality messages, got %+v", v2.messages)
+	}
+}
+
+func TestExportComfortZoomU120Screenshots(t *testing.T) {
+	dir := os.Getenv("COMFORT_ZOOM_SCREENSHOTS")
+	if dir == "" {
+		t.Skip("set COMFORT_ZOOM_SCREENSHOTS to export u120 screenshots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Crisp 5x7 ASCII glyph bitmap for realistic macOS UI mockup text.
+	glyphs := map[rune][7]string{
+		'A': {"01110", "10001", "10001", "11111", "10001", "10001", "10001"},
+		'B': {"11110", "10001", "10001", "11110", "10001", "10001", "11110"},
+		'C': {"01110", "10001", "10000", "10000", "10000", "10001", "01110"},
+		'D': {"11110", "10001", "10001", "10001", "10001", "10001", "11110"},
+		'E': {"11111", "10000", "10000", "11110", "10000", "10000", "11111"},
+		'F': {"11111", "10000", "10000", "11110", "10000", "10000", "10000"},
+		'G': {"01110", "10001", "10000", "10111", "10001", "10001", "01110"},
+		'H': {"10001", "10001", "10001", "11111", "10001", "10001", "10001"},
+		'I': {"01110", "00100", "00100", "00100", "00100", "00100", "01110"},
+		'K': {"10001", "10010", "10100", "11000", "10100", "10010", "10001"},
+		'L': {"10000", "10000", "10000", "10000", "10000", "10000", "11111"},
+		'M': {"10001", "11011", "10101", "10101", "10001", "10001", "10001"},
+		'N': {"10001", "11001", "10101", "10011", "10001", "10001", "10001"},
+		'O': {"01110", "10001", "10001", "10001", "10001", "10001", "01110"},
+		'P': {"11110", "10001", "10001", "11110", "10000", "10000", "10000"},
+		'R': {"11110", "10001", "10001", "11110", "10100", "10010", "10001"},
+		'S': {"01111", "10000", "10000", "01110", "00001", "00001", "11110"},
+		'T': {"11111", "00100", "00100", "00100", "00100", "00100", "00100"},
+		'U': {"10001", "10001", "10001", "10001", "10001", "10001", "01110"},
+		'V': {"10001", "10001", "10001", "10001", "10001", "01010", "00100"},
+		'W': {"10001", "10001", "10001", "10101", "10101", "11011", "10001"},
+		'X': {"10001", "10001", "01010", "00100", "01010", "10001", "10001"},
+		'Y': {"10001", "10001", "01010", "00100", "00100", "00100", "00100"},
+		'Z': {"11111", "00001", "00010", "00100", "01000", "10000", "11111"},
+		'0': {"01110", "10011", "10101", "10101", "11001", "10001", "01110"},
+		'1': {"00100", "01100", "00100", "00100", "00100", "00100", "01110"},
+		'2': {"01110", "10001", "00001", "00110", "01000", "10000", "11111"},
+		'3': {"11110", "00001", "00001", "01110", "00001", "00001", "11110"},
+		'4': {"00010", "00110", "01010", "10010", "11111", "00010", "00010"},
+		'5': {"11111", "10000", "11110", "00001", "00001", "10001", "01110"},
+		'6': {"01110", "10000", "10000", "11110", "10001", "10001", "01110"},
+		'7': {"11111", "00001", "00010", "00100", "01000", "01000", "01000"},
+		'8': {"01110", "10001", "10001", "01110", "10001", "10001", "01110"},
+		'9': {"01110", "10001", "10001", "01111", "00001", "00001", "01110"},
+		'.': {"00000", "00000", "00000", "00000", "00000", "01100", "01100"},
+		':': {"00000", "01100", "01100", "00000", "01100", "01100", "00000"},
+		'-': {"00000", "00000", "00000", "11111", "00000", "00000", "00000"},
+		' ': {"00000", "00000", "00000", "00000", "00000", "00000", "00000"},
+	}
+	fillRect := func(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
+		b := img.Bounds()
+		x0, y0 = max(b.Min.X, x0), max(b.Min.Y, y0)
+		x1, y1 = min(b.Max.X, x1), min(b.Max.Y, y1)
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				img.SetRGBA(x, y, c)
+			}
+		}
+	}
+	drawText := func(img *image.RGBA, x, y, scale int, s string, c color.RGBA) {
+		cx := x
+		for _, r := range s {
+			if r >= 'a' && r <= 'z' {
+				r -= 32
+			}
+			g, ok := glyphs[r]
+			if !ok {
+				cx += 6 * scale
+				continue
+			}
+			for row := 0; row < 7; row++ {
+				for col := 0; col < 5; col++ {
+					if g[row][col] == '1' {
+						fillRect(img, cx+col*scale, y+row*scale, cx+(col+1)*scale, y+(row+1)*scale, c)
+					}
+				}
+			}
+			cx += 6 * scale
+		}
+	}
+	makeMacDesktop := func(w, h int) *ui.Bitmap {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		// Wallpaper gradient (deep slate-blue macOS aesthetic).
+		for y := 0; y < h; y++ {
+			t := float64(y) / float64(h)
+			r := uint8(24 + 34*t)
+			g := uint8(42 + 64*t)
+			b := uint8(82 + 94*t)
+			for x := 0; x < w; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
+		}
+		// Top menu bar.
+		fillRect(img, 0, 0, w, 28, color.RGBA{R: 18, G: 26, B: 44, A: 255})
+		drawText(img, 24, 7, 2, "FINDER  FILE  EDIT  VIEW  WINDOW  HELP", color.RGBA{R: 230, G: 238, B: 255, A: 255})
+		// Outer subtle frame border to make zero-letterbox verification unmistakable.
+		fillRect(img, 0, 0, w, 4, color.RGBA{R: 96, G: 165, B: 250, A: 255})
+		fillRect(img, 0, h-4, w, h, color.RGBA{R: 96, G: 165, B: 250, A: 255})
+		fillRect(img, 0, 0, 4, h, color.RGBA{R: 96, G: 165, B: 250, A: 255})
+		fillRect(img, w-4, 0, w, h, color.RGBA{R: 96, G: 165, B: 250, A: 255})
+
+		// Centered macOS editor window with 13pt-equivalent text (7*2 = 14px tall on 1920x1080 logical).
+		wx0, wy0, wx1, wy1 := 480, 140, 1440, 880
+		fillRect(img, wx0, wy0, wx1, wy1, color.RGBA{R: 248, G: 250, B: 252, A: 255})
+		fillRect(img, wx0, wy0, wx1, wy0+44, color.RGBA{R: 226, G: 232, B: 240, A: 255})
+		fillRect(img, wx0+18, wy0+15, wx0+32, wy0+29, color.RGBA{R: 239, G: 68, B: 68, A: 255})
+		fillRect(img, wx0+40, wy0+15, wx0+54, wy0+29, color.RGBA{R: 245, G: 158, B: 11, A: 255})
+		fillRect(img, wx0+62, wy0+15, wx0+76, wy0+29, color.RGBA{R: 34, G: 197, B: 94, A: 255})
+		drawText(img, wx0+104, wy0+15, 2, "MYPELESS MAC 1920X1080 EDITOR", color.RGBA{R: 30, G: 41, B: 59, A: 255})
+		lines := []string{
+			"COMFORT READING ZOOM VERIFICATION",
+			"13PT MAC TEXT AT 1.60 DENSITY",
+			"ZERO LETTERBOX BARS ON IPHONE 17",
+			"KEYBOARD OPEN KEEPS SAME 3.08X",
+			"LANDSCAPE USES 1.72X AT 1.65",
+			"TAP RESET FOR 1X FULL OVERVIEW",
+			"TAP FIT TO RETURN TO COMFORT ZOOM",
+			"RETINA 3200 AUTO STREAM ENABLED",
+		}
+		for i, line := range lines {
+			drawText(img, wx0+48, wy0+92+i*56, 2, line, color.RGBA{R: 15, G: 23, B: 42, A: 255})
+			fillRect(img, wx0+48, wy0+122+i*56, wx1-60, wy0+124+i*56, color.RGBA{R: 203, G: 213, B: 225, A: 255})
+		}
+		// Bottom Dock.
+		fillRect(img, 580, h-78, 1340, h-14, color.RGBA{R: 15, G: 23, B: 42, A: 255})
+		for i := 0; i < 8; i++ {
+			ix := 610 + i*90
+			fillRect(img, ix, h-66, ix+64, h-26, color.RGBA{R: 59 + uint8(i*20), G: 130, B: 246 - uint8(i*15), A: 255})
+		}
+		return ui.NewBitmap(img)
+	}
+
+	assertNoBlackBars := func(t *testing.T, v *harness, stage ui.Rect, label string) {
+		t.Helper()
+		shot := v.Image()
+		isBg := func(x, y int) bool {
+			r, g, b, _ := shot.At(x, y).RGBA()
+			return r>>8 == 5 && g>>8 == 8 && b>>8 == 16
+		}
+		x0, x1 := int(math.Ceil(float64(stage.X)))+16, int(math.Floor(float64(stage.X+stage.W)))-16
+		y0, y1 := int(math.Ceil(float64(stage.Y)))+16, int(math.Floor(float64(stage.Y+stage.H)))-16
+		topY := int(math.Ceil(float64(stage.Y))) + 3
+		botY := int(math.Floor(float64(stage.Y+stage.H))) - 3
+		leftX := int(math.Ceil(float64(stage.X))) + 3
+		rightX := int(math.Floor(float64(stage.X+stage.W))) - 3
+		for x := x0; x <= x1; x++ {
+			if isBg(x, topY) || isBg(x, botY) {
+				t.Fatalf("%s exposed horizontal black bar at x=%d stage=%+v", label, x, stage)
+			}
+		}
+		for y := y0; y <= y1; y++ {
+			if isBg(leftX, y) || isBg(rightX, y) {
+				t.Fatalf("%s exposed vertical black bar at y=%d stage=%+v", label, y, stage)
+			}
+		}
+	}
+
+	save := func(v *harness, name string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, v.Image()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	v, _ := renderWithBuiltinKeyboard(t, func(a *app) {
+		a.prefs.ScreenQuality = screenQualityAuto
+		a.desktop.videoCaps = mobileVideoCaps{PixelLongEdge: 2622}
+		a.desktop.videoCapsLoaded = true
+	})
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.remote.desktop.bitmap = makeMacDesktop(1920, 1080)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false,"displays":[{"id":1,"name":"内屏","active":true,"enabled":true,"width":3840,"height":2160,"logicalWidth":1920,"logicalHeight":1080}]}`)
+	v.message(`{"type":"screen-cursor","displayId":1,"x":0.42,"y":0.35,"visible":true,"shape":"arrow"}`)
+	v.Frame()
+
+	// 1. iPhone 17 portrait auto comfort zoom.
+	pStage := v.bounds("桌面画面")
+	assertNoBlackBars(t, v, pStage, "01-portrait-auto")
+	v.bounds("还原")
+	v.bounds("适应")
+	save(v, "01-iphone17-portrait-auto-comfort.png")
+	pScale := v.remote.desktop.viewScale
+	t.Logf("01 portrait auto comfort: scale=%.2fx stage=%+v frame=%+v", pScale, pStage, v.remote.desktop.viewportFrameRect(pStage))
+
+	// 2. iPhone 17 portrait keyboard open (scale must not shrink!).
+	v.remote.setComposerMode("keyboard", true)
+	v.remote.builtinKbdHeight.Set(260)
+	v.Frame()
+	v.Frame()
+	kStage := v.bounds("桌面画面")
+	assertNoBlackBars(t, v, kStage, "02-portrait-kbd-open")
+	if math.Abs(v.remote.desktop.viewScale-pScale) > 0.01 {
+		t.Fatalf("keyboard open shrank portrait comfort scale: before=%.2f after=%.2f", pScale, v.remote.desktop.viewScale)
+	}
+	save(v, "02-iphone17-portrait-kbd-open.png")
+	t.Logf("02 portrait kbd open: scale=%.2fx stage=%+v frame=%+v", v.remote.desktop.viewScale, kStage, v.remote.desktop.viewportFrameRect(kStage))
+
+	// 3. iPhone 17 landscape auto comfort zoom.
+	v.remote.dismissKeyboard()
+	v.Resize(874, 402)
+	v.SetInsets(0, 0, 21, 59)
+	v.Frame()
+	v.Frame()
+	lStage := v.bounds("桌面画面")
+	assertNoBlackBars(t, v, lStage, "03-landscape-auto")
+	save(v, "03-iphone17-landscape-auto-comfort.png")
+	t.Logf("03 landscape auto comfort: scale=%.2fx stage=%+v frame=%+v", v.remote.desktop.viewScale, lStage, v.remote.desktop.viewportFrameRect(lStage))
+
+	// 4. iPhone 17 portrait reset 1x, then verify clicking "适应" returns to portrait comfort scale.
+	v.Resize(402, 874)
+	v.SetInsets(59, 0, 34, 0)
+	v.Frame()
+	v.Frame()
+	v.click("还原")
+	v.Frame()
+	v.bounds("缩放")
+	v.bounds("适应")
+	if v.remote.desktop.viewScale != 1 {
+		t.Fatalf("expected 1x after reset, got %.2fx", v.remote.desktop.viewScale)
+	}
+	save(v, "04-iphone17-portrait-reset-1x.png")
+	t.Logf("04 portrait reset 1x: scale=%.2fx stage=%+v", v.remote.desktop.viewScale, v.bounds("桌面画面"))
+	v.click("适应")
+	v.Frame()
+	if math.Abs(v.remote.desktop.viewScale-pScale) > 0.01 {
+		t.Fatalf("clicking 适应 at 1x did not return to %.2fx: got %.2fx", pScale, v.remote.desktop.viewScale)
+	}
 }
