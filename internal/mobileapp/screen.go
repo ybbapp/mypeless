@@ -575,6 +575,17 @@ func (f *screenFeed) run(decoder screenDecoder, send func(command) bool, rtt fun
 	}
 }
 
+type savedDesktopViewport struct {
+	scale        float64
+	offsetX      float32
+	offsetY      float32
+	followCursor bool
+	fitMode      bool
+	cursorX      float64
+	cursorY      float64
+	hasCursor    bool
+}
+
 type desktopView struct {
 	state                     screenState
 	open, exitLandscape       bool
@@ -602,8 +613,15 @@ type desktopView struct {
 	followCursor              bool
 	viewFitMode               bool
 	lastFitStage              ui.Rect
+	lastCursorStage           ui.Rect
+	lastDrawStage             ui.Rect
+	inStageDraw               bool
 	lastFitFrameW             int
 	lastFitFrameH             int
+	savedViewport             *savedDesktopViewport
+	resumeCursorX             float64
+	resumeCursorY             float64
+	hasResumeCursor           bool
 	viewportBadge             *ui.Signal[int]
 	pinchIdleCancel           func()
 	pinchCenter               ui.Point
@@ -717,6 +735,7 @@ func (a *app) shouldKeepExitLandscape(viewportLandscape bool) bool {
 func (a *app) exitScreenToHome(viewportLandscape bool) {
 	a.dismissKeyboard()
 	a.desktop.vpad.reset()
+	a.desktop.clearSavedViewport()
 	a.desktop.userExitedToHome = true
 	a.desktop.exitLandscape = a.shouldKeepExitLandscape(viewportLandscape)
 	a.closeScreen()
@@ -894,6 +913,7 @@ func (a *app) selectDisplay(id uint32) {
 	if id != a.activeDisplayID() {
 		v := &a.desktop
 		if !(v.viewFitMode && !a.prefs.ScreenZoomCustom && v.viewScale > viewportPanThreshold) {
+			v.clearSavedViewport()
 			a.resetDesktopViewport()
 		}
 	}
@@ -1092,20 +1112,29 @@ func (a *app) displayZoomLevel() float64 {
 
 func (a *app) enableFitZoom() {
 	v := &a.desktop
-	stage := a.vpadStageRect()
-	target := v.fitScreenZoomLevelForStage(stage)
+	stage, hasLiveStage := v.liveStageRect()
 	frameW, frameH := v.frameSize()
-	a.setLocalZoomCentered(target)
+	target := fitZoomFallbackScale
+	if hasLiveStage && frameW > 0 && frameH > 0 {
+		target = v.fitScreenZoomLevelForStage(stage)
+	}
+	a.setLocalZoomCenteredWithLimit(target, viewportMaxFitScale)
 	if v.notice == "" && v.viewScale > viewportPanThreshold {
 		v.viewFitMode = true
-		v.lastFitStage = stage
-		v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+		if hasLiveStage && frameW > 0 && frameH > 0 {
+			v.lastFitStage = ui.Rect{W: stage.W, H: stage.H}
+			v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+		} else {
+			v.lastFitStage = ui.Rect{}
+			v.lastFitFrameW, v.lastFitFrameH = 0, 0
+		}
 	}
 }
 
 func (a *app) toggleScreenZoom() {
 	v := &a.desktop
 	if v.viewportBadgeLevel() > 0 {
+		v.clearSavedViewport()
 		a.resetDesktopViewport()
 		a.refresh()
 		return
@@ -1167,6 +1196,7 @@ func (v *desktopView) blockScroll(now time.Time) bool {
 
 func (a *app) hideWithScreen() {
 	a.closeDebugDiagPage()
+	a.desktop.saveViewportForResume()
 	a.closeScreen()
 	a.hide()
 }
@@ -1196,6 +1226,7 @@ func (a *app) closeScreen() {
 		a.syncOrientation()
 		return
 	}
+	savedViewport := a.desktop.savedViewport
 	a.resetDesktopViewport()
 	a.stopFeed()
 	a.clearScreenToast()
@@ -1224,6 +1255,7 @@ func (a *app) closeScreen() {
 		lastScreenMetrics:   a.desktop.lastScreenMetrics,
 		debugDiagOpen:       a.desktop.debugDiagOpen,
 		debugDiag:           a.desktop.debugDiag,
+		savedViewport:       savedViewport,
 	}
 	a.syncOrientation()
 	a.syncPower()
@@ -1308,6 +1340,7 @@ func (a *app) updateScreen(state screenState) {
 		if v.viewFitMode && !a.prefs.ScreenZoomCustom && v.viewScale > viewportPanThreshold {
 			a.syncFitViewport()
 		} else {
+			v.clearSavedViewport()
 			a.resetDesktopViewport()
 		}
 	} else if v.open && (state.Width != prevW || state.Height != prevH) {
@@ -1387,11 +1420,19 @@ func (a *app) startScreenAttempt(isRetry bool) {
 	if !isRetry {
 		v.startRetries = 0
 	}
+	if isRetry || v.open {
+		v.saveViewportForResume()
+	}
+	saved := v.savedViewport
+	v.savedViewport = nil
 	a.resetDesktopViewport()
 	a.stopFeed()
 	v.vpad.beginSession(a.currentTime())
 	v.open, v.notice, v.noticeCode = true, "", ""
 	v.state.Active = false
+	if saved != nil {
+		a.restoreViewport(saved)
+	}
 	a.syncPower()
 	a.handset.sync()
 	peer := a.peer

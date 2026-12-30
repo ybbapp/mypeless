@@ -137,14 +137,21 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 		ui.OnCleanup(func() {
 			if v.surface == &area {
 				v.surface = nil
+				v.lastDrawStage = ui.Rect{}
+				v.lastCursorStage = ui.Rect{}
 				v.touching = false
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			if a.pad.size == (point{}) && r.W > 0 && r.H > 0 {
-				a.pad.size = point{float64(r.W), float64(r.H)}
+			if r.W > 0 && r.H > 0 {
+				v.lastDrawStage = r
+				if a.pad.size == (point{}) {
+					a.pad.size = point{float64(r.W), float64(r.H)}
+				}
 			}
-			a.syncFitViewportForStage(r)
+			v.inStageDraw = true
+			a.syncViewportForStage(r)
+			v.inStageDraw = false
 			img := v.viewportFrameRect(r)
 			if v.texture != nil {
 				p.Image(v.texture, img, ui.FillBox)

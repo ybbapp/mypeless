@@ -1066,13 +1066,14 @@ func TestFitZoomLegacyPreferencesUpgradeToFitDefault(t *testing.T) {
 	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
 	v.Frame()
 
-	// Set exact portrait stage size (390x620) to verify the 16:9 fill ratio (~2.83x).
-	v.remote.desktop.surface = nil
-	v.remote.desktop.vpad.stageSize = ui.Size{Width: 390, Height: 620}
+	// Verify tapping zoom in legacy prefs uses exact fit-screen zoom for the live stage.
+	stage := v.bounds("桌面画面")
+	wantFit := v.remote.desktop.fitScreenZoomLevelForStage(stage)
 	v.click("缩放")
-	if math.Abs(v.remote.desktop.viewScale-2.83) > 0.01 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom {
-		t.Fatalf("expected legacy user default toggle to use fit zoom 2.83x, got scale=%g fitMode=%v custom=%v", v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom)
+	if math.Abs(v.remote.desktop.viewScale-wantFit) > 0.01 || !v.remote.desktop.viewFitMode || v.remote.prefs.ScreenZoomCustom {
+		t.Fatalf("expected legacy user default toggle to use fit zoom %gx, got scale=%g fitMode=%v custom=%v", wantFit, v.remote.desktop.viewScale, v.remote.desktop.viewFitMode, v.remote.prefs.ScreenZoomCustom)
 	}
+	assertStageFullyCovered(t, v.remote.desktop.viewportFrameRect(stage), stage, "legacy upgrade fit zoom")
 	v.bounds("还原")
 	v.bounds("满屏")
 	if _, ok := v.Find("2.8× · 还原"); ok {

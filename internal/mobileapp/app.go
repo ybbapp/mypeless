@@ -1005,6 +1005,7 @@ func (remote *app) resetPeer() {
 	}
 	remote.dismissKeyboard()
 	remote.clearModifiers()
+	remote.desktop.clearSavedViewport()
 	remote.closeScreen()
 	remote.desktop.resetSession()
 	remote.releaseBackspace()

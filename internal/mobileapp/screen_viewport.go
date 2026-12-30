@@ -11,19 +11,34 @@ const (
 	viewportPanThreshold      = 1.01
 	viewportSnapToOne         = 1.12
 	viewportMaxScale          = 4.0
+	viewportMaxFitScale       = 8.0
 	fitZoomMinThreshold       = 1.15
 	fitZoomFallbackScale      = 2.2
 	fitZoomDeviationThreshold = 0.08
+	fitZoomRoundEpsilon       = 1e-4
 	cursorFollowDeadzone      = 0.002
 	cursorComfortBoxMargin    = 0.25
 )
 
-func (v *desktopView) stageRect() ui.Rect {
+// liveStageRect returns the currently mounted stage size (from surface bounds
+// or the latest Draw rect for that mounted surface), without falling back to
+// stale trackpad history or the full window dimensions.
+func (v *desktopView) liveStageRect() (ui.Rect, bool) {
 	if v.surface != nil {
 		b := v.surface.Bounds()
 		if b.W > 0 && b.H > 0 {
-			return ui.Rect{W: b.W, H: b.H}
+			return ui.Rect{W: b.W, H: b.H}, true
 		}
+		if v.lastDrawStage.W > 0 && v.lastDrawStage.H > 0 {
+			return ui.Rect{W: v.lastDrawStage.W, H: v.lastDrawStage.H}, true
+		}
+	}
+	return ui.Rect{}, false
+}
+
+func (v *desktopView) stageRect() ui.Rect {
+	if live, ok := v.liveStageRect(); ok {
+		return live
 	}
 	if v.vpad.stageSize.Width > 0 && v.vpad.stageSize.Height > 0 {
 		return ui.Rect{W: v.vpad.stageSize.Width, H: v.vpad.stageSize.Height}
@@ -47,10 +62,15 @@ func (v *desktopView) fitScreenZoomLevelForStage(stage ui.Rect) float64 {
 	if math.IsNaN(fill) || math.IsInf(fill, 0) || fill <= fitZoomMinThreshold {
 		return fitZoomFallbackScale
 	}
-	if fill > viewportMaxScale {
-		return viewportMaxScale
+	if fill > viewportMaxFitScale {
+		return viewportMaxFitScale
 	}
-	return math.Round(fill*100) / 100
+	// Round up so float32 frame scaling never leaves a 1-3px letterbox seam.
+	rounded := math.Ceil((fill+fitZoomRoundEpsilon)*100) / 100
+	if rounded > viewportMaxFitScale {
+		return viewportMaxFitScale
+	}
+	return rounded
 }
 
 // fitScreenZoomLevel computes the largest zoom ratio that fills the current
@@ -67,12 +87,108 @@ func (v *desktopView) ensureViewportBadge() *ui.Signal[int] {
 	return v.viewportBadge
 }
 
+func (v *desktopView) saveViewportForResume() {
+	if !v.open || (v.viewScale <= viewportPanThreshold && !v.viewFitMode) {
+		return
+	}
+	snap := &savedDesktopViewport{
+		scale:        v.viewScale,
+		offsetX:      v.viewOffsetX,
+		offsetY:      v.viewOffsetY,
+		followCursor: v.followCursor,
+		fitMode:      v.viewFitMode,
+	}
+	if v.cursor.HasRemote {
+		snap.cursorX = v.cursor.PredX
+		snap.cursorY = v.cursor.PredY
+		snap.hasCursor = true
+	} else if v.hasResumeCursor {
+		snap.cursorX = v.resumeCursorX
+		snap.cursorY = v.resumeCursorY
+		snap.hasCursor = true
+	}
+	v.savedViewport = snap
+}
+
+func (v *desktopView) clearSavedViewport() {
+	v.savedViewport = nil
+	v.hasResumeCursor = false
+	v.resumeCursorX, v.resumeCursorY = 0, 0
+}
+
+func (a *app) restoreViewport(saved *savedDesktopViewport) {
+	if saved == nil {
+		return
+	}
+	v := &a.desktop
+	v.followCursor = saved.followCursor
+	if saved.hasCursor && !v.cursor.HasRemote {
+		v.resumeCursorX, v.resumeCursorY = saved.cursorX, saved.cursorY
+		v.hasResumeCursor = true
+	}
+	stage, hasLiveStage := v.liveStageRect()
+	frameW, frameH := v.frameSize()
+	if saved.fitMode && !a.prefs.ScreenZoomCustom {
+		v.viewFitMode = true
+		target := saved.scale
+		if hasLiveStage && frameW > 0 && frameH > 0 {
+			target = v.fitScreenZoomLevelForStage(stage)
+			v.lastFitStage = ui.Rect{W: stage.W, H: stage.H}
+			v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
+		} else {
+			if target <= viewportPanThreshold {
+				target = fitZoomFallbackScale
+			}
+			v.lastFitStage = ui.Rect{}
+			v.lastFitFrameW, v.lastFitFrameH = 0, 0
+		}
+		x, y := saved.offsetX, saved.offsetY
+		if hasLiveStage {
+			x, y = v.clampedViewOffset(stage, target, x, y)
+		}
+		v.setViewport(target, x, y)
+		if hasLiveStage && v.followCursor {
+			if v.cursor.HasRemote {
+				v.keepCursorInComfortBox(stage, v.cursor.PredX, v.cursor.PredY)
+			} else if v.hasResumeCursor {
+				v.keepCursorInComfortBox(stage, v.resumeCursorX, v.resumeCursorY)
+			}
+		}
+		return
+	}
+	target := min(viewportMaxFitScale, max(1, saved.scale))
+	if target <= viewportPanThreshold {
+		return
+	}
+	v.viewFitMode = false
+	v.lastFitStage = ui.Rect{}
+	v.lastFitFrameW, v.lastFitFrameH = 0, 0
+	x, y := saved.offsetX, saved.offsetY
+	if hasLiveStage {
+		x, y = v.clampedViewOffset(stage, target, x, y)
+		v.lastCursorStage = ui.Rect{W: stage.W, H: stage.H}
+	} else {
+		v.lastCursorStage = ui.Rect{}
+	}
+	v.setViewport(target, x, y)
+	if hasLiveStage && v.followCursor {
+		if v.cursor.HasRemote {
+			v.keepCursorInComfortBox(stage, v.cursor.PredX, v.cursor.PredY)
+		} else if v.hasResumeCursor {
+			v.keepCursorInComfortBox(stage, v.resumeCursorX, v.resumeCursorY)
+		}
+	}
+}
+
 func (v *desktopView) resetViewport() {
 	v.cancelFallbackPinch()
 	v.followCursor = false
 	v.viewFitMode = false
 	v.lastFitStage = ui.Rect{}
+	v.lastCursorStage = ui.Rect{}
 	v.lastFitFrameW, v.lastFitFrameH = 0, 0
+	v.hasResumeCursor = false
+	v.resumeCursorX, v.resumeCursorY = 0, 0
 	v.setViewport(1, 0, 0)
 }
 
@@ -96,9 +212,12 @@ func (v *desktopView) viewportBadgeLevel() int {
 func (v *desktopView) setViewport(scale float64, x, y float32) {
 	v.viewScale, v.viewOffsetX, v.viewOffsetY = scale, x, y
 	if v.viewportBadge != nil {
-		v.viewportBadge.Set(v.viewportBadgeLevel())
+		lvl := v.viewportBadgeLevel()
+		if v.viewportBadge.Peek() != lvl {
+			v.viewportBadge.Set(lvl)
+		}
 	}
-	if v.surface != nil {
+	if v.surface != nil && !v.inStageDraw {
 		v.surface.Repaint()
 	}
 }
@@ -179,11 +298,15 @@ func (v *desktopView) keepCursorInComfortBox(stage ui.Rect, nx, ny float64) bool
 }
 
 func (a *app) setLocalZoomCentered(scale float64) {
+	a.setLocalZoomCenteredWithLimit(scale, viewportMaxScale)
+}
+
+func (a *app) setLocalZoomCenteredWithLimit(scale, maxScale float64) {
 	v := &a.desktop
 	if v.notice != "" {
 		return
 	}
-	target := min(viewportMaxScale, max(1, scale))
+	target := min(maxScale, max(1, scale))
 	if target <= viewportPanThreshold {
 		a.resetDesktopViewport()
 		a.refresh()
@@ -210,7 +333,11 @@ func (a *app) setLocalZoomCentered(scale float64) {
 }
 
 func (a *app) syncFitViewport() bool {
-	return a.syncFitViewportForStage(a.vpadStageRect())
+	stage, ok := a.desktop.liveStageRect()
+	if !ok {
+		return false
+	}
+	return a.syncFitViewportForStage(stage)
 }
 
 func (a *app) syncFitViewportForStage(stage ui.Rect) bool {
@@ -221,21 +348,65 @@ func (a *app) syncFitViewportForStage(stage ui.Rect) bool {
 	if stage.W <= 0 || stage.H <= 0 || a.twoFinger.isPinching() || v.pinchIdleCancel != nil {
 		return false
 	}
-	target := v.fitScreenZoomLevelForStage(stage)
 	frameW, frameH := v.frameSize()
+	normStage := ui.Rect{W: stage.W, H: stage.H}
+	target := v.fitScreenZoomLevelForStage(normStage)
 	scaleChanged := math.Abs(target-v.viewScale) > 0.005
-	geomChanged := stage != v.lastFitStage || frameW != v.lastFitFrameW || frameH != v.lastFitFrameH
+	geomChanged := normStage != v.lastFitStage || frameW != v.lastFitFrameW || frameH != v.lastFitFrameH
 	if !scaleChanged && !geomChanged {
 		return false
 	}
-	v.lastFitStage = stage
+	v.lastFitStage = normStage
 	v.lastFitFrameW, v.lastFitFrameH = frameW, frameH
 	nextX, nextY := v.clampedViewOffset(stage, target, v.viewOffsetX, v.viewOffsetY)
 	v.setViewport(target, nextX, nextY)
 	if v.cursor.HasRemote {
+		v.hasResumeCursor = false
 		v.keepCursorInComfortBox(stage, v.cursor.PredX, v.cursor.PredY)
+	} else if v.hasResumeCursor {
+		v.keepCursorInComfortBox(stage, v.resumeCursorX, v.resumeCursorY)
 	}
 	return true
+}
+
+// syncViewportForStage aligns either fit-screen zoom (recomputing fill ratio)
+// or custom zoom (keeping scale strictly unchanged while clamping offsets and
+// keeping the followed cursor inside the visible comfort box) when stage size
+// changes (e.g. keyboard open/close, rotation, or foreground resume).
+func (a *app) syncViewportForStage(stage ui.Rect) bool {
+	if a.syncFitViewportForStage(stage) {
+		return true
+	}
+	v := &a.desktop
+	if !v.open || v.viewFitMode || v.viewScale <= viewportPanThreshold || stage.W <= 0 || stage.H <= 0 {
+		return false
+	}
+	if a.twoFinger.isPinching() || v.pinchIdleCancel != nil {
+		return false
+	}
+	normStage := ui.Rect{W: stage.W, H: stage.H}
+	if normStage == v.lastCursorStage {
+		return false
+	}
+	v.lastCursorStage = normStage
+	nextX, nextY := v.clampedViewOffset(stage, v.viewScale, v.viewOffsetX, v.viewOffsetY)
+	changed := nextX != v.viewOffsetX || nextY != v.viewOffsetY
+	if changed {
+		v.setViewport(v.viewScale, nextX, nextY)
+	}
+	if v.followCursor {
+		if v.cursor.HasRemote {
+			v.hasResumeCursor = false
+			if v.keepCursorInComfortBox(stage, v.cursor.PredX, v.cursor.PredY) {
+				changed = true
+			}
+		} else if v.hasResumeCursor {
+			if v.keepCursorInComfortBox(stage, v.resumeCursorX, v.resumeCursorY) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func (v *desktopView) viewportFrameRect(stage ui.Rect) ui.Rect {
@@ -258,7 +429,15 @@ func (v *desktopView) panViewport(stage ui.Rect, dx, dy float64) {
 }
 
 func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale float64) {
-	scale = min(viewportMaxScale, max(1, scale))
+	maxScale := viewportMaxScale
+	fitTarget := 0.0
+	if v.viewFitMode {
+		fitTarget = v.fitScreenZoomLevelForStage(stage)
+		maxScale = max(maxScale, fitTarget)
+	} else if v.viewScale > viewportMaxScale {
+		maxScale = min(viewportMaxFitScale, max(viewportMaxScale, v.viewScale))
+	}
+	scale = min(maxScale, max(1, scale))
 	oldScale := max(1, v.viewScale)
 	oldX, oldY := v.clampedViewOffset(stage, oldScale, v.viewOffsetX, v.viewOffsetY)
 	center := stage.Center()
@@ -270,7 +449,7 @@ func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale floa
 	v.followCursor = scale > viewportPanThreshold
 	if scale <= viewportPanThreshold {
 		v.viewFitMode = false
-	} else if v.viewFitMode && math.Abs(scale-v.fitScreenZoomLevelForStage(stage)) > fitZoomDeviationThreshold {
+	} else if v.viewFitMode && math.Abs(scale-fitTarget) > fitZoomDeviationThreshold {
 		v.viewFitMode = false
 	}
 	v.setViewport(scale, x, y)
@@ -278,6 +457,7 @@ func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale floa
 
 func (v *desktopView) finishViewportPinch() {
 	if v.viewScale <= viewportSnapToOne {
+		v.clearSavedViewport()
 		v.resetViewport()
 	} else {
 		v.cancelFallbackPinch()

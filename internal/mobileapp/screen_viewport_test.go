@@ -709,11 +709,14 @@ func TestFitScreenZoomLevelBounds(t *testing.T) {
 		want           float64
 	}{
 		{"portrait phone 16:9 zero-bar fill", 390, 620, 1920, 1080, 2.83},
+		{"portrait phone 1600x900 rounds up", 360, 640, 1600, 900, 3.17},
 		{"near 16:9 landscape falls back", 1280, 720, 1920, 1080, 2.2},
 		{"ipad 16:10 fill <= 1.15 falls back", 1133, 744, 2560, 1600, 2.2},
 		{"exact 1.15 threshold falls back", 1150, 1150, 1150, 1000, 2.2},
-		{"just above 1.15 uses fit", 1200, 1000, 1200, 833, 1.2},
-		{"ultra tall phone clamped to max", 300, 1000, 1920, 1080, viewportMaxScale},
+		{"just above 1.15 uses fit rounded up", 1200, 1000, 1200, 833, 1.21},
+		{"ultra tall phone fills beyond 4x", 300, 1000, 1920, 1080, 5.93},
+		{"super ultrawide 32:9 fills beyond 4x", 390, 620, 5120, 1440, 5.66},
+		{"extreme aspect clamped to fit max", 100, 1000, 1920, 1080, viewportMaxFitScale},
 		{"missing stage size falls back", 0, 0, 1920, 1080, 2.2},
 		{"missing frame size falls back", 390, 620, 0, 0, 2.2},
 	}
@@ -847,4 +850,421 @@ func TestFitZoomAdaptsOnRotationAndDisplayChange(t *testing.T) {
 	if math.Abs(wantDisplay2Fit-portraitFit) < 0.05 {
 		t.Fatalf("expected display 2 fit (%g) to differ from display 1 fit (%g)", wantDisplay2Fit, portraitFit)
 	}
+}
+
+func assertStageFullyCovered(t *testing.T, frame, stage ui.Rect, label string) {
+	t.Helper()
+	const eps = 0.01
+	if frame.W < stage.W-eps || frame.H < stage.H-eps ||
+		frame.X > stage.X+eps || frame.Y > stage.Y+eps ||
+		frame.X+frame.W < stage.X+stage.W-eps || frame.Y+frame.H < stage.Y+stage.H-eps {
+		t.Fatalf("%s exposed letterbox border: frame=%+v stage=%+v", label, frame, stage)
+	}
+}
+
+func TestFitZoomZeroLetterboxCoverage(t *testing.T) {
+	cases := []struct {
+		name           string
+		stage          ui.Rect
+		frameW, frameH int
+	}{
+		{"portrait 360x560 + 1920x1080", ui.Rect{W: 360, H: 560}, 1920, 1080},
+		{"portrait 390x620 + 3440x1440 ultrawide", ui.Rect{W: 390, H: 620}, 3440, 1440},
+		{"portrait 390x620 + 2560x1080 ultrawide", ui.Rect{W: 390, H: 620}, 2560, 1080},
+		{"portrait 390x620 + 5120x1440 super ultrawide", ui.Rect{W: 390, H: 620}, 5120, 1440},
+		{"portrait 360x640 + 1600x900", ui.Rect{W: 360, H: 640}, 1600, 900},
+		{"portrait 378x583 + 1920x1080", ui.Rect{W: 378, H: 583}, 1920, 1080},
+		{"portrait 412x682 + 1920x1080", ui.Rect{W: 412, H: 682}, 1920, 1080},
+		{"landscape 844x390 + 1920x1080", ui.Rect{W: 844, H: 390}, 1920, 1080},
+		{"landscape 844x390 + 1080x1920 vertical monitor", ui.Rect{W: 844, H: 390}, 1080, 1920},
+		{"portrait 390x620 + 1080x1920 vertical monitor", ui.Rect{W: 390, H: 620}, 1080, 1920},
+		{"offset stage 6,44,378x600 + 1920x1080", ui.Rect{X: 6, Y: 44, W: 378, H: 600}, 1920, 1080},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := desktopView{
+				state:         screenState{Width: tc.frameW, Height: tc.frameH},
+				lastDrawStage: tc.stage,
+			}
+			fill := d.fitScreenZoomLevelForStage(tc.stage)
+			d.setViewport(fill, 0, 0)
+			assertStageFullyCovered(t, d.viewportFrameRect(tc.stage), tc.stage, "centered")
+			for _, pt := range [][2]float64{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+				d.centerViewportOnCursor(tc.stage, pt[0], pt[1])
+				assertStageFullyCovered(t, d.viewportFrameRect(tc.stage), tc.stage, "corner")
+			}
+		})
+	}
+}
+
+func TestFitZoomTriggeredBeforeLayoutAndFirstFrame(t *testing.T) {
+	v := render(t, nil)
+	v.Resize(390, 844)
+	v.Frame()
+	v.message(availableScreen)
+	a := v.remote
+	d := &a.desktop
+
+	// Simulate tapping fit zoom before surface layout or first frame dimensions exist.
+	savedSurface := d.surface
+	d.surface = nil
+	d.lastDrawStage = ui.Rect{}
+	d.state.Width, d.state.Height = 0, 0
+	d.vpad.stageSize = ui.Size{Width: 844, Height: 390} // stale previous orientation
+	a.enableFitZoom()
+	if !d.viewFitMode || d.viewScale != fitZoomFallbackScale {
+		t.Fatalf("expected temporary fallback %g with fit mode on, got scale=%g fitMode=%v", fitZoomFallbackScale, d.viewScale, d.viewFitMode)
+	}
+	if d.lastFitStage != (ui.Rect{}) || d.lastFitFrameW != 0 || d.lastFitFrameH != 0 {
+		t.Fatalf("must not latch stale/fallback stage: lastFitStage=%+v frame=%dx%d", d.lastFitStage, d.lastFitFrameW, d.lastFitFrameH)
+	}
+
+	// Restore mounted surface and deliver a real super-ultrawide frame (5120x1440 -> >4x fill).
+	d.surface = savedSurface
+	d.bitmap = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 5120, 1440)))
+	d.state.Width, d.state.Height = 5120, 1440
+	d.surface.Repaint()
+	v.Frame()
+	stage := v.bounds("桌面画面")
+	want := d.fitScreenZoomLevelForStage(stage)
+	if want <= viewportMaxScale {
+		t.Fatalf("test fixture expected fill > %g, got %g (stage=%+v)", viewportMaxScale, want, stage)
+	}
+	if !d.viewFitMode || math.Abs(d.viewScale-want) > 0.005 {
+		t.Fatalf("expected Draw sync to update fit zoom to %g, got scale=%g fitMode=%v", want, d.viewScale, d.viewFitMode)
+	}
+	assertStageFullyCovered(t, d.viewportFrameRect(stage), stage, "after first 32:9 frame")
+
+	// Small pinch while >4x in fit mode must not snap back down to 4.0x.
+	cx, cy := float64(stage.Center().X), float64(stage.Center().Y)
+	now := a.now()
+	a.handleTwoFingerGesture(now, "begin", cx, cy, 100, 0, 0, false)
+	a.handleTwoFingerGesture(now.Add(16*time.Millisecond), "move", cx, cy, 99, 0, 0, false)
+	a.handleTwoFingerGesture(now.Add(32*time.Millisecond), "end", 0, 0, 0, 0, 0, false)
+	if d.viewScale <= viewportMaxScale+0.5 {
+		t.Fatalf("small pinch near >4x fit snapped down to %g", d.viewScale)
+	}
+}
+
+func TestExportFitZoomFillScreenshots(t *testing.T) {
+	dir := os.Getenv("FIT_FILL_SCREENSHOTS")
+	if dir == "" {
+		t.Skip("set FIT_FILL_SCREENSHOTS to export fit-fill screenshots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeChecker := func(w, h int) *ui.Bitmap {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				c := color.RGBA{R: 30, G: 110, B: 220, A: 255}
+				if (x/120+y/120)%2 == 0 {
+					c = color.RGBA{R: 235, G: 242, B: 255, A: 255}
+				}
+				// Bright magenta border around the source frame edges.
+				if x < 24 || x >= w-24 || y < 24 || y >= h-24 {
+					c = color.RGBA{R: 255, G: 0, B: 180, A: 255}
+				}
+				img.SetRGBA(x, y, c)
+			}
+		}
+		return ui.NewBitmap(img)
+	}
+	for _, tc := range []struct {
+		name           string
+		winW, winH     float32
+		frameW, frameH int
+		file           string
+	}{
+		{"portrait-16x9", 390, 844, 1920, 1080, "01-portrait-16x9-fit.png"},
+		{"portrait-21x9", 390, 844, 3440, 1440, "02-portrait-21x9-fit.png"},
+		{"portrait-32x9", 390, 844, 5120, 1440, "03-portrait-32x9-fit.png"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := render(t, nil)
+			v.Resize(tc.winW, tc.winH)
+			v.Frame()
+			v.message(availableScreen)
+			v.remote.desktop.bitmap = makeChecker(tc.frameW, tc.frameH)
+			v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":` +
+				itoa(tc.frameW) + `,"height":` + itoa(tc.frameH) + `,"fps":60,"zoom":1,"follow":false}`)
+			v.Frame()
+			v.click("缩放")
+			v.Frame()
+			stage := v.bounds("桌面画面")
+			frame := v.remote.desktop.viewportFrameRect(stage)
+			assertStageFullyCovered(t, frame, stage, tc.name)
+			shot := v.Image()
+			f, err := os.Create(filepath.Join(dir, tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := png.Encode(f, shot); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			f.Close()
+			// Verify no #050810 black bar pixels on all 4 inner edges of the stage (avoiding rounded corners).
+			isBg := func(x, y int) bool {
+				r, g, b, _ := shot.At(x, y).RGBA()
+				return r>>8 == 5 && g>>8 == 8 && b>>8 == 16
+			}
+			x0, x1 := int(math.Ceil(float64(stage.X)))+16, int(math.Floor(float64(stage.X+stage.W)))-16
+			y0, y1 := int(math.Ceil(float64(stage.Y)))+16, int(math.Floor(float64(stage.Y+stage.H)))-16
+			topY := int(math.Ceil(float64(stage.Y))) + 2
+			botY := int(math.Floor(float64(stage.Y+stage.H))) - 2
+			leftX := int(math.Ceil(float64(stage.X))) + 2
+			rightX := int(math.Floor(float64(stage.X+stage.W))) - 2
+			for x := x0; x <= x1; x++ {
+				if isBg(x, topY) {
+					t.Fatalf("%s top edge has black bar pixel at (%d,%d) stage=%+v frame=%+v", tc.name, x, topY, stage, frame)
+				}
+				if isBg(x, botY) {
+					t.Fatalf("%s bottom edge has black bar pixel at (%d,%d) stage=%+v frame=%+v", tc.name, x, botY, stage, frame)
+				}
+			}
+			for y := y0; y <= y1; y++ {
+				if isBg(leftX, y) {
+					t.Fatalf("%s left edge has black bar pixel at (%d,%d) stage=%+v frame=%+v", tc.name, leftX, y, stage, frame)
+				}
+				if isBg(rightX, y) {
+					t.Fatalf("%s right edge has black bar pixel at (%d,%d) stage=%+v frame=%+v", tc.name, rightX, y, stage, frame)
+				}
+			}
+			t.Logf("%s: scale=%.2f stage=%+v frame=%+v -> 0px black bars verified", tc.name, v.remote.desktop.viewScale, stage, frame)
+		})
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestKeyboardTogglePreservesCustomAndFitZoom(t *testing.T) {
+	t.Run("custom zoom stays exact and keeps cursor visible", func(t *testing.T) {
+		v, _ := renderWithBuiltinKeyboard(t, nil)
+		v.Resize(390, 844)
+		v.Frame()
+		v.message(availableScreen)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.message(`{"type":"screen-cursor","displayId":1,"x":0.5,"y":0.92,"visible":true}`)
+		v.Frame()
+		a := v.remote
+		d := &a.desktop
+
+		a.prefs.ScreenZoomCustom = true
+		a.prefs.ScreenZoomLevel = 2.3
+		a.setLocalZoomCentered(2.3)
+		v.Frame()
+		fullStage := v.bounds("桌面画面")
+		if d.viewScale != 2.3 || d.viewFitMode || !d.followCursor {
+			t.Fatalf("setup expected custom 2.3x follow, got scale=%g fit=%v follow=%v", d.viewScale, d.viewFitMode, d.followCursor)
+		}
+
+		// Open built-in keyboard -> stage shrinks; scale must remain 2.3x and cursor must stay inside stage.
+		a.setComposerMode("keyboard", true)
+		a.builtinKbdHeight.Set(260)
+		v.Frame()
+		v.Frame()
+		kbdStage := v.bounds("桌面画面")
+		if kbdStage.H >= fullStage.H-80 {
+			t.Fatalf("expected keyboard to shrink stage height: full=%+v kbd=%+v", fullStage, kbdStage)
+		}
+		if d.viewScale != 2.3 || d.viewFitMode || !d.followCursor {
+			t.Fatalf("opening keyboard mutated custom zoom: scale=%g fit=%v follow=%v", d.viewScale, d.viewFitMode, d.followCursor)
+		}
+		px, py := cursorScreenPoint(d.viewportFrameRect(kbdStage), d.cursor.PredX, d.cursor.PredY, nil)
+		if px < kbdStage.X-0.5 || px > kbdStage.X+kbdStage.W+0.5 || py < kbdStage.Y-0.5 || py > kbdStage.Y+kbdStage.H+0.5 {
+			t.Fatalf("cursor fell outside visible stage with keyboard open: cursor=(%g,%g) stage=%+v", px, py, kbdStage)
+		}
+
+		// Dismiss keyboard -> stage grows back; scale stays strictly 2.3x with covered axis clamped cleanly.
+		a.dismissKeyboard()
+		v.Frame()
+		v.Frame()
+		if d.viewScale != 2.3 || d.viewFitMode || !d.followCursor {
+			t.Fatalf("dismissing keyboard mutated custom zoom: scale=%g fit=%v follow=%v", d.viewScale, d.viewFitMode, d.followCursor)
+		}
+		finalStage := v.bounds("桌面画面")
+		finalFrame := d.viewportFrameRect(finalStage)
+		if finalFrame.X > finalStage.X+0.01 || finalFrame.X+finalFrame.W < finalStage.X+finalStage.W-0.01 {
+			t.Fatalf("after keyboard dismiss horizontal edge exposed: frame=%+v stage=%+v", finalFrame, finalStage)
+		}
+	})
+
+	t.Run("fit zoom adapts to keyboard stage and restores full fill", func(t *testing.T) {
+		v, _ := renderWithBuiltinKeyboard(t, nil)
+		v.Resize(390, 844)
+		v.Frame()
+		v.message(availableScreen)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.message(`{"type":"screen-cursor","displayId":1,"x":0.8,"y":0.85,"visible":true}`)
+		v.Frame()
+		a := v.remote
+		d := &a.desktop
+
+		v.click("缩放")
+		v.Frame()
+		fullStage := v.bounds("桌面画面")
+		fullFit := d.viewScale
+		if !d.viewFitMode || math.Abs(fullFit-d.fitScreenZoomLevelForStage(fullStage)) > 0.01 {
+			t.Fatalf("expected fit mode active at %g, got scale=%g fit=%v", d.fitScreenZoomLevelForStage(fullStage), fullFit, d.viewFitMode)
+		}
+
+		// Open keyboard -> stays in fit mode and recomputes fill for shorter stage.
+		a.setComposerMode("keyboard", true)
+		a.builtinKbdHeight.Set(260)
+		v.Frame()
+		v.Frame()
+		kbdStage := v.bounds("桌面画面")
+		wantKbdFit := d.fitScreenZoomLevelForStage(kbdStage)
+		if !d.viewFitMode || math.Abs(d.viewScale-wantKbdFit) > 0.01 {
+			t.Fatalf("expected fit zoom to adapt to keyboard stage %g, got scale=%g fit=%v", wantKbdFit, d.viewScale, d.viewFitMode)
+		}
+		assertStageFullyCovered(t, d.viewportFrameRect(kbdStage), kbdStage, "fit with keyboard open")
+
+		// Dismiss keyboard -> automatically expands back to full portrait fill.
+		a.dismissKeyboard()
+		v.Frame()
+		v.Frame()
+		restoredStage := v.bounds("桌面画面")
+		if !d.viewFitMode || math.Abs(d.viewScale-fullFit) > 0.01 {
+			t.Fatalf("expected fit zoom to restore to %g after dismissing keyboard, got scale=%g fit=%v", fullFit, d.viewScale, d.viewFitMode)
+		}
+		assertStageFullyCovered(t, d.viewportFrameRect(restoredStage), restoredStage, "fit after keyboard dismiss")
+	})
+}
+
+func TestBackgroundResumeRestoresFitAndCustomZoom(t *testing.T) {
+	setup := func(t *testing.T) (*harness, *app, *desktopView) {
+		t.Helper()
+		v := render(t, nil)
+		v.Resize(390, 844)
+		v.Frame()
+		v.message(availableScreen)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.message(`{"type":"screen-cursor","displayId":1,"x":0.82,"y":0.78,"visible":true}`)
+		v.Frame()
+		return v, v.remote, &v.remote.desktop
+	}
+
+	resume := func(a *app) {
+		a.backgrounded = false
+		a.resetAutoOpenOnForeground()
+	}
+
+	t.Run("fit mode resumes from background", func(t *testing.T) {
+		v, a, d := setup(t)
+		v.click("缩放")
+		v.Frame()
+		wantFit := d.viewScale
+		if !d.viewFitMode || wantFit <= viewportPanThreshold {
+			t.Fatalf("expected fit mode > 1, got scale=%g fit=%v", wantFit, d.viewFitMode)
+		}
+
+		// Background -> closes screen but keeps savedViewport.
+		a.handleHide()
+		if d.open || d.savedViewport == nil || !d.savedViewport.fitMode {
+			t.Fatalf("expected closed screen with saved fit viewport, got open=%v saved=%+v", d.open, d.savedViewport)
+		}
+
+		// Return to foreground -> auto-reopens screen and restores fit zoom.
+		resume(a)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.Frame()
+		v.Frame()
+		stage := v.bounds("桌面画面")
+		if !d.open || !d.viewFitMode || math.Abs(d.viewScale-wantFit) > 0.01 {
+			t.Fatalf("expected foreground resume to restore fit zoom %g, got open=%v scale=%g fit=%v", wantFit, d.open, d.viewScale, d.viewFitMode)
+		}
+		assertStageFullyCovered(t, d.viewportFrameRect(stage), stage, "fit after resume")
+		px, py := cursorScreenPoint(d.viewportFrameRect(stage), 0.82, 0.78, nil)
+		if px < stage.X-0.5 || px > stage.X+stage.W+0.5 || py < stage.Y-0.5 || py > stage.Y+stage.H+0.5 {
+			t.Fatalf("cursor fell outside stage after fit resume: cursor=(%g,%g) stage=%+v", px, py, stage)
+		}
+	})
+
+	t.Run("custom zoom with follow resumes from background", func(t *testing.T) {
+		v, a, d := setup(t)
+		a.prefs.ScreenZoomCustom = true
+		a.prefs.ScreenZoomLevel = 2.3
+		a.setLocalZoomCentered(2.3)
+		v.Frame()
+
+		a.handleHide()
+		if d.open || d.savedViewport == nil || d.savedViewport.scale != 2.3 || !d.savedViewport.followCursor {
+			t.Fatalf("expected saved custom 2.3x viewport, got open=%v saved=%+v", d.open, d.savedViewport)
+		}
+
+		resume(a)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.Frame()
+		v.Frame()
+		stage := v.bounds("桌面画面")
+		if !d.open || d.viewFitMode || d.viewScale != 2.3 || !d.followCursor {
+			t.Fatalf("expected foreground resume to restore custom 2.3x follow, got open=%v scale=%g fit=%v follow=%v", d.open, d.viewScale, d.viewFitMode, d.followCursor)
+		}
+		px, py := cursorScreenPoint(d.viewportFrameRect(stage), 0.82, 0.78, nil)
+		if px < stage.X-0.5 || px > stage.X+stage.W+0.5 || py < stage.Y-0.5 || py > stage.Y+stage.H+0.5 {
+			t.Fatalf("cursor fell outside stage after custom resume: cursor=(%g,%g) stage=%+v", px, py, stage)
+		}
+		v.bounds("还原")
+		v.bounds("2.3×")
+	})
+
+	t.Run("custom zoom with manual pan preserves offsets", func(t *testing.T) {
+		v, a, d := setup(t)
+		a.setLocalZoomCentered(2.3)
+		v.Frame()
+		stage := v.bounds("桌面画面")
+		d.panViewport(stage, 35, -18)
+		wantX, wantY := d.viewOffsetX, d.viewOffsetY
+		if d.followCursor {
+			t.Fatal("expected pan to disable followCursor")
+		}
+
+		a.handleHide()
+		resume(a)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.Frame()
+		v.Frame()
+		if d.viewScale != 2.3 || d.followCursor || d.viewOffsetX != wantX || d.viewOffsetY != wantY {
+			t.Fatalf("expected manual pan preserved: got scale=%g follow=%v offset=(%g,%g) want (%g,%g)", d.viewScale, d.followCursor, d.viewOffsetX, d.viewOffsetY, wantX, wantY)
+		}
+	})
+
+	t.Run("explicit reset and exit still reset to 1x", func(t *testing.T) {
+		v, a, d := setup(t)
+		a.setLocalZoomCentered(2.3)
+		v.Frame()
+		v.click("还原")
+		a.handleHide()
+		resume(a)
+		v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"cursorSep":true,"width":1920,"height":1080,"fps":60,"zoom":1,"follow":false}`)
+		v.Frame()
+		if d.viewScale != 1 || d.viewFitMode {
+			t.Fatalf("after explicit reset, resume should stay 1x: scale=%g fit=%v", d.viewScale, d.viewFitMode)
+		}
+
+		a.setLocalZoomCentered(2.3)
+		a.exitScreenToHome(false)
+		if d.savedViewport != nil {
+			t.Fatalf("exitScreenToHome must clear savedViewport: %+v", d.savedViewport)
+		}
+		a.startScreen()
+		if d.viewScale != 1 || d.viewFitMode {
+			t.Fatalf("after exitScreenToHome, startScreen should start at 1x: scale=%g fit=%v", d.viewScale, d.viewFitMode)
+		}
+	})
 }
