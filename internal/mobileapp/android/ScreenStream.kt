@@ -86,10 +86,15 @@ object ScreenStream : NativeModule() {
 private class Decoder : AutoCloseable {
     companion object {
         private const val TAG = "Mypeless"
+        private const val DECODE_DROPPED = -1L
         private const val MAX_DIM = 4096
         private const val INPUT_TIMEOUT_US = 12_000L
+        private const val DRAIN_WAIT_US = 4_000L
+        private const val INPUT_RETRY_TIMEOUT_US = 8_000L
         private const val OUTPUT_TIMEOUT_US = 12_000L
         private const val MAX_OUTPUT_POLLS = 8
+        private const val MAX_DRAIN_FRAMES = 32
+        private const val INPUT_DROP_LOG_INTERVAL_NS = 1_000_000_000L
         private const val UV_ZERO_FALLBACK_FRAMES = 3
         private const val UV_ZERO_CHECK_WINDOW = 10
     }
@@ -115,6 +120,8 @@ private class Decoder : AutoCloseable {
     private var uvZeroStreak = 0
     private var uvCheckFrames = 0
     private var uvHealthy = false
+    private var lastInputDropLogNs = 0L
+    private var inputDropCount = 0L
 
     override fun close() {
         val current = codec
@@ -133,6 +140,8 @@ private class Decoder : AutoCloseable {
         uvZeroStreak = 0
         uvCheckFrames = 0
         uvHealthy = false
+        lastInputDropLogNs = 0L
+        inputDropCount = 0L
         if (current != null) {
             runCatching { current.stop() }
             runCatching { current.release() }
@@ -358,7 +367,122 @@ private class Decoder : AutoCloseable {
         return "${e.javaClass.simpleName}: ${e.message}"
     }
 
+    private fun handleOutputFormatChanged(decoder: MediaCodec) {
+        val fmt = runCatching { decoder.outputFormat }.getOrNull()
+        outputFormat = fmt
+        outputColorFormat = formatInt(fmt, MediaFormat.KEY_COLOR_FORMAT, 0)
+        Log.i(TAG, "ScreenStream: output format changed codec=$codecName outFmt=${ScreenStreamColor.colorFormatName(outputColorFormat)} fmt=$fmt")
+    }
+
+    // Drain ready output frames, releasing older buffers immediately and
+    // copying only the newest frame so the MediaCodec output pool never backs up.
     @Suppress("DEPRECATION")
+    private fun drainOutput(
+        decoder: MediaCodec,
+        info: MediaCodec.BufferInfo,
+        firstTimeoutUs: Long,
+        output: ByteBuffer
+    ): Long {
+        var latestIndex = -1
+        var latestFlags = 0
+        var latestOffset = 0
+        var latestSize = 0
+        var timeoutUs = firstTimeoutUs
+        var statusChanges = 0
+        var drained = 0
+        while (drained < MAX_DRAIN_FRAMES) {
+            val index = decoder.dequeueOutputBuffer(info, timeoutUs)
+            when {
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    handleOutputFormatChanged(decoder)
+                    statusChanges++
+                    if (statusChanges >= MAX_OUTPUT_POLLS) break
+                }
+                index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                    // Legacy status; retry dequeue immediately.
+                    statusChanges++
+                    if (statusChanges >= MAX_OUTPUT_POLLS) break
+                }
+                index >= 0 -> {
+                    if (latestIndex >= 0) {
+                        decoder.releaseOutputBuffer(latestIndex, false)
+                    }
+                    latestIndex = index
+                    latestFlags = info.flags
+                    latestOffset = info.offset
+                    latestSize = info.size
+                    timeoutUs = 0L
+                    drained++
+                }
+                else -> break
+            }
+        }
+        if (latestIndex < 0) return 0L
+        try {
+            info.flags = latestFlags
+            info.offset = latestOffset
+            info.size = latestSize
+            return extractOutputFrame(decoder, latestIndex, info, output)
+        } finally {
+            decoder.releaseOutputBuffer(latestIndex, false)
+        }
+    }
+
+    private fun extractOutputFrame(
+        decoder: MediaCodec,
+        index: Int,
+        info: MediaCodec.BufferInfo,
+        output: ByteBuffer
+    ): Long {
+        val fmt = outputFormat ?: runCatching { decoder.outputFormat }.getOrNull()?.also {
+            outputFormat = it
+            outputColorFormat = formatInt(it, MediaFormat.KEY_COLOR_FORMAT, 0)
+        }
+        val outFmt = outputColorFormat
+        var usedPath = "image"
+        var copy = CopyResult(0L, "")
+        val tryRawFirst = preferRawOutputBuffer && ScreenStreamColor.isRawCopySupported(outFmt)
+        if (tryRawFirst) {
+            usedPath = "buffer"
+            val buf = decoder.getOutputBuffer(index)
+            if (buf != null) {
+                copy = copyRawFromFormat(buf, info, fmt, outFmt, output)
+            } else {
+                Log.w(TAG, "ScreenStream: getOutputBuffer returned null (codec=$codecName, index=$index, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
+            }
+            if (copy.size == 0L) {
+                Log.w(TAG, "ScreenStream: raw buffer fallback failed (codec=$codecName, outFmt=${ScreenStreamColor.colorFormatName(outFmt)}, ${copy.diag})")
+                preferRawOutputBuffer = false
+                if (uvZeroStreak > 0) {
+                    triggerSoftwareFallback(outFmt)
+                }
+                return 0L
+            }
+        } else {
+            val image = decoder.getOutputImage(index)
+            if (image != null) {
+                copy = image.use { copyNV12(it, output) }
+            } else if (ScreenStreamColor.isRawCopySupported(outFmt)) {
+                usedPath = "buffer-fallback"
+                val buf = decoder.getOutputBuffer(index)
+                if (buf != null) {
+                    copy = copyRawFromFormat(buf, info, fmt, outFmt, output)
+                } else {
+                    Log.w(TAG, "ScreenStream: getOutputImage and getOutputBuffer both null (codec=$codecName, index=$index, flags=${info.flags}, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
+                }
+            } else {
+                Log.w(TAG, "ScreenStream: getOutputImage returned null (codec=$codecName, index=$index, flags=${info.flags}, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
+            }
+        }
+        if (copy.size == 0L) return 0L
+        val fw = (copy.size ushr 32).toInt()
+        val fh = copy.size.toInt()
+        return handleDecodedFrame(fw, fh, outFmt, usedPath, copy.diag, output)
+    }
+
+    // Returns > 0L packed (width<<32|height) on output frame, 0L when accepted
+    // without an output frame yet, or DECODE_DROPPED (-1L) when the input unit
+    // was dropped before entering MediaCodec and requires a fresh keyframe/PLI.
     fun decode(w: Int, h: Int, hevc: Boolean, data: ByteArray, output: ByteBuffer): Long {
         if (data.isEmpty()) return 0
         if (codec == null && (w !in 1..MAX_DIM || h !in 1..MAX_DIM)) {
@@ -373,10 +497,31 @@ private class Decoder : AutoCloseable {
             val decoder = codec ?: return 0
             if (start >= data.size) return 0
             val payloadLen = data.size - start
-            val slot = decoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            val info = MediaCodec.BufferInfo()
+
+            // Drain any ready output frames BEFORE asking for an input slot so
+            // a full MediaCodec output pool cannot starve dequeueInputBuffer.
+            var pendingFrame = drainOutput(decoder, info, 0L, output)
+            if (codec !== decoder) return 0L
+
+            var slot = decoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
             if (slot < 0) {
-                Log.w(TAG, "ScreenStream: dequeueInputBuffer timeout (codec=$codecName, size=${configuredWidth}x${configuredHeight}, payload=$payloadLen)")
-                return 0
+                val retryFrame = drainOutput(decoder, info, DRAIN_WAIT_US, output)
+                if (retryFrame > 0L) pendingFrame = retryFrame
+                if (codec !== decoder) return 0L
+                slot = decoder.dequeueInputBuffer(INPUT_RETRY_TIMEOUT_US)
+            }
+            if (slot < 0) {
+                inputDropCount++
+                val nowNs = System.nanoTime()
+                if (lastInputDropLogNs == 0L || nowNs - lastInputDropLogNs >= INPUT_DROP_LOG_INTERVAL_NS) {
+                    lastInputDropLogNs = nowNs
+                    Log.w(
+                        TAG,
+                        "ScreenStream: dequeueInputBuffer timeout (codec=$codecName, size=${configuredWidth}x${configuredHeight}, payload=$payloadLen, drops=$inputDropCount)"
+                    )
+                }
+                return DECODE_DROPPED
             }
             val inBuf = decoder.getInputBuffer(slot)
                 ?: throw IllegalStateException("MediaCodec input buffer null for slot=$slot")
@@ -388,74 +533,9 @@ private class Decoder : AutoCloseable {
             inBuf.put(data, start, payloadLen)
             decoder.queueInputBuffer(slot, 0, payloadLen, System.nanoTime() / 1000, 0)
 
-            val info = MediaCodec.BufferInfo()
-            var index = MediaCodec.INFO_TRY_AGAIN_LATER
-            var polls = 0
-            while (polls < MAX_OUTPUT_POLLS) {
-                index = decoder.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
-                polls++
-                when (index) {
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = runCatching { decoder.outputFormat }.getOrNull()
-                        outputFormat = fmt
-                        outputColorFormat = formatInt(fmt, MediaFormat.KEY_COLOR_FORMAT, 0)
-                        Log.i(TAG, "ScreenStream: output format changed codec=$codecName outFmt=${ScreenStreamColor.colorFormatName(outputColorFormat)} fmt=$fmt")
-                    }
-                    MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
-                        // Legacy status; retry dequeue immediately.
-                    }
-                    else -> break
-                }
-            }
-            if (index < 0) return 0
-            try {
-                val fmt = outputFormat ?: runCatching { decoder.outputFormat }.getOrNull()?.also {
-                    outputFormat = it
-                    outputColorFormat = formatInt(it, MediaFormat.KEY_COLOR_FORMAT, 0)
-                }
-                val outFmt = outputColorFormat
-                var usedPath = "image"
-                var copy = CopyResult(0L, "")
-                val tryRawFirst = preferRawOutputBuffer && ScreenStreamColor.isRawCopySupported(outFmt)
-                if (tryRawFirst) {
-                    usedPath = "buffer"
-                    val buf = decoder.getOutputBuffer(index)
-                    if (buf != null) {
-                        copy = copyRawFromFormat(buf, info, fmt, outFmt, output)
-                    } else {
-                        Log.w(TAG, "ScreenStream: getOutputBuffer returned null (codec=$codecName, index=$index, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
-                    }
-                    if (copy.size == 0L) {
-                        Log.w(TAG, "ScreenStream: raw buffer fallback failed (codec=$codecName, outFmt=${ScreenStreamColor.colorFormatName(outFmt)}, ${copy.diag})")
-                        preferRawOutputBuffer = false
-                        if (uvZeroStreak > 0) {
-                            triggerSoftwareFallback(outFmt)
-                        }
-                        return 0L
-                    }
-                } else {
-                    val image = decoder.getOutputImage(index)
-                    if (image != null) {
-                        copy = image.use { copyNV12(it, output) }
-                    } else if (ScreenStreamColor.isRawCopySupported(outFmt)) {
-                        usedPath = "buffer-fallback"
-                        val buf = decoder.getOutputBuffer(index)
-                        if (buf != null) {
-                            copy = copyRawFromFormat(buf, info, fmt, outFmt, output)
-                        } else {
-                            Log.w(TAG, "ScreenStream: getOutputImage and getOutputBuffer both null (codec=$codecName, index=$index, flags=${info.flags}, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
-                        }
-                    } else {
-                        Log.w(TAG, "ScreenStream: getOutputImage returned null (codec=$codecName, index=$index, flags=${info.flags}, outFmt=${ScreenStreamColor.colorFormatName(outFmt)})")
-                    }
-                }
-                if (copy.size == 0L) return 0L
-                val fw = (copy.size ushr 32).toInt()
-                val fh = copy.size.toInt()
-                return handleDecodedFrame(fw, fh, outFmt, usedPath, copy.diag, output)
-            } finally {
-                decoder.releaseOutputBuffer(index, false)
-            }
+            val postTimeout = if (pendingFrame > 0L) 0L else OUTPUT_TIMEOUT_US
+            val postFrame = drainOutput(decoder, info, postTimeout, output)
+            return if (postFrame > 0L) postFrame else pendingFrame
         } catch (e: Exception) {
             Log.e(
                 TAG,
@@ -622,7 +702,8 @@ private class Decoder : AutoCloseable {
             vRowStride = vPlane.rowStride,
             vPS = vPS,
             output = output,
-            scratch = scratch
+            scratch = scratch,
+            hintNV12 = outputColorFormat == ScreenStreamColor.COLOR_FORMAT_YUV420_SEMI_PLANAR
         )
         if (size == 0L && !loggedUnsupportedFormat) {
             loggedUnsupportedFormat = true

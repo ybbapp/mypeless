@@ -150,6 +150,154 @@ private fun testInterleaveNV12AndNV21AndAliasedBuffer() {
     assertBytesEq(expected, readOut(out, expected.size), "NV21 aliased pixels")
 }
 
+private fun testNV12BulkCopyBoundariesAndNV21Rejection() {
+    val scratch = ScreenStreamColor.Scratch()
+
+    // 1. Tightly packed NV12 (rowStride == w) with exact Android uPlane limit:
+    // u(lim = w*h/2 - 1), missing only the very last V byte (single-shot bulk copy).
+    val w = 16
+    val h = 12
+    val yAt = { x: Int, y: Int -> ((16 + y * 13 + x * 3) and 0xFF).toByte() }
+    val uAt = { cx: Int, cy: Int -> ((40 + cy * 19 + cx * 7) and 0xFF).toByte() }
+    val vAt = { cx: Int, cy: Int -> ((180 + cy * 11 + cx * 5) and 0xFF).toByte() }
+    val expected = expectedNV12(w, h, yAt, uAt, vAt)
+
+    val yBuf = ByteBuffer.allocateDirect(w * h)
+    for (y in 0 until h) {
+        for (x in 0 until w) yBuf.put(y * w + x, yAt(x, y))
+    }
+    val uvSize = w * h / 2
+    val nv12Uv = ByteBuffer.allocateDirect(uvSize)
+    for (cy in 0 until h / 2) {
+        for (cx in 0 until w / 2) {
+            nv12Uv.put(cy * w + cx * 2, uAt(cx, cy))
+            nv12Uv.put(cy * w + cx * 2 + 1, vAt(cx, cy))
+        }
+    }
+    val uTight = nv12Uv.duplicate().apply { position(0); limit(uvSize - 1) }
+    val vTight = nv12Uv.duplicate().apply { position(1); limit(uvSize) }
+    val out = ByteBuffer.allocateDirect(w * h * 3 / 2)
+    val resTight = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, 0, 0,
+        yBuf, 0, yBuf.capacity(), w, 1,
+        uTight, uTight.position(), uTight.limit(), w, 2,
+        vTight, vTight.position(), vTight.limit(), w, 2,
+        out, scratch,
+        hintNV12 = true
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resTight, "NV12 tight bulk-copy size")
+    assertBytesEq(expected, readOut(out, expected.size), "NV12 tight bulk-copy pixels (lim=w*h/2-1)")
+
+    // Also pass the exact same direct ByteBuffer object for U and V (aliased).
+    val resTightAliased = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, 0, 0,
+        yBuf, 0, yBuf.capacity(), w, 1,
+        nv12Uv, 0, uvSize - 1, w, 2,
+        nv12Uv, 1, uvSize, w, 2,
+        out, scratch
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resTightAliased, "NV12 aliased tight size")
+    assertBytesEq(expected, readOut(out, expected.size), "NV12 aliased tight pixels")
+
+    // 2. Padded rowStride + non-zero cropRect on direct NV12 (row-by-row bulk copy).
+    val fullW = 24
+    val fullH = 16
+    val cropLeft = 4
+    val cropTop = 2
+    val yPad = ByteBuffer.allocateDirect(fullW * fullH)
+    for (y in 0 until fullH) {
+        for (x in 0 until fullW) yPad.put(y * fullW + x, ((y * 17 + x * 5) and 0xFF).toByte())
+    }
+    val uvPadSize = fullW * fullH / 2
+    val uvPad = ByteBuffer.allocateDirect(uvPadSize)
+    for (cy in 0 until fullH / 2) {
+        for (cx in 0 until fullW / 2) {
+            uvPad.put(cy * fullW + cx * 2, ((60 + cy * 13 + cx * 9) and 0xFF).toByte())
+            uvPad.put(cy * fullW + cx * 2 + 1, ((150 + cy * 7 + cx * 11) and 0xFF).toByte())
+        }
+    }
+    val expectedCrop = expectedNV12(
+        w, h,
+        { x, y -> (((y + cropTop) * 17 + (x + cropLeft) * 5) and 0xFF).toByte() },
+        { cx, cy -> ((60 + (cy + cropTop / 2) * 13 + (cx + cropLeft / 2) * 9) and 0xFF).toByte() },
+        { cx, cy -> ((150 + (cy + cropTop / 2) * 7 + (cx + cropLeft / 2) * 11) and 0xFF).toByte() }
+    )
+    val uPad = uvPad.duplicate().apply { position(0); limit(uvPadSize - 1) }
+    val vPad = uvPad.duplicate().apply { position(1); limit(uvPadSize) }
+    val resCrop = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, cropLeft, cropTop,
+        yPad, 0, yPad.capacity(), fullW, 1,
+        uPad, uPad.position(), uPad.limit(), fullW, 2,
+        vPad, vPad.position(), vPad.limit(), fullW, 2,
+        out, scratch,
+        hintNV12 = true
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resCrop, "NV12 padded crop size")
+    assertBytesEq(expectedCrop, readOut(out, expectedCrop.size), "NV12 padded crop pixels")
+
+    // 3. NV21 on direct ByteBuffer must NEVER take the NV12 bulk-copy path (even with hintNV12=true).
+    val nv21Uv = ByteBuffer.allocateDirect(uvSize)
+    for (cy in 0 until h / 2) {
+        for (cx in 0 until w / 2) {
+            nv21Uv.put(cy * w + cx * 2, vAt(cx, cy))
+            nv21Uv.put(cy * w + cx * 2 + 1, uAt(cx, cy))
+        }
+    }
+    val uNv21 = nv21Uv.duplicate().apply { position(1); limit(uvSize) }
+    val vNv21 = nv21Uv.duplicate().apply { position(0); limit(uvSize - 1) }
+    val resNv21 = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, 0, 0,
+        yBuf, 0, yBuf.capacity(), w, 1,
+        uNv21, uNv21.position(), uNv21.limit(), w, 2,
+        vNv21, vNv21.position(), vNv21.limit(), w, 2,
+        out, scratch,
+        hintNV12 = true
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resNv21, "direct NV21 size")
+    assertBytesEq(expected, readOut(out, expected.size), "direct NV21 must preserve U/V order")
+
+    // 4. Separate direct U/V buffers where only byte 0 matches (u[1] == v[0]) must NOT bulk-copy.
+    val uSep = ByteBuffer.allocateDirect(uvSize)
+    val vSep = ByteBuffer.allocateDirect(uvSize)
+    for (cy in 0 until h / 2) {
+        for (cx in 0 until w / 2) {
+            uSep.put(cy * w + cx * 2, uAt(cx, cy))
+            uSep.put(cy * w + cx * 2 + 1, if (cx == 0 && cy == 0) vAt(0, 0) else 0x55.toByte())
+            vSep.put(cy * w + cx * 2, vAt(cx, cy))
+            vSep.put(cy * w + cx * 2 + 1, 0x33.toByte())
+        }
+    }
+    val resSep = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, 0, 0,
+        yBuf, 0, yBuf.capacity(), w, 1,
+        uSep, 0, uvSize - 1, w, 2,
+        vSep, 0, uvSize - 1, w, 2,
+        out, scratch,
+        hintNV12 = true
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resSep, "separate U/V size")
+    assertBytesEq(expected, readOut(out, expected.size), "separate U/V must not mis-use bulk copy")
+
+    // 5. Uniform solid chroma NV12 with hintNV12=true produces exact output.
+    val solidU = { _: Int, _: Int -> 128.toByte() }
+    val solidV = { _: Int, _: Int -> 148.toByte() }
+    val solidUv = ByteBuffer.allocateDirect(uvSize)
+    for (i in 0 until uvSize step 2) {
+        solidUv.put(i, 128.toByte())
+        solidUv.put(i + 1, 148.toByte())
+    }
+    val resSolid = ScreenStreamColor.interleaveYUV420ToNV12(
+        w, h, 0, 0,
+        yBuf, 0, yBuf.capacity(), w, 1,
+        solidUv, 0, uvSize - 1, w, 2,
+        solidUv, 1, uvSize, w, 2,
+        out, scratch,
+        hintNV12 = true
+    )
+    assertEq((w.toLong() shl 32) or h.toLong(), resSolid, "solid NV12 size")
+    assertBytesEq(expectedNV12(w, h, yAt, solidU, solidV), readOut(out, expected.size), "solid NV12 pixels")
+}
+
 private fun testInterleaveI420WithCropRect() {
     val fullW = 8
     val fullH = 6
@@ -346,6 +494,7 @@ private fun testSampleNV12AndFallbackSelection() {
 fun main() {
     testColorNegotiation()
     testInterleaveNV12AndNV21AndAliasedBuffer()
+    testNV12BulkCopyBoundariesAndNV21Rejection()
     testInterleaveI420WithCropRect()
     testRawBufferCopyFormats()
     testSampleNV12AndFallbackSelection()

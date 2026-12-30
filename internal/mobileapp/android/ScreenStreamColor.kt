@@ -120,6 +120,9 @@ internal object ScreenStreamColor {
     // Safe for NV12 (pixelStride=2, U before V), NV21 (pixelStride=2, V before U),
     // I420/YV12 (pixelStride=1), non-zero cropRect, non-aligned rowStride, and
     // aliased backing ByteBuffers. Returns 0L if any plane is out of bounds.
+    // When hintNV12 is true (e.g. MediaFormat COLOR_FormatYUV420SemiPlanar),
+    // uniform chroma patches still pass the bulk-copy fast path as long as all
+    // sampled adjacency checks match NV12.
     fun interleaveYUV420ToNV12(
         w: Int,
         h: Int,
@@ -141,7 +144,8 @@ internal object ScreenStreamColor {
         vRowStride: Int,
         vPS: Int,
         output: ByteBuffer,
-        scratch: Scratch
+        scratch: Scratch,
+        hintNV12: Boolean = false
     ): Long {
         if (w <= 0 || h <= 0 || w % 2 != 0 || h % 2 != 0) return 0L
         if (cropLeft < 0 || cropTop < 0) return 0L
@@ -184,12 +188,62 @@ internal object ScreenStreamColor {
             }
         }
 
-        // 2. Fast bulk-read + primitive ByteArray UV interleave.
+        // 2. Fast NV12 bulk-copy when U precedes V by 1 byte, else exact interleave.
+        val uBaseInt = uBase.toInt()
+        val vBaseInt = vBase.toInt()
+        val uMaxInt = uMax.toInt()
+        val vMaxInt = vMax.toInt()
+        if (uSrc === ySrc || vSrc === ySrc) {
+            if (uSrc === vSrc) {
+                uSrc.limit(maxOf(uMaxInt, vMaxInt))
+            } else {
+                if (uSrc === ySrc) uSrc.limit(uMaxInt)
+                if (vSrc === ySrc) vSrc.limit(vMaxInt)
+            }
+        }
+        if (uPS == 2 && vPS == 2 && isNV12SemiPlanarLayout(
+                halfW = halfW,
+                halfH = halfH,
+                uSrc = uSrc,
+                uBaseInt = uBaseInt,
+                uRowStride = uRowStride,
+                vSrc = vSrc,
+                vBaseInt = vBaseInt,
+                vRowStride = vRowStride,
+                hintNV12 = hintNV12
+            )
+        ) {
+            // Android's NV12 uPlane.limit() commonly ends on the last U byte
+            // (1 byte short of the trailing V byte). Bulk-copy rowBytes - 1
+            // from uSrc and append the final V byte from vSrc to stay strictly
+            // in bounds without bouncing through Java heap arrays.
+            if (uRowStride == w && vRowStride == w) {
+                val totalUV = w * halfH
+                val lastV = vSrc.get(vBaseInt + (halfH - 1) * vRowStride + w - 2)
+                uSrc.limit(uBaseInt + totalUV - 1)
+                uSrc.position(uBaseInt)
+                output.put(uSrc)
+                output.put(lastV)
+            } else {
+                val aliasedUV = uSrc === vSrc
+                for (row in 0 until halfH) {
+                    val uPos = uBaseInt + row * uRowStride
+                    val vPos = vBaseInt + row * vRowStride
+                    if (aliasedUV) vSrc.limit(vMaxInt)
+                    val lastV = vSrc.get(vPos + w - 2)
+                    uSrc.limit(uPos + w - 1)
+                    uSrc.position(uPos)
+                    output.put(uSrc)
+                    output.put(lastV)
+                }
+            }
+            return (w.toLong() shl 32) or h.toLong()
+        }
+
+        // Exact bulk-read + primitive ByteArray UV interleave (NV21, I420, odd strides).
         val uRow = scratch.ensureU(uSpan)
         val vRow = scratch.ensureV(vSpan)
         val uvOut = scratch.ensureUV(w)
-        val uBaseInt = uBase.toInt()
-        val vBaseInt = vBase.toInt()
         for (row in 0 until halfH) {
             val uPos = uBaseInt + row * uRowStride
             val vPos = vBaseInt + row * vRowStride
@@ -217,6 +271,48 @@ internal object ScreenStreamColor {
             output.put(uvOut, 0, w)
         }
         return (w.toLong() shl 32) or h.toLong()
+    }
+
+    private fun isNV12SemiPlanarLayout(
+        halfW: Int,
+        halfH: Int,
+        uSrc: ByteBuffer,
+        uBaseInt: Int,
+        uRowStride: Int,
+        vSrc: ByteBuffer,
+        vBaseInt: Int,
+        vRowStride: Int,
+        hintNV12: Boolean
+    ): Boolean {
+        if (halfW < 2 || uRowStride != vRowStride) return false
+        val w = halfW * 2
+        if (uRowStride < w) return false
+        // Heap ByteBuffers: verify exact backing-array aliasing and +1 offset.
+        if (uSrc.hasArray() || vSrc.hasArray()) {
+            return uSrc.hasArray() && vSrc.hasArray() &&
+                uSrc.array() === vSrc.array() &&
+                (vSrc.arrayOffset() + vBaseInt) == (uSrc.arrayOffset() + uBaseInt + 1)
+        }
+        // Direct ByteBuffers: verify NV12 adjacency (u[2*cx+1] == v[2*cx]) across
+        // deterministic sample points. Reject immediately on any mismatch.
+        val rows = intArrayOf(0, halfH / 4, halfH / 2, (halfH * 3) / 4, halfH - 1)
+        val cols = intArrayOf(0, (halfW - 2) / 3, ((halfW - 2) * 2) / 3, halfW - 2)
+        var sawDistinguishingU = false
+        for (row in rows) {
+            val uRowBase = uBaseInt + row * uRowStride
+            val vRowBase = vBaseInt + row * vRowStride
+            for (cx in cols) {
+                val uOff = uRowBase + cx * 2
+                val vOff = vRowBase + cx * 2
+                if (uSrc.get(uOff + 1) != vSrc.get(vOff)) {
+                    return false
+                }
+                if (uSrc.get(uOff) != vSrc.get(vOff + 1)) {
+                    sawDistinguishingU = true
+                }
+            }
+        }
+        return hintNV12 || sawDistinguishingU
     }
 
     // Fallback extractor for MediaCodec.getOutputBuffer(index) when
