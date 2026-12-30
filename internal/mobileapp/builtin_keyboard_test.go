@@ -275,3 +275,83 @@ func TestBuiltinKeyboardFullWidthLayoutOnCompactViewport(t *testing.T) {
 		t.Fatalf("builtin keyboard action row shrank horizontally: hide=%+v ret=%+v span=%.1f", hideRect, retRect, span)
 	}
 }
+
+func TestBuiltinKeyboardPayloadThemeAndReturnKey(t *testing.T) {
+	v, calls := renderWithBuiltinKeyboard(t, nil)
+	a := v.remote
+
+	// Initial open in light mode, non-fullscreen, empty direct mode -> light theme, 换行 (non-action).
+	v.click("展开键盘")
+	v.Frame()
+	last := (*calls)[len(*calls)-1]
+	if last.method != "showBuiltinKeyboard" {
+		t.Fatalf("expected showBuiltinKeyboard, got %+v", last)
+	}
+	if last.payload["dark"] != false {
+		t.Fatalf("expected dark=false in light non-fullscreen mode, got %v", last.payload["dark"])
+	}
+	if last.payload["returnKeyTitle"] != "换行" || last.payload["returnKeyIsAction"] != false {
+		t.Fatalf("expected idle return key ('换行', false), got title=%v isAction=%v",
+			last.payload["returnKeyTitle"], last.payload["returnKeyIsAction"])
+	}
+
+	// Direct commit transitions empty -> non-empty and promotes return key to blue 发送.
+	beforeCommitCalls := len(*calls)
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"commit","text":"你好"}`))
+	if len(*calls) <= beforeCommitCalls {
+		t.Fatalf("expected updateBuiltinKeyboard after first direct commit, got %+v", *calls)
+	}
+	last = (*calls)[len(*calls)-1]
+	if last.method != "updateBuiltinKeyboard" || last.payload["returnKeyTitle"] != "发送" || last.payload["returnKeyIsAction"] != true {
+		t.Fatalf("expected blue 发送 after direct commit, got %+v", last)
+	}
+
+	// Mirror editing: empty -> 换行 (false), non-empty -> 发送 (true), secure -> 发送 (true).
+	a.receiveInputMirrorState(&domain.InputMirrorSnapshot{
+		Active:   true,
+		Editable: true,
+		AppName:  "Notes",
+		BundleID: "com.apple.Notes",
+		Text:     "",
+		Revision: 1,
+	})
+	last = (*calls)[len(*calls)-1]
+	if last.payload["returnKeyTitle"] != "换行" || last.payload["returnKeyIsAction"] != false {
+		t.Fatalf("expected empty mirror return key ('换行', false), got %+v", last.payload)
+	}
+
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"commit","text":"hi"}`))
+	last = (*calls)[len(*calls)-1]
+	if last.payload["returnKeyTitle"] != "发送" || last.payload["returnKeyIsAction"] != true {
+		t.Fatalf("expected non-empty mirror return key ('发送', true), got %+v", last.payload)
+	}
+
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"delete"}`))
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"delete"}`))
+	last = (*calls)[len(*calls)-1]
+	if last.payload["returnKeyTitle"] != "换行" || last.payload["returnKeyIsAction"] != false {
+		t.Fatalf("expected cleared mirror return key ('换行', false), got %+v", last.payload)
+	}
+
+	a.receiveInputMirrorState(&domain.InputMirrorSnapshot{
+		Active:   true,
+		Editable: true,
+		Secure:   true,
+		AppName:  "Safari",
+		BundleID: "com.apple.Safari",
+		Revision: 2,
+	})
+	last = (*calls)[len(*calls)-1]
+	if last.payload["returnKeyTitle"] != "发送" || last.payload["returnKeyIsAction"] != true {
+		t.Fatalf("expected secure mirror return key ('发送', true), got %+v", last.payload)
+	}
+
+	// Fullscreen desktop forces dark theme even when app theme is light.
+	a.dark = false
+	a.desktop.open = true
+	a.syncBuiltinKeyboardState()
+	last = (*calls)[len(*calls)-1]
+	if last.payload["dark"] != true {
+		t.Fatalf("expected dark=true in fullscreen desktop mode even when a.dark=false, got %v", last.payload["dark"])
+	}
+}

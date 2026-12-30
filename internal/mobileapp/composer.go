@@ -49,12 +49,12 @@ func composerMetrics(sz ui.Size) composerLayout {
 			voiceRowH:      68,
 			kbdPadTop:      8,
 			kbdPadRight:    10,
-			kbdPadBottom:   6,
+			kbdPadBottom:   4,
 			kbdPadLeft:     14,
 			kbdRowH:        40,
 			kbdMarginLeft:  -6,
 			kbdMarginRight: -2,
-			kbdMarginBot:   -2,
+			kbdMarginBot:   0,
 		}
 	}
 	if sz.Width > 0 && sz.Width <= 350 {
@@ -68,12 +68,12 @@ func composerMetrics(sz ui.Size) composerLayout {
 			voiceRowH:      74,
 			kbdPadTop:      12,
 			kbdPadRight:    8,
-			kbdPadBottom:   8,
+			kbdPadBottom:   4,
 			kbdPadLeft:     12,
 			kbdRowH:        44,
 			kbdMarginLeft:  -6,
 			kbdMarginRight: -2,
-			kbdMarginBot:   -2,
+			kbdMarginBot:   0,
 		}
 	}
 	return composerLayout{
@@ -86,12 +86,12 @@ func composerMetrics(sz ui.Size) composerLayout {
 		voiceRowH:      74,
 		kbdPadTop:      14,
 		kbdPadRight:    10,
-		kbdPadBottom:   10,
+		kbdPadBottom:   6,
 		kbdPadLeft:     16,
 		kbdRowH:        44,
 		kbdMarginLeft:  -8,
 		kbdMarginRight: -2,
-		kbdMarginBot:   -2,
+		kbdMarginBot:   0,
 	}
 }
 
@@ -416,9 +416,10 @@ func (a *app) composer() {
 		return s.Of(s.Height(m.height), s.MinHeight(m.height), s.Padding(m.voicePad), s.Justify(s.Center))
 	})).Children(func() {
 		// Hit-test the card's empty margins behind the deck, never its parent.
-		ui.Box().KeepFocus().OnClick(func() { a.lastActivity = ctx.Now() }).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0), s.BorderWidth(1), s.Dynamic(func() s.Attr {
+		ui.Box().KeepFocus().OnClick(func() { a.lastActivity = ctx.Now() }).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0), s.Dynamic(func() s.Attr {
 			dark := ctx.Theme().Dark
 			m := composerMetrics(size.Get())
+			dockedBuiltin := a.composerModeValue() == "keyboard" && a.activeKeyboardSource() == keyboardSourceBuiltin
 			border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.11)
 			if a.keyboardOpen.Get() {
 				border = accent.Alpha(.42)
@@ -426,13 +427,20 @@ func (a *app) composer() {
 					border = s.Hex("#F8FAFC").Alpha(.22)
 				}
 			}
+			radius := s.Radius(m.cardRadius)
+			borderW := s.BorderWidth(1)
 			shadow := s.BoxShadow{Y: 2, Blur: 12, Color: s.Hex("#0F172A").Alpha(.06)}
 			if dark {
 				shadow = s.BoxShadow{Y: 4, Blur: 20, Color: s.Hex("#000000").Alpha(.34)}
 			} else if a.keyboardOpen.Get() {
 				shadow = s.BoxShadow{Spread: 2, Color: accent.Alpha(.05)}
 			}
-			return s.Of(s.Radius(m.cardRadius), s.Background(composerColor(dark, "#181C24", "#FFFFFF")), s.BorderColor(border), s.Shadow(shadow))
+			if dockedBuiltin {
+				radius = s.Radius(m.cardRadius, m.cardRadius, 0, 0)
+				borderW = s.BorderWidth(1, 1, 0, 1)
+				shadow = s.BoxShadow{}
+			}
+			return s.Of(radius, borderW, s.Background(composerColor(dark, "#181C24", "#FFFFFF")), s.BorderColor(border), s.Shadow(shadow))
 		}))
 		ui.DynamicOn(a.composerModeValue, func(mode string) {
 			if mode == "keyboard" {

@@ -666,6 +666,16 @@ final class KeyboardGrid: UIView {
         updateCase()
     }
 
+    private static func letterFont(compact: Bool, extraTall: Bool, uppercase: Bool) -> UIFont {
+        let size: CGFloat
+        if uppercase {
+            size = compact ? 18.0 : (extraTall ? 21.5 : 20.0)
+        } else {
+            size = compact ? 19.5 : (extraTall ? 23.5 : 22.0)
+        }
+        return .systemFont(ofSize: size, weight: .regular)
+    }
+
     private func configureCell(_ cell: KeyCellView, stroke: KeyStroke) {
         cell.stroke = stroke
         cell.fill = Self.modifier
@@ -690,10 +700,11 @@ final class KeyboardGrid: UIView {
                 cell.titleLabel.font = text == "."
                     ? .systemFont(ofSize: compact ? 22 : (extraTall ? 27 : 26), weight: .semibold)
                     : .systemFont(ofSize: compact ? 21 : (extraTall ? 26.5 : 25), weight: .medium)
+            } else if page == .letters {
+                cell.titleLabel.font = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
             } else {
-                let letterSize: CGFloat = compact ? 19.5 : (extraTall ? 24 : 22.5)
                 let symSize: CGFloat = compact ? 18 : (extraTall ? 21 : 20)
-                cell.titleLabel.font = .systemFont(ofSize: page == .letters ? letterSize : symSize, weight: .medium)
+                cell.titleLabel.font = .systemFont(ofSize: symSize, weight: .medium)
             }
             cell.accessibilityLabel = text == "." ? "小数点" : text
         case .compoundPunctuation:
@@ -749,6 +760,8 @@ final class KeyboardGrid: UIView {
     private func updateCase() {
         guard page == .letters else { return }
         let compact = bounds.height > 0 && bounds.height < 205
+        let extraTall = bounds.height >= 275
+        let letterFont = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
         let shiftConfig = UIImage.SymbolConfiguration(pointSize: compact ? 15.5 : 17, weight: .medium)
         for row in rows {
             for cell in row {
@@ -756,6 +769,7 @@ final class KeyboardGrid: UIView {
                 case .type(let letter) where letter != "'":
                     let shown = shift == .off ? letter : letter.uppercased()
                     cell.titleLabel.text = shown
+                    cell.titleLabel.font = letterFont
                     cell.accessibilityLabel = shown
                 case .shift:
                     let symbol = shift == .locked ? "capslock.fill" : shift == .once ? "shift.fill" : "shift"
@@ -825,7 +839,7 @@ final class KeyboardGrid: UIView {
 
         let compact = height < 205
         let extraTall = height >= 275
-        let letterFont = UIFont.systemFont(ofSize: compact ? 19.5 : (extraTall ? 24 : 22.5), weight: .medium)
+        let letterFont = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
         let symFont = UIFont.systemFont(ofSize: compact ? 18 : (extraTall ? 21 : 20), weight: .medium)
 
         for (index, row) in rows.enumerated() {
