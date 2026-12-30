@@ -354,3 +354,34 @@ func TestActiveDisplayLogicalSizeAvoidsRetinaEncodedPixelDrift(t *testing.T) {
 		t.Fatalf("expected Retina encoded fallback halved to 1440x900, got %.0fx%.0f", w, h)
 	}
 }
+
+func TestPredictCursorDeltaCentersZoomedViewportZeroLag(t *testing.T) {
+	now := time.Unix(4000, 0)
+	a := newApp(nil, func(command) bool { return true })
+	a.now = func() time.Time { return now }
+	a.desktop.open = true
+	a.desktop.viewportW, a.desktop.viewportH = 800, 800
+	a.desktop.state = screenState{
+		Available:  true,
+		Permission: true,
+		Active:     true,
+		CursorSep:  true,
+		Width:      1600,
+		Height:     800,
+		Displays:   []domain.ScreenDisplay{{ID: 1, Active: true, Width: 1600, Height: 800}},
+	}
+	a.desktop.cursor.applyRemote(domain.ScreenCursorState{DisplayID: 1, X: 0.5, Y: 0.5, Visible: true}, now)
+	a.desktop.setViewport(3, 0, 0)
+	a.desktop.followCursor = false
+	a.predictCursorDelta(-160, 0)
+	if !a.desktop.followCursor {
+		t.Fatal("expected predictCursorDelta to enable followCursor when zoomed")
+	}
+	if math.Abs(a.desktop.cursor.PredX-0.4) > 1e-6 {
+		t.Fatalf("expected PredX=0.4, got %g", a.desktop.cursor.PredX)
+	}
+	cx, _ := cursorScreenPoint(a.desktop.viewportFrameRect(a.vpadStageRect()), a.desktop.cursor.PredX, a.desktop.cursor.PredY, nil)
+	if math.Abs(float64(cx-400)) > 0.01 {
+		t.Fatalf("expected cursor centered at x=400 with zero lag, got %.2f", cx)
+	}
+}

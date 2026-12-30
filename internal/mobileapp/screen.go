@@ -574,9 +574,10 @@ type desktopView struct {
 	toastCancel               func()
 	soloConfirmArmed          bool
 	soloConfirmCancel         func()
-	zoom                      float64 // Remote loupe, controlled by the fullscreen buttons.
+	zoom                      float64 // Legacy remote loupe field, kept at 1 now that local viewport zoom replaces it.
 	viewScale                 float64
 	viewOffsetX, viewOffsetY  float32
+	followCursor              bool
 	viewportBadge             *ui.Signal[int]
 	pinchIdleCancel           func()
 	pinchCenter               ui.Point
@@ -1037,21 +1038,25 @@ func (a *app) rememberedZoomLevel() float64 {
 }
 
 func (a *app) displayZoomLevel() float64 {
-	if a.desktop.zoom > 1.01 {
-		return a.desktop.zoom
+	if a.desktop.viewScale > viewportPanThreshold {
+		return a.desktop.viewScale
 	}
 	return a.rememberedZoomLevel()
 }
 
 func (a *app) toggleScreenZoom() {
-	if a.desktop.zoom > 1.01 {
-		if a.prefs.ScreenZoomLevel != a.desktop.zoom {
-			a.prefs.ScreenZoomLevel = a.desktop.zoom
+	v := &a.desktop
+	if v.viewScale > viewportPanThreshold {
+		level := math.Round(v.viewScale*10) / 10
+		if level >= 1.2 && level <= 4 && a.prefs.ScreenZoomLevel != level {
+			a.prefs.ScreenZoomLevel = level
+			a.savePreferences()
 		}
-		a.screenZoom("zoom", 1)
+		a.resetDesktopViewport()
+		a.refresh()
 		return
 	}
-	a.screenZoom("zoom", a.rememberedZoomLevel())
+	a.setLocalZoomCentered(a.rememberedZoomLevel())
 }
 
 func (a *app) cycleScreenZoomLevel() {
@@ -1064,7 +1069,8 @@ func (a *app) cycleScreenZoomLevel() {
 		}
 	}
 	a.prefs.ScreenZoomLevel = next
-	a.screenZoom("zoom", next)
+	a.savePreferences()
+	a.setLocalZoomCentered(next)
 }
 
 func (a *app) resolvedStartZoom() float64 {
@@ -1245,29 +1251,14 @@ func (a *app) updateScreen(state screenState) {
 
 func (a *app) screenZoom(action string, zoom float64) {
 	v := &a.desktop
-	v.zoom = min(4, max(1, zoom))
-	if v.zoom <= 1.01 {
-		v.cursor.Lens = nil
-	}
-	follow := v.zoom > 1
-	if action == "zoom" {
-		changed := false
-		if a.prefs.ScreenZoom != v.zoom {
-			a.prefs.ScreenZoom = v.zoom
-			changed = true
-		}
-		if v.zoom > 1.05 && a.prefs.ScreenZoomLevel != v.zoom {
-			a.prefs.ScreenZoomLevel = v.zoom
-			changed = true
-		}
-		if changed {
-			a.savePreferences()
-		}
-	}
+	// Local viewport zoom replaces the remote floating magnifier; keep host zoom disabled.
+	v.zoom = 1
+	v.cursor.Lens = nil
+	follow := false
 	if v.notice != "" {
 		return
 	}
-	cmd := command{Type: "screen", Action: action, Zoom: v.zoom, Follow: &follow}
+	cmd := command{Type: "screen", Action: action, Zoom: 1, Follow: &follow}
 	if action == "start" {
 		cursorSep := true
 		manual := a.isManualScreenQuality()

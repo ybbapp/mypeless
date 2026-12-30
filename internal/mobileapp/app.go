@@ -1396,7 +1396,23 @@ func (remote *app) receive(message event) {
 	switch message.Type {
 	case "screen-cursor":
 		if message.Cursor != nil {
-			remote.desktop.cursor.applyRemote(*message.Cursor, remote.now())
+			cur := &remote.desktop.cursor
+			prevHas := cur.HasRemote
+			prevRX, prevRY := cur.RemoteX, cur.RemoteY
+			prevPX, prevPY := cur.PredX, cur.PredY
+			prevDisplay := cur.DisplayID
+			cur.applyRemote(*message.Cursor, remote.now())
+			remoteMoved := prevHas && (prevDisplay != cur.DisplayID || math.Hypot(cur.RemoteX-prevRX, cur.RemoteY-prevRY) > cursorFollowDeadzone)
+			predMoved := prevHas && (cur.PredX != prevPX || cur.PredY != prevPY)
+			pinching := remote.twoFinger.isPinching() || remote.desktop.pinchIdleCancel != nil
+			if remote.desktop.open && remote.desktop.viewScale > viewportPanThreshold && cur.HasRemote && !pinching {
+				if remoteMoved {
+					remote.desktop.followCursor = true
+				}
+				if remote.desktop.followCursor && (remoteMoved || predMoved || !prevHas) {
+					remote.desktop.centerViewportOnCursor(remote.vpadStageRect(), cur.PredX, cur.PredY)
+				}
+			}
 			if remote.desktop.surface != nil {
 				remote.desktop.surface.Repaint()
 			}

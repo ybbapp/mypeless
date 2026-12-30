@@ -77,19 +77,20 @@ func TestScreenSplit(t *testing.T) {
 	if state := v.remote.desktop.state; !state.Active || state.Codec != "hevc" || state.Width != 1280 || state.Height != 720 || state.FPS != 24 || state.Tier != 2 || state.Zoom != 2.2 || !state.Follow {
 		t.Fatal(state)
 	}
+	v.messages = nil
 	for _, z := range []string{"2.2×", "3×", "4×"} {
 		v.click(z)
 	}
-	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1.6 || msg.Follow == nil || !*msg.Follow {
-		t.Fatal(msg)
+	if v.remote.desktop.viewScale != 1.6 || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 || len(v.messages) != 0 {
+		t.Fatalf("expected local cycle to 1.6x without remote zoom: scale=%g follow=%v zoom=%g msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.desktop.zoom, v.messages)
 	}
 	v.click("缩放")
-	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1 || msg.Follow == nil || *msg.Follow {
-		t.Fatal(msg)
+	if v.remote.desktop.viewScale != 1 || v.remote.desktop.followCursor || len(v.messages) != 0 {
+		t.Fatalf("expected local toggle off to 1x without remote zoom: scale=%g follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.messages)
 	}
 	v.click("缩放")
-	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 1.6 || msg.Follow == nil || !*msg.Follow {
-		t.Fatal(msg)
+	if v.remote.desktop.viewScale != 1.6 || !v.remote.desktop.followCursor || len(v.messages) != 0 {
+		t.Fatalf("expected local toggle on to 1.6x without remote zoom: scale=%g follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.messages)
 	}
 	v.message(`{"type":"caption","phase":"listening","partialText":"实时字幕"}`)
 	v.Advance(200 * time.Millisecond)
