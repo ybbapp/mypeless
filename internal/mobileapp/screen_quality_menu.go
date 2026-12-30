@@ -230,13 +230,12 @@ func (a *app) sendScreenQuality(maxEdge int) {
 	if !a.desktop.open || a.desktop.notice != "" {
 		return
 	}
-	// The host applies Zoom and Follow on every quality command.
-	zoom := max(1, a.desktop.zoom)
-	follow := zoom > 1.01
+	// Keep the remote floating magnifier disabled; zooming is handled locally by the viewport.
+	follow := false
 	manual := a.isManualScreenQuality()
 	a.pad.send(command{
 		Type: "screen", Action: "zoom", MaxEdge: maxEdge, ManualQuality: &manual,
-		Zoom: zoom, Follow: &follow,
+		Zoom: 1, Follow: &follow,
 	})
 }
 

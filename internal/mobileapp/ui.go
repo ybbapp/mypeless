@@ -118,8 +118,8 @@ func (remote *app) view() {
 					}
 				}
 				if v.open && v.state.Active && remote.preferredMaxEdge() != prevEdge {
-					follow := v.zoom > 1
-					remote.pad.send(command{Type: "screen", Action: "zoom", Zoom: max(1, v.zoom), Follow: &follow, MaxEdge: remote.preferredMaxEdge()})
+					follow := false
+					remote.pad.send(command{Type: "screen", Action: "zoom", Zoom: 1, Follow: &follow, MaxEdge: remote.preferredMaxEdge()})
 				}
 			})
 			if sz := size.Get(); sz.Width > 0 && sz.Height > 0 {
@@ -3393,7 +3393,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 			}
 			pad.fullscreenEdgeLeft = a.prefs.FullscreenMirrorHand
 			pad.disallowHoldSwitcher = true
-			pad.zoomScale = max(1, a.desktop.zoom)
+			pad.zoomScale = max(1, a.desktop.viewScale)
 			direct := pad.loupeDelta != nil || pad.panViewport != nil
 			if direct {
 				pad.fullscreenEdgeScroll = false
@@ -3427,7 +3427,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 			}
 			if pad.down {
 				bounds := area.Bounds()
-				pad.zoomScale = max(1, a.desktop.zoom)
+				pad.zoomScale = max(1, a.desktop.viewScale)
 				wasEdge := pad.edge
 				pad.move(pos, now)
 				if !pad.edge && pad.loupeDelta == nil && pad.panViewport == nil && !a.shouldHideVirtualTrackpad() {

@@ -803,7 +803,7 @@ func (a *app) stepVirtualTrackpad(now time.Time) (repaint, more bool) {
 	}
 	dragging := a.pad.dragging || a.pad.threeFingerDragging
 	stage := a.vpadStageRect()
-	return v.step(now, dragging, a.pad.screen.y, max(1, a.desktop.zoom), stage, a.desktop.isTablet(), func(dx, dy float64) {
+	return v.step(now, dragging, a.pad.screen.y, max(1, a.desktop.viewScale), stage, a.desktop.isTablet(), func(dx, dy float64) {
 		a.pad.movePixels(point{dx, dy})
 	})
 }

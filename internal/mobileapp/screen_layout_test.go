@@ -155,11 +155,12 @@ func TestFullscreenSurroundingDockUIAcrossDevices(t *testing.T) {
 			t.Fatalf("portrait top bar must not contain removed button %q", forbidden)
 		}
 	}
-	// Dual zoom buttons remain independent and clickable.
+	// Dual zoom buttons remain independent and clickable, driving local viewport zoom with 0 remote action:zoom.
+	v.messages = nil
 	v.bounds("缩放")
 	v.click("2.2×")
-	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 3 {
-		t.Fatalf("expected zoom cycle to 3x in fullscreen, got %+v", msg)
+	if v.remote.desktop.viewScale != 3 || !v.remote.desktop.followCursor || len(v.messages) != 0 {
+		t.Fatalf("expected local zoom cycle to 3x in fullscreen, got scale=%g follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.messages)
 	}
 
 	// 2. Rotate to iPhone SE landscape (667x375 -> centered stage + pared-down left/right wings, zero overlap).
@@ -264,30 +265,34 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 	}
 	v.bounds("侧边控轨")
 
-	// User toggles zoom on (restores default 2.2x), cycles ratio to 3x, toggles off (1x),
-	// and toggles back on -> restores remembered 3x!
+	// User toggles local zoom on (restores default 2.2x), cycles ratio to 3x, toggles off (1x),
+	// and toggles back on -> restores remembered 3x, with zero remote action:zoom commands!
+	v.messages = nil
 	v.click("缩放")
-	if v.remote.prefs.ScreenZoom != 2.2 || v.remote.desktop.zoom != 2.2 {
-		t.Fatalf("expected zoom toggle on to restore 2.2x, got pref=%v cur=%v", v.remote.prefs.ScreenZoom, v.remote.desktop.zoom)
+	if v.remote.desktop.viewScale != 2.2 || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 {
+		t.Fatalf("expected zoom toggle on to restore local 2.2x, got scale=%v follow=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.desktop.zoom)
 	}
 	v.click("2.2×")
-	if v.remote.prefs.ScreenZoom != 3 || v.remote.prefs.ScreenZoomLevel != 3 {
-		t.Fatalf("expected ratio cycle to 3x, got zoom=%v level=%v", v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	if v.remote.desktop.viewScale != 3 || v.remote.prefs.ScreenZoomLevel != 3 {
+		t.Fatalf("expected ratio cycle to 3x, got scale=%v level=%v", v.remote.desktop.viewScale, v.remote.prefs.ScreenZoomLevel)
 	}
 	v.click("缩放")
-	if v.remote.desktop.zoom != 1 || v.remote.prefs.ScreenZoom != 1 || v.remote.prefs.ScreenZoomLevel != 3 {
-		t.Fatalf("expected zoom toggle off to 1x while remembering 3x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	if v.remote.desktop.viewScale != 1 || v.remote.desktop.followCursor || v.remote.prefs.ScreenZoomLevel != 3 {
+		t.Fatalf("expected zoom toggle off to 1x while remembering 3x, got scale=%v follow=%v level=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.prefs.ScreenZoomLevel)
 	}
-	// Adjusting ratio while zoom is OFF auto-enables zoom to the next preset (4x).
+	// Adjusting ratio while zoom is OFF auto-enables local zoom to the next preset (4x).
 	v.click("3×")
-	if v.remote.desktop.zoom != 4 || v.remote.prefs.ScreenZoom != 4 || v.remote.prefs.ScreenZoomLevel != 4 {
-		t.Fatalf("expected ratio click while off to auto-enable zoom at 4x, got cur=%v pref=%v level=%v", v.remote.desktop.zoom, v.remote.prefs.ScreenZoom, v.remote.prefs.ScreenZoomLevel)
+	if v.remote.desktop.viewScale != 4 || !v.remote.desktop.followCursor || v.remote.prefs.ScreenZoomLevel != 4 {
+		t.Fatalf("expected ratio click while off to auto-enable local zoom at 4x, got scale=%v follow=%v level=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.prefs.ScreenZoomLevel)
 	}
 	// Toggle off then on again -> restores 4x.
 	v.click("缩放")
 	v.click("缩放")
-	if v.remote.desktop.zoom != 4 {
-		t.Fatalf("expected second toggle on to restore remembered 4x, got %v", v.remote.desktop.zoom)
+	if v.remote.desktop.viewScale != 4 || !v.remote.desktop.followCursor {
+		t.Fatalf("expected second toggle on to restore remembered 4x, got scale=%v follow=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor)
+	}
+	if len(v.messages) != 0 {
+		t.Fatalf("local zoom controls emitted remote commands: %+v", v.messages)
 	}
 
 	// Single click on `<` (退出全屏) goes straight to pure trackpad home (NO intermediate preview)!
@@ -305,16 +310,17 @@ func TestIPadAutoOpenDesktopAndRememberedZoom(t *testing.T) {
 		t.Fatal("manual exit to home must not be overridden by auto-open in same connection")
 	}
 
-	// Each desktop session opens at 1x; the loupe button remembers 4x.
+	// Each desktop session opens at 1x; the zoom button remembers 4x locally.
 	v.click("进入桌面模式")
 	reopenMsg := v.last()
 	if reopenMsg.Action != "start" || reopenMsg.Zoom != 1 || reopenMsg.MaxEdge != 3200 {
 		t.Fatalf("expected reopened desktop at 1x with maxEdge=3200, got %+v", reopenMsg)
 	}
+	v.messages = nil
 	v.bounds("4×")
 	v.click("缩放")
-	if msg := v.last(); msg.Action != "zoom" || msg.Zoom != 4 {
-		t.Fatalf("expected explicit loupe enable at remembered 4x, got %+v", msg)
+	if v.remote.desktop.viewScale != 4 || !v.remote.desktop.followCursor || len(v.messages) != 0 {
+		t.Fatalf("expected local zoom enable at remembered 4x without remote command, got scale=%v follow=%v msgs=%+v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.messages)
 	}
 }
 

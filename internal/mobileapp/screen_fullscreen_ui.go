@@ -170,10 +170,7 @@ func (a *app) fullscreenStageBox(rounded bool, extra ...s.Attr) {
 
 func (a *app) renderViewportReset(ctx *ui.Context) {
 	v := &a.desktop
-	if v.viewportBadge == nil {
-		v.viewportBadge = ui.NewSignal(v.viewportBadgeLevel())
-	}
-	level := v.viewportBadge
+	level := v.ensureViewportBadge()
 	ui.DynamicOn(func() string {
 		a.revision.Get()
 		if a.fullscreenKeyboardOpen() {
@@ -409,8 +406,13 @@ func (a *app) fullscreenClipboardBtn(width, height float32) {
 }
 
 func (a *app) fullscreenZoomToggleBtn(onClick func(), width, height float32) {
-	watch(a, func() bool { return a.desktop.zoom > 1.01 }, func() {
-		a.fullscreenDarkTextBtn("缩放", onClick, width, height, a.desktop.zoom > 1.01)
+	badge := a.desktop.ensureViewportBadge()
+	ui.DynamicOn(func() bool {
+		a.revision.Get()
+		badge.Get()
+		return a.desktop.viewScale > viewportPanThreshold
+	}, func(active bool) {
+		a.fullscreenDarkTextBtn("缩放", onClick, width, height, active)
 	})
 }
 
@@ -419,11 +421,14 @@ func (a *app) fullscreenZoomLevelBtn(onClick func(), width, height float32) {
 		active bool
 		level  float64
 	}
-	watch(a, func() zKey {
-		return zKey{active: a.desktop.zoom > 1.01, level: a.displayZoomLevel()}
-	}, func() {
-		title := fmt.Sprintf("%.2g×", a.displayZoomLevel())
-		a.fullscreenDarkTextBtn(title, onClick, width, height, a.desktop.zoom > 1.01)
+	badge := a.desktop.ensureViewportBadge()
+	ui.DynamicOn(func() zKey {
+		a.revision.Get()
+		badge.Get()
+		return zKey{active: a.desktop.viewScale > viewportPanThreshold, level: a.displayZoomLevel()}
+	}, func(zk zKey) {
+		title := fmt.Sprintf("%.2g×", zk.level)
+		a.fullscreenDarkTextBtn(title, onClick, width, height, zk.active)
 	})
 }
 

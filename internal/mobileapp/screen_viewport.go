@@ -10,10 +10,19 @@ import (
 const (
 	viewportPanThreshold = 1.01
 	viewportSnapToOne    = 1.12
+	cursorFollowDeadzone = 0.002
 )
+
+func (v *desktopView) ensureViewportBadge() *ui.Signal[int] {
+	if v.viewportBadge == nil {
+		v.viewportBadge = ui.NewSignal(v.viewportBadgeLevel())
+	}
+	return v.viewportBadge
+}
 
 func (v *desktopView) resetViewport() {
 	v.cancelFallbackPinch()
+	v.followCursor = false
 	v.setViewport(1, 0, 0)
 }
 
@@ -53,6 +62,54 @@ func (v *desktopView) clampedViewOffset(stage ui.Rect, scale float64, x, y float
 	return min(xLimit, max(-xLimit, x)), min(yLimit, max(-yLimit, y))
 }
 
+func (v *desktopView) centeredViewOffset(stage ui.Rect, scale, nx, ny float64) (float32, float32) {
+	nx = min(1, max(0, nx))
+	ny = min(1, max(0, ny))
+	w, h := v.frameSize()
+	frame := containImageRect(stage, w, h)
+	fw := frame.W * float32(scale)
+	fh := frame.H * float32(scale)
+	targetX := -float32(nx-0.5) * fw
+	targetY := -float32(ny-0.5) * fh
+	return v.clampedViewOffset(stage, scale, targetX, targetY)
+}
+
+func (v *desktopView) centerViewportOnCursor(stage ui.Rect, nx, ny float64) {
+	if v.viewScale <= viewportPanThreshold || stage.W <= 0 || stage.H <= 0 {
+		return
+	}
+	x, y := v.centeredViewOffset(stage, v.viewScale, nx, ny)
+	v.setViewport(v.viewScale, x, y)
+}
+
+func (a *app) setLocalZoomCentered(scale float64) {
+	v := &a.desktop
+	if v.notice != "" {
+		return
+	}
+	target := min(4, max(1, scale))
+	if target <= viewportPanThreshold {
+		a.resetDesktopViewport()
+		a.refresh()
+		return
+	}
+	now := a.currentTime()
+	a.twoFinger.end(now, true)
+	if v.open && a.pad.down {
+		a.pad.release(now, true)
+	}
+	a.gestureGen++
+	v.cancelFallbackPinch()
+	v.followCursor = true
+	nx, ny := 0.5, 0.5
+	if v.cursor.HasRemote {
+		nx, ny = v.cursor.PredX, v.cursor.PredY
+	}
+	x, y := v.centeredViewOffset(a.vpadStageRect(), target, nx, ny)
+	v.setViewport(target, x, y)
+	a.refresh()
+}
+
 func (v *desktopView) viewportFrameRect(stage ui.Rect) ui.Rect {
 	scale := max(1, v.viewScale)
 	x, y := v.clampedViewOffset(stage, scale, v.viewOffsetX, v.viewOffsetY)
@@ -66,6 +123,7 @@ func (v *desktopView) viewportFrameRect(stage ui.Rect) ui.Rect {
 }
 
 func (v *desktopView) panViewport(stage ui.Rect, dx, dy float64) {
+	v.followCursor = false
 	x, y := v.clampedViewOffset(stage, v.viewScale, v.viewOffsetX, v.viewOffsetY)
 	x, y = v.clampedViewOffset(stage, v.viewScale, x+float32(dx), y+float32(dy))
 	v.setViewport(v.viewScale, x, y)
@@ -81,6 +139,7 @@ func (v *desktopView) scaleViewport(stage ui.Rect, from, to ui.Point, scale floa
 	x := (oldX+center.X-from.X)*factor + to.X - center.X
 	y := (oldY+center.Y-from.Y)*factor + to.Y - center.Y
 	x, y = v.clampedViewOffset(stage, scale, x, y)
+	v.followCursor = scale > viewportPanThreshold
 	v.setViewport(scale, x, y)
 }
 

@@ -482,9 +482,9 @@ func TestVirtualTrackpadTwoFingerGesturesAndNoFlashOnRightClick(t *testing.T) {
 	v.remote.handleTwoFingerGesture(v.remote.now(), "end", cx, cy, 180, 0, 0, false)
 	v.Frame()
 	v.bounds("缩放")
-	v.bounds("2.2×")
-	if v.remote.desktop.viewScale != 1.8 || v.remote.desktop.zoom != 1 {
-		t.Fatalf("expected 1.8x local view and disabled loupe, got viewport=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.zoom)
+	v.bounds("1.8×")
+	if v.remote.desktop.viewScale != 1.8 || !v.remote.desktop.followCursor || v.remote.desktop.zoom > 1.01 {
+		t.Fatalf("expected 1.8x local follow view and disabled loupe, got viewport=%v follow=%v loupe=%v", v.remote.desktop.viewScale, v.remote.desktop.followCursor, v.remote.desktop.zoom)
 	}
 
 }
