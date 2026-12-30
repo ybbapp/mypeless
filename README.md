@@ -166,7 +166,7 @@ For public distribution without macOS Gatekeeper warnings, sign with a
    spctl -a -vv /tmp/test-mypeless/Mypeless.app
    ```
 
-See [AGENTS.md](AGENTS.md) for contributor guidance and
+See [AGENTS.md](AGENTS.md) for contributor guidance, [docs/inference-engines.md](docs/inference-engines.md) for ASR/LLM engine architecture and evaluations, and
 [CHANGELOG.md](CHANGELOG.md) for release notes. Mypeless adapts English and
 Simplified Chinese UI text from OpenTypeless. See [LICENSE](LICENSE) for
 the MIT license and attribution.
