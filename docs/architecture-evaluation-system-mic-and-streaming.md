@@ -51,7 +51,7 @@ flowchart LR
 
 ### 已实现的流程
 
-1. [听写控制器](../internal/pipeline/dictation.go) 检查引擎是否支持 `StreamingSTTEngine`。支持时，[流式会话](../internal/pipeline/stream.go) 在录音期间接收音频并发布临时结果。[Apple Speech](../internal/stt/apple_speech_darwin.go) 和 [oMLX](../internal/stt/omlx_stream.go) 已实现该接口。
+1. [听写控制器](../internal/pipeline/dictation.go) 默认通过引擎无关的 [PauseChunker](../internal/pipeline/pause_chunker.go) 在停顿气口异步分段识别以压低尾段延迟。开启 `LiveStreaming` 后，[流式会话](../internal/pipeline/stream.go) 对实现 `StreamingSTTEngine` 的引擎（如 [Apple Speech](../internal/stt/apple_speech_darwin.go) 与 [sglang-omni](../internal/stt/omni_stream.go)）走原生流式预览，其余引擎自动复用 `PauseChunker` 输出增量预览。详见[推理引擎总览](inference-engines.md)。
 2. [悬浮胶囊](../internal/ui/overlay/) 显示滚动字幕。识别引擎可以修正前文，用户也可以按 `Esc` 取消。临时结果留在胶囊里，目标输入框保留原文。
 3. 录音结束后取得最终文本，按设置进行 AI 润色，再一次写入。用户可按空格跳过润色。如果焦点变化导致写入失败，可手动复制或补插。
 

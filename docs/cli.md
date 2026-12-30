@@ -64,7 +64,7 @@ ln -s "$mp" "$HOME/.local/bin/mypeless"
 | 换了耳机后没声音 | `devices --json` 中的 `selected` 和 `default` | 若原麦克风离线，预览 `config set audioDevice=default --dry-run`。也可以用 `devices` 返回的 `ref` 选择特定麦克风。|
 | 能识别，无法写入别的应用 | `permissions`、`config get autoInject` 和 `config get outputMethod` | 检查辅助功能权限和输出方式。`clipboard_only` 只复制到剪贴板。|
 | AI 没有润色 | `config get autoPolish`、`config get polishMinChars` 和 `doctor` | 检查短句跳过规则、服务地址及密钥关联。要验证远程服务时再运行 `test llm`。|
-| 本地 oMLX 无法识别 | `doctor` 中的 `omlx.managed` 和 `config get stt.omlxMode` | 在 AI 配置里检查安装和模型。`test stt` 可进一步检查服务与所选模型。|
+| 本地 sglang-omni 无法识别 | `doctor` 中的 `stt.endpoint` 和 `config get stt.model` | 在 AI 配置里检查安装与模型状态。`test stt` 可进一步检查服务与所选模型（旧版 `oMLX` 已退役并迁移至 `sglang_omni`，详见[推理引擎总览](inference-engines.md)）。|
 | 应用图标和主窗口都找不到 | `config get hideTrayIcon` 和 `config get startMinimized` | 预览 `config set hideTrayIcon=false --dry-run`。|
 
 `permissions` 只读取状态。`permissions open` 只能打开系统面板，授权由用户完成。Apple Speech 需要语音识别权限。屏幕录制权限只在相关功能中使用，缺少它不会导致听写诊断失败。
