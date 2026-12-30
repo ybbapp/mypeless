@@ -20,7 +20,7 @@ const (
 	MaxEnglish  = 16 << 20
 	MaxDomain   = 8 << 20
 	MaxDomains  = 4
-	MaxPersonal = 128 << 10
+	MaxPersonal = 512 << 10
 	BaseVersion = 1
 	block       = 256
 )

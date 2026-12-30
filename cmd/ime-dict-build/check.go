@@ -16,8 +16,11 @@ func checkModern(files map[string][]byte, d imepack.Decoder) error {
 		return err
 	}
 	fmt.Printf("zh=%d en=%d\n", len(d.Base.Words), len(d.English.Words))
-	if len(d.Base.Words) < 250000 || len(d.Base.Words) > 320000 || len(d.English.Words) < 69000 {
-		return fmt.Errorf("unexpected dictionary size")
+	if len(d.Base.Words) < 350000 || len(d.Base.Words) > 430000 || len(d.English.Words) < 69000 {
+		return fmt.Errorf("unexpected dictionary size: zh=%d en=%d", len(d.Base.Words), len(d.English.Words))
+	}
+	if len(files["base-zh.pack"]) > baseSoftLimit {
+		return fmt.Errorf("base-zh.pack %d exceeds soft limit %d", len(files["base-zh.pack"]), baseSoftLimit)
 	}
 	for _, term := range strings.Fields("GitHub Docker Kubernetes OpenAI ChatGPT LLM CUDA iPhone") {
 		got := d.CompleteEnglish(strings.ToLower(term), 1)
@@ -72,6 +75,20 @@ func checkModern(files map[string][]byte, d imepack.Decoder) error {
 		{"yongdocker", "用Docker"},
 		{"gith", "GitHub"},
 		{"githbu", "GitHub"},
+		// R74 modern/workplace/tech/IME checks
+		{"songchigan", "松弛感"},
+		{"qingxujiazhi", "情绪价值"},
+		{"tishici", "提示词"},
+		{"xiangliangshujuku", "向量数据库"},
+		{"huidufabu", "灰度发布"},
+		{"damoxingyingyong", "大模型应用"},
+		{"tuilijiasu", "推理加速"},
+		{"liantiao", "联调"},
+		{"jiantieban", "剪贴板"},
+		{"rongcuo", "容错"},
+		{"zhinengti", "智能体"},
+		{"ciku", "词库"},
+		{"citywalk", "citywalk"},
 		// Everyday & whole-sentence checks
 		{"shurufa", "输入法"},
 		{"buhaoyisi", "不好意思"},

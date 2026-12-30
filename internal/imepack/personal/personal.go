@@ -26,6 +26,8 @@ import (
 
 var unavailable = errors.New("ime unavailable")
 
+const maxPersonalWords = 2000
+
 type Report struct {
 	RecommendedPacks []imepack.Recommendation
 	Missing          []string
@@ -44,7 +46,57 @@ type pronunciation struct {
 	freq  int
 }
 
+type charEntry struct {
+	py         string
+	freq       int
+	standalone bool
+}
+
+type readingTable struct {
+	words map[string]pronunciation
+	chars map[rune]charEntry
+}
+
+// Verified fallback readings for rare name, onomatopoeia, chemical-element,
+// and Traditional-variant Han characters that are often omitted from base readings.tsv.
+var fallbackCharReadings = map[rune]string{
+	'堃': "kun", '喆': "zhe", '淼': "miao", '垚': "yao", '鑫': "xin", '焱': "yan",
+	'犇': "ben", '骉': "biao", '猋': "biao", '麤': "cu", '晟': "sheng", '旻': "min",
+	'昊': "hao", '曜': "yao", '睿': "rui", '祎': "yi", '祺': "qi", '翊': "yi",
+	'珩': "heng", '璟': "jing", '玥': "yue", '萱': "xuan", '汐': "xi", '沐': "mu",
+	'镓': "jia", '铟': "yin", '锗': "zhe", '硒': "xi", '碲': "di",
+	'啰': "luo", '呗': "bei", '嗯': "en", '诶': "ei", '噢': "o", '喽': "lou",
+	'哒': "da", '嘟': "du", '嚓': "ca", '咔': "ka", '咯': "ge", '喵': "miao",
+	'咩': "mie", '啪': "pa", '噗': "pu", '嘎': "ga", '嘻': "xi", '咦': "yi",
+	'哟': "yo", '咋': "za", '唔': "wu",
+	'給': "gei", '誰': "shei", '麼': "me", '讓': "rang", '內': "nei", '丟': "diu",
+	'倆': "lia", '準': "zhun", '別': "bie", '熱': "re", '軟': "ruan", '寬': "kuan",
+	'賊': "zei", '湊': "cou", '曬': "shai", '潤': "run", '噴': "pen", '來': "lai",
+	'區': "qu", '東': "dong", '車': "che", '門': "men", '風': "feng", '點': "dian",
+	'國': "guo", '對': "dui", '錯': "cuo", '覺': "jue", '發': "fa", '開': "kai",
+	'當': "dang", '買': "mai", '從': "cong", '論': "lun", '該': "gai", '裝': "zhuang",
+	'評': "ping", '賣': "mai", '贊': "zan", '為': "wei", '會': "hui", '經': "jing",
+	'業': "ye", '實': "shi", '見': "jian", '長': "chang", '問': "wen", '動': "dong",
+	'進': "jin", '頭': "tou", '間': "jian", '樣': "yang", '種': "zhong", '關': "guan",
+	'現': "xian", '後': "hou", '體': "ti", '與': "yu", '無': "wu", '產': "chan",
+	'馬': "ma", '飛': "fei", '鳥': "niao", '魚': "yu", '龍': "long", '書': "shu",
+	'畫': "hua", '語': "yu", '話': "hua", '詞': "ci", '認': "ren", '記': "ji",
+	'試': "shi", '請': "qing", '謝': "xie", '變': "bian", '錢': "qian", '銀': "yin",
+	'鐵': "tie", '銅': "tong", '鋼': "gang", '錄': "lu", '聞': "wen", '聽': "ting",
+	'聲': "sheng", '職': "zhi", '聯': "lian", '聰': "cong", '興': "xing", '舉': "ju",
+	'舊': "jiu", '葉': "ye", '號': "hao", '蟲': "chong", '術': "shu", '補': "bu",
+	'製': "zhi", '裏': "li", '複': "fu", '觀': "guan",
+}
+
 func english(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+func hasHan(units []string) bool {
+	for _, u := range units {
+		if !english(rune(u[0])) {
+			return true
+		}
+	}
+	return false
+}
 func units(text string) []string {
 	var out []string
 	for len(text) > 0 {
@@ -53,11 +105,20 @@ func units(text string) []string {
 			for size < len(text) && english(rune(text[size])) {
 				size++
 			}
-		} else if !unicode.Is(unicode.Han, c) {
+			out = append(out, text[:size])
+		} else if unicode.Is(unicode.Han, c) {
+			out = append(out, text[:size])
+		} else if c == ' ' || c == '-' || (c >= '0' && c <= '9') {
+			// Skip spaces, hyphens, and digits so phrases like "Agent Loop",
+			// "Apple TV", and "Qwen3-ASR" get valid MPY1 keys while keeping
+			// the original text verbatim for display/commit.
+		} else {
 			return nil
 		}
-		out = append(out, text[:size])
 		text = text[size:]
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -75,33 +136,47 @@ func valid(text string, parts []string) bool {
 	return true
 }
 
-func table(data []byte) (map[string]pronunciation, error) {
-	m := map[string]pronunciation{}
+func table(data []byte) (readingTable, error) {
+	tbl := readingTable{
+		words: map[string]pronunciation{},
+		chars: map[rune]charEntry{},
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		f := strings.Split(scanner.Text(), "\t")
 		if len(f) != 3 {
-			return nil, unavailable
+			return readingTable{}, unavailable
 		}
 		n, err := strconv.Atoi(f[2])
 		parts := strings.Split(f[1], " ")
 		if err != nil || n < 1 || !utf8.ValidString(f[0]) || len(parts) != utf8.RuneCountInString(f[0]) {
-			return nil, unavailable
+			return readingTable{}, unavailable
 		}
 		if _, err := imepack.Syllables(parts); err != nil {
-			return nil, unavailable
+			return readingTable{}, unavailable
 		}
-		if n > m[f[0]].freq {
-			m[f[0]] = pronunciation{parts, n}
+		if n > tbl.words[f[0]].freq {
+			tbl.words[f[0]] = pronunciation{parts, n}
+		}
+		standalone := len(parts) == 1
+		i := 0
+		for _, r := range f[0] {
+			if unicode.Is(unicode.Han, r) {
+				prev, ok := tbl.chars[r]
+				if !ok || (standalone && !prev.standalone) || (standalone == prev.standalone && n > prev.freq) {
+					tbl.chars[r] = charEntry{py: parts[i], freq: n, standalone: standalone}
+				}
+			}
+			i++
 		}
 	}
-	if len(m) == 0 || scanner.Err() != nil {
-		return nil, unavailable
+	if len(tbl.words) == 0 || scanner.Err() != nil {
+		return readingTable{}, unavailable
 	}
-	return m, nil
+	return tbl, nil
 }
 
-func pronounce(u []string, m map[string]pronunciation) []string {
+func pronounce(u []string, tbl readingTable) []string {
 	var parts []string
 	for len(u) > 0 {
 		if english(rune(u[0][0])) {
@@ -114,21 +189,32 @@ func pronounce(u []string, m map[string]pronunciation) []string {
 			end++
 		}
 		for end > 0 {
-			if x, ok := m[strings.Join(u[:end], "")]; ok {
+			if x, ok := tbl.words[strings.Join(u[:end], "")]; ok {
 				parts = append(parts, x.parts...)
 				break
 			}
 			end--
 		}
 		if end == 0 {
-			return nil
+			// Fall back to derived single-char readings from multi-char entries,
+			// then the compact verified fallback map.
+			r, _ := utf8.DecodeRuneInString(u[0])
+			if ce, ok := tbl.chars[r]; ok {
+				parts = append(parts, ce.py)
+				end = 1
+			} else if py, ok := fallbackCharReadings[r]; ok {
+				parts = append(parts, py)
+				end = 1
+			} else {
+				return nil
+			}
 		}
 		u = u[end:]
 	}
 	return parts
 }
 
-func project(s stt.VocabularySnapshot, m map[string]pronunciation, over map[string][]string) ([]imepack.Word, Report, error) {
+func project(s stt.VocabularySnapshot, tbl readingTable, over map[string][]string) ([]imepack.Word, Report, error) {
 	var report Report
 	if s.Version != 2 || s.Terms == nil || s.Corrections == nil {
 		return nil, report, unavailable
@@ -160,7 +246,7 @@ func project(s stt.VocabularySnapshot, m map[string]pronunciation, over map[stri
 		}
 		parts, ok := over[text]
 		if !ok {
-			parts = pronounce(u, m)
+			parts = pronounce(u, tbl)
 		}
 		if len(parts) == 0 {
 			report.Missing = append(report.Missing, text)
@@ -172,6 +258,11 @@ func project(s stt.VocabularySnapshot, m map[string]pronunciation, over map[stri
 				return nil, report, unavailable
 			}
 			continue
+		}
+		// Pure-ASCII phrases (e.g. "Agent Loop", "Apple TV", "Qwen3-ASR") must not
+		// get 2-letter short keys that hijack Chinese pinyin syllables.
+		if !hasHan(u) {
+			reading.Short = reading.Full
 		}
 		words = append(words, imepack.Word{Text: text, Freq: x.Count, Pinned: x.Pinned, Readings: []imepack.Reading{reading}})
 	}
@@ -195,7 +286,7 @@ func project(s stt.VocabularySnapshot, m map[string]pronunciation, over map[stri
 		seen[w.Text] = true
 		r := w.Readings[0]
 		size += 56 + len(w.Text) + len(r.Full) + len(r.Short)
-		if len(selected) >= 500 || size > imepack.MaxPersonal {
+		if len(selected) >= maxPersonalWords || size > imepack.MaxPersonal {
 			report.Truncated++
 			continue
 		}
