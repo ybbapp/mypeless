@@ -25,6 +25,7 @@ type richVocabController struct {
 	corrections []domain.VocabularyCorrection
 
 	metaCalls   []metaUpdateCall
+	tagCalls    []tagUpdateCall
 	addCalls    [][2]string
 	updateCalls [][3]string
 	removeCalls []string
@@ -36,8 +37,15 @@ type metaUpdateCall struct {
 	category string
 }
 
+type tagUpdateCall struct {
+	text    string
+	aliases []string
+	tags    []string
+}
+
 var (
 	_ domain.VocabularyDetailEditor      = (*richVocabController)(nil)
+	_ domain.VocabularyTagsEditor        = (*richVocabController)(nil)
 	_ domain.VocabularyCorrectionsEditor = (*richVocabController)(nil)
 )
 
@@ -149,6 +157,30 @@ func (c *richVocabController) UpdateWordMeta(text string, aliases []string, cate
 		if strings.EqualFold(c.words[i].Text, text) {
 			c.words[i].Aliases = slices.Clone(aliases)
 			c.words[i].Category = category
+			if category == "" {
+				c.words[i].Tags = nil
+			} else {
+				c.words[i].Tags = []string{category}
+			}
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+
+func (c *richVocabController) UpdateWordTags(text string, aliases []string, tags []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tagCalls = append(c.tagCalls, tagUpdateCall{text: text, aliases: slices.Clone(aliases), tags: slices.Clone(tags)})
+	for i := range c.words {
+		if strings.EqualFold(c.words[i].Text, text) {
+			c.words[i].Aliases = slices.Clone(aliases)
+			c.words[i].Tags = slices.Clone(tags)
+			if len(tags) > 0 {
+				c.words[i].Category = tags[0]
+			} else {
+				c.words[i].Category = ""
+			}
 			return nil
 		}
 	}
@@ -522,6 +554,7 @@ func TestPhase3VocabularyFullAttributionAndCorrections(t *testing.T) {
 			Text:     "Mypeless",
 			Pinned:   true,
 			Category: "产品",
+			Tags:     []string{"产品", "桌面", "macOS"},
 			Count:    18,
 			LastUsed: now.Add(-2 * time.Hour),
 			DeviceID: "MacBook-Pro",
@@ -579,6 +612,7 @@ func TestPhase3VocabularyFullAttributionAndCorrections(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1120, 1400)
 
 	// 1. 3 Tabs with full counts (165 active terms, 203 corrections — NOT truncated at 100!)
+	// Chip for Mypeless has 3 tags -> shows max 2 badges + "+1"
 	waitFor(t, tt, "full vocab list and 3 tabs rendered", func() bool {
 		return tt.HasText("热词词库") &&
 			tt.HasText("纠错映射") &&
@@ -586,8 +620,11 @@ func TestPhase3VocabularyFullAttributionAndCorrections(t *testing.T) {
 			tt.HasText("全部活跃 165") &&
 			tt.HasText("203") &&
 			tt.HasText("Mypeless") &&
+			tt.HasText("+1") &&
 			tt.HasText("×18") &&
 			tt.HasText("≈2") &&
+			tt.HasText("无标签 / 通用") &&
+			!tt.HasText("未分类") &&
 			tt.HasText("显示全部（共 165 个）")
 	})
 
@@ -597,13 +634,13 @@ func TestPhase3VocabularyFullAttributionAndCorrections(t *testing.T) {
 		return tt.HasText("AutoTerm160")
 	})
 
-	// 3. Category attribution filter ("开发") filters strictly to matching category
+	// 3. Tag filter ("开发") filters strictly to matching tag
 	syncClick(t, tt, "开发")
-	waitFor(t, tt, "category filter shows only Dev terms", func() bool {
+	waitFor(t, tt, "tag filter shows only Dev terms", func() bool {
 		return tt.HasText("purego") && !tt.HasText("×18") && !tt.HasText("AutoTerm160")
 	})
-	syncClick(t, tt, "全部归属")
-	waitFor(t, tt, "category filter cleared", func() bool { return tt.HasText("×18") })
+	syncClick(t, tt, "全部标签")
+	waitFor(t, tt, "tag filter cleared", func() bool { return tt.HasText("×18") })
 
 	// 4. Source filter ("内置热词") filters to seed terms
 	syncClick(t, tt, "内置热词")
@@ -613,23 +650,28 @@ func TestPhase3VocabularyFullAttributionAndCorrections(t *testing.T) {
 	syncClick(t, tt, "全部来源")
 	waitFor(t, tt, "all sources restored", func() bool { return tt.HasText("purego") })
 
-	// 5. Click term -> open single lightweight detail bar -> edit Category + Aliases -> calls UpdateWordMeta
+	// 5. Click term -> open single lightweight detail bar -> multi-select preset + remove tag + custom comma tags -> UpdateWordTags
 	syncClick(t, tt, "Mypeless")
 	waitFor(t, tt, "word detail bar opened with readonly attribution metadata", func() bool {
-		return tt.HasText("命中 18 次") && tt.HasText("来源 MacBook-Pro") && tt.HasText("保存归属")
+		return tt.HasText("命中 18 次") && tt.HasText("来源 MacBook-Pro") && tt.HasText("保存标签")
 	})
-	syncClick(t, tt, "开发") // preset pill sets category to 开发
+	syncClick(t, tt, "移除标签 macOS")
+	syncClick(t, tt, "开发") // multi-select preset adds 开发 alongside 产品 + Mypeless
+	syncClick(t, tt, "标签")
+	tt.Type("语音,核心")
+	syncClick(t, tt, "添加标签")
 	syncClick(t, tt, "误识别别名")
 	tt.Type(", mypeless-app")
-	syncClick(t, tt, "保存归属")
-	waitFor(t, tt, "UpdateWordMeta invoked", func() bool {
+	syncClick(t, tt, "保存标签")
+	waitFor(t, tt, "UpdateWordTags invoked", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
-		if len(ctrl.metaCalls) != 1 {
+		if len(ctrl.tagCalls) != 1 {
 			return false
 		}
-		call := ctrl.metaCalls[0]
-		return call.text == "Mypeless" && call.category == "开发" && slices.Contains(call.aliases, "mypeless-app")
+		call := ctrl.tagCalls[0]
+		want := []string{"产品", "桌面", "开发", "语音", "核心"}
+		return call.text == "Mypeless" && slices.Equal(call.tags, want) && slices.Contains(call.aliases, "mypeless-app")
 	})
 
 	// 6. Smart Add "错词新 -> 正词新" routes directly to AddCorrection
@@ -881,7 +923,7 @@ func TestPhase2Phase3VisualScreenshots(t *testing.T) {
 		tt := buildTester(dark, PageScenes)
 		waitFor(t, tt, "vocab shot ready", func() bool { return tt.HasText("Mypeless") && tt.HasText("纠错映射") })
 		syncClick(t, tt, "Mypeless")
-		waitFor(t, tt, "vocab detail bar ready", func() bool { return tt.HasText("保存归属") && tt.HasText("命中 42 次") })
+		waitFor(t, tt, "vocab detail bar ready", func() bool { return tt.HasText("保存标签") && tt.HasText("命中 42 次") })
 		tt.Advance(150 * time.Millisecond)
 		name := "03-vocab-attribution-light.png"
 		if dark {
@@ -944,5 +986,26 @@ func TestHomeHeaderNoDuplicateRecordButtonAndLocalizedShortcutPlaceholder(t *tes
 	if !tt.HasText("录制快捷键") {
 		t.Fatal("Chinese UI must show localized '录制快捷键' placeholder on empty shortcut recorder")
 	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestVocabPanelZeroNoiseWhenNoTags(t *testing.T) {
+	base := newFakeController(true)
+	base.snap.Settings.Language = domain.LanguageChinese
+	ctrl := &richVocabController{
+		fakeController: base,
+		words: []domain.VocabularyWord{
+			{Text: "Mypeless", Pinned: true, Count: 12},
+			{Text: "PDF", Seed: true},
+		},
+	}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(base, PageScenes, nil)), 1040, 800)
+	waitFor(t, tt, "untagged vocab rendered without tag filter noise", func() bool {
+		return tt.HasText("Mypeless") &&
+			tt.HasText("PDF") &&
+			!tt.HasText("全部标签") &&
+			!tt.HasText("无标签 / 通用") &&
+			!tt.HasText("未分类")
+	})
 	assertNoReactiveBugs(t, tt)
 }

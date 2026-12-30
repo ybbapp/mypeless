@@ -235,6 +235,7 @@ func (c *Controller) runVocabBatchFlush(parent context.Context, items []vocabBat
 
 	var acceptedTerms []string
 	seenTerms := make(map[string]bool)
+	termContexts := make(map[string]domain.ActiveAppContext)
 	acceptedPairs := make(map[string]string)
 	for _, item := range items {
 		terms, pairs := stt.AdditionalVocabulary(item.raw, item.processed, response.Terms, candidatePairs)
@@ -243,6 +244,9 @@ func (c *Controller) runVocabBatchFlush(parent context.Context, items []vocabBat
 			if !seenTerms[key] {
 				seenTerms[key] = true
 				acceptedTerms = append(acceptedTerms, term)
+				if item.appName != "" {
+					termContexts[term] = domain.ActiveAppContext{AppName: item.appName}
+				}
 			}
 		}
 		for from, to := range pairs {
@@ -253,6 +257,13 @@ func (c *Controller) runVocabBatchFlush(parent context.Context, items []vocabBat
 	}
 
 	if len(acceptedTerms)+len(acceptedPairs) > 0 && learner.LearnExtracted(acceptedTerms, acceptedPairs) == nil {
+		if len(termContexts) > 0 {
+			if tagger, ok := c.deps.Vocabulary.(interface {
+				TagAutoLearned(map[string]domain.ActiveAppContext) error
+			}); ok {
+				_ = tagger.TagAutoLearned(termContexts)
+			}
+		}
 		c.wakeSync()
 	}
 }

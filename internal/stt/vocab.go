@@ -27,8 +27,11 @@ type term struct {
 	DeviceID          string
 	Aliases           []string
 	AliasesUpdatedAt  int64   `json:",omitempty"`
-	Category          string  `json:"category,omitempty"`
-	CategoryUpdatedAt int64   `json:",omitempty"`
+	Category          string   `json:"category,omitempty"`
+	CategoryUpdatedAt int64    `json:",omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	TagsUpdatedAt     int64    `json:",omitempty"`
+	TagsLocked        bool     `json:"tagsLocked,omitempty"`
 	PrevGroup         string  `json:",omitempty"`
 	Flagged           bool    `json:",omitempty"`
 	FlaggedAt         int64   `json:",omitempty"`
@@ -102,13 +105,18 @@ func (item term) group() string {
 }
 
 func (item term) word() domain.VocabularyWord {
+	tags := item.effectiveTags()
+	cat := ""
+	if len(tags) > 0 {
+		cat = tags[0]
+	}
 	w := domain.VocabularyWord{
 		Text: item.Text, Pinned: item.Pinned || item.FlagPrevPinned,
 		FlagContext: item.FlagContext, FlaggedAt: item.FlaggedAt,
 		FlagHistoryIDs: slices.Clone(item.FlagHistoryIDs),
 		RejectedAt:     item.RejectedAt, RejectedBy: item.RejectedBy,
 		Aliases: slices.Clone(item.Aliases), Count: item.Count, LastUsed: lastUsed(item.Last),
-		DeviceID: item.DeviceID, Category: item.Category,
+		DeviceID: item.DeviceID, Category: cat, Tags: slices.Clone(tags),
 		Seed: item.group() == "seed",
 	}
 	if item.Blocked {
@@ -276,12 +284,12 @@ func (v *Vocabulary) editTerm(word string, existing bool, edit func(*term, int64
 	if !existing || item.Text == "" {
 		item.Text = word
 	}
-	now := max(time.Now().UnixNano(), item.UpdatedAt+1, item.CategoryUpdatedAt+1, item.AliasesUpdatedAt+1)
+	now := max(time.Now().UnixNano(), item.UpdatedAt+1, item.CategoryUpdatedAt+1, item.TagsUpdatedAt+1, item.AliasesUpdatedAt+1)
 	if err := edit(&item, now); err != nil {
 		return err
 	}
 	if existing {
-		if item.CategoryUpdatedAt != now && item.AliasesUpdatedAt != now {
+		if item.CategoryUpdatedAt != now && item.TagsUpdatedAt != now && item.AliasesUpdatedAt != now {
 			return nil
 		}
 	} else {
@@ -322,14 +330,22 @@ func ranked(terms map[string]term) []term {
 }
 
 func (v *Vocabulary) Learn(raw, processed string) error {
+	return v.LearnWithContext(raw, processed, domain.ActiveAppContext{})
+}
+
+func (v *Vocabulary) LearnWithContext(raw, processed string, app domain.ActiveAppContext) error {
 	before := map[string]bool{}
 	for _, word := range candidates(raw) {
 		before[word] = true
 	}
-	return v.learn(candidates(processed), extractCorrections(raw, processed), before, false)
+	return v.learn(candidates(processed), extractCorrections(raw, processed), before, false, app)
 }
 
 func (v *Vocabulary) LearnExtracted(terms []string, corrections map[string]string) error {
+	return v.LearnExtractedWithContext(terms, corrections, domain.ActiveAppContext{})
+}
+
+func (v *Vocabulary) LearnExtractedWithContext(terms []string, corrections map[string]string, app domain.ActiveAppContext) error {
 	var accepted []string
 	seen := map[string]bool{}
 	for _, word := range terms {
@@ -347,10 +363,46 @@ func (v *Vocabulary) LearnExtracted(terms []string, corrections map[string]strin
 			pairs[from] = to
 		}
 	}
-	return v.learn(accepted, pairs, nil, true)
+	return v.learn(accepted, pairs, nil, true, app)
 }
 
-func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[string]bool, refreshGlossary bool) error {
+// TagAutoLearned applies restrained context-based tags to existing untagged,
+// unlocked terms without overwriting user-edited or previously assigned tags.
+func (v *Vocabulary) TagAutoLearned(wordContexts map[string]domain.ActiveAppContext) error {
+	if len(wordContexts) == 0 {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.syncMarkdown(); err != nil {
+		return err
+	}
+	next := v.state.clone()
+	now := time.Now().UnixNano()
+	changed := false
+	for word, app := range wordContexts {
+		key := strings.ToLower(strings.TrimSpace(word))
+		item, ok := next.Terms[key]
+		if !ok || item.inactive() || item.TagsLocked || len(item.effectiveTags()) > 0 {
+			continue
+		}
+		inferred := inferAutoTags(item.Text, app)
+		if len(inferred) == 0 {
+			continue
+		}
+		tagNow := max(now, item.UpdatedAt+1, item.CategoryUpdatedAt+1, item.TagsUpdatedAt+1)
+		if item.applyTags(inferred, tagNow, false) {
+			next.Terms[key] = item
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return v.save(next)
+}
+
+func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[string]bool, refreshGlossary bool, app domain.ActiveAppContext) error {
 	if len(words)+len(pairs) == 0 {
 		return nil
 	}
@@ -384,6 +436,12 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 		if !before[word] {
 			item.Count += 2
 		}
+		if !item.TagsLocked && len(item.effectiveTags()) == 0 {
+			if inferred := inferAutoTags(item.Text, app); len(inferred) > 0 {
+				tagNow := max(now, item.CategoryUpdatedAt+1, item.TagsUpdatedAt+1)
+				item.applyTags(inferred, tagNow, false)
+			}
+		}
 		next.Terms[key] = item
 		changed = true
 	}
@@ -392,7 +450,7 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 	}
 	items := ranked(next.Terms)
 	for _, item := range items[min(len(items), 500):] {
-		if !item.Pinned && item.ClearedAt == 0 && len(item.Aliases) == 0 && item.Category == "" {
+		if !item.Pinned && item.ClearedAt == 0 && len(item.Aliases) == 0 && item.Category == "" && len(item.Tags) == 0 {
 			delete(next.Terms, strings.ToLower(item.Text))
 		}
 	}
@@ -440,10 +498,17 @@ func (v *Vocabulary) active(target domain.ActiveAppContext, display, full bool) 
 		return true
 	}
 	items := ranked(terms)
+	var pinnedItems []term
 	for _, item := range items {
 		if item.Pinned {
-			add(domain.VocabularyWord{Text: item.Text, Pinned: true})
+			pinnedItems = append(pinnedItems, item)
 		}
+	}
+	if !display && !full {
+		pinnedItems = prioritizeForTarget(pinnedItems, target, maxWords-len(words))
+	}
+	for _, item := range pinnedItems {
+		add(domain.VocabularyWord{Text: item.Text, Pinned: true})
 	}
 	if v.markdown.path != "" {
 		var targets []string
@@ -469,10 +534,17 @@ func (v *Vocabulary) active(target domain.ActiveAppContext, display, full bool) 
 			}
 		}
 	}
+	var learnedItems []term
 	for _, item := range items {
 		if item.Count >= 2 || (display && v.state.Terms[strings.ToLower(item.Text)].Flagged && !item.word().Seed) {
-			add(domain.VocabularyWord{Text: item.Text})
+			learnedItems = append(learnedItems, item)
 		}
+	}
+	if !display && !full {
+		learnedItems = prioritizeForTarget(learnedItems, target, maxWords-len(words))
+	}
+	for _, item := range learnedItems {
+		add(domain.VocabularyWord{Text: item.Text})
 	}
 	for _, word := range seeds {
 		add(domain.VocabularyWord{Text: word, Seed: true})
@@ -490,7 +562,10 @@ func (v *Vocabulary) active(target domain.ActiveAppContext, display, full bool) 
 	return words
 }
 
-var _ domain.VocabularyDetailEditor = (*Vocabulary)(nil)
+var (
+	_ domain.VocabularyDetailEditor = (*Vocabulary)(nil)
+	_ domain.VocabularyTagsEditor   = (*Vocabulary)(nil)
+)
 
 func (v *Vocabulary) ListWords() []domain.VocabularyWord {
 	return v.active(domain.ActiveAppContext{}, true, true)
@@ -500,6 +575,18 @@ func (v *Vocabulary) UpdateWordMeta(text string, aliases []string, category stri
 	category = strings.TrimSpace(category)
 	if strings.ContainsFunc(category, unicode.IsControl) {
 		return domain.ErrInvalidConfig
+	}
+	var tags []string
+	if category != "" {
+		tags = []string{category}
+	}
+	return v.UpdateWordTags(text, aliases, tags)
+}
+
+func (v *Vocabulary) UpdateWordTags(text string, aliases []string, tags []string) error {
+	cleanedTags, err := validateTags(tags)
+	if err != nil {
+		return err
 	}
 	var cleaned []string
 	for _, alias := range aliases {
@@ -515,9 +602,7 @@ func (v *Vocabulary) UpdateWordMeta(text string, aliases []string, category stri
 		if !slices.Equal(item.Aliases, cleaned) {
 			item.Aliases, item.AliasesUpdatedAt = cleaned, now
 		}
-		if item.Category != category {
-			item.Category, item.CategoryUpdatedAt = category, now
-		}
+		item.applyTags(cleanedTags, now, true)
 		return nil
 	})
 }

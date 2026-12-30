@@ -116,19 +116,226 @@ func TestVocabularyManagementLegacyAndMetadataRoundTrip(t *testing.T) {
 	word.Aliases[0] = "modified"
 	data, err := os.ReadFile(md)
 	checkVocab(t, err)
-	if parsed := ParseVocabularyMarkdown(string(data)); parsed.Categories["pinned000"] != word.Category || v.ExportSnapshot().Markdown(string(data)) != string(data) {
-		t.Fatal("category round trip changed the file")
+	if parsed := ParseVocabularyMarkdown(string(data)); parsed.Categories["pinned000"] != word.Category ||
+		!slices.Equal(parsed.Tags["pinned000"], []string{word.Category}) ||
+		!strings.Contains(string(data), tagsLine([]string{word.Category})) ||
+		v.ExportSnapshot().Markdown(string(data)) != string(data) {
+		t.Fatal("tags round trip changed the file")
 	}
-	checkVocab(t, os.WriteFile(md, []byte(strings.Replace(string(data), categoryLine(word.Category), categoryLine("办公"), 1)), 0600))
+	// Replacing with legacy <!-- category: "..." --> comment remains fully compatible.
+	checkVocab(t, os.WriteFile(md, []byte(strings.Replace(string(data), tagsLine([]string{word.Category}), categoryLine("办公"), 1)), 0600))
 	checkVocab(t, v.SyncFromMarkdown())
 	stale := v.ExportSnapshot()
-	if entry := stale.Terms["pinned000"]; entry.Category != "办公" || entry.Aliases[0] != "AliasA" {
+	if entry := stale.Terms["pinned000"]; entry.Category != "办公" || !slices.Equal(entry.Tags, []string{"办公"}) || entry.Aliases[0] != "AliasA" {
 		t.Fatal(entry)
 	}
 	checkVocab(t, v.UpdateWordMeta("Pinned000", nil, ""))
 	checkVocab(t, v.ImportAndMerge(stale))
-	if got := v.ExportSnapshot().Terms["pinned000"]; got.Category != "" || len(got.Aliases) != 0 {
+	if got := v.ExportSnapshot().Terms["pinned000"]; got.Category != "" || len(got.Tags) != 0 || len(got.Aliases) != 0 || !got.TagsLocked {
 		t.Fatal("stale sync restored cleared metadata", got)
+	}
+}
+
+func TestVocabularyMultiTagMarkdownAndLegacyCompat(t *testing.T) {
+	// 1. Legacy file with <!-- category: "..." --> preserves untouched annotation verbatim.
+	original := "# 个人词库\n\n## 固定词表\n<!-- category: \"开发\" -->\n- AlphaSDK\n<!-- tags: [\"开发\", \"Mypeless\"] -->\n- BetaLib\n- PlainWord\n\n## 纠错映射\n\n## 待排查\n\n## 屏蔽词\n\n## 自动学习\n"
+	v, md := managementVocabulary(t, original)
+	parsed := ParseVocabularyMarkdown(original)
+	if !slices.Equal(parsed.Tags["alphasdk"], []string{"开发"}) || parsed.Categories["alphasdk"] != "开发" {
+		t.Fatalf("legacy category parse failed: %+v", parsed)
+	}
+	if !slices.Equal(parsed.Tags["betalib"], []string{"开发", "Mypeless"}) || parsed.Categories["betalib"] != "开发" {
+		t.Fatalf("multi-tag parse failed: %+v", parsed)
+	}
+	if len(parsed.Tags["plainword"]) != 0 || parsed.Categories["plainword"] != "" {
+		t.Fatalf("plain word should remain untagged: %+v", parsed)
+	}
+	if got := v.ExportSnapshot().Markdown(original); got != original {
+		t.Fatalf("round-trip modified markdown:\ngot:\n%s\nwant:\n%s", got, original)
+	}
+
+	// 2. Updating a legacy single-category term to multi-tag writes <!-- tags: [...] -->.
+	checkVocab(t, v.UpdateWordTags("AlphaSDK", nil, []string{" 开发 ", "项目X", "开发"}))
+	data, err := os.ReadFile(md)
+	checkVocab(t, err)
+	if !strings.Contains(string(data), `<!-- tags: ["开发", "项目X"] -->`) {
+		t.Fatalf("expected multi-tag comment, got:\n%s", string(data))
+	}
+	if strings.Contains(string(data), "PlainWord\n<!--") || strings.Contains(string(data), "<!-- tags: []") {
+		t.Fatalf("untagged word emitted unexpected comment:\n%s", string(data))
+	}
+
+	// 3. Clearing tags removes comment entirely and leaves PlainWord clean.
+	checkVocab(t, v.UpdateWordTags("AlphaSDK", nil, nil))
+	data, err = os.ReadFile(md)
+	checkVocab(t, err)
+	if strings.Contains(string(data), "项目X") || strings.Contains(string(data), "<!-- category:") {
+		t.Fatalf("cleared tag comment persisted:\n%s", string(data))
+	}
+
+	// 4. Tagged term is protected from >500 eviction.
+	v2, _ := managementVocabulary(t, "# 个人词库\n")
+	checkVocab(t, v2.Learn("", "KeepTaggedWord"))
+	checkVocab(t, v2.UpdateWordTags("KeepTaggedWord", nil, []string{"项目Y"}))
+	snap := v2.ExportSnapshot()
+	item := snap.Terms["keeptaggedword"]
+	item.Count = 1
+	item.Last = 1
+	snap.Terms["keeptaggedword"] = item
+	checkVocab(t, v2.ImportAndMerge(snap))
+	var bulk strings.Builder
+	for i := range 520 {
+		fmt.Fprintf(&bulk, " BulkTerm%03d", i)
+	}
+	checkVocab(t, v2.Learn("", bulk.String()))
+	if _, ok := v2.ExportSnapshot().Terms["keeptaggedword"]; !ok {
+		t.Fatal("tagged term was evicted past 500-word cap")
+	}
+}
+
+func TestVocabularyTagsLWWSync(t *testing.T) {
+	a := openTestVocabulary(t, filepath.Join(t.TempDir(), "a.json"))
+	b := openTestVocabulary(t, filepath.Join(t.TempDir(), "b.json"))
+	checkVocab(t, a.SetWord("Herdr", true))
+	checkVocab(t, a.UpdateWordTags("Herdr", nil, []string{"开发", "Mypeless"}))
+
+	// Legacy peer with older Category timestamp must NOT clobber newer multi-tags.
+	legacyOld := a.ExportSnapshot()
+	entry := legacyOld.Terms["herdr"]
+	entry.Tags = nil
+	entry.TagsUpdatedAt = 0
+	entry.TagsLocked = false
+	entry.Category = "开发"
+	entry.CategoryUpdatedAt = entry.CategoryUpdatedAt - 10
+	legacyOld.Terms["herdr"] = entry
+	checkVocab(t, b.ImportAndMerge(a.ExportSnapshot()))
+	checkVocab(t, b.ImportAndMerge(legacyOld))
+	if got := b.ExportSnapshot().Terms["herdr"]; !slices.Equal(got.Tags, []string{"开发", "Mypeless"}) || got.Category != "开发" {
+		t.Fatalf("stale legacy peer clobbered multi-tags: %+v", got)
+	}
+
+	// Legacy peer with NEWER Category timestamp MUST win cleanly.
+	legacyNew := b.ExportSnapshot()
+	entry = legacyNew.Terms["herdr"]
+	entry.Tags = nil
+	entry.TagsUpdatedAt = 0
+	entry.Category = "产品"
+	entry.CategoryUpdatedAt = entry.CategoryUpdatedAt + 100
+	legacyNew.Terms["herdr"] = entry
+	checkVocab(t, a.ImportAndMerge(legacyNew))
+	if got := a.ExportSnapshot().Terms["herdr"]; !slices.Equal(got.Tags, []string{"产品"}) || got.Category != "产品" {
+		t.Fatalf("newer legacy category did not win LWW: %+v", got)
+	}
+
+	// Explicit clear propagates TagsLocked and beats older incoming tags.
+	stale := a.ExportSnapshot()
+	checkVocab(t, b.UpdateWordTags("Herdr", nil, nil))
+	checkVocab(t, a.ImportAndMerge(b.ExportSnapshot()))
+	checkVocab(t, a.ImportAndMerge(stale))
+	if got := a.ExportSnapshot().Terms["herdr"]; len(got.Tags) != 0 || got.Category != "" || !got.TagsLocked {
+		t.Fatalf("cleared+locked tags not preserved: %+v", got)
+	}
+}
+
+func TestVocabularyAutoTagging(t *testing.T) {
+	v, _ := managementVocabulary(t, "# 个人词库\n")
+	cursor := domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"}
+	checkVocab(t, v.LearnWithContext("", "CF_HDROP AVAudioEngine sglang-omni Qwen3-ASR mygo.json PDF GitHub macOS iOS Alice 飞书 Mypeless 语音引擎 PRD OKR", cursor))
+
+	snap := v.ExportSnapshot()
+	// Simulate an unlocked untagged lowercase code term (e.g. from prior extraction)
+	// receiving context-aware auto-tagging in Cursor.
+	snap.Terms["purego"] = term{Text: "purego", Count: 2, Last: time.Now().UnixNano(), UpdatedAt: time.Now().UnixNano()}
+	checkVocab(t, v.ImportAndMerge(snap))
+	checkVocab(t, v.TagAutoLearned(map[string]domain.ActiveAppContext{"purego": cursor}))
+	snap = v.ExportSnapshot()
+
+	wantTags := map[string][]string{
+		"cf_hdrop":      {"开发"},
+		"avaudioengine": {"开发"},
+		"sglang-omni":   {"开发"},
+		"qwen3-asr":     {"开发"},
+		"mygo.json":     {"开发"},
+		"purego":        {"开发"},
+		"prd":           {"产品"},
+		"okr":           {"产品"},
+	}
+	for key, want := range wantTags {
+		got, ok := snap.Terms[key]
+		if !ok {
+			t.Fatalf("missing auto-learned term %q", key)
+		}
+		if !slices.Equal(got.Tags, want) || got.Category != want[0] || got.TagsLocked {
+			t.Fatalf("term %q: got tags=%v cat=%q locked=%v, want %v", key, got.Tags, got.Category, got.TagsLocked, want)
+		}
+	}
+	for _, untagged := range []string{"pdf", "github", "macos", "ios", "alice", "飞书", "mypeless"} {
+		if got, ok := snap.Terms[untagged]; ok && (len(got.Tags) > 0 || got.Category != "") {
+			t.Fatalf("universal term %q should stay untagged, got %+v", untagged, got)
+		}
+	}
+
+	// Same identifier without IDE context stays untagged (restrained).
+	if got := inferAutoTags("purego", domain.ActiveAppContext{}); len(got) != 0 {
+		t.Fatalf("expected neutral purego to stay untagged, got %v", got)
+	}
+	// Plain Chinese/English names stay untagged even in IDE.
+	if got := inferAutoTags("Alice", cursor); len(got) != 0 {
+		t.Fatalf("expected Alice to stay untagged even in IDE, got %v", got)
+	}
+
+	// Never overwrite user manual tag edits, including explicit clears.
+	checkVocab(t, v.UpdateWordTags("purego", nil, []string{"核心"}))
+	checkVocab(t, v.UpdateWordTags("AVAudioEngine", nil, nil))
+	checkVocab(t, v.LearnWithContext("", "AVAudioEngine", cursor))
+	checkVocab(t, v.TagAutoLearned(map[string]domain.ActiveAppContext{
+		"purego":        cursor,
+		"AVAudioEngine": cursor,
+	}))
+	snap = v.ExportSnapshot()
+	if !slices.Equal(snap.Terms["purego"].Tags, []string{"核心"}) || !snap.Terms["purego"].TagsLocked {
+		t.Fatalf("auto-tagging overwrote manual tag: %+v", snap.Terms["purego"])
+	}
+	if len(snap.Terms["avaudioengine"].Tags) != 0 || !snap.Terms["avaudioengine"].TagsLocked {
+		t.Fatalf("auto-tagging overwrote explicit clear: %+v", snap.Terms["avaudioengine"])
+	}
+}
+
+func TestVocabularyHintsSceneWeighting(t *testing.T) {
+	v, _ := managementVocabulary(t, legacyManagementMarkdown(154, 0, 0))
+	baseline := v.PromptGlossary(560)
+	checkVocab(t, v.UpdateWordTags("Pinned135", nil, []string{"开发"}))
+	checkVocab(t, v.UpdateWordTags("Pinned140", nil, []string{"开发", "Mypeless"}))
+	checkVocab(t, v.UpdateWordTags("Pinned145", nil, []string{"沟通"}))
+
+	// Prompt cache glossary MUST stay byte-identical after tag edits.
+	if got := v.PromptGlossary(560); got != baseline {
+		t.Fatalf("PromptGlossary changed after tag edit:\nbefore=%q\nafter =%q", baseline, got)
+	}
+
+	// In Cursor with Mypeless window title: Pinned140 (scene+title=3) then Pinned135 (scene=1),
+	// followed by untagged Pinned000..Pinned097 in exact original order.
+	cursorHints := v.Hints(domain.ActiveAppContext{AppName: "Cursor", WindowTitle: "Mypeless — main.go"})
+	if len(cursorHints) != maxWords {
+		t.Fatalf("len(cursorHints) = %d, want %d", len(cursorHints), maxWords)
+	}
+	if cursorHints[0] != "Pinned140" || cursorHints[1] != "Pinned135" || cursorHints[2] != "Pinned000" || cursorHints[99] != "Pinned097" {
+		t.Fatalf("unexpected cursor hint ordering: head=%v tail=%v", cursorHints[:5], cursorHints[96:])
+	}
+	if slices.Contains(cursorHints, "Pinned145") {
+		t.Fatal("chat-tagged word should not be promoted in IDE")
+	}
+
+	// In Slack: Pinned145 (沟通) jumps to front; dev words stay out.
+	slackHints := v.Hints(domain.ActiveAppContext{AppName: "Slack"})
+	if slackHints[0] != "Pinned145" || slackHints[1] != "Pinned000" || slices.Contains(slackHints, "Pinned135") || slices.Contains(slackHints, "Pinned140") {
+		t.Fatalf("unexpected slack hint ordering: head=%v", slackHints[:5])
+	}
+
+	// Neutral unknown app with no window title keeps exact original order.
+	neutralHints := v.Hints(domain.ActiveAppContext{AppName: "UnknownUtility"})
+	if neutralHints[0] != "Pinned000" || neutralHints[99] != "Pinned099" {
+		t.Fatalf("neutral app order changed: head=%v tail=%v", neutralHints[:3], neutralHints[97:])
 	}
 }
 
