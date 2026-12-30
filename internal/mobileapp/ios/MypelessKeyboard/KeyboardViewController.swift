@@ -240,12 +240,44 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private let cachedClipboardPreviewKey = "mypeless.ime.cached.clipboardPreview"
 
     // Layout constraints
+    private struct LayoutSignature: Equatable {
+        let compact: Bool
+        let secure: Bool
+        let heightPreset: KeyboardHeightPreset
+        let bodySize: CGSize
+
+        func matchesGeometry(of other: LayoutSignature) -> Bool {
+            compact == other.compact &&
+                abs(bodySize.width - other.bodySize.width) <= 0.5 &&
+                abs(bodySize.height - other.bodySize.height) <= 0.5
+        }
+
+        func matchesHeightInputs(of other: LayoutSignature) -> Bool {
+            compact == other.compact &&
+                secure == other.secure &&
+                heightPreset == other.heightPreset
+        }
+    }
+    private var lastLayoutSignature: LayoutSignature?
     private var keyboardHeight: NSLayoutConstraint!
     private var topStripTop: NSLayoutConstraint!
     private var topStripHeight: NSLayoutConstraint!
 
     override func loadView() {
-        inputView = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
+        let preset = loadCachedHeightPreset()
+        heightPreset = preset
+        let screenBounds = UIScreen.main.bounds
+        let isCompact = screenBounds.width > screenBounds.height && screenBounds.height < 500
+        let initialMetrics = preset.metrics(isCompactHeight: isCompact, isSecure: false)
+        let initialFrame = CGRect(
+            x: 0,
+            y: 0,
+            width: max(320, screenBounds.width),
+            height: initialMetrics.totalHeight
+        )
+        let kv = KeyboardInputView(frame: initialFrame, inputViewStyle: .keyboard)
+        kv.preferredHeight = initialMetrics.totalHeight
+        inputView = kv
     }
 
     override func viewDidLoad() {
@@ -274,7 +306,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         )
         keyboardHeight = view.heightAnchor.constraint(equalToConstant: initialMetrics.totalHeight)
         keyboardHeight.priority = UILayoutPriority(999)
-        keyboardHeight.isActive = true
+        UIView.performWithoutAnimation {
+            if let kv = inputView as? KeyboardInputView {
+                kv.preferredHeight = initialMetrics.totalHeight
+            }
+            keyboardHeight.isActive = true
+        }
 
         grid.controller = self
         grid.popupOverlay = popupOverlay
@@ -506,8 +543,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             restorePersistedProcessingTaskIfNeeded()
         }
 
-        updateHeights()
+        UIView.performWithoutAnimation {
+            updateHeights()
+        }
         render()
+        if view.bounds.width > 0 {
+            UIView.performWithoutAnimation {
+                view.layoutIfNeeded()
+                layoutOneHanded()
+                grid.layoutIfNeeded()
+            }
+        }
 
         let shared = hasFullAccess
         packRefreshTask?.cancel()
@@ -604,6 +650,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         super.viewWillDisappear(animated)
     }
 
+    private func saveCachedHeightPreset(_ preset: KeyboardHeightPreset) {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group) {
+            suite.set(preset.rawValue, forKey: "keyboardHeight")
+        }
+        UserDefaults.standard.set(preset.rawValue, forKey: cachedHeightPresetKey)
+    }
+
     private func loadCachedHeightPreset() -> KeyboardHeightPreset {
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
            let suite = UserDefaults(suiteName: group),
@@ -680,11 +734,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
                 if let rawHeight = prefs?["keyboardHeight"] as? String {
                     let parsed = KeyboardHeightPreset.parse(rawHeight)
-                    UserDefaults.standard.set(parsed.rawValue, forKey: self.cachedHeightPresetKey)
+                    self.saveCachedHeightPreset(parsed)
                     if parsed != self.heightPreset {
                         self.heightPreset = parsed
                         if !self.session.composing && self.queued.isEmpty {
-                            self.updateHeights()
+                            UIView.performWithoutAnimation {
+                                self.updateHeights()
+                                self.view.layoutIfNeeded()
+                            }
                         } else {
                             self.pendingHeightSync = true
                         }
@@ -820,10 +877,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             topStripHeight.constant = fullStripHeight
             changed = true
         }
+        if let kv = inputView as? KeyboardInputView, abs(kv.preferredHeight - metrics.totalHeight) > 0.5 {
+            kv.preferredHeight = metrics.totalHeight
+            changed = true
+        }
         if keyboardHeight.constant != metrics.totalHeight {
             keyboardHeight.constant = metrics.totalHeight
             changed = true
         }
+        lastLayoutSignature = LayoutSignature(
+            compact: compact,
+            secure: secure,
+            heightPreset: heightPreset,
+            bodySize: body.bounds.size
+        )
         if changed {
             layoutKeyboard()
         }
@@ -841,8 +908,27 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        updateHeights()
-        layoutOneHanded()
+        let current = LayoutSignature(
+            compact: traitCollection.verticalSizeClass == .compact,
+            secure: secure,
+            heightPreset: heightPreset,
+            bodySize: body.bounds.size
+        )
+        let prev = lastLayoutSignature
+        let heightChanged = prev.map { !current.matchesHeightInputs(of: $0) } ?? true
+        let geometryChanged = prev.map { !current.matchesGeometry(of: $0) } ?? true
+        lastLayoutSignature = current
+        if heightChanged || geometryChanged {
+            UIView.performWithoutAnimation {
+                if heightChanged {
+                    updateHeights()
+                }
+                if geometryChanged {
+                    layoutOneHanded()
+                    grid.layoutIfNeeded()
+                }
+            }
+        }
         if visible { grid.syncGlobe() }
     }
 

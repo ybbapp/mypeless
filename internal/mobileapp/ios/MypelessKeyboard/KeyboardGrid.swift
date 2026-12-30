@@ -143,52 +143,55 @@ private final class KeyCellView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let compact = bounds.height < 51
-        let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = compact
-            ? max(2.4, min(3.6, bounds.height * 0.07))
-            : max(4.2, min(6.2, bounds.height / 11.8))
-        let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
-        face.frame = bounds.insetBy(dx: dx, dy: dy)
-        face.layer.cornerRadius = radius
-        face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
 
-        let hairline = 1 / max(traitCollection.displayScale, 2)
-        let hlInset = max(4, radius * 0.6)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        topHighlight.frame = CGRect(x: hlInset, y: 0, width: max(0, face.bounds.width - hlInset * 2), height: hairline)
-        CATransaction.commit()
+            let compact = bounds.height < 51
+            let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
+            let dy: CGFloat = compact
+                ? max(2.4, min(3.6, bounds.height * 0.07))
+                : max(4.2, min(6.2, bounds.height / 11.8))
+            let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
+            face.frame = bounds.insetBy(dx: dx, dy: dy)
+            face.layer.cornerRadius = radius
+            face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
 
-        if isCompoundKey {
-            let f = face.frame
-            let topH = floor(f.height * 0.44)
-            secondaryLabel.font = .systemFont(ofSize: compact ? 11 : 12.5, weight: .medium)
-            titleLabel.font = .systemFont(ofSize: compact ? 16.5 : 19.5, weight: .medium)
-            secondaryLabel.frame = CGRect(x: f.minX + 1, y: f.minY + (compact ? 1 : 2), width: f.width - 2, height: topH)
-            titleLabel.frame = CGRect(x: f.minX + 1, y: f.minY + topH - (compact ? 4 : 5), width: f.width - 2, height: f.height - topH + (compact ? 2 : 3))
-        } else {
-            titleLabel.frame = face.frame.insetBy(dx: 2, dy: 0)
-        }
-        iconView.frame = face.frame
+            let hairline = 1 / max(traitCollection.displayScale, 2)
+            let hlInset = max(4, radius * 0.6)
+            topHighlight.frame = CGRect(x: hlInset, y: 0, width: max(0, face.bounds.width - hlInset * 2), height: hairline)
 
-        if showsSpaceIndicator {
-            let dotSize: CGFloat = compact ? 2.2 : 2.5
-            let dashW: CGFloat = compact ? 13 : 16
-            let gap: CGFloat = compact ? 3.5 : 4.2
-            let totalW = dotSize * 2 + dashW + gap * 2
-            spaceIndicator.frame = CGRect(
-                x: face.frame.midX - totalW / 2,
-                y: face.frame.midY - dotSize / 2,
-                width: totalW,
-                height: dotSize
-            )
-            spaceLeftDot.frame = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
-            spaceLeftDot.layer.cornerRadius = dotSize / 2
-            spaceCenterDash.frame = CGRect(x: dotSize + gap, y: 0, width: dashW, height: dotSize)
-            spaceCenterDash.layer.cornerRadius = dotSize / 2
-            spaceRightDot.frame = CGRect(x: dotSize + gap + dashW + gap, y: 0, width: dotSize, height: dotSize)
-            spaceRightDot.layer.cornerRadius = dotSize / 2
+            if isCompoundKey {
+                let f = face.frame
+                let topH = floor(f.height * 0.44)
+                secondaryLabel.font = .systemFont(ofSize: compact ? 11 : 12.5, weight: .medium)
+                titleLabel.font = .systemFont(ofSize: compact ? 16.5 : 19.5, weight: .medium)
+                secondaryLabel.frame = CGRect(x: f.minX + 1, y: f.minY + (compact ? 1 : 2), width: f.width - 2, height: topH)
+                titleLabel.frame = CGRect(x: f.minX + 1, y: f.minY + topH - (compact ? 4 : 5), width: f.width - 2, height: f.height - topH + (compact ? 2 : 3))
+            } else {
+                titleLabel.frame = face.frame.insetBy(dx: 2, dy: 0)
+            }
+            iconView.frame = face.frame
+
+            if showsSpaceIndicator {
+                let dotSize: CGFloat = compact ? 2.2 : 2.5
+                let dashW: CGFloat = compact ? 13 : 16
+                let gap: CGFloat = compact ? 3.5 : 4.2
+                let totalW = dotSize * 2 + dashW + gap * 2
+                spaceIndicator.frame = CGRect(
+                    x: face.frame.midX - totalW / 2,
+                    y: face.frame.midY - dotSize / 2,
+                    width: totalW,
+                    height: dotSize
+                )
+                spaceLeftDot.frame = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
+                spaceLeftDot.layer.cornerRadius = dotSize / 2
+                spaceCenterDash.frame = CGRect(x: dotSize + gap, y: 0, width: dashW, height: dotSize)
+                spaceCenterDash.layer.cornerRadius = dotSize / 2
+                spaceRightDot.frame = CGRect(x: dotSize + gap + dashW + gap, y: 0, width: dotSize, height: dotSize)
+                spaceRightDot.layer.cornerRadius = dotSize / 2
+            }
         }
     }
 
@@ -270,16 +273,22 @@ private final class GlobeKeyButton: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let compact = bounds.height < 51
-        let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = compact
-            ? max(2.4, min(3.6, bounds.height * 0.07))
-            : max(4.2, min(6.2, bounds.height / 11.8))
-        let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
-        face.frame = bounds.insetBy(dx: dx, dy: dy)
-        face.layer.cornerRadius = radius
-        face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
-        sendSubviewToBack(face)
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            let compact = bounds.height < 51
+            let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
+            let dy: CGFloat = compact
+                ? max(2.4, min(3.6, bounds.height * 0.07))
+                : max(4.2, min(6.2, bounds.height / 11.8))
+            let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
+            face.frame = bounds.insetBy(dx: dx, dy: dy)
+            face.layer.cornerRadius = radius
+            face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
+            sendSubviewToBack(face)
+        }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -831,46 +840,52 @@ final class KeyboardGrid: UIView {
         let height = bounds.height
         guard width > 0, height > 0, !rows.isEmpty else { return }
 
-        let rowH = height / 4
-        if case .numpad = page {
-            layoutNumpad(width: width, height: height, rowH: rowH)
-            return
-        }
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
 
-        let compact = height < 205
-        let extraTall = height >= 275
-        let letterFont = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
-        let symFont = UIFont.systemFont(ofSize: compact ? 18 : (extraTall ? 21 : 20), weight: .medium)
+            let rowH = height / 4
+            if case .numpad = page {
+                layoutNumpad(width: width, height: height, rowH: rowH)
+                return
+            }
 
-        for (index, row) in rows.enumerated() {
-            let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
-            var x = inset
-            for (col, cell) in row.enumerated() {
-                let w: CGFloat
-                switch cell.stroke {
-                case .enter: w = width * (globe ? 0.21 : 0.22)
-                case .language: w = width * 0.11
-                case .compoundPunctuation: w = width * (globe ? 0.095 : 0.10)
-                case .space: w = width * (globe ? 0.355 : 0.42)
-                case .type("'") where page == .letters: w = width * 0.15
-                case .globe: w = width * 0.105
-                case .page where index == 3: w = width * (globe ? 0.125 : 0.15)
-                case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
-                default:
-                    w = index == 2
-                        ? width * 0.7 / CGFloat(max(1, row.count - 2))
-                        : (width - 2 * inset) / CGFloat(max(1, row.count))
+            let compact = height < 205
+            let extraTall = height >= 275
+            let letterFont = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
+            let symFont = UIFont.systemFont(ofSize: compact ? 18 : (extraTall ? 21 : 20), weight: .medium)
+
+            for (index, row) in rows.enumerated() {
+                let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
+                var x = inset
+                for (col, cell) in row.enumerated() {
+                    let w: CGFloat
+                    switch cell.stroke {
+                    case .enter: w = width * (globe ? 0.21 : 0.22)
+                    case .language: w = width * 0.11
+                    case .compoundPunctuation: w = width * (globe ? 0.095 : 0.10)
+                    case .space: w = width * (globe ? 0.355 : 0.42)
+                    case .type("'") where page == .letters: w = width * 0.15
+                    case .globe: w = width * 0.105
+                    case .page where index == 3: w = width * (globe ? 0.125 : 0.15)
+                    case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
+                    default:
+                        w = index == 2
+                            ? width * 0.7 / CGFloat(max(1, row.count - 2))
+                            : (width - 2 * inset) / CGFloat(max(1, row.count))
+                    }
+                    let finalW = (col == row.count - 1 && inset == 0) ? max(0, width - x) : w
+                    let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: finalW, height: rowH)
+                    cell.frame = frame
+                    if case .type(let t) = cell.stroke, !(t == "'" && page == .letters) {
+                        cell.titleLabel.font = page == .letters ? letterFont : symFont
+                    }
+                    if cell.stroke == .globe {
+                        globeButton.frame = frame
+                    }
+                    x += finalW
                 }
-                let finalW = (col == row.count - 1 && inset == 0) ? max(0, width - x) : w
-                let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: finalW, height: rowH)
-                cell.frame = frame
-                if case .type(let t) = cell.stroke, !(t == "'" && page == .letters) {
-                    cell.titleLabel.font = page == .letters ? letterFont : symFont
-                }
-                if cell.stroke == .globe {
-                    globeButton.frame = frame
-                }
-                x += finalW
             }
         }
     }
