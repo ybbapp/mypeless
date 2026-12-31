@@ -512,3 +512,75 @@ func TestBuildPolishPromptCanRequestFullASRPreservesSystemPromptAndCacheKey(t *t
 		t.Fatalf("ASR replay token should only appear inside <context>:\n%s", usrWith)
 	}
 }
+
+func TestBuildPolishPromptPolishStylePreservesSystemPromptAndCacheKey(t *testing.T) {
+	scene, _ := BuiltinByID(string(domain.SceneSocialReply))
+	baseReq := domain.PolishRequest{
+		StructuredPrompt:   true,
+		GlobalInstructions: "保留原意和语气，修正口误与标点。",
+		Glossary:           "Mypeless；oMLX",
+		Scene:              scene,
+		Language:           "zh",
+		App:                domain.ActiveAppContext{AppName: "WeChat", BundleID: "com.tencent.xinWeChat"},
+		Text:               "嗯我们明天下午三点开个会讨论一下排期然后把风险点过一遍",
+	}
+
+	baseSys, baseUsr := BuildPolishPrompt(baseReq)
+	baseKey := PromptCacheKey(baseSys)
+	if strings.Contains(baseUsr, "<style_directive>") {
+		t.Fatalf("default empty PolishStyle must not append style_directive:\n%s", baseUsr)
+	}
+
+	cases := []struct {
+		style string
+		wants []string
+	}{
+		{
+			style: domain.PolishStyleDefault,
+			wants: nil,
+		},
+		{
+			style: domain.PolishStyleConcise,
+			wants: []string{"<style_directive>", "精简", "言简意赅", "不要编造事实", "仅输出最终润色文本"},
+		},
+		{
+			style: "  CONCISE  ",
+			wants: []string{"<style_directive>", "精简", "言简意赅", "不要编造事实", "仅输出最终润色文本"},
+		},
+		{
+			style: domain.PolishStyleStructured,
+			wants: []string{"<style_directive>", "结构化", "要点或步骤", "不杜撰", "仅输出最终润色文本"},
+		},
+		{
+			style: domain.PolishStyleRich,
+			wants: []string{"<style_directive>", "丰富", "补全表达细节", "不编造事实", "仅输出最终润色文本"},
+		},
+	}
+
+	for _, tc := range cases {
+		req := baseReq
+		req.PolishStyle = tc.style
+		sys, usr := BuildPolishPrompt(req)
+		if sys != baseSys {
+			t.Fatalf("style=%q mutated systemPrompt", tc.style)
+		}
+		if gotKey := PromptCacheKey(sys); gotKey != baseKey {
+			t.Fatalf("style=%q mutated PromptCacheKey: got %s, want %s", tc.style, gotKey, baseKey)
+		}
+		if tc.style == domain.PolishStyleDefault {
+			if usr != baseUsr {
+				t.Fatalf("empty PolishStyle changed userPrompt:\ngot:\n%s\nwant:\n%s", usr, baseUsr)
+			}
+			continue
+		}
+		if !strings.HasPrefix(usr, baseUsr) {
+			t.Fatalf("style=%q altered userPrompt prefix before style_directive:\n%s", tc.style, usr)
+		}
+		suffix := usr[len(baseUsr):]
+		for _, w := range tc.wants {
+			if !strings.Contains(suffix, w) {
+				t.Fatalf("style=%q userPrompt suffix missing %q:\n%s", tc.style, w, suffix)
+			}
+		}
+	}
+}

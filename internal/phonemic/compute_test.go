@@ -1604,3 +1604,63 @@ func TestComputeIMEBasePackEndpoints(t *testing.T) {
 		t.Fatalf("If-None-Match: got %d len=%d", rec.Code, rec.Body.Len())
 	}
 }
+
+func TestComputePolishStyleValidationAndForwarding(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	backend := &testCompute{}
+	handler := service.computeHandler(room, backend)
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	call := func(path string, body []byte, wantStatus int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/compute/"+path, bytes.NewReader(body))
+		req.Header.Set("Authorization", bearer)
+		req.Header.Set("X-Mypeless-Device-ID", "phone")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != wantStatus || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s (%s): got %d %s (want %d)", path, string(body), rec.Code, rec.Body.String(), wantStatus)
+		}
+		return out
+	}
+
+	// Valid styles (including whitespace/case normalization) pass through.
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"text":"你好"}`, ""},
+		{`{"text":"你好","polishStyle":""}`, ""},
+		{`{"text":"你好","polishStyle":"concise"}`, "concise"},
+		{`{"text":"你好","polishStyle":"structured"}`, "structured"},
+		{`{"text":"你好","polishStyle":"rich"}`, "rich"},
+		{`{"text":"你好","polishStyle":"  Rich  "}`, "rich"},
+	} {
+		backend.last = domain.ComputeRequest{}
+		out := call("polish", []byte(tc.body), http.StatusOK)
+		if out["ok"] != true || !backend.last.ExplicitPolish || backend.last.PolishStyle != tc.want {
+			t.Fatalf("body=%s: out=%v last=%+v (want style=%q)", tc.body, out, backend.last, tc.want)
+		}
+	}
+
+	// Invalid style returns 400 invalid_polish_style without invoking backend.
+	for _, bad := range []string{"summary", "formal", "verbose", "concise;drop"} {
+		backend.last = domain.ComputeRequest{}
+		body := fmt.Sprintf(`{"text":"你好","polishStyle":%q}`, bad)
+		out := call("polish", []byte(body), http.StatusBadRequest)
+		if out["ok"] != false || out["error"] != "invalid_polish_style" || backend.last.Text != "" {
+			t.Fatalf("bad=%q: out=%v last=%+v", bad, out, backend.last)
+		}
+	}
+
+	// Dictate endpoint ignores polishStyle query param and leaves ExplicitPolish false.
+	backend.last = domain.ComputeRequest{}
+	out := call("dictate?format=pcm16&polishStyle=concise", []byte{0, 64, 0, 32}, http.StatusOK)
+	if out["ok"] != true || backend.last.ExplicitPolish || backend.last.PolishStyle != "" {
+		t.Fatalf("dictate must ignore polishStyle: out=%v last=%+v", out, backend.last)
+	}
+}

@@ -1742,3 +1742,43 @@ func TestRemoteStreamPauseChunkerPreservesLiveLevels(t *testing.T) {
 	}
 }
 
+func TestRemoteComputePolishStyleForwardingOnlyWhenExplicit(t *testing.T) {
+	var gotStyles []string
+	client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+		gotStyles = append(gotStyles, req.PolishStyle)
+		return "polished:" + req.PolishStyle, nil
+	}}
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(_ context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: "今天下午三点开会", Language: "zh"}, nil
+	}}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
+	})
+
+	// ExplicitPolish=true forwards PolishStyle for all supported values.
+	for _, style := range []string{"", domain.PolishStyleConcise, domain.PolishStyleStructured, domain.PolishStyleRich} {
+		gotStyles = nil
+		res, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{
+			Text:           "今天下午三点开会",
+			ExplicitPolish: true,
+			PolishStyle:    style,
+		})
+		if err != nil || len(gotStyles) != 1 || gotStyles[0] != style || res.FinalText != "polished:"+style {
+			t.Fatalf("explicit style=%q: gotStyles=%v res=%+v err=%v", style, gotStyles, res, err)
+		}
+	}
+
+	// ExplicitPolish=false (voice dictation) must NOT forward PolishStyle.
+	gotStyles = nil
+	res, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{
+		Audio:          &domain.AudioBuffer{Duration: time.Second},
+		ExplicitPolish: false,
+		PolishStyle:    domain.PolishStyleConcise,
+	})
+	if err != nil || len(gotStyles) != 1 || gotStyles[0] != "" || res.FinalText != "polished:" {
+		t.Fatalf("non-explicit audio must not forward PolishStyle: gotStyles=%v res=%+v err=%v", gotStyles, res, err)
+	}
+}
+

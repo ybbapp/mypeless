@@ -486,6 +486,22 @@ func (c *Controller) currentActiveApp(ctx context.Context) (domain.ActiveAppCont
 	return app, true
 }
 
+func logRemoteNoSpeech(stage string, req domain.ComputeRequest, buf *domain.AudioBuffer, hasImages bool) {
+	samples := 0
+	audioSec := 0.0
+	if buf != nil {
+		samples = len(buf.Samples)
+		if buf.Format.SampleRate > 0 {
+			ch := max(1, buf.Format.Channels)
+			audioSec = float64(samples) / float64(buf.Format.SampleRate*ch)
+		} else if buf.Duration > 0 {
+			audioSec = buf.Duration.Seconds()
+		}
+	}
+	log.Printf("remote compute no_speech: stage=%s sessionId=%s samples=%d audio_sec=%.3f has_images=%t explicit_polish=%t",
+		stage, strings.TrimSpace(req.SessionID), samples, audioSec, hasImages, req.ExplicitPolish)
+}
+
 func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
 	result, _, err := c.runRemoteCompute(ctx, req, nil, false)
 	return result, err
@@ -673,6 +689,9 @@ func (c *Controller) runRemoteCompute(
 			}
 		}
 		if err != nil {
+			if errors.Is(err, domain.ErrNoSpeech) {
+				logRemoteNoSpeech("runRemoteCompute.stt_no_speech", req, req.Audio, false)
+			}
 			failRemoteCapsule(mapSTTErrorKey(err))
 			return result, outcome, err
 		}
@@ -683,6 +702,7 @@ func (c *Controller) runRemoteCompute(
 		}
 	}
 	if strings.TrimSpace(result.RawText) == "" {
+		logRemoteNoSpeech("runRemoteCompute.raw_empty", req, req.Audio, false)
 		failRemoteCapsule(mapSTTErrorKey(domain.ErrNoSpeech))
 		return result, outcome, domain.ErrNoSpeech
 	}
@@ -749,6 +769,9 @@ func (c *Controller) runRemoteCompute(
 					c.mu.Unlock()
 				}
 				polish := resolved.polishRequest(result.RawText, entry.Language, target)
+				if req.ExplicitPolish && req.PolishStyle != "" {
+					polish.PolishStyle = req.PolishStyle
+				}
 				if settings.ContextAdaptation && scene.Kind == domain.SceneSocialReply {
 					polish.PersonalStyleExamples = c.styleExamples(ctx, target)
 				}
@@ -864,6 +887,7 @@ func (c *Controller) runRemoteCompute(
 
 	if withInject {
 		if strings.TrimSpace(result.FinalText) == "" {
+			logRemoteNoSpeech("runRemoteCompute.final_empty", req, req.Audio, false)
 			failRemoteCapsule(mapSTTErrorKey(domain.ErrNoSpeech))
 			return result, outcome, domain.ErrNoSpeech
 		}
@@ -1443,6 +1467,7 @@ readLoop:
 
 	if !ownsDesktop {
 		if len(buf.Samples) == 0 {
+			logRemoteNoSpeech("RunRemoteStream.empty_samples", req, &buf, false)
 			return zeroRes, zeroOut, domain.ErrNoSpeech
 		}
 		req.Audio = &buf
@@ -1605,6 +1630,8 @@ func (c *Controller) finishRemoteStreamPipeline(
 		return result, outcome, context.Canceled
 	}
 	if len(buf.Samples) == 0 {
+		hasImages := rec.visual != nil && rec.visual.Count() > 0
+		logRemoteNoSpeech("finishRemoteStreamPipeline.empty_samples", req, &buf, hasImages)
 		rec.canvas.cancelAndReset()
 		fail(mapSTTErrorKey(domain.ErrNoSpeech))
 		return result, outcome, domain.ErrNoSpeech
@@ -1648,6 +1675,10 @@ func (c *Controller) finishRemoteStreamPipeline(
 	if err != nil || strings.TrimSpace(trans.Text) == "" {
 		if err == nil {
 			err = domain.ErrNoSpeech
+		}
+		if errors.Is(err, domain.ErrNoSpeech) {
+			hasImages := rec.visual != nil && rec.visual.Count() > 0
+			logRemoteNoSpeech("finishRemoteStreamPipeline.stt_no_speech", req, &buf, hasImages)
 		}
 		rec.canvas.cancelAndReset()
 		trans = domain.Transcription{}
@@ -2065,6 +2096,8 @@ func (c *Controller) finishRemoteStreamPipeline(
 	}
 
 	if strings.TrimSpace(processedText) == "" {
+		hasImages := rec.visual != nil && rec.visual.Count() > 0
+		logRemoteNoSpeech("finishRemoteStreamPipeline.final_empty", req, &buf, hasImages)
 		fail(mapSTTErrorKey(domain.ErrNoSpeech))
 		return result, outcome, domain.ErrNoSpeech
 	}
