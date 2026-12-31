@@ -2096,8 +2096,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             topStrip.setMode(.englishSuggestions)
             return
         }
-        if revertToRawState != nil && !drawerOpen {
-            topStrip.setRevertToRawVisible(true)
+        if let revert = revertToRawState, !drawerOpen {
+            topStrip.setRevertToRawVisible(
+                true,
+                appliedStyle: PolishStyle.from(rawValue: revert.appliedStyleRaw),
+                sameText: revert.isSameText
+            )
             topStrip.setMode(.idle)
             return
         }
@@ -3233,13 +3237,23 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     let src = savedSourceText
                     if let ctx = savedOrigin, ctx == self.fingerprint, let src, src == self.polishSource {
                         let proxy = self.textDocumentProxy
-                        self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
-                        if proxy.selectedText?.isEmpty != false {
-                            for _ in src { proxy.deleteBackward() }
+                        let hasSelection = proxy.selectedText?.isEmpty == false
+                        if hasSelection || result.text != src {
+                            self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                            if !hasSelection {
+                                for _ in src { proxy.deleteBackward() }
+                            }
+                            proxy.insertText(result.text)
                         }
-                        proxy.insertText(result.text)
                         let originalDraft = savedRawSourceText ?? src
-                        self.armRevertToRaw(finalText: result.text, rawText: originalDraft, aiModel: result.aiModel, polished: result.text != originalDraft, appliedStyle: savedPolishStyle)
+                        self.armRevertToRaw(
+                            finalText: result.text,
+                            rawText: originalDraft,
+                            aiModel: result.aiModel,
+                            polished: result.text != originalDraft,
+                            appliedStyle: savedPolishStyle,
+                            allowSameText: true
+                        )
                         self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
                     } else {
                         // Show completed polish result in recovery bar so it is never lost across dismissals.
@@ -4046,7 +4060,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func armRevertToRaw(finalText: String, rawText: String?, aiModel: String?, polished: Bool, appliedStyle: PolishStyle = .natural) {
+    private func armRevertToRaw(
+        finalText: String,
+        rawText: String?,
+        aiModel: String?,
+        polished: Bool,
+        appliedStyle: PolishStyle = .natural,
+        allowSameText: Bool = false
+    ) {
         dismissRevertToRaw(syncStrip: false)
         let now = ProcessInfo.processInfo.systemUptime
         guard let state = RevertToRawState.make(
@@ -4055,10 +4076,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             polished: polished,
             aiModel: aiModel,
             documentID: textDocumentProxy.documentIdentifier,
-            now: now
+            now: now,
+            allowSameText: allowSameText,
+            appliedStyleRaw: appliedStyle.rawValue
         ) else { return }
         revertToRawState = state
-        topStrip.setRevertToRawVisible(true, appliedStyle: appliedStyle)
+        topStrip.setRevertToRawVisible(true, appliedStyle: appliedStyle, sameText: state.isSameText)
         revertExpiryTimer = Timer.scheduledTimer(withTimeInterval: RevertToRawState.displayDuration, repeats: false) { [weak self] _ in
             self?.dismissRevertToRaw()
         }
@@ -4077,6 +4100,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func applyRevertToRaw() {
         guard visible, !secure, phase == .idle, let state = revertToRawState else {
             dismissRevertToRaw()
+            return
+        }
+        if state.isSameText {
+            dismissRevertToRaw(syncStrip: false)
+            updatePolish()
+            syncTopStripMode()
             return
         }
         let resolved = state.resolveRevert(
@@ -4457,13 +4486,23 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     return
                 }
                 let proxy = self.textDocumentProxy
-                self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
-                if proxy.selectedText?.isEmpty != false {
-                    for _ in text { proxy.deleteBackward() }
+                let hasSelection = proxy.selectedText?.isEmpty == false
+                if hasSelection || result.text != text {
+                    self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                    if !hasSelection {
+                        for _ in text { proxy.deleteBackward() }
+                    }
+                    proxy.insertText(result.text)
                 }
-                proxy.insertText(result.text)
                 let originalDraft = requestText ?? text
-                self.armRevertToRaw(finalText: result.text, rawText: originalDraft, aiModel: result.aiModel, polished: result.text != originalDraft, appliedStyle: polishStyle)
+                self.armRevertToRaw(
+                    finalText: result.text,
+                    rawText: originalDraft,
+                    aiModel: result.aiModel,
+                    polished: result.text != originalDraft,
+                    appliedStyle: polishStyle,
+                    allowSameText: true
+                )
                 self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
             } else {
                 let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)

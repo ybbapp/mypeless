@@ -590,6 +590,7 @@ internal class TopStrip(
 
     // 6-second post-polish multi-action bar (`[用原稿] [精简] [结构化] [丰富]`)
     private var currentRevertStyle: String = ""
+    private var currentRevertSameText: Boolean = false
     private var polishPickerOpen: Boolean = false
 
     private fun makeRevertSegment(
@@ -625,7 +626,9 @@ internal class TopStrip(
         desc = "换用原稿",
         radiiDp = floatArrayOf(10f, 10f, 0f, 0f, 0f, 0f, 10f, 10f),
         insetLeftDp = 1f
-    ) { ime.revertPolishedToRaw() }.apply {
+    ) {
+        if (currentRevertSameText) ime.dismissVoiceRevertOffer() else ime.revertPolishedToRaw()
+    }.apply {
         setTextColor(keyboard.indigoInk)
     }
 
@@ -1158,7 +1161,8 @@ internal class TopStrip(
         syncedClipLabel: String? = null,
         canPolish: Boolean,
         revertLabel: String? = null,
-        revertStyle: String = ""
+        revertStyle: String = "",
+        revertSameText: Boolean = false
     ) {
         if (polishPickerOpen && !embeddedMode && canPolish && revertLabel == null &&
             syncedClipLabel == null && clipLabel == null
@@ -1177,8 +1181,17 @@ internal class TopStrip(
         if (revertLabel != null) {
             clipModeSynced = false
             clipCapsule.visibility = GONE
+            currentRevertSameText = revertSameText
+            if (revertSameText) {
+                revertRawBtn.text = "已润色"
+                revertRawBtn.setTextColor(keyboard.secondaryInk)
+                revertRawBtn.contentDescription = "润色结果与原文相同，轻点关闭"
+            } else {
+                revertRawBtn.text = "用原稿"
+                revertRawBtn.setTextColor(keyboard.indigoInk)
+                revertRawBtn.contentDescription = revertLabel
+            }
             applyRevertStyleHighlight(PolishStyle.normalize(revertStyle))
-            revertRawBtn.contentDescription = revertLabel
             if (revertActionBar.visibility != VISIBLE) {
                 revertActionBar.visibility = VISIBLE
                 revertActionBar.animate().cancel()

@@ -330,6 +330,92 @@ enum KeyboardLayoutSpec {
     }
 }
 
+// MARK: - Top Strip Button Geometry (Single Source of Truth Across Coordinate Spaces)
+
+/// Computes top-strip anchor button frames without double-applying `topInset`.
+/// `drawerFrame` and `voiceFrame` are in `TopStripView` coordinates.
+/// `polishFrameInIdleContainer` is in `idleContainer` local coordinates (`origin.y = contentOriginY`).
+/// `polishFrameInTopStrip` converts `polishButton` back to `TopStripView` coordinates so
+/// callers and tests can assert identical `minY`, `midY`, `maxY`, and `height`.
+struct TopStripButtonGeometry: Equatable, Sendable {
+    static let horizontalPadding: CGFloat = 10
+    static let polishVoiceGap: CGFloat = 7
+    static let drawerToVoiceMinGap: CGFloat = 10
+    static let capsuleSideGap: CGFloat = 8
+
+    let topInset: CGFloat
+    let stripHeight: CGFloat
+    let contentOriginY: CGFloat
+    let compact: Bool
+    let btnSize: CGFloat
+    let iconSquircleRadius: CGFloat
+    let pillSquircleRadius: CGFloat
+    let dividerHeight: CGFloat
+    let drawerFrame: CGRect
+    let polishFrameInIdleContainer: CGRect
+    let polishFrameInTopStrip: CGRect
+    let voiceRightEdge: CGFloat
+    let voiceFrame: CGRect
+    let maxVoiceSpace: CGFloat
+    let centerCapsuleLeftBound: CGFloat
+    let centerCapsuleRightBound: CGFloat
+
+    var totalHeight: CGFloat { contentOriginY + stripHeight }
+
+    static func compute(
+        stripWidth: CGFloat,
+        totalHeight: CGFloat,
+        topInset: CGFloat,
+        isIdleFamily: Bool,
+        polishVisible: Bool,
+        voiceWidth: CGFloat? = nil
+    ) -> TopStripButtonGeometry {
+        let clampedTopY = min(topInset, max(0, totalHeight - 1))
+        let h = max(0, totalHeight - clampedTopY)
+        let compact = h < 40
+        let btnSize: CGFloat = compact ? min(30, max(0, h - 4)) : min(36, max(0, h - 10))
+        let localY = (h - btnSize) / 2
+        let stripY = clampedTopY + localY
+        let iconSquircleRadius: CGFloat = compact ? 9 : 10
+        let pillSquircleRadius: CGFloat = compact ? 9.5 : 11
+        let dividerHeight: CGFloat = compact ? 15 : 18
+        let rightEdge = stripWidth - horizontalPadding
+
+        let drawerFrame = CGRect(x: horizontalPadding, y: stripY, width: btnSize, height: btnSize)
+        let polishInIdle = CGRect(x: rightEdge - btnSize, y: localY, width: btnSize, height: btnSize)
+        let polishInStrip = polishInIdle.offsetBy(dx: 0, dy: clampedTopY)
+
+        let voiceRightEdge = (isIdleFamily && polishVisible)
+            ? (rightEdge - btnSize - polishVoiceGap)
+            : rightEdge
+        let maxVoiceSpace = voiceRightEdge - (horizontalPadding + btnSize + drawerToVoiceMinGap)
+        let resolvedVoiceW = voiceWidth ?? btnSize
+        let voiceFrame = CGRect(x: voiceRightEdge - resolvedVoiceW, y: stripY, width: resolvedVoiceW, height: btnSize)
+
+        let leftBound = horizontalPadding + btnSize + capsuleSideGap
+        let rightBound = (voiceRightEdge - resolvedVoiceW) - capsuleSideGap
+
+        return TopStripButtonGeometry(
+            topInset: topInset,
+            stripHeight: h,
+            contentOriginY: clampedTopY,
+            compact: compact,
+            btnSize: btnSize,
+            iconSquircleRadius: iconSquircleRadius,
+            pillSquircleRadius: pillSquircleRadius,
+            dividerHeight: dividerHeight,
+            drawerFrame: drawerFrame,
+            polishFrameInIdleContainer: polishInIdle,
+            polishFrameInTopStrip: polishInStrip,
+            voiceRightEdge: voiceRightEdge,
+            voiceFrame: voiceFrame,
+            maxVoiceSpace: maxVoiceSpace,
+            centerCapsuleLeftBound: leftBound,
+            centerCapsuleRightBound: rightBound
+        )
+    }
+}
+
 // MARK: - Top Strip Animation State Machine (Race-Free & Idempotent Self-Healing)
 
 enum TopStripMode: Equatable, Sendable {
@@ -1690,6 +1776,9 @@ struct RevertToRawState: Equatable, Sendable {
     let aiModel: String
     let documentID: UUID?
     let expiresAt: TimeInterval
+    let appliedStyleRaw: String
+
+    var isSameText: Bool { finalText == rawText }
 
     static func make(
         finalText: String,
@@ -1697,11 +1786,16 @@ struct RevertToRawState: Equatable, Sendable {
         polished: Bool,
         aiModel: String?,
         documentID: UUID?,
-        now: TimeInterval
+        now: TimeInterval,
+        allowSameText: Bool = false,
+        appliedStyleRaw: String = ""
     ) -> RevertToRawState? {
-        guard polished, !finalText.isEmpty,
+        guard polished || allowSameText, !finalText.isEmpty,
               let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty, raw != finalText else {
+              !raw.isEmpty else {
+            return nil
+        }
+        if !allowSameText && raw == finalText {
             return nil
         }
         return RevertToRawState(
@@ -1709,7 +1803,8 @@ struct RevertToRawState: Equatable, Sendable {
             rawText: raw,
             aiModel: aiModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             documentID: documentID,
-            expiresAt: now + displayDuration
+            expiresAt: now + displayDuration,
+            appliedStyleRaw: appliedStyleRaw
         )
     }
 
