@@ -1,0 +1,10 @@
+{
+  "release": "LTS",
+  "files": {
+    "gram": {
+      "url": "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+      "sha256": "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+      "bytes": 383997996
+    }
+  }
+}

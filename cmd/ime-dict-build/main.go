@@ -104,6 +104,9 @@ func run() error {
 	noAssoc := flag.Bool("no-assoc", false, "omit the independent LGPL model")
 	noLMDefault := os.Getenv("IME_NO_LM") == "1" || strings.EqualFold(os.Getenv("IME_NO_LM"), "true")
 	noLM := flag.Bool("no-lm", noLMDefault, "omit the independent LGPL 3-gram language model sidecar")
+	wanxiangGramPath := flag.String("wanxiang-gram", os.Getenv("IME_WANXIANG_GRAM"), "path to wanxiang-lts-zh-hans.gram (defaults to cache download)")
+	noWanxiangGramDefault := os.Getenv("IME_NO_WANXIANG_GRAM") == "1" || strings.EqualFold(os.Getenv("IME_NO_WANXIANG_GRAM"), "true")
+	noWanxiangGram := flag.Bool("no-wanxiang-gram", noWanxiangGramDefault, "omit Wanxiang .gram distillation into lm-zh.pack")
 	host := flag.String("domain-url", "https://github.com/ybbapp/mypeless/releases/download/ime-domains", "HTTPS directory for hosted domain packs")
 	flag.Parse()
 	if err := validateProfile(*profile); err != nil {
@@ -155,11 +158,32 @@ func run() error {
 			}
 			dirs = append(dirs, "libime-lm")
 		}
+		var wxGram *wanxiangGram
+		if !*noAssoc && !*noLM && !*noWanxiangGram && (*profile == profileFull || *only) {
+			gramFile, err := fetchWanxiangGram(cache, *wanxiangGramPath)
+			if err != nil {
+				return fmt.Errorf("wanxiang-gram fetch (use --no-wanxiang-gram to skip): %w", err)
+			}
+			if !*only {
+				rawGram, err := os.ReadFile(gramFile)
+				if err != nil {
+					return fmt.Errorf("read wanxiang-gram %s: %w", gramFile, err)
+				}
+				wxGram, err = openWanxiangGram(rawGram)
+				if err != nil {
+					return fmt.Errorf("open wanxiang-gram %s: %w", gramFile, err)
+				}
+			}
+			dirs = append(dirs, "wanxiang-gram")
+		}
 		src["terms"], err = os.ReadFile("third_party/tech-glossary/terms.tsv")
 		if err != nil {
 			return err
 		}
 		build = func(data []byte) (map[string][]byte, error) {
+			prev := activeWanxiangGram
+			activeWanxiangGram = wxGram
+			defer func() { activeWanxiangGram = prev }()
 			return src.buildProfileWithOptions(data, *host, *profile, *noLM)
 		}
 	default:
