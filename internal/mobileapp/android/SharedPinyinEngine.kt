@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.system.Os
 import java.io.File
 import java.io.FileInputStream
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared dictionary-pack loader and [PinyinDecoder] cache used by both [PinyinInput]
@@ -17,9 +18,15 @@ internal class SharedPinyinEngine(
 ) {
     private data class Version(val active: IMEPackStore.Active, val inode: Long)
 
-    private val base by lazy { openAssetPack("ime/base-zh.pack", PinyinPack.BASE_LIMIT) }
-    private val english by lazy { openAssetPack("ime/base-en.pack", PinyinPack.ENGLISH_LIMIT) }
-    private val assoc by lazy { openAssetAssoc("ime/assoc-zh.pack") }
+    private val bundledBase by lazy { openAssetPack("ime/base-zh.pack", PinyinPack.BASE_LIMIT) }
+    private val bundledEnglish by lazy { openAssetPack("ime/base-en.pack", PinyinPack.ENGLISH_LIMIT) }
+    private val bundledAssoc by lazy { openAssetAssoc("ime/assoc-zh.pack") }
+
+    private var loadedBaseStamp: String = ""
+    private var overrideBase: PinyinPack? = null
+    private var overrideEnglish: PinyinPack? = null
+    private var overrideAssoc: AssocPack? = null
+    private var lastSeenGlobalBaseVersion: Long = -1L
 
     private var loadedPersonalVersion: Version? = null
     private var loadedDomainsStamp: String = ""
@@ -31,6 +38,62 @@ internal class SharedPinyinEngine(
 
     fun invalidatePackCache() {
         forceReload = true
+    }
+
+    private fun readBaseStamp(): String {
+        val manifestFile = store.baseManifestFile
+        if (!manifestFile.isFile) return ""
+        return runCatching {
+            val mStat = Os.stat(manifestFile.path)
+            val sb = StringBuilder(96)
+            sb.append(mStat.st_ino).append(':').append(mStat.st_mtime).append(':').append(mStat.st_size)
+            for (id in IMEPackStore.BASE_PACK_IDS) {
+                val f = store.basePackFile(id)
+                sb.append('|').append(id).append(':')
+                if (f.isFile) {
+                    val pStat = Os.stat(f.path)
+                    sb.append(pStat.st_ino).append(':').append(pStat.st_size)
+                } else {
+                    sb.append("missing")
+                }
+            }
+            sb.toString()
+        }.getOrDefault("")
+    }
+
+    private fun loadOverrideBasePacks(baseStamp: String) {
+        if (baseStamp.isEmpty()) {
+            overrideBase = null
+            overrideEnglish = null
+            overrideAssoc = null
+            return
+        }
+        val manifest = runCatching { store.installedBaseManifest() }.getOrNull()
+        if (manifest == null) {
+            overrideBase = null
+            overrideEnglish = null
+            overrideAssoc = null
+            return
+        }
+        overrideBase = runCatching {
+            PinyinPack.open(
+                store.basePackFile(IMEPackStore.BASE_ID_ZH),
+                personal = false,
+                maxBytes = IMEPackStore.BASE_ZH_MAX_BYTES.toInt(),
+                allowAnyRevision = true
+            )
+        }.getOrNull()
+        overrideEnglish = runCatching {
+            PinyinPack.open(
+                store.basePackFile(IMEPackStore.BASE_ID_EN),
+                personal = false,
+                maxBytes = IMEPackStore.BASE_EN_MAX_BYTES.toInt(),
+                allowAnyRevision = true
+            )
+        }.getOrNull()
+        overrideAssoc = runCatching {
+            AssocPack.open(store.basePackFile(IMEPackStore.BASE_ID_ASSOC))
+        }.getOrNull()
     }
 
     private fun readVersion(): Version? = runCatching {
@@ -56,13 +119,26 @@ internal class SharedPinyinEngine(
 
     fun decoder(): PinyinDecoder {
         val now = SystemClock.elapsedRealtime()
+        val globalVersion = globalBasePackVersion.get()
         val existing = cachedDecoder
-        if (existing != null && !forceReload && (now - lastCheckElapsedMs) < STAMP_TTL_MS) {
+        if (
+            existing != null &&
+            !forceReload &&
+            globalVersion == lastSeenGlobalBaseVersion &&
+            (now - lastCheckElapsedMs) < STAMP_TTL_MS
+        ) {
             return existing
         }
         forceReload = false
+        lastSeenGlobalBaseVersion = globalVersion
         lastCheckElapsedMs = now
         var dirty = existing == null
+        val baseStamp = readBaseStamp()
+        if (loadedBaseStamp != baseStamp) {
+            loadOverrideBasePacks(baseStamp)
+            loadedBaseStamp = baseStamp
+            dirty = true
+        }
         val version = readVersion()
         if (loadedPersonalVersion != version) {
             personalPack = version?.let { runCatching { store.read(it.active) }.getOrNull() }
@@ -76,13 +152,24 @@ internal class SharedPinyinEngine(
             dirty = true
         }
         if (dirty) {
-            cachedDecoder = PinyinDecoder(base, personalPack, domainPacks, english, assoc)
+            cachedDecoder = PinyinDecoder(
+                overrideBase ?: bundledBase,
+                personalPack,
+                domainPacks,
+                overrideEnglish ?: bundledEnglish,
+                overrideAssoc ?: bundledAssoc
+            )
         }
         return cachedDecoder!!
     }
 
     companion object {
         private const val STAMP_TTL_MS = 5000L
+        private val globalBasePackVersion = AtomicLong(0L)
+
+        fun notifyBasePacksUpdated() {
+            globalBasePackVersion.incrementAndGet()
+        }
 
         fun extractEnglishWord(before: String): String {
             if (before.isEmpty()) return ""

@@ -373,6 +373,14 @@ internal class EmbeddedKeyboardController(
                 engine.decoder()
             }
         }
+        IMEBasePackSyncer.triggerSyncIfMissing(appContext) {
+            worker.execute {
+                runCatching {
+                    engine.invalidatePackCache()
+                    engine.decoder()
+                }
+            }
+        }
     }
 
     private fun updateOnMain(args: JSONObject) {

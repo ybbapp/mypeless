@@ -264,13 +264,19 @@ class RemoteInput : MyGoPlugin {
 
     private fun saveIMEConfig(config: JSONObject) {
         val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
-        if (config.optString("ip").isEmpty() && (config.optJSONArray("hosts")?.length() ?: 0) == 0) {
+        val hasHost = config.optString("ip").isNotEmpty() || (config.optJSONArray("hosts")?.length() ?: 0) > 0
+        if (!hasHost) {
             edit.remove("config")
         } else {
             edit.putString("config", config.toString())
         }
         edit.apply()
         HostComputeBridge.notifyConfigUpdated(config)
+        if (hasHost) {
+            IMEBasePackSyncer.triggerSync(PluginHost.context, allowCloudFallback = true, force = true) {
+                SharedPinyinEngine.notifyBasePacksUpdated()
+            }
+        }
     }
 
     private fun loadIMEConfig() = readIMEConfig(PluginHost.context)
