@@ -117,28 +117,22 @@ func buildIMEPredictUserPrompt(req domain.IMEPredictRequest) string {
 	return b.String()
 }
 
-func (c *OpenAIClient) predictIMECandidate(ctx context.Context, config domain.LLMConfig, req domain.IMEPredictRequest) (string, error) {
-	if c == nil {
-		return "", domain.ErrIMEPredictSkipped
+// shouldDisableThinkingForIMEPredict reports whether chat_template_kwargs
+// {"enable_thinking": false} should be sent to suppress reasoning tokens on
+// local loopback OpenAI-compatible servers (oMLX/Ollama/vLLM) and Qwen3/3.5
+// family models.
+func shouldDisableThinkingForIMEPredict(cand domain.LLMConfig) bool {
+	if isStrictLoopbackURL(cand.BaseURL) {
+		return true
 	}
-	temp := 0.0
-	return c.requestChat(ctx, config, chatCompletionRequest{
-		PromptCacheKey: imePredictPromptCacheKey,
-		Messages: []chatMessage{
-			{Role: "system", Content: imePredictSystemPrompt},
-			{Role: "user", Content: buildIMEPredictUserPrompt(req)},
-		},
-		Temperature: &temp,
-		MaxTokens:   imePredictMaxTokens,
-	}, nil)
+	model := strings.ToLower(strings.TrimSpace(cand.Model))
+	if model == "" {
+		model = strings.ToLower(strings.TrimSpace(cand.CachedModel))
+	}
+	return strings.Contains(model, "qwen3")
 }
 
-// CanIMEPredict reports whether cfg has at least one fast non-Codex HTTP model
-// candidate available for low-latency IME sentence prediction.
-func (c *OpenAIClient) CanIMEPredict(cfg domain.Settings) bool {
-	if c == nil {
-		return false
-	}
+func hasConfiguredFastIMECandidate(cfg domain.Settings) bool {
 	resolved := resolveIMEPredictLLM(cfg)
 	for _, cand := range resolved.Candidates() {
 		if isFastIMEPredictCandidate(cand) {
@@ -148,8 +142,48 @@ func (c *OpenAIClient) CanIMEPredict(cfg domain.Settings) bool {
 	return false
 }
 
+func (c *OpenAIClient) predictIMECandidate(ctx context.Context, config domain.LLMConfig, req domain.IMEPredictRequest) (string, error) {
+	return c.predictIMECandidateWithKey(ctx, config, "", req)
+}
+
+func (c *OpenAIClient) predictIMECandidateWithKey(ctx context.Context, config domain.LLMConfig, apiKey string, req domain.IMEPredictRequest) (string, error) {
+	if c == nil {
+		return "", domain.ErrIMEPredictSkipped
+	}
+	temp := 0.0
+	payload := chatCompletionRequest{
+		PromptCacheKey: imePredictPromptCacheKey,
+		Messages: []chatMessage{
+			{Role: "system", Content: imePredictSystemPrompt},
+			{Role: "user", Content: buildIMEPredictUserPrompt(req)},
+		},
+		Temperature: &temp,
+		MaxTokens:   imePredictMaxTokens,
+		bearerToken: apiKey,
+	}
+	if shouldDisableThinkingForIMEPredict(config) {
+		payload.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+	}
+	return c.requestChat(ctx, config, payload, nil)
+}
+
+// CanIMEPredict reports whether cfg has at least one fast non-Codex HTTP model
+// candidate available for low-latency IME sentence prediction, falling back to
+// cached local loopback fast-model auto-discovery (oMLX / Ollama).
+func (c *OpenAIClient) CanIMEPredict(cfg domain.Settings) bool {
+	if c == nil {
+		return false
+	}
+	if hasConfiguredFastIMECandidate(cfg) {
+		return true
+	}
+	_, ok := c.canLocalIMEPredict(cfg)
+	return ok
+}
+
 // PredictIMECandidate runs a lightweight non-Codex completion for IME sentence
-// reranking directly over HTTP.
+// reranking directly over HTTP. Priority 1 tries configured fast non-Codex
+// HTTP candidates; Priority 2 falls back to local loopback auto-discovery.
 func (c *OpenAIClient) PredictIMECandidate(ctx context.Context, cfg domain.Settings, req domain.IMEPredictRequest) (string, error) {
 	if c == nil {
 		return "", domain.ErrIMEPredictSkipped
@@ -171,6 +205,17 @@ func (c *OpenAIClient) PredictIMECandidate(ctx context.Context, cfg domain.Setti
 			return "", err
 		}
 	}
+	if localCand, ok := c.resolveLocalIMEPredictCandidate(ctx, cfg); ok {
+		attempted = true
+		text, err := c.predictIMECandidateWithKey(ctx, localCand.config, localCand.apiKey, req)
+		if err == nil {
+			return text, nil
+		}
+		if ctx.Err() == nil {
+			c.invalidateLocalIMECache()
+		}
+		lastErr = err
+	}
 	if !attempted {
 		return "", domain.ErrIMEPredictSkipped
 	}
@@ -178,24 +223,19 @@ func (c *OpenAIClient) PredictIMECandidate(ctx context.Context, cfg domain.Setti
 }
 
 // CanIMEPredict reports whether the router has an OpenAI-compatible client and
-// at least one fast non-Codex model candidate configured in cfg.
+// either a fast non-Codex model candidate configured in cfg or a discovered
+// local loopback fast text model.
 func (r *RouterClient) CanIMEPredict(cfg domain.Settings) bool {
 	if r == nil || r.openai == nil {
 		return false
 	}
-	resolved := resolveIMEPredictLLM(cfg)
-	for _, cand := range resolved.Candidates() {
-		if isFastIMEPredictCandidate(cand) {
-			return true
-		}
-	}
-	return false
+	return r.openai.CanIMEPredict(cfg)
 }
 
 // PredictIMECandidate executes a fast, KV-cache-friendly IME sentence rerank
 // request over direct HTTP. It NEVER uses Codex Harness and skips known slow
-// reasoning models, returning domain.ErrIMEPredictSkipped when no fast
-// non-Codex candidate is available.
+// reasoning models, falling back to discovered local loopback fast text models
+// and returning domain.ErrIMEPredictSkipped when no candidate is available.
 func (r *RouterClient) PredictIMECandidate(ctx context.Context, cfg domain.Settings, req domain.IMEPredictRequest) (string, error) {
 	if r == nil || r.openai == nil {
 		return "", domain.ErrIMEPredictSkipped
@@ -240,6 +280,17 @@ func (r *RouterClient) PredictIMECandidate(ctx context.Context, cfg domain.Setti
 		if !shouldCD {
 			return "", err
 		}
+	}
+	if localCand, ok := r.openai.resolveLocalIMEPredictCandidate(ctx, cfg); ok {
+		attempted = true
+		text, err := r.openai.predictIMECandidateWithKey(ctx, localCand.config, localCand.apiKey, req)
+		if err == nil {
+			return text, nil
+		}
+		if ctx.Err() == nil {
+			r.openai.invalidateLocalIMECache()
+		}
+		lastErr = err
 	}
 	if !attempted {
 		return "", domain.ErrIMEPredictSkipped
