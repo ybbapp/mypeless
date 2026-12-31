@@ -11,6 +11,63 @@ struct PinyinSession {
         let previous: String
         let isAssociation: Bool
     }
+    struct SelectedSegment: Equatable, Codable {
+        let text: String
+        let keys: String
+        let last: String
+    }
+
+    struct ComposingSnapshot: Equatable, Codable {
+        let raw: String
+        let cursorOffset: Int
+        let selectedSegments: [SelectedSegment]
+        let lastMarkedText: String
+
+        var isEmpty: Bool {
+            raw.isEmpty && selectedSegments.isEmpty
+        }
+
+        var expectedPreedit: String {
+            let sel = selectedSegments.map(\.text).joined()
+            guard !raw.isEmpty else { return sel }
+            let formatted = PinyinDecoder.formatPreedit(raw)
+            return sel.isEmpty ? formatted : "\(sel) \(formatted)"
+        }
+    }
+
+    struct SuspendedComposingRecord: Equatable, Codable {
+        static let defaultTTL: TimeInterval = 30.0
+
+        let documentID: String
+        let snapshot: ComposingSnapshot
+        let savedAt: TimeInterval
+
+        // Returns matched cursor offset inside `snapshot.lastMarkedText` if the record is
+        // unexpired, belongs to the same document, and still matches host context.
+        func matchedCursor(
+            currentDocumentID: String?,
+            beforeInput: String,
+            afterInput: String,
+            hasSelection: Bool,
+            now: TimeInterval,
+            ttl: TimeInterval = defaultTTL
+        ) -> Int? {
+            guard !hasSelection else { return nil }
+            let age = now - savedAt
+            guard age >= 0, age <= ttl else { return nil }
+            guard let currentDocumentID, !currentDocumentID.isEmpty, currentDocumentID == documentID else {
+                return nil
+            }
+            let target = snapshot.lastMarkedText
+            guard !target.isEmpty else { return nil }
+            return PinyinSession.matchMarkedTextInternalCursor(
+                before: beforeInput,
+                after: afterInput,
+                markedText: target
+            )
+        }
+    }
+
     private struct Segment { let text: String, keys: String, last: String }
     private var stack = [Segment]()
     private var undo = false
@@ -43,6 +100,34 @@ struct PinyinSession {
         guard !raw.isEmpty else { return sel }
         let formatted = PinyinDecoder.formatPreedit(raw)
         return sel.isEmpty ? formatted : "\(sel) \(formatted)"
+    }
+
+    func makeComposingSnapshot(lastMarkedText: String) -> ComposingSnapshot? {
+        guard composing, enabled else { return nil }
+        let segments = stack.map { SelectedSegment(text: $0.text, keys: $0.keys, last: $0.last) }
+        let effectiveMarked = lastMarkedText.isEmpty ? preedit : lastMarkedText
+        return ComposingSnapshot(
+            raw: raw,
+            cursorOffset: min(max(0, cursorOffset), raw.count),
+            selectedSegments: segments,
+            lastMarkedText: effectiveMarked
+        )
+    }
+
+    @discardableResult
+    mutating func restore(from snapshot: ComposingSnapshot) -> Bool {
+        guard enabled, !snapshot.isEmpty else { return false }
+        let totalKeys = snapshot.raw.count + snapshot.selectedSegments.reduce(0) { $0 + $1.keys.count }
+        guard totalKeys <= 64 else { return false }
+        guard snapshot.raw.utf8.allSatisfy({ $0 == 39 || (97...122).contains($0) }) else { return false }
+        stack = snapshot.selectedSegments.map { Segment(text: $0.text, keys: $0.keys, last: $0.last) }
+        raw = snapshot.raw
+        cursorOffset = min(max(0, snapshot.cursorOffset), raw.count)
+        recent = stack.last?.last ?? ""
+        undo = raw.isEmpty && !stack.isEmpty
+        staleCandidates = []
+        invalidate(preserveStale: false)
+        return true
     }
 
     static func displayCursorOffset(rawOffset: Int, in formattedRaw: String) -> Int {

@@ -64,6 +64,7 @@ struct PinyinDecoder {
             let topLimit: Int
             let paths: [[Path]]
             let bestPrefix: [PinyinCandidate]
+            let firstSyllableChars: [PinyinCandidate]
             let zhAliveAt: [Bool]
             let enAliveAt: [Bool]
             let lastResult: [PinyinCandidate]
@@ -1170,6 +1171,10 @@ struct PinyinDecoder {
         return baseScore + (hasUpperASCII(word.text) ? 64 : -192)
     }
 
+    func clearCache() {
+        sessionCache.store(nil)
+    }
+
     func decode(_ raw: String, previous: String = "", generation: Int = 0, limit: Int = 32) throws -> [PinyinCandidate] {
         let keys = Array(raw.utf8)
         guard !keys.isEmpty else {
@@ -1189,12 +1194,14 @@ struct PinyinDecoder {
         let reusableEnd = reusableSnap?.raw.count ?? 0
 
         var paths = [[Path]](repeating: [], count: keys.count + 1)
-        var prefix = [PinyinCandidate]()
+        var longestPrefix = [PinyinCandidate]()
+        var firstSyllableChars = [PinyinCandidate]()
         if let snap = reusableSnap {
             for i in 0..<reusableEnd {
                 paths[i] = snap.paths[i]
             }
-            prefix = snap.bestPrefix.map { PinyinCandidate(text: $0.text, consumed: $0.consumed, last: $0.last, generation: generation) }
+            longestPrefix = snap.bestPrefix.map { PinyinCandidate(text: $0.text, consumed: $0.consumed, last: $0.last, generation: generation) }
+            firstSyllableChars = snap.firstSyllableChars.map { PinyinCandidate(text: $0.text, consumed: $0.consumed, last: $0.last, generation: generation) }
         } else {
             paths[0] = [Path(previous)]
         }
@@ -1388,7 +1395,13 @@ struct PinyinDecoder {
                     let compLimit = topLimit > 32 ? min(topLimit, 48) : 32
                     let top = unique.sorted(by: staticOrder).prefix(compLimit)
                     whole = choices + top.sorted(by: ranked).map { candidate($0.text, consumed, $0.text) }
-                } else if !choices.isEmpty { prefix = choices }
+                } else if !choices.isEmpty {
+                    longestPrefix = choices
+                    let singleChars = exact.filter { !$0.short && $0.text.count == 1 && Self.containsHan($0.text) }
+                    if !singleChars.isEmpty {
+                        firstSyllableChars = singleChars.map { candidate($0.text, consumed, $0.text) }
+                    }
+                }
             }
         }
 
@@ -1501,7 +1514,10 @@ struct PinyinDecoder {
         if !promoteEnSuggested && whole.isEmpty && !enSuggested.isEmpty {
             result += enSuggested
         }
-        result += prefix
+        result += longestPrefix
+        if !firstSyllableChars.isEmpty {
+            result += firstSyllableChars
+        }
         if !promoteEnSuggested && !enSuggested.isEmpty && !whole.isEmpty {
             result += enSuggested.prefix(2)
         }
@@ -1514,7 +1530,8 @@ struct PinyinDecoder {
             previous: previous,
             topLimit: topLimit,
             paths: savedPaths,
-            bestPrefix: prefix,
+            bestPrefix: longestPrefix,
+            firstSyllableChars: firstSyllableChars,
             zhAliveAt: zhAliveAt,
             enAliveAt: enAliveAt,
             lastResult: finalResult

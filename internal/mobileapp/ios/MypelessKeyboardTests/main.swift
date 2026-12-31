@@ -4030,9 +4030,11 @@ do {
     let fullCtx = try runAsync { try await worker.query(ctxSession, limit: 8) }
     check(fullCtx.contains { $0.text == "完整联想" })
 
-    // Corrupt base-zh.pack on disk and atomically bump manifest.json -> stamp changes -> safe fallback to seed packs!
+    // Corrupt base-zh.pack header on disk and atomically bump manifest.json -> stamp changes -> safe fallback to seed packs!
+    // (Runtime loads use O(1) header validation via `bundled: true` to avoid touching 46.4 MiB on every .appex cold start;
+    // full streaming SHA-256 verification runs once during IMEPackStore.commitBasePackFile.)
     var tamperedZh = fullZhBytes
-    tamperedZh[fullZhBytes.count - 5] ^= 0x01
+    tamperedZh[0] ^= 0x01
     try tamperedZh.write(to: testStore.baseDirectory!.appendingPathComponent("base-zh.pack"))
     let manifestV2 = try IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2-corrupt-test", packs: validPacksJSON))
     try testStore.commitBaseManifest(manifestV2)
@@ -4071,7 +4073,11 @@ do {
     check(workerSrc.contains("StreamingFileDownloader"))
     check(embSrc.contains("triggerBasePackSync"))
     check(remoteSrc.contains("embeddedKeyboard.syncBasePacks"))
-    check(kvcSrc.contains("triggerBasePackSync"))
+    check(!kvcSrc.contains("syncBasePacks("))
+    check(!kvcSrc.contains("triggerBasePackSync"))
+    check(workerSrc.contains("newBase = try? MPYFile(url: baseURL, personal: false, bundled: true)"))
+    check(workerSrc.contains("newEnglish = try? MPYFile(url: englishURL, personal: false, bundled: true)"))
+    check(workerSrc.contains("newAssoc = try? AssocPack(url: assocURL, bundled: true)"))
 }
 print("Base pack manifest validation, streaming SHA-256 verification, atomic commit and PinyinWorker hot-swap tests passed")
 
@@ -4121,3 +4127,271 @@ do {
     check(!embSrc.contains("ClipboardLinkExtractor"))
 }
 print("Embedded keyboard alignment tests passed")
+
+// MARK: - 40. OOV First-Syllable Recall, Composing Suspend/Resume, Jetsam Guards & PolishStyle Contract
+
+do {
+    // 40.1 Synthetic OOV prefix test (longest multi-syllable prefix must NOT wipe first-syllable single chars)
+    let baseData = pack([
+        ("中", "zhong", "z", 1_500_000),
+        ("种", "zhong", "z", 85_000),
+        ("重", "zhong", "z", 54_000),
+        ("众", "zhong", "z", 17_000),
+        ("终", "zhong", "z", 5_800),
+        ("钟", "zhong", "z", 3_600),
+        ("仲", "zhong", "z", 770),
+        ("忠", "zhong", "z", 650),
+        ("与", "yu", "y", 1_300_000),
+        ("于", "yu", "y", 500_000),
+        ("宇", "yu", "y", 750),
+        ("个", "ge", "g", 670_000),
+        ("哥", "ge", "g", 41_000),
+        ("终于", "zhongyu", "zy", 120_000),
+        ("忠于", "zhongyu", "zy", 12_000),
+        ("炸", "zha", "z", 10_000),
+        ("战", "zhan", "z", 90_000),
+        ("张", "zhang", "z", 180_000),
+        ("章", "zhang", "z", 40_000),
+        ("三", "san", "s", 300_000),
+        ("张三", "zhangsan", "zs", 20_000),
+        ("风", "feng", "f", 150_000),
+        ("分", "fen", "f", 180_000)
+    ])
+    let base = try MPYFile(data: baseData, personal: false)
+
+    // Cold one-shot decode
+    let coldDecoder = PinyinDecoder(base: base, personal: nil)
+    let coldZhong = try coldDecoder.decode("zhongyuge", limit: 64)
+    check(coldZhong.contains { $0.text == "终于" && $0.consumed == 7 })
+    check(coldZhong.contains { $0.text == "忠于" && $0.consumed == 7 })
+    check(coldZhong.contains { $0.text == "中" && $0.consumed == 5 })
+    check(coldZhong.contains { $0.text == "钟" && $0.consumed == 5 })
+    check(coldZhong.contains { $0.text == "仲" && $0.consumed == 5 })
+    check(coldZhong.contains { $0.text == "忠" && $0.consumed == 5 })
+    // Verify ordering: longestPrefix ("终于") appears before firstSyllableChars ("钟")
+    if let prefixIdx = coldZhong.firstIndex(where: { $0.text == "终于" && $0.consumed == 7 }),
+       let charIdx = coldZhong.firstIndex(where: { $0.text == "钟" && $0.consumed == 5 }) {
+        check(prefixIdx < charIdx)
+    } else {
+        check(false)
+    }
+    // No duplicate (consumed, text) entries
+    var seenPairs = Set<String>()
+    for item in coldZhong {
+        check(seenPairs.insert("\(item.consumed):\(item.text)").inserted)
+    }
+
+    // Sub-syllable prefix ambiguity: zhangsanfeng must retain zhang (5), NOT zha (3) or zhan (4)
+    let coldZhang = try coldDecoder.decode("zhangsanfeng", limit: 64)
+    check(coldZhang.contains { $0.text == "张三" && $0.consumed == 8 })
+    check(coldZhang.contains { $0.text == "张" && $0.consumed == 5 })
+    check(coldZhang.contains { $0.text == "章" && $0.consumed == 5 })
+
+    // Incremental key-by-key decode (verifies SessionPrefixCache.Snapshot preserves firstSyllableChars)
+    let incDecoder = PinyinDecoder(base: base, personal: nil)
+    var incResult = [PinyinCandidate]()
+    var typed = ""
+    for ch in "zhongyuge" {
+        typed.append(ch)
+        incResult = try incDecoder.decode(typed, limit: 64)
+    }
+    check(incResult.contains { $0.text == "终于" && $0.consumed == 7 })
+    check(incResult.contains { $0.text == "钟" && $0.consumed == 5 })
+    check(incResult.contains { $0.text == "仲" && $0.consumed == 5 })
+    check(incResult.contains { $0.text == "忠" && $0.consumed == 5 })
+
+    // clearCache() must remain safe and not break subsequent decodes
+    incDecoder.clearCache()
+    let afterClear = try incDecoder.decode("zhongyuge", limit: 64)
+    check(afterClear.contains { $0.text == "钟" && $0.consumed == 5 })
+
+    // Step-by-step selection of OOV name 钟宇哥 + local UserLexiconStore learning
+    var oovSession = PinyinSession()
+    for ch in "zhongyuge" { _ = oovSession.send(.type(String(ch))) }
+    oovSession.receive(try incDecoder.decode(oovSession.raw, generation: oovSession.generation, limit: 64), generation: oovSession.generation)
+    guard let zhongIdx = oovSession.candidates.firstIndex(where: { $0.text == "钟" }) else {
+        fatalError("钟 missing from zhongyuge candidates")
+    }
+    _ = oovSession.send(.pickCandidate(zhongIdx))
+    check(oovSession.raw == "yuge")
+    oovSession.receive(try incDecoder.decode(oovSession.raw, previous: oovSession.previous, generation: oovSession.generation, limit: 64), generation: oovSession.generation)
+    guard let yuIdx = oovSession.candidates.firstIndex(where: { $0.text == "宇" }) else {
+        fatalError("宇 missing from yuge candidates")
+    }
+    _ = oovSession.send(.pickCandidate(yuIdx))
+    check(oovSession.raw == "ge")
+    oovSession.receive(try incDecoder.decode(oovSession.raw, previous: oovSession.previous, generation: oovSession.generation, limit: 64), generation: oovSession.generation)
+    guard let geIdx = oovSession.candidates.firstIndex(where: { $0.text == "哥" }) else {
+        fatalError("哥 missing from ge candidates")
+    }
+    let commitActions = oovSession.send(.pickCandidate(geIdx))
+    check(commitActions == [.insert("钟宇哥")])
+    check(oovSession.lastCommit?.text == "钟宇哥")
+    check(oovSession.lastCommit?.keys == "zhongyuge")
+
+    let tmpLexDir = FileManager.default.temporaryDirectory.appendingPathComponent("mpy-oov-lex-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpLexDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpLexDir) }
+    let lexStore = UserLexiconStore(root: tmpLexDir)
+    lexStore.recordCommit(text: "钟宇哥", pinyin: "zhongyuge", prevContext: nil, secure: false)
+    let learnedMatches = lexStore.learnedMatches(forPinyin: "zhongyuge", limit: 6)
+    check(learnedMatches.contains { $0.text == "钟宇哥" })
+
+    // 40.2 Real local SEED & FULL base-zh.pack regression (if present on host)
+    let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+    let realPacks: [(label: String, dir: String)] = [
+        ("SEED", "\(homeDir)/Library/Caches/mypeless/ime/v2/seed"),
+        ("FULL", "\(homeDir)/Library/Caches/mypeless/ime/v2")
+    ]
+    let realQueries: [(raw: String, targets: [String], firstLen: Int)] = [
+        ("zhongyuge", ["钟", "仲", "忠"], 5),
+        ("zhangsanfeng", ["张", "章"], 5),
+        ("liujiahao", ["刘", "柳"], 3),
+        ("chenzixuan", ["陈", "沉"], 4)
+    ]
+    for packInfo in realPacks {
+        let baseURL = URL(fileURLWithPath: packInfo.dir).appendingPathComponent("base-zh.pack")
+        guard FileManager.default.fileExists(atPath: baseURL.path) else { continue }
+        let realBase = try MPYFile(url: baseURL, personal: false, bundled: true)
+        let enURL = URL(fileURLWithPath: packInfo.dir).appendingPathComponent("base-en.pack")
+        let assocURL = URL(fileURLWithPath: packInfo.dir).appendingPathComponent("assoc-zh.pack")
+        let realEn = try? MPYFile(url: enURL, personal: false, bundled: true)
+        let realAssoc = try? AssocPack(url: assocURL, bundled: true)
+        for q in realQueries {
+            let dec = PinyinDecoder(base: realBase, personal: nil, english: realEn, assoc: realAssoc)
+            let cold = try dec.decode(q.raw, limit: 64)
+            for t in q.targets {
+                check(cold.contains { $0.text == t && $0.consumed == q.firstLen })
+            }
+            let incDec = PinyinDecoder(base: realBase, personal: nil, english: realEn, assoc: realAssoc)
+            var inc = [PinyinCandidate]()
+            var acc = ""
+            for ch in q.raw {
+                acc.append(ch)
+                inc = try incDec.decode(acc, limit: 64)
+            }
+            for t in q.targets {
+                check(inc.contains { $0.text == t && $0.consumed == q.firstLen })
+            }
+        }
+    }
+
+    // 40.3 PinyinSession.ComposingSnapshot & SuspendedComposingRecord (suspend/resume, TTL, doc mismatch)
+    var srcSession = PinyinSession()
+    for ch in "zhongyuge" { _ = srcSession.send(.type(String(ch))) }
+    _ = srcSession.moveCursor(delta: -2) // cursor before "ge"
+    let snap = srcSession.makeComposingSnapshot(lastMarkedText: srcSession.preedit)
+    check(snap != nil)
+    if let snap {
+        let docID = UUID().uuidString
+        let record = PinyinSession.SuspendedComposingRecord(documentID: docID, snapshot: snap, savedAt: 1000.0)
+        // JSON round-trip (as stored in sharedDefaults)
+        let encoded = try JSONEncoder().encode(record)
+        let decoded = try JSONDecoder().decode(PinyinSession.SuspendedComposingRecord.self, from: encoded)
+        check(decoded == record)
+
+        // Valid resume within 30s TTL on matching document & context
+        let split = decoded.matchedCursor(
+            currentDocumentID: docID,
+            beforeInput: "你好 " + snap.lastMarkedText,
+            afterInput: "",
+            hasSelection: false,
+            now: 1015.0
+        )
+        check(split == snap.lastMarkedText.count)
+
+        var restored = PinyinSession()
+        check(restored.restore(from: decoded.snapshot))
+        check(restored.raw == "zhongyuge")
+        check(restored.cursorOffset == srcSession.cursorOffset)
+        check(restored.preedit == srcSession.preedit)
+
+        // Reject when TTL > 30s
+        check(decoded.matchedCursor(
+            currentDocumentID: docID,
+            beforeInput: snap.lastMarkedText,
+            afterInput: "",
+            hasSelection: false,
+            now: 1031.0
+        ) == nil)
+
+        // Reject when document ID differs
+        check(decoded.matchedCursor(
+            currentDocumentID: UUID().uuidString,
+            beforeInput: snap.lastMarkedText,
+            afterInput: "",
+            hasSelection: false,
+            now: 1005.0
+        ) == nil)
+
+        // Reject when host context no longer matches marked text
+        check(decoded.matchedCursor(
+            currentDocumentID: docID,
+            beforeInput: "完全无关的内容",
+            afterInput: "",
+            hasSelection: false,
+            now: 1005.0
+        ) == nil)
+
+        // Reject when there is an active selection
+        check(decoded.matchedCursor(
+            currentDocumentID: docID,
+            beforeInput: snap.lastMarkedText,
+            afterInput: "",
+            hasSelection: true,
+            now: 1005.0
+        ) == nil)
+    }
+
+    // 40.4 Selected segments preserved on suspend/resume
+    var segSession = PinyinSession()
+    for ch in "zhongyuge" { _ = segSession.send(.type(String(ch))) }
+    segSession.receive([PinyinCandidate(text: "钟", consumed: 5, last: "钟", generation: segSession.generation)],
+                       generation: segSession.generation)
+    _ = segSession.send(.pickCandidate(0))
+    check(segSession.selected == "钟" && segSession.raw == "yuge")
+    if let segSnap = segSession.makeComposingSnapshot(lastMarkedText: segSession.preedit) {
+        var segRestored = PinyinSession()
+        check(segRestored.restore(from: segSnap))
+        check(segRestored.selected == "钟")
+        check(segRestored.raw == "yuge")
+        check(segRestored.preedit == segSession.preedit)
+    } else {
+        check(false)
+    }
+
+    // 40.5 Lifecycle, Jetsam & PolishStyle wiring contract checks
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let imeComputeSrc = try String(contentsOf: iosRoot.appendingPathComponent("IMECompute.swift"), encoding: .utf8)
+    let topStripSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/TopStripView.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+
+    // PolishStyle enum & serialization contract
+    check(imeComputeSrc.contains("enum PolishStyle: String, CaseIterable, Equatable, Sendable"))
+    check(imeComputeSrc.contains("case natural = \"\""))
+    check(imeComputeSrc.contains("case concise = \"concise\""))
+    check(imeComputeSrc.contains("case structured = \"structured\""))
+    check(imeComputeSrc.contains("case rich = \"rich\""))
+    check(imeComputeSrc.contains("payload.removeValue(forKey: \"polishStyle\")"))
+    check(imeComputeSrc.contains("payload[\"polishStyle\"] = trimmed"))
+    check(imeComputeSrc.contains("polishStyle: String = \"\""))
+
+    // TopStripView polish style picker & revert action bar (standalone only; embeddedMode untouched)
+    check(topStripSrc.contains("UILongPressGestureRecognizer"))
+    check(topStripSrc.contains("minimumPressDuration = 0.26"))
+    check(topStripSrc.contains("var onPolishWithStyle: ((PolishStyle) -> Void)?"))
+    check(topStripSrc.contains("var onRepolishWithStyle: ((PolishStyle) -> Void)?"))
+    check(topStripSrc.contains("guard !embeddedMode, polishVisible else { return }"))
+    check(topStripSrc.contains("func setRevertToRawVisible(_ visible: Bool, appliedStyle: PolishStyle = .natural)"))
+
+    // KeyboardViewController lifecycle & memory warning guards
+    check(kvcSrc.contains("override func didReceiveMemoryWarning()"))
+    check(kvcSrc.contains("NSExtensionHostWillResignActive"))
+    check(kvcSrc.contains("NSExtensionHostDidBecomeActive"))
+    check(kvcSrc.contains("verifyAndRecoverGeometry()"))
+    check(kvcSrc.contains("restoreSuspendedComposingIfValid"))
+    check(kvcSrc.contains("repolishFromRevert(style:"))
+}
+print("OOV recall, composing suspend/resume, Jetsam guards and PolishStyle tests passed")
