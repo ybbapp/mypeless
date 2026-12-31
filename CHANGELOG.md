@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.3.222] - 2027-01-01
+
+- **万象 366 MiB `.gram` 纯 Go 多核读取与统计校准蒸馏（`lm-zh.pack`）**：实现纯 Go 多核 Darts-clone 读取器与统计校准蒸馏管线，产出 62.00 MiB `MLM1 v1` 零格式破坏升级包（140K unigrams / 6.29M bigrams / 2.57M trigrams），经典 20 句零回归。
+- **本机环回快速 LLM 自动发现与私有 `✦` AI 整句候选**：新增仅限 `loopback` 的本地 oMLX / Ollama 自动发现（`Qwen3.5-2B-4bit` 实测 164ms p50 / 209ms p95，默认 `enable_thinking: false` 与防御性 `<think>` 清理），即使在 Codex 主引擎配置下也能驱动局域网私有 `✦` AI 整句候选。
+- **全平台 4 路并发流式词库同步**：桌面端（Go）、iOS（`TaskGroup`）与 Android（4 线程池）全面升级为 `base-zh` + `base-en` + `assoc-zh` + `lm-zh` 4 路并发流式词库同步。
+- **iOS Swift 3-gram LM 热路径提速 >4× 与跨平台原生基准测试**：优化 iOS `LanguageModelPack` 与 `PinyinDecoder` 热路径（增量解码 p95 从 `2.96ms` 降至 `0.70ms`，60/60 句与 Kotlin 100.00% 完全一致），并新增跨平台原生基准脚本 `scripts/bench-ime-lm.sh`。
+
 ## [0.3.221] - 2027-01-01
 
 - **离线零拷贝 `mmap` 3-gram 语法语言模型（`MLM1` / `lm-zh.pack`）**：通过向后兼容的 `optional_packs` 清单分发 ~42.8 MiB 语法模型包，iOS / Android 双端落地 Viterbi 2/3-gram 回退打分，iOS `.appex` O(1) 头部校验打开且零脏内存占用。
