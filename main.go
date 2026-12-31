@@ -170,6 +170,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets),
 		phonemic.WithBaseURL(buildinfo.DefaultStreamURL()),
 		phonemic.WithDeviceStore(phoneDeviceStorePath))
+	imeBaseStore := phonemic.NewIMEBasePackStore(phonemic.WithIMEBaseContext(ctx))
+	phoneMic.SetIMEBasePackStore(imeBaseStore)
+	imeBaseStore.Start(ctx)
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
 	go startUnattendedGUILease(ctx, phoneDeviceStorePath)
 	bridge := native.NewNativeBridge()
