@@ -62,6 +62,16 @@ type Vocabulary struct {
 	glossarySnap VocabularySnapshot
 	deviceID     string
 	dirty        bool
+	onChange     func()
+}
+
+// SetOnChange registers a callback invoked asynchronously after any vocabulary
+// mutation completes and v.mu has been released. Passing nil disables
+// notifications.
+func (v *Vocabulary) SetOnChange(fn func()) {
+	v.mu.Lock()
+	v.onChange = fn
+	v.mu.Unlock()
 }
 
 func (v *Vocabulary) refreshGlossaryLocked() {
