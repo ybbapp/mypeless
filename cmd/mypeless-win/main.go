@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	appVersion      = "0.3.219"
+	appVersion      = "0.3.220"
 	hostProtocolVer = 2
 )
 

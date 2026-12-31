@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.3.220] - 2027-01-01
+
+- **修复终端多模态图片粘贴剪贴板竞态并新增文件 URL 快速路径**：为终端/Herdr 图片粘贴增加剪贴板保持屏障（`900ms`/`1200ms`）与 `public.file-url` + `public.png` 快速路径，消除 `No image or video found in the clipboard` 与多图连续粘贴错位问题，并加固 `PasteFile` 终端粘贴链路。
+- **新增独立离线设备更新队列**：在 `scripts/offline-updater/` 提供按新加坡时间非节假日夜间窗口（20:00–10:00 SGT）调度的离线设备更新队列，支持 `release`/`dev` 渠道及带校验的 `hc`/`ssh` 推送脚本。
+
 ## [0.3.219] - 2027-01-01
 
 - **修复 iOS 独立键盘润色按钮对齐与比例**：修复 `[✦]` AI 润色按钮在 `idleContainer` 中重复叠加 `topY`（+6pt）导致的垂直下坠错位与底边溢出，抽取 `TopStripButtonGeometry` 并新增三按钮同坐标系对齐不变量守卫单测，同时微调星标光学比例与圆角。
