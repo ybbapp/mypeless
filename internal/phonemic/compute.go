@@ -16,15 +16,18 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
@@ -232,6 +235,132 @@ func (s *Service) SetCompute(backend ComputeBackend) {
 	s.compute = backend
 }
 
+func (s *Service) ensureIMEBaseStore() *IMEBasePackStore {
+	imeBaseStoresMu.Lock()
+	binding := imeBaseStores[s]
+	if binding != nil {
+		imeBaseStoresMu.Unlock()
+		return binding.store
+	}
+	if testing.Testing() {
+		imeBaseStoresMu.Unlock()
+		return nil
+	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if s.closing != nil {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	store := NewIMEBasePackStore(WithIMEBaseContext(ctx))
+	imeBaseStores[s] = &imeBaseStoreBinding{explicit: false, store: store}
+	imeBaseStoresMu.Unlock()
+	if cancel != nil {
+		go func() {
+			<-s.closing
+			cancel()
+			imeBaseStoresMu.Lock()
+			if cur := imeBaseStores[s]; cur != nil && cur.store == store {
+				delete(imeBaseStores, s)
+			}
+			imeBaseStoresMu.Unlock()
+		}()
+	}
+	store.Start(ctx)
+	return store
+}
+
+func (s *Service) handleIMEPackManifest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(http.StatusMethodNotAllowed)})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	store := s.ensureIMEBaseStore()
+	if store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	_, raw, ok := store.Manifest()
+	if !ok {
+		store.EnsureAsync()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(raw)
+	}
+}
+
+func (s *Service) handleIMEPackFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(http.StatusMethodNotAllowed)})
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, imepack.BasePackPathPrefix)
+	if r.URL.EscapedPath() != imepack.BasePackPathPrefix+name {
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(http.StatusNotFound)})
+		return
+	}
+	id, ok := imepack.BasePackIDByFile(name)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(http.StatusNotFound)})
+		return
+	}
+	store := s.ensureIMEBaseStore()
+	if store == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	path, entry, ready := store.PackFile(id)
+	if !ready {
+		store.EnsureAsync()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != entry.Bytes {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("{\"ready\":false}\n"))
+		}
+		return
+	}
+	w.Header().Set("ETag", `"`+entry.SHA256+`"`)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, entry.File, info.ModTime(), f)
+}
+
 func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 	listener, err := net.Listen("tcp", ":19421")
 	if err != nil {
@@ -391,6 +520,14 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		if r.URL.Path == "/api/compute/speedtest/down" {
 			s.handleSpeedtestDown(w, r)
+			return
+		}
+		if r.URL.Path == "/api/compute/ime/packs/manifest" {
+			s.handleIMEPackManifest(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, imepack.BasePackPathPrefix) {
+			s.handleIMEPackFile(w, r)
 			return
 		}
 		if backend == nil {

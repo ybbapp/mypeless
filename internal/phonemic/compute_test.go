@@ -11,6 +11,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
@@ -1458,5 +1461,146 @@ func TestSharedDictateLiveCapture(t *testing.T) {
 		if _, open := <-backend.chunks; open {
 			t.Fatal("input still open")
 		}
+	}
+}
+
+func TestComputeIMEBasePackEndpoints(t *testing.T) {
+	service := NewService()
+	roomCtx, roomCancel := context.WithCancel(t.Context())
+	room := &pairing{ctx: roomCtx, cancel: roomCancel, done: make(chan struct{})}
+	close(room.done)
+	defer service.Close()
+	service.room = room
+	service.state.DeviceID = testCode
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	storeDir := filepath.Join(t.TempDir(), "store")
+	srcDir := filepath.Join(t.TempDir(), "full")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files, wantManifest, rawManifest := makeTestBundle(t, "full", 1024, 512, 256)
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(srcDir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, imepack.BaseManifestFileName), rawManifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{srcDir}),
+		WithIMEBaseRemoteURL(""),
+	)
+	service.SetIMEBasePackStore(store)
+	// Test with nil compute backend to ensure static pack serving does not require STT/LLM backend.
+	handler := service.computeHandler(room, nil)
+
+	// Unauthenticated requests -> 401.
+	for _, p := range []string{"/api/compute/ime/packs/manifest", "/api/compute/ime/packs/base-zh.pack"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s: got %d, want 401", p, rec.Code)
+		}
+	}
+
+	// Not ready -> 503 {"ready":false} and triggers async local seed.
+	req := httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/manifest", nil)
+	req.Header.Set("Authorization", bearer)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != `{"ready":false}` {
+		t.Fatalf("unready manifest: got %d %q", rec.Code, rec.Body.String())
+	}
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if !store.Wait(waitCtx) {
+		t.Fatal("expected async seed triggered by 503 to complete")
+	}
+
+	// Ready manifest -> 200 with canonical paths.
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/manifest", nil)
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("ready manifest: got %d ct=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	var gotManifest imepack.BaseManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotManifest); err != nil {
+		t.Fatal(err)
+	}
+	if gotManifest.Version != wantManifest.Version {
+		t.Fatalf("manifest version mismatch: got %q, want %q", gotManifest.Version, wantManifest.Version)
+	}
+	for _, p := range gotManifest.Packs {
+		if p.Path != "/api/compute/ime/packs/"+p.File {
+			t.Fatalf("unexpected pack path %q", p.Path)
+		}
+	}
+
+	// Path traversal and unknown files -> 404.
+	for _, bad := range []string{
+		"/api/compute/ime/packs/../../etc/passwd",
+		"/api/compute/ime/packs/%2e%2e/base-zh.pack",
+		"/api/compute/ime/packs/evil.pack",
+		"/api/compute/ime/packs/base-zh.pack/extra",
+	} {
+		req = httptest.NewRequest(http.MethodGet, bad, nil)
+		req.Header.Set("Authorization", bearer)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("traversal/unknown %s: got %d, want 404", bad, rec.Code)
+		}
+	}
+
+	// Full download -> 200 with ETag, Cache-Control, Content-Type.
+	zhData := files["base-zh.pack"]
+	zhSHA := wantManifest.Packs[0].SHA256
+	wantETag := `"` + zhSHA + `"`
+
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/base-zh.pack", nil)
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("full download: got %d", rec.Code)
+	}
+	if rec.Header().Get("ETag") != wantETag ||
+		rec.Header().Get("Content-Type") != "application/octet-stream" ||
+		rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("unexpected headers: %v", rec.Header())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), zhData) {
+		t.Fatal("full download body mismatch")
+	}
+
+	// Range request -> 206 Partial Content with exact bytes 100..199.
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/base-zh.pack", nil)
+	req.Header.Set("Authorization", bearer)
+	req.Header.Set("Range", "bytes=100-199")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), zhData[100:200]) {
+		t.Fatalf("range request: got %d len=%d", rec.Code, rec.Body.Len())
+	}
+	if got := rec.Header().Get("Content-Range"); got != fmt.Sprintf("bytes 100-199/%d", len(zhData)) {
+		t.Fatalf("unexpected Content-Range: %q", got)
+	}
+
+	// If-None-Match -> 304 Not Modified.
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/base-zh.pack", nil)
+	req.Header.Set("Authorization", bearer)
+	req.Header.Set("If-None-Match", wantETag)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("If-None-Match: got %d len=%d", rec.Code, rec.Body.Len())
 	}
 }
