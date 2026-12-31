@@ -10,8 +10,208 @@ import java.io.File
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Pure-JVM bounded concurrent downloader (`concurrency = 4`) for full base packs
+ * (`base-zh`, `base-en`, `assoc-zh`) + optional `lm-zh.pack`.
+ *
+ * Safety invariants:
+ * - Streams each pack into its own `<id>.pack.part` with 64 KiB SHA-256 + magic check + `Range` resume.
+ * - Atomic `fsync` + `rename` per pack via [IMEPackStore.commitBasePackFile].
+ * - Any required core pack failure immediately cancels sibling downloads and never commits `manifest.json`.
+ * - Optional pack (`lm-zh`) failures are isolated & non-fatal so core 3 packs still commit cleanly.
+ * - `manifest.json` is committed strictly LAST after all futures complete.
+ */
+internal object ParallelBasePackSyncer {
+    const val MAX_CONCURRENT_DOWNLOADS = 4
+
+    private val threadCounter = AtomicInteger(1)
+    private val downloadPool: ExecutorService = Executors.newFixedThreadPool(MAX_CONCURRENT_DOWNLOADS) { runnable ->
+        Thread(runnable, "ime-base-pack-dl-${threadCounter.getAndIncrement()}").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+
+    private data class PackJob(val entry: BasePackEntry, val isOptional: Boolean)
+    private data class PackOutcome(val entry: BasePackEntry, val isOptional: Boolean, val ok: Boolean)
+
+    fun syncPacksParallel(
+        manifestResponse: BasePackHttpClient.ManifestResponse,
+        store: IMEPackStore,
+        packUrlFor: (BasePackEntry) -> String,
+        bearerToken: String? = null,
+        connectTimeoutMs: Int = 3000,
+        readTimeoutMs: Int = 30000,
+        followRedirects: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
+        executor: ExecutorService = downloadPool
+    ): BasePackHttpClient.SyncOutcome {
+        val remote = manifestResponse.manifest
+        val installed = store.installedBaseManifest()
+        val coreAlreadyMatches = installed != null &&
+            installed.version == remote.version &&
+            remote.packs.all { entry ->
+                val f = store.basePackFile(entry.id)
+                f.isFile && f.length() == entry.bytes
+            }
+
+        val jobs = ArrayList<PackJob>(remote.packs.size + remote.optionalPacks.size)
+        if (!coreAlreadyMatches) {
+            for (entry in remote.packs) {
+                jobs.add(PackJob(entry, isOptional = false))
+            }
+        }
+        for (opt in remote.optionalPacks) {
+            val optFile = store.basePackFile(opt.id)
+            val installedOpt = installed?.optionalEntry(opt.id)
+            val alreadyCurrent = installedOpt != null &&
+                installedOpt.sha256 == opt.sha256 &&
+                optFile.isFile &&
+                optFile.length() == opt.bytes
+            if (!alreadyCurrent) {
+                jobs.add(PackJob(opt, isOptional = true))
+            }
+        }
+
+        if (jobs.isEmpty()) {
+            return BasePackHttpClient.SyncOutcome(
+                result = BasePackSyncResult.UP_TO_DATE,
+                coreUpdated = false,
+                optionalUpdated = false,
+                optionalFailed = false
+            )
+        }
+
+        if (!shouldContinue()) {
+            return BasePackHttpClient.SyncOutcome(
+                result = if (coreAlreadyMatches) BasePackSyncResult.UP_TO_DATE else BasePackSyncResult.FAILED,
+                coreUpdated = false,
+                optionalUpdated = false,
+                optionalFailed = coreAlreadyMatches && jobs.any { it.isOptional }
+            )
+        }
+
+        store.baseDir.mkdirs()
+
+        val waveCancelled = AtomicBoolean(false)
+        val effectiveShouldContinue: () -> Boolean = {
+            !waveCancelled.get() && !Thread.currentThread().isInterrupted && shouldContinue()
+        }
+
+        val completion = ExecutorCompletionService<PackOutcome>(executor)
+        val futures = ArrayList<Future<PackOutcome>>(jobs.size)
+        var nextIndex = 0
+        val maxConcurrent = minOf(MAX_CONCURRENT_DOWNLOADS, jobs.size)
+
+        fun submitNext() {
+            if (nextIndex >= jobs.size || waveCancelled.get()) return
+            val job = jobs[nextIndex++]
+            val future = completion.submit(Callable {
+                if (!effectiveShouldContinue()) {
+                    return@Callable PackOutcome(job.entry, job.isOptional, ok = false)
+                }
+                val ok = runCatching {
+                    BasePackHttpClient.downloadPackWithResume(
+                        url = packUrlFor(job.entry),
+                        entry = job.entry,
+                        store = store,
+                        bearerToken = bearerToken,
+                        connectTimeoutMs = connectTimeoutMs,
+                        readTimeoutMs = readTimeoutMs,
+                        followRedirects = followRedirects,
+                        shouldContinue = effectiveShouldContinue
+                    )
+                }.getOrDefault(false)
+                if (!job.isOptional && !ok) {
+                    // Required core pack failed: immediately signal siblings to abort.
+                    waveCancelled.set(true)
+                }
+                PackOutcome(job.entry, job.isOptional, ok = ok)
+            })
+            futures.add(future)
+        }
+
+        repeat(maxConcurrent) { submitNext() }
+
+        var completed = 0
+        var coreFailed = false
+        var optionalUpdated = false
+        var optionalFailed = false
+
+        while (completed < futures.size) {
+            val outcome = try {
+                completion.take().get()
+            } catch (_: Throwable) {
+                waveCancelled.set(true)
+                coreFailed = !coreAlreadyMatches
+                futures.forEach { it.cancel(true) }
+                break
+            }
+            completed++
+            if (!outcome.isOptional) {
+                if (!outcome.ok) {
+                    coreFailed = true
+                    waveCancelled.set(true)
+                    futures.forEach { it.cancel(true) }
+                    break
+                }
+                submitNext()
+            } else {
+                if (outcome.ok) {
+                    optionalUpdated = true
+                } else {
+                    optionalFailed = true
+                }
+                submitNext()
+            }
+        }
+
+        if (coreFailed) {
+            return BasePackHttpClient.SyncOutcome(
+                result = BasePackSyncResult.FAILED,
+                coreUpdated = false,
+                optionalUpdated = false,
+                optionalFailed = optionalFailed
+            )
+        }
+
+        val coreUpdated = !coreAlreadyMatches
+        // Commit manifest.json strictly LAST, only after all required packs succeeded and all futures finished.
+        if (coreUpdated || optionalUpdated) {
+            val committed = runCatching {
+                store.commitBaseManifest(manifestResponse.rawJson, remote)
+                true
+            }.getOrDefault(false)
+            if (!committed) {
+                return BasePackHttpClient.SyncOutcome(
+                    result = BasePackSyncResult.FAILED,
+                    coreUpdated = false,
+                    optionalUpdated = false,
+                    optionalFailed = optionalFailed
+                )
+            }
+        }
+
+        val result = when {
+            coreUpdated || optionalUpdated -> BasePackSyncResult.UPDATED
+            else -> BasePackSyncResult.UP_TO_DATE
+        }
+        return BasePackHttpClient.SyncOutcome(
+            result = result,
+            coreUpdated = coreUpdated,
+            optionalUpdated = optionalUpdated,
+            optionalFailed = optionalFailed
+        )
+    }
+}
 
 /**
  * Background silent syncer for full IME base dictionary packs (`base-zh`, `base-en`, `assoc-zh`),
@@ -208,7 +408,7 @@ internal object IMEBasePackSyncer {
                 }
                 continue
             }
-            val outcome = BasePackHttpClient.syncPacksDetailed(
+            val outcome = ParallelBasePackSyncer.syncPacksParallel(
                 manifestResponse = manifestResp,
                 store = store,
                 packUrlFor = { entry -> "http://$host:${candidate.port}${entry.path}" },
@@ -290,7 +490,7 @@ internal object IMEBasePackSyncer {
                 }
                 continue
             }
-            val outcome = BasePackHttpClient.syncPacksDetailed(
+            val outcome = ParallelBasePackSyncer.syncPacksParallel(
                 manifestResponse = cloudManifest,
                 store = store,
                 packUrlFor = { entry -> "$baseUrl${entry.file}" },

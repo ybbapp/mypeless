@@ -30,6 +30,7 @@ const (
 	imeBaseMinFullZhBytes          = 5 << 20
 	imeBaseCopyBufSize             = 64 << 10
 	imeBaseManifestFetchLimit      = 64 << 10
+	imeBaseMaxConcurrentDownloads  = 4
 )
 
 // IMEBasePackStoreOption configures an IMEBasePackStore.
@@ -823,18 +824,9 @@ func (s *IMEBasePackStore) syncRemoteFromBase(ctx context.Context, base string) 
 		s.writeLastCheck(s.now())
 		return nil
 	}
-	for _, entry := range norm.Packs {
-		if err := s.downloadPack(ctx, base, entry); err != nil {
-			return err
-		}
-	}
-	// Download optional packs (e.g. lm-zh.pack) best-effort so failures never
-	// block or regress core 3-pack readiness.
-	var installedOpt []imepack.BasePackEntry
-	for _, entry := range norm.OptionalPacks {
-		if err := s.downloadPack(ctx, base, entry); err == nil {
-			installedOpt = append(installedOpt, entry)
-		}
+	installedOpt, err := s.downloadManifestPacksParallel(ctx, base, norm)
+	if err != nil {
+		return err
 	}
 	norm.OptionalPacks = installedOpt
 	if err := writeBaseManifestAtomic(s.storeDir, norm); err != nil {
@@ -845,6 +837,81 @@ func (s *IMEBasePackStore) syncRemoteFromBase(ctx context.Context, base string) 
 	}
 	s.writeLastCheck(s.now())
 	return nil
+}
+
+func (s *IMEBasePackStore) downloadManifestPacksParallel(ctx context.Context, base string, norm *imepack.BaseManifest) ([]imepack.BasePackEntry, error) {
+	waveCtx, cancelWave := context.WithCancel(ctx)
+	defer cancelWave()
+
+	sem := make(chan struct{}, imeBaseMaxConcurrentDownloads)
+	var (
+		wg        sync.WaitGroup
+		coreErrMu sync.Mutex
+		coreErr   error
+	)
+	recordCoreErr := func(err error) {
+		coreErrMu.Lock()
+		if coreErr == nil {
+			coreErr = err
+		}
+		coreErrMu.Unlock()
+		cancelWave()
+	}
+
+	// Download all required core packs concurrently; any core failure cancels
+	// sibling downloads immediately so bandwidth is not wasted.
+	for _, entry := range norm.Packs {
+		entry := entry
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-waveCtx.Done():
+				return
+			}
+			if err := s.downloadPack(waveCtx, base, entry); err != nil {
+				recordCoreErr(err)
+			}
+		}()
+	}
+
+	// Download optional packs (e.g. lm-zh.pack) concurrently in the same wave
+	// with isolated error handling so optional failures never cancel or block
+	// core 3-pack commitment.
+	optOK := make([]bool, len(norm.OptionalPacks))
+	for i, entry := range norm.OptionalPacks {
+		i, entry := i, entry
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-waveCtx.Done():
+				return
+			}
+			if err := s.downloadPack(waveCtx, base, entry); err == nil {
+				optOK[i] = true
+			}
+		}()
+	}
+
+	wg.Wait()
+	if coreErr != nil {
+		return nil, coreErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var installedOpt []imepack.BasePackEntry
+	for i, entry := range norm.OptionalPacks {
+		if optOK[i] {
+			installedOpt = append(installedOpt, entry)
+		}
+	}
+	return installedOpt, nil
 }
 
 func (s *IMEBasePackStore) downloadPack(ctx context.Context, base string, entry imepack.BasePackEntry) error {
