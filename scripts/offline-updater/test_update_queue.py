@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import plistlib
+import random
 import stat
 import subprocess
 import sys
@@ -762,6 +763,8 @@ class PushScriptTests(unittest.TestCase):
         self.remote_tmp = self.root / "remote-tmp"
         self.artifacts_dir = self.root / "artifacts"
         self.hc_log = self.root / "mock-hc.jsonl"
+        self.ssh_log = self.root / "mock-ssh.jsonl"
+        self.rsync_log = self.root / "mock-rsync.jsonl"
         self.launchctl_log = self.root / "mock-launchctl.jsonl"
         for d in (self.bin_dir, self.remote_home, self.remote_tmp, self.artifacts_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -769,6 +772,11 @@ class PushScriptTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def _clear_logs(self) -> None:
+        for p in (self.hc_log, self.ssh_log, self.rsync_log, self.launchctl_log):
+            if p.exists():
+                p.unlink()
 
     def _install_mock_tools(self) -> None:
         mock_hc = self.bin_dir / "hc"
@@ -826,6 +834,13 @@ def main():
         sys.stderr.write("mock-hc error: hc exec invoked with piped stdin without -i/--stdin\\n")
         return 99
 
+    max_stdin_raw = os.environ.get("MOCK_HC_MAX_STDIN_BYTES", "").strip()
+    if has_stdin and max_stdin_raw:
+        max_stdin = int(max_stdin_raw)
+        if len(raw_stdin) > max_stdin:
+            sys.stderr.write(f"error: at most {max_stdin} bytes piped in (got {len(raw_stdin)})\\n")
+            return 6
+
     forwarded = raw_stdin if has_stdin else b""
     fault = os.environ.get("MOCK_HC_FAULT", "").strip()
     if has_stdin and forwarded and fault:
@@ -851,6 +866,159 @@ if __name__ == "__main__":
         )
         mock_hc.chmod(mock_hc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
+        mock_ssh = self.bin_dir / "ssh"
+        mock_ssh.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+def main():
+    args = sys.argv[1:]
+    log_path = os.environ["MOCK_SSH_LOG"]
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        tok = args[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-o", "-p", "-i", "-l", "-F"):
+            i += 2
+        else:
+            i += 1
+    if i >= len(args):
+        sys.stderr.write("mock-ssh: missing host\\n")
+        return 2
+    target_host = args[i]
+    remote_cmd = " ".join(args[i + 1 :])
+    raw_stdin = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
+
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "host": target_host,
+                    "remote_cmd": remote_cmd,
+                    "stdin_len": len(raw_stdin),
+                }
+            )
+            + "\\n"
+        )
+
+    forwarded = raw_stdin
+    fault = os.environ.get("MOCK_SSH_FAULT", "").strip()
+    if forwarded and fault:
+        if fault == "drop_stdin":
+            forwarded = b""
+        elif fault == "truncate_stdin":
+            forwarded = forwarded[: max(1, len(forwarded) // 2)]
+        elif fault == "corrupt_stdin":
+            ba = bytearray(forwarded)
+            ba[len(ba) // 2] ^= 0xFF
+            forwarded = bytes(ba)
+
+    remote_env = dict(os.environ)
+    remote_env["HOME"] = os.environ["MOCK_REMOTE_HOME"]
+    remote_env["TMPDIR"] = os.environ["MOCK_REMOTE_TMPDIR"]
+    proc = subprocess.run(["/bin/sh", "-c", remote_cmd], input=forwarded, env=remote_env, check=False)
+    return proc.returncode
+
+if __name__ == "__main__":
+    sys.exit(main())
+""",
+            encoding="utf-8",
+        )
+        mock_ssh.chmod(mock_ssh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        mock_rsync = self.bin_dir / "rsync"
+        mock_rsync.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+def main():
+    args = sys.argv[1:]
+    log_path = os.environ["MOCK_RSYNC_LOG"]
+    flags = []
+    rsh = None
+    positional = []
+    i = 0
+    end_opts = False
+    while i < len(args):
+        tok = args[i]
+        if not end_opts and tok == "--":
+            end_opts = True
+            i += 1
+            continue
+        if not end_opts and tok == "-e" and i + 1 < len(args):
+            rsh = args[i + 1]
+            i += 2
+            continue
+        if not end_opts and tok.startswith("-"):
+            flags.append(tok)
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+
+    if len(positional) != 2:
+        sys.stderr.write(f"mock-rsync: expected src and dst, got {positional!r}\\n")
+        return 2
+    src, dst = positional
+    if ":" not in dst:
+        sys.stderr.write(f"mock-rsync: expected host:path dst, got {dst!r}\\n")
+        return 2
+    dst_host, dst_path = dst.split(":", 1)
+
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "argv": args,
+                    "flags": flags,
+                    "rsh": rsh,
+                    "src": src,
+                    "dst_host": dst_host,
+                    "dst_path": dst_path,
+                }
+            )
+            + "\\n"
+        )
+
+    fail_code = os.environ.get("MOCK_RSYNC_FAIL", "").strip()
+    if fail_code:
+        if os.environ.get("MOCK_RSYNC_PARTIAL_BEFORE_FAIL", "").strip():
+            pathlib.Path(dst_path).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(dst_path).write_bytes(b"PARTIAL-JUNK-BEFORE-RSYNC-FAILURE")
+        sys.stderr.write("mock-rsync: ssh connection failed\\n")
+        return int(fail_code) if fail_code.isdigit() else 255
+
+    data = pathlib.Path(src).read_bytes()
+    fault = os.environ.get("MOCK_RSYNC_FAULT", "").strip()
+    if fault == "drop":
+        data = b""
+    elif fault == "truncate":
+        data = data[: max(1, len(data) // 2)]
+    elif fault == "corrupt" and data:
+        ba = bytearray(data)
+        ba[len(ba) // 2] ^= 0xFF
+        data = bytes(ba)
+
+    dst_file = pathlib.Path(dst_path)
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    dst_file.write_bytes(data)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+""",
+            encoding="utf-8",
+        )
+        mock_rsync.chmod(mock_rsync.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
         mock_launchctl = self.bin_dir / "launchctl"
         mock_launchctl.write_text(
             """#!/usr/bin/env python3
@@ -866,6 +1034,23 @@ sys.exit(0)
         )
         mock_launchctl.chmod(mock_launchctl.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
+    def _build_path_without_rsync(self) -> str:
+        no_rsync_dir = self.root / "bin-no-rsync"
+        no_rsync_dir.mkdir(parents=True, exist_ok=True)
+        for src_dir in (self.bin_dir, pathlib.Path("/bin"), pathlib.Path("/usr/bin")):
+            if not src_dir.is_dir():
+                continue
+            for entry in src_dir.iterdir():
+                if entry.name == "rsync":
+                    continue
+                link_path = no_rsync_dir / entry.name
+                if not link_path.exists():
+                    try:
+                        link_path.symlink_to(entry)
+                    except OSError:
+                        pass
+        return str(no_rsync_dir)
+
     def _run_push(
         self,
         args: typing.Sequence[str],
@@ -875,10 +1060,18 @@ sys.exit(0)
         env = dict(os.environ)
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
         env["MOCK_HC_LOG"] = str(self.hc_log)
+        env["MOCK_SSH_LOG"] = str(self.ssh_log)
+        env["MOCK_RSYNC_LOG"] = str(self.rsync_log)
         env["MOCK_LAUNCHCTL_LOG"] = str(self.launchctl_log)
         env["MOCK_REMOTE_HOME"] = str(self.remote_home)
         env["MOCK_REMOTE_TMPDIR"] = str(self.remote_tmp)
         env["MOCK_HC_FAULT"] = fault
+        env.pop("MOCK_HC_MAX_STDIN_BYTES", None)
+        env.pop("MOCK_RSYNC_FAIL", None)
+        env.pop("MOCK_RSYNC_FAULT", None)
+        env.pop("MOCK_RSYNC_PARTIAL_BEFORE_FAIL", None)
+        env.pop("MOCK_SSH_FAULT", None)
+        env.pop("HC_CHUNK_BYTES", None)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -890,14 +1083,23 @@ sys.exit(0)
             check=False,
         )
 
-    def _read_hc_calls(self) -> typing.List[typing.Dict[str, typing.Any]]:
-        if not self.hc_log.exists():
+    def _read_jsonl(self, path: pathlib.Path) -> typing.List[typing.Dict[str, typing.Any]]:
+        if not path.exists():
             return []
         return [
             json.loads(line)
-            for line in self.hc_log.read_text(encoding="utf-8").splitlines()
+            for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+
+    def _read_hc_calls(self) -> typing.List[typing.Dict[str, typing.Any]]:
+        return self._read_jsonl(self.hc_log)
+
+    def _read_ssh_calls(self) -> typing.List[typing.Dict[str, typing.Any]]:
+        return self._read_jsonl(self.ssh_log)
+
+    def _read_rsync_calls(self) -> typing.List[typing.Dict[str, typing.Any]]:
+        return self._read_jsonl(self.rsync_log)
 
     def test_push_script_bash_syntax_and_help(self) -> None:
         syntax = subprocess.run(["bash", "-n", str(PUSH_SCRIPT)], capture_output=True, text=True, check=False)
@@ -905,12 +1107,20 @@ sys.exit(0)
 
         help_res = subprocess.run([str(PUSH_SCRIPT), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(help_res.returncode, 0, msg=help_res.stderr)
-        self.assertIn("--host", help_res.stdout)
-        self.assertIn("--transport", help_res.stdout)
-        self.assertIn("--channel", help_res.stdout)
-        self.assertIn("--setup", help_res.stdout)
+        for token in ("--host", "--transport", "--file-transfer", "--rsync-host", "--channel", "--setup", "rsync -rzvP"):
+            self.assertIn(token, help_res.stdout)
 
-    def test_push_hc_setup_and_ipa_end_to_end(self) -> None:
+        bad_transport = self._run_push(["--host", "mock-mgmt", "--transport", "ftp", "--status"])
+        self.assertEqual(bad_transport.returncode, 2)
+        bad_transfer = self._run_push(["--host", "mock-mgmt", "--file-transfer", "ftp", "--status"])
+        self.assertEqual(bad_transfer.returncode, 2)
+        bad_chunk = self._run_push(
+            ["--host", "mock-mgmt", "--status"],
+            extra_env={"HC_CHUNK_BYTES": "0"},
+        )
+        self.assertEqual(bad_chunk.returncode, 2)
+
+    def test_push_default_rsync_setup_and_ipa_end_to_end(self) -> None:
         ipa = make_synthetic_ipa(
             self.artifacts_dir / "synthetic.ipa",
             bundle_id="com.example.mypeless.remote",
@@ -923,19 +1133,22 @@ sys.exit(0)
         example_env = SCRIPT_DIR / "offline-updater.env.example"
         local_env_sha, local_env_size = uq.compute_sha256(example_env)
 
-        res = self._run_push(
-            ["--host", "mock-mgmt", "--transport", "hc", "--setup", "--ipa", str(ipa)]
-        )
+        # Default transport (omitted) must be rsync (-rzvP) + ssh for remote commands.
+        res = self._run_push(["--host", "mock-mgmt", "--setup", "--ipa", str(ipa)])
         self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
 
-        calls = self._read_hc_calls()
-        self.assertGreaterEqual(len(calls), 4)
-        for call in calls:
+        rsync_calls = self._read_rsync_calls()
+        ssh_calls = self._read_ssh_calls()
+        hc_calls = self._read_hc_calls()
+        self.assertEqual(len(rsync_calls), 3)
+        self.assertGreaterEqual(len(ssh_calls), 6)
+        self.assertEqual(hc_calls, [])
+        for call in rsync_calls:
+            self.assertIn("-rzvP", call["flags"])
+            self.assertEqual(call["dst_host"], "mock-mgmt")
+            self.assertIsNone(call["rsh"])
+        for call in ssh_calls:
             self.assertEqual(call["host"], "mock-mgmt")
-            if call["stdin_len"] > 0:
-                self.assertTrue(call["has_stdin"], msg=f"Missing -i on stdin hc exec call: {call}")
-        stdin_calls = [c for c in calls if c["stdin_len"] > 0]
-        self.assertEqual(len(stdin_calls), 3)
 
         # Verify remote queue script landed with exact bytes, SHA-256, and executable bit.
         remote_script = self.remote_home / ".local" / "bin" / "mypeless-update-queue.py"
@@ -943,7 +1156,6 @@ sys.exit(0)
         self.assertTrue(os.access(remote_script, os.X_OK))
         remote_script_sha, remote_script_size = uq.compute_sha256(remote_script)
         self.assertEqual(remote_script_size, local_script_size)
-        self.assertGreater(remote_script_size, 0)
         self.assertEqual(remote_script_sha, local_script_sha)
 
         # Verify example env file landed with exact bytes & SHA-256.
@@ -975,13 +1187,247 @@ sys.exit(0)
         staged_sha, staged_size = uq.compute_sha256(staged_ipa)
         self.assertEqual(staged_size, local_ipa_size)
         self.assertEqual(staged_sha, local_ipa_sha)
-        # Ensure remote staging temp directory was cleaned up.
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+        # Verify --rsync-host overrides destination host for rsync only.
+        self._clear_logs()
+        res_alias = self._run_push(
+            ["--host", "mock-mgmt", "--rsync-host", "alt-rsync-host", "--sync-script"]
+        )
+        self.assertEqual(res_alias.returncode, 0, msg=res_alias.stderr)
+        self.assertEqual([c["dst_host"] for c in self._read_rsync_calls()], ["alt-rsync-host"])
+        self.assertTrue(all(c["host"] == "mock-mgmt" for c in self._read_ssh_calls()))
+
+    def test_push_hc_prefers_rsync_by_default(self) -> None:
+        ipa = make_synthetic_ipa(
+            self.artifacts_dir / "hc-rsync.ipa",
+            bundle_id="com.example.mypeless.remote",
+            version="2.6.0",
+            build="95",
+            payload_salt=bytes(range(256)) * 12,
+        )
+        local_ipa_sha, local_ipa_size = uq.compute_sha256(ipa)
+
+        res = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--setup", "--ipa", str(ipa)]
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+        rsync_calls = self._read_rsync_calls()
+        hc_calls = self._read_hc_calls()
+        self.assertEqual(len(rsync_calls), 3)
+        self.assertEqual(self._read_ssh_calls(), [])
+        for call in rsync_calls:
+            self.assertIn("-rzvP", call["flags"])
+            self.assertEqual(call["rsh"], "ssh -o BatchMode=yes -o ConnectTimeout=5")
+            self.assertEqual(call["dst_host"], "mock-mgmt")
+        # Remote control commands ran via hc without piping file payloads over stdin.
+        self.assertGreaterEqual(len(hc_calls), 6)
+        self.assertTrue(all(c["host"] == "mock-mgmt" and not c["has_stdin"] for c in hc_calls))
+
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        manifest = uq.load_current_manifest(state_dir, "ios")
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["sha256"], local_ipa_sha)
+        self.assertEqual(manifest["size"], local_ipa_size)
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+    def test_push_hc_chunked_transfer_and_rsync_fallback(self) -> None:
+        # Build a non-multiple-of-4096 incompressible IPA (>20 KiB) so it spans multiple 4096-byte chunks.
+        ipa = make_synthetic_ipa(
+            self.artifacts_dir / "chunked.ipa",
+            bundle_id="com.example.mypeless.remote",
+            version="2.7.0",
+            build="101",
+            payload_salt=random.Random(101).randbytes(22_345),
+        )
+        local_ipa_sha, local_ipa_size = uq.compute_sha256(ipa)
+        self.assertGreater(local_ipa_size, 4096 * 4)
+
+        # 1. Explicit --file-transfer hc: skips rsync, splits into <=4096-byte hc exec -i chunks
+        #    while enforcing MOCK_HC_MAX_STDIN_BYTES=8192 (simulating hc's 8 MB stdin cap).
+        res_explicit = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--setup", "--ipa", str(ipa)],
+            extra_env={"HC_CHUNK_BYTES": "4096", "MOCK_HC_MAX_STDIN_BYTES": "8192"},
+        )
+        self.assertEqual(
+            res_explicit.returncode, 0, msg=f"stdout:\n{res_explicit.stdout}\nstderr:\n{res_explicit.stderr}"
+        )
+        self.assertEqual(self._read_rsync_calls(), [])
+        hc_calls = self._read_hc_calls()
+        stdin_calls = [c for c in hc_calls if c["has_stdin"]]
+        expected_ipa_chunks = (local_ipa_size + 4095) // 4096
+        self.assertGreater(expected_ipa_chunks, 4)
+        self.assertGreater(len(stdin_calls), expected_ipa_chunks)
+        for call in stdin_calls:
+            self.assertGreater(call["stdin_len"], 0)
+            self.assertLessEqual(call["stdin_len"], 4096)
+
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        manifest = uq.load_current_manifest(state_dir, "ios")
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["sha256"], local_ipa_sha)
+        self.assertEqual(manifest["size"], local_ipa_size)
+        staged_sha, staged_size = uq.compute_sha256(state_dir / "packages" / "ios" / manifest["filename"])
+        self.assertEqual((staged_sha, staged_size), (local_ipa_sha, local_ipa_size))
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+        # 2. --transport hc (default --file-transfer auto) when rsync fails (even after partial write):
+        #    transparently falls back to chunked hc exec -i, truncating partial bytes first.
+        self._clear_logs()
+        ipa2 = make_synthetic_ipa(
+            self.artifacts_dir / "fallback.ipa",
+            bundle_id="com.example.mypeless.remote",
+            version="2.7.1",
+            build="102",
+            payload_salt=random.Random(102).randbytes(18_123),
+        )
+        ipa2_sha, ipa2_size = uq.compute_sha256(ipa2)
+        self.assertGreater(ipa2_size, 4096 * 4)
+        res_fallback = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script", "--ipa", str(ipa2)],
+            extra_env={
+                "HC_CHUNK_BYTES": "4096",
+                "MOCK_HC_MAX_STDIN_BYTES": "8192",
+                "MOCK_RSYNC_FAIL": "255",
+                "MOCK_RSYNC_PARTIAL_BEFORE_FAIL": "1",
+            },
+        )
+        self.assertEqual(
+            res_fallback.returncode, 0, msg=f"stdout:\n{res_fallback.stdout}\nstderr:\n{res_fallback.stderr}"
+        )
+        # rsync attempted once with fast BatchMode SSH, then fallback cached for subsequent uploads.
+        rsync_calls = self._read_rsync_calls()
+        self.assertEqual(len(rsync_calls), 1)
+        self.assertEqual(rsync_calls[0]["rsh"], "ssh -o BatchMode=yes -o ConnectTimeout=5")
+        self.assertIn("falling back to chunked hc exec -i", res_fallback.stderr)
+
+        hc_stdin_calls = [c for c in self._read_hc_calls() if c["has_stdin"]]
+        self.assertGreater(len(hc_stdin_calls), 4)
+        self.assertTrue(all(0 < c["stdin_len"] <= 4096 for c in hc_stdin_calls))
+        manifest2 = uq.load_current_manifest(state_dir, "ios")
+        self.assertIsNotNone(manifest2)
+        assert manifest2 is not None
+        self.assertEqual(manifest2["sha256"], ipa2_sha)
+        self.assertEqual(manifest2["size"], ipa2_size)
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+        # 3. Verify mock hc rejects any chunk exceeding MOCK_HC_MAX_STDIN_BYTES (exit 6) and cleans up.
+        self._clear_logs()
+        ipa3 = make_synthetic_ipa(
+            self.artifacts_dir / "oversized-chunk.ipa",
+            version="2.7.2",
+            build="103",
+            payload_salt=random.Random(103).randbytes(20_000),
+        )
+        _, ipa3_size = uq.compute_sha256(ipa3)
+        self.assertGreater(ipa3_size, 16384)
+        res_oversized = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--ipa", str(ipa3)],
+            extra_env={"HC_CHUNK_BYTES": "16384", "MOCK_HC_MAX_STDIN_BYTES": "8192"},
+        )
+        self.assertNotEqual(res_oversized.returncode, 0)
+        self.assertIn("at most 8192 bytes piped in", res_oversized.stderr)
+        # Previous manifest remains intact and remote temp dir cleaned up.
+        self.assertEqual(uq.load_current_manifest(state_dir, "ios")["sha256"], ipa2_sha)
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+        # 4. Explicit --file-transfer rsync requires rsync without falling back to hc.
+        self._clear_logs()
+        res_no_fallback = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "rsync", "--ipa", str(ipa3)],
+            extra_env={"MOCK_RSYNC_FAIL": "255"},
+        )
+        self.assertNotEqual(res_no_fallback.returncode, 0)
+        self.assertEqual(len(self._read_rsync_calls()), 1)
+        self.assertEqual([c for c in self._read_hc_calls() if c["has_stdin"]], [])
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+        # 5. Default 4 MiB HC_CHUNK_BYTES splits a >4 MiB payload into 2 chunks under the real 8 MiB hc cap.
+        self._clear_logs()
+        large_apk = self.artifacts_dir / "large-5mb.apk"
+        large_apk.write_bytes(random.Random(104).randbytes(5 * 1024 * 1024 + 123))
+        large_sha, large_size = uq.compute_sha256(large_apk)
+        res_large = self._run_push(
+            [
+                "--host",
+                "mock-mgmt",
+                "--transport",
+                "hc",
+                "--file-transfer",
+                "hc",
+                "--apk",
+                str(large_apk),
+                "--version",
+                "2.7.3",
+                "--build",
+                "104",
+                "--bundle-id",
+                "com.example.mypeless.android",
+            ],
+            extra_env={"MOCK_HC_MAX_STDIN_BYTES": str(8 * 1024 * 1024)},
+        )
+        self.assertEqual(res_large.returncode, 0, msg=res_large.stderr)
+        large_chunks = [c["stdin_len"] for c in self._read_hc_calls() if c["has_stdin"]]
+        self.assertEqual(large_chunks, [4 * 1024 * 1024, 1 * 1024 * 1024 + 123])
+        and_manifest = uq.load_current_manifest(state_dir, "android")
+        self.assertIsNotNone(and_manifest)
+        assert and_manifest is not None
+        self.assertEqual(and_manifest["sha256"], large_sha)
+        self.assertEqual(and_manifest["size"], large_size)
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+    def test_push_ssh_prefers_rsync_and_falls_back_when_rsync_missing(self) -> None:
+        ipa = make_synthetic_ipa(
+            self.artifacts_dir / "ssh-mode.ipa",
+            version="2.8.0",
+            build="110",
+            payload_salt=b"ssh-rsync-test",
+        )
+        ipa_sha, ipa_size = uq.compute_sha256(ipa)
+
+        # 1. With rsync available, --transport ssh uses rsync -rzvP.
+        res_with_rsync = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "ssh", "--sync-script", "--ipa", str(ipa)]
+        )
+        self.assertEqual(res_with_rsync.returncode, 0, msg=res_with_rsync.stderr)
+        self.assertEqual(len(self._read_rsync_calls()), 2)
+        self.assertTrue(all("-rzvP" in c["flags"] for c in self._read_rsync_calls()))
+
+        # 2. When rsync is missing from PATH, --transport ssh falls back to ssh stdin stream.
+        self._clear_logs()
+        ipa2 = make_synthetic_ipa(
+            self.artifacts_dir / "ssh-fallback.ipa",
+            version="2.8.1",
+            build="111",
+            payload_salt=b"ssh-stdin-fallback",
+        )
+        ipa2_sha, ipa2_size = uq.compute_sha256(ipa2)
+        res_no_rsync = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "ssh", "--ipa", str(ipa2)],
+            extra_env={"PATH": self._build_path_without_rsync()},
+        )
+        self.assertEqual(res_no_rsync.returncode, 0, msg=res_no_rsync.stderr)
+        self.assertEqual(self._read_rsync_calls(), [])
+        self.assertIn("falling back to ssh stdin stream", res_no_rsync.stderr)
+        ssh_stdin_calls = [c for c in self._read_ssh_calls() if c["stdin_len"] > 0]
+        self.assertEqual(len(ssh_stdin_calls), 1)
+        self.assertEqual(ssh_stdin_calls[0]["stdin_len"], ipa2_size)
+
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        manifest = uq.load_current_manifest(state_dir, "ios")
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["sha256"], ipa2_sha)
+        self.assertEqual(manifest["size"], ipa2_size)
         self.assertEqual(list(self.remote_tmp.iterdir()), [])
 
     def test_push_hc_fails_closed_on_zero_bytes_and_corruption(self) -> None:
         # 1. Script upload receives 0 bytes -> must fail non-zero and leave no file or temp file.
         res_zero_script = self._run_push(
-            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"],
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--sync-script"],
             fault="drop_stdin",
         )
         self.assertNotEqual(res_zero_script.returncode, 0)
@@ -992,7 +1438,7 @@ sys.exit(0)
 
         # Sync a clean script so we can test preserving it on corrupt re-sync + artifact failure modes.
         res_ok_sync = self._run_push(
-            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"]
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--sync-script"]
         )
         self.assertEqual(res_ok_sync.returncode, 0, msg=res_ok_sync.stderr)
         remote_script = remote_bin / "mypeless-update-queue.py"
@@ -1000,7 +1446,7 @@ sys.exit(0)
 
         # 2. Script re-sync receives same-length corrupted bytes -> fails closed, keeps existing script intact.
         res_corrupt_script = self._run_push(
-            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"],
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--sync-script"],
             fault="corrupt_stdin",
         )
         self.assertNotEqual(res_corrupt_script.returncode, 0)
@@ -1009,7 +1455,7 @@ sys.exit(0)
         self.assertEqual((after_sha, after_size), (orig_sha, orig_size))
         self.assertEqual([p.name for p in remote_bin.iterdir()], ["mypeless-update-queue.py"])
 
-        # 3. IPA artifact upload failure modes: 0 bytes, truncated, and same-length SHA-256 corruption.
+        # 3. IPA artifact upload failure modes over chunked hc: 0 bytes, truncated, and SHA-256 corruption.
         ipa = make_synthetic_ipa(self.artifacts_dir / "fail-modes.ipa", payload_salt=b"corrupt-test")
         state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
         cases = [
@@ -1018,9 +1464,9 @@ sys.exit(0)
             ("corrupt_stdin", "SHA-256 mismatch"),
         ]
         for fault_mode, expected_err in cases:
-            with self.subTest(fault=fault_mode):
+            with self.subTest(transport="hc", fault=fault_mode):
                 res = self._run_push(
-                    ["--host", "mock-mgmt", "--transport", "hc", "--ipa", str(ipa)],
+                    ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--ipa", str(ipa)],
                     fault=fault_mode,
                 )
                 self.assertNotEqual(res.returncode, 0)
@@ -1028,8 +1474,27 @@ sys.exit(0)
                 self.assertFalse((state_dir / "current-ios.json").exists())
                 self.assertEqual(list(self.remote_tmp.iterdir()), [])
 
+        # 4. IPA & script failure modes over default rsync: fail closed even when rsync exits 0.
+        rsync_cases = [
+            ("drop", "0 bytes"),
+            ("truncate", "size mismatch"),
+            ("corrupt", "SHA-256 mismatch"),
+        ]
+        for fault_mode, expected_err in rsync_cases:
+            with self.subTest(transport="rsync", fault=fault_mode):
+                res = self._run_push(
+                    ["--host", "mock-mgmt", "--ipa", str(ipa)],
+                    extra_env={"MOCK_RSYNC_FAULT": fault_mode},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected_err, res.stderr)
+                self.assertFalse((state_dir / "current-ios.json").exists())
+                self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
     def test_push_hc_apk_version_passthrough_and_unknown_warning(self) -> None:
-        res_sync = self._run_push(["--host", "mock-mgmt", "--transport", "hc", "--sync-script"])
+        res_sync = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--sync-script"]
+        )
         self.assertEqual(res_sync.returncode, 0, msg=res_sync.stderr)
 
         state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
@@ -1043,6 +1508,8 @@ sys.exit(0)
                 "--host",
                 "mock-mgmt",
                 "--transport",
+                "hc",
+                "--file-transfer",
                 "hc",
                 "--apk",
                 str(apk),
@@ -1066,7 +1533,7 @@ sys.exit(0)
 
         # Without --version/--build on a synthetic APK lacking manifest metadata -> warns clearly and still stages.
         res_unknown = self._run_push(
-            ["--host", "mock-mgmt", "--transport", "hc", "--apk", str(apk)],
+            ["--host", "mock-mgmt", "--transport", "hc", "--file-transfer", "hc", "--apk", str(apk)],
             extra_env={"HOME": str(self.root / "no-android-sdk-home"), "ANDROID_HOME": "", "ANDROID_SDK_ROOT": ""},
         )
         self.assertEqual(res_unknown.returncode, 0, msg=res_unknown.stderr)

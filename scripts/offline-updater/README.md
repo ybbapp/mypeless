@@ -7,13 +7,13 @@ Latest **release** or **dev** artifacts (`.ipa`, `.apk`, optional macOS `.zip`) 
 ## Files
 
 - `mypeless-update-queue.py` — Standalone Python 3.9+ stdlib-only queue runner (`stage`, `run`, `status`, `install-agent`, `uninstall-agent`).
-- `push-to-updater.sh` — Build-machine helper to bootstrap the management host and stream `.ipa` / `.apk` / `.zip` artifacts with SHA-256 verification (supports `hc` or `ssh` transport).
+- `push-to-updater.sh` — Build-machine helper to bootstrap the management host and push `.ipa` / `.apk` / `.zip` artifacts with remote size + SHA-256 verification (prefers `rsync -rzvP` by default; supports `--transport rsync|hc|ssh` with automatic 4 MiB chunked `hc exec -i` fallback on pure-`hc` hosts).
 - `offline-updater.env.example` — Sample configuration template (copy locally to `~/.config/mypeless/offline-updater.env`).
 - `test_update_queue.py` — Unit test suite (`python3 -m unittest discover -s scripts/offline-updater -v`).
 
 ## 1. Management Host Setup (One-Time)
 
-From your build machine (using `hc` transport by default, or `--transport ssh`):
+From your build machine (defaults to `--transport rsync`, which uploads files via `rsync -rzvP` and runs remote commands over `ssh`; pass `--transport hc` or `--transport ssh` if preferred):
 
 ```bash
 ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --setup
@@ -47,10 +47,30 @@ Both `release` and `dev` channels overwrite `current-<platform>.json`, so whiche
   --ipa build/ios-arm64/mypeless-remote.ipa \
   --run-now --force
 
-# Use SSH instead of hc
+# Use hc for remote commands (still tries rsync -rzvP first with fast non-interactive SSH;
+# automatically falls back to 4 MiB chunked 'hc exec -i' on pure-hc hosts without SSH)
+./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport hc \
+  --channel release --ipa dist/mypeless-remote.ipa
+
+# Force 4 MiB chunked hc transfer on a pure-hc host (bypassing the rsync probe)
+./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport hc --file-transfer hc \
+  --channel release --ipa dist/mypeless-remote.ipa
+
+# Use SSH transport (prefers rsync -rzvP when local rsync is available; falls back to ssh stdin if missing)
 ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport ssh \
   --channel release --ipa dist/mypeless-remote.ipa
 ```
+
+### Transport & File Transfer Options
+
+| Flag | Values | Default | Behavior |
+| --- | --- | --- | --- |
+| `--transport` | `rsync`, `hc`, `ssh` | `rsync` | `rsync` and `ssh` execute remote commands via `ssh`; `hc` executes remote commands via `hc exec --on <host>`. |
+| `--file-transfer` | `auto`, `rsync`, `hc`, `ssh` | `auto` | `auto` uses `rsync -rzvP` under `--transport rsync`; tries `rsync -rzvP` (with `-e "ssh -o BatchMode=yes -o ConnectTimeout=5"`) then falls back to **4 MiB chunked `hc exec -i`** under `--transport hc`; prefers `rsync -rzvP` and falls back to `ssh` stdin stream only if `rsync` is missing under `--transport ssh`. Explicit `hc` forces chunked `hc exec -i`; explicit `rsync` requires `rsync -rzvP` without fallback. |
+| `--rsync-host` | `<host>` or `<user@host>` | `--host` | Optional separate destination host for `rsync` (useful when `--transport hc` uses an `hc` machine name while `rsync` targets an SSH alias). |
+
+- **Why 4 MiB chunked `hc` fallback**: `hc exec -i` enforces an 8 MB stdin limit per invocation. When `push-to-updater.sh` falls back to `hc` (or when `--file-transfer hc` is set), it truncates the remote temp file and streams the payload in 4 MiB chunks (`HC_CHUNK_BYTES`, default `4194304`) via `dd` + `hc exec -i`, supporting arbitrarily large `.ipa` / `.apk` / `.zip` installers.
+- **Fail-closed integrity**: Every uploaded file (queue script, example env, and installer artifact) is verified on the remote host for non-zero exact byte size and exact SHA-256 before moving or staging; remote temp files are deleted automatically on any failure.
 
 You can also update the queue script on the management host without reinstalling the LaunchAgent:
 
