@@ -44,10 +44,34 @@ struct PinyinDecoder {
         let last: String, score: Int, count: Int
         let keyStart: Int, keyEnd: Int
         let midShort: Bool, hasMidShort: Bool
-        var text: String { (previous?.text ?? "") + (count == 0 ? "" : last) }
+        // baseID: >= 0 known base-zh word ID, -1 known absent from base-zh, -2 unresolved (fallback to base.find).
+        let baseID: Int32
+        // lmID: >= 0 known lm-zh unigram ID, -1 OOV / empty / no LM.
+        let lmID: Int32
+
+        var text: String {
+            guard count > 0 else { return "" }
+            if count == 1 { return last }
+            var parts = [String]()
+            parts.reserveCapacity(count)
+            var totalBytes = 0
+            var cur: Path? = self
+            while let node = cur, node.count > 0 {
+                parts.append(node.last)
+                totalBytes &+= node.last.utf8.count
+                cur = node.previous
+            }
+            var out = String()
+            out.reserveCapacity(totalBytes)
+            for idx in stride(from: parts.count - 1, through: 0, by: -1) {
+                out.append(parts[idx])
+            }
+            return out
+        }
 
         init(_ last: String, score: Int = 0, previous: Path? = nil,
-             keyStart: Int = 0, keyEnd: Int = 0, midShort: Bool = false) {
+             keyStart: Int = 0, keyEnd: Int = 0, midShort: Bool = false,
+             baseID: Int32 = -2, lmID: Int32 = -1) {
             self.previous = previous
             self.last = last
             self.score = score
@@ -55,12 +79,38 @@ struct PinyinDecoder {
             self.keyEnd = keyEnd
             self.midShort = midShort
             self.hasMidShort = (previous?.hasMidShort ?? false) || midShort
+            self.baseID = baseID
+            self.lmID = lmID
             count = (previous?.count ?? -1) + 1
         }
 
+        @inline(__always)
+        func hasSameLast(_ other: Path) -> Bool {
+            if baseID >= 0 && other.baseID >= 0 {
+                return baseID == other.baseID
+            }
+            return last == other.last
+        }
+
+        @inline(__always)
+        static func samePrevLast(_ a: Path?, _ b: Path?) -> Bool {
+            if a === b { return true }
+            if let pa = a, let pb = b {
+                if pa.baseID >= 0 && pb.baseID >= 0 {
+                    return pa.baseID == pb.baseID
+                }
+                return pa.last == pb.last
+            }
+            return (a?.last ?? "") == (b?.last ?? "")
+        }
+
+        @inline(__always)
         func better(_ other: Path) -> Bool {
             if score != other.score { return score > other.score }
             if count != other.count { return count < other.count }
+            if previous === other.previous {
+                return last.utf8.lexicographicallyPrecedes(other.last.utf8)
+            }
             return text.utf8.lexicographicallyPrecedes(other.text.utf8)
         }
     }
@@ -110,15 +160,33 @@ struct PinyinDecoder {
 
     private func merge(_ regular: [MPYFile.Word], _ custom: [MPYFile.Word],
                        domainWords: [MPYFile.Word], short: Bool) throws -> [Entry] {
-        var items = [String: Entry]()
+        if regular.isEmpty && custom.isEmpty && domainWords.isEmpty {
+            return []
+        }
         if domainWords.isEmpty && custom.isEmpty {
-            items.reserveCapacity(regular.count)
-            for word in regular where items[word.text] == nil {
-                items[word.text] = Entry(text: word.text, baseID: word.id, personalID: nil,
-                    freq: word.freq, bonus: word.bonus, pinned: word.pinned, short: short)
+            var out = [Entry]()
+            out.reserveCapacity(regular.count)
+            var strictlyOrdered = true
+            for word in regular {
+                let entry = Entry(text: word.text, baseID: word.id, personalID: nil,
+                                  freq: word.freq, bonus: word.bonus, pinned: word.pinned, short: short)
+                if strictlyOrdered, let prev = out.last {
+                    if prev.baseID == entry.baseID || !staticOrder(prev, entry) {
+                        strictlyOrdered = false
+                    }
+                }
+                out.append(entry)
+            }
+            if strictlyOrdered {
+                return out
+            }
+            var items = [String: Entry](minimumCapacity: regular.count)
+            for entry in out where items[entry.text] == nil {
+                items[entry.text] = entry
             }
             return items.values.sorted(by: staticOrder)
         }
+        var items = [String: Entry]()
         var regularMap = [String: MPYFile.Word](minimumCapacity: regular.count)
         for w in regular where regularMap[w.text] == nil { regularMap[w.text] = w }
         var customMap = [String: MPYFile.Word](minimumCapacity: custom.count)
@@ -238,7 +306,44 @@ struct PinyinDecoder {
         text.utf8.contains { (65...90).contains($0) || (97...122).contains($0) }
     }
 
+    @inline(__always)
     private static func containsHan(_ text: String) -> Bool {
+        if let result = text.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let n = buf.count
+            var i = 0
+            while i < n {
+                let b0 = buf[i]
+                if b0 < 0x80 {
+                    i &+= 1
+                    continue
+                }
+                if b0 < 0xE0 {
+                    i &+= 2
+                    continue
+                }
+                if b0 < 0xF0 {
+                    if i &+ 2 < n {
+                        let v = (UInt32(b0 & 0x0F) << 12) | (UInt32(buf[i &+ 1] & 0x3F) << 6) | UInt32(buf[i &+ 2] & 0x3F)
+                        if (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) || (v >= 0xF900 && v <= 0xFAFF) {
+                            return true
+                        }
+                    }
+                    i &+= 3
+                    continue
+                }
+                if i &+ 3 < n {
+                    let v = (UInt32(b0 & 0x07) << 18) | (UInt32(buf[i &+ 1] & 0x3F) << 12) |
+                        (UInt32(buf[i &+ 2] & 0x3F) << 6) | UInt32(buf[i &+ 3] & 0x3F)
+                    if v >= 0x20000 && v <= 0x2FA1F {
+                        return true
+                    }
+                }
+                i &+= 4
+            }
+            return false
+        }) {
+            return result
+        }
         for s in text.unicodeScalars {
             let v = s.value
             if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) ||
@@ -287,18 +392,18 @@ struct PinyinDecoder {
 
         func add(_ arr: [UInt8], _ penalty: Int, requireValid: Bool = true) {
             guard !arr.isEmpty, arr.count <= 28 else { return }
+            let syl = pinyinSyllableCount(arr)
+            if requireValid && syl <= 0 { return }
             let s = String(decoding: arr, as: UTF8.self)
             if let prev = seen[s], prev <= penalty { return }
-            let m = pinyinSegmentMetrics(arr)
-            if requireValid && m.syllables <= 0 { return }
             if let idx = indexByKey[s] {
                 seen[s] = penalty
-                out[idx] = FuzzyVariant(key: s, penalty: penalty, syllables: m.syllables)
+                out[idx] = FuzzyVariant(key: s, penalty: penalty, syllables: syl)
                 return
             }
             seen[s] = penalty
             indexByKey[s] = out.count
-            out.append(FuzzyVariant(key: s, penalty: penalty, syllables: m.syllables))
+            out.append(FuzzyVariant(key: s, penalty: penalty, syllables: syl))
         }
 
         // 1. ü spelling compatibility (j/q/x/y + v -> u; l/n + ue/ve/u/v)
@@ -482,12 +587,11 @@ struct PinyinDecoder {
                 for ch in inserts {
                     var copy = bytes
                     copy.insert(ch, at: i)
+                    let syl = pinyinSyllableCount(copy)
+                    guard syl > 0 else { continue }
                     let s = String(decoding: copy, as: UTF8.self)
                     guard !seen.keys.contains(s), insertSeen.insert(s).inserted else { continue }
-                    let m = pinyinSegmentMetrics(copy)
-                    if m.syllables > 0 {
-                        insertCandidates.append(FuzzyVariant(key: s, penalty: penalty, syllables: m.syllables))
-                    }
+                    insertCandidates.append(FuzzyVariant(key: s, penalty: penalty, syllables: syl))
                 }
             }
             insertCandidates.sort { a, b in
@@ -506,12 +610,11 @@ struct PinyinDecoder {
                 for ch in inserts {
                     var copy = bytes
                     copy.insert(ch, at: i)
+                    let syl = pinyinSyllableCount(copy)
+                    guard syl > 0 && syl <= inputMetrics.syllables else { continue }
                     let s = String(decoding: copy, as: UTF8.self)
                     guard !seen.keys.contains(s), insertSeen.insert(s).inserted else { continue }
-                    let m = pinyinSegmentMetrics(copy)
-                    if m.syllables > 0 && m.syllables <= inputMetrics.syllables {
-                        insertCandidates.append(FuzzyVariant(key: s, penalty: penalty, syllables: m.syllables))
-                    }
+                    insertCandidates.append(FuzzyVariant(key: s, penalty: penalty, syllables: syl))
                 }
             }
             insertCandidates.sort { a, b in
@@ -547,18 +650,19 @@ struct PinyinDecoder {
 
         var out = [FuzzyVariant]()
         var seen: Set<String> = [raw]
+        var copy = bytes
         for i in lo..<hi {
             guard let neighbors = qwertyNeighbors[bytes[i]] else { continue }
+            let orig = copy[i]
             for nb in neighbors {
-                var copy = bytes
                 copy[i] = nb
+                let syl = pinyinSyllableCount(copy)
+                guard syl > 0 else { continue }
                 let s = String(decoding: copy, as: UTF8.self)
                 guard !skip.contains(s), seen.insert(s).inserted else { continue }
-                let m = pinyinSegmentMetrics(copy)
-                if m.syllables > 0 {
-                    out.append(FuzzyVariant(key: s, penalty: 320, syllables: m.syllables))
-                }
+                out.append(FuzzyVariant(key: s, penalty: 320, syllables: syl))
             }
+            copy[i] = orig
         }
         out.sort { a, b in
             if a.syllables != b.syllables { return a.syllables < b.syllables }
@@ -758,6 +862,73 @@ struct PinyinDecoder {
         return parts.joined(separator: " ")
     }
 
+    private struct PinyinSyllableTrie {
+        // Flat 26-way ASCII trie: next[node * 26 + (byte - 97)] -> child node (0 = none).
+        let next: [Int32]
+        let isSyllable: [Bool]
+
+        init(syllables: Set<String>) {
+            var nextArr = [Int32](repeating: 0, count: 26)
+            var isSyl = [false]
+            for syl in syllables {
+                var node = 0
+                for b in syl.utf8 {
+                    let c = Int(b) - 97
+                    guard c >= 0 && c < 26 else { break }
+                    let slot = node * 26 + c
+                    var child = Int(nextArr[slot])
+                    if child == 0 {
+                        child = isSyl.count
+                        nextArr[slot] = Int32(child)
+                        nextArr.append(contentsOf: repeatElement(0, count: 26))
+                        isSyl.append(false)
+                    }
+                    node = child
+                }
+                isSyl[node] = true
+            }
+            self.next = nextArr
+            self.isSyllable = isSyl
+        }
+    }
+
+    private static let syllableTrie = PinyinSyllableTrie(syllables: validPinyinSyllables)
+
+    @inline(__always)
+    private static func pinyinSyllableCount(_ bytes: [UInt8]) -> Int {
+        let n = bytes.count
+        guard n > 0 else { return 0 }
+        let inf = 1 << 20
+        var dp = [Int](repeating: inf, count: n + 1)
+        dp[0] = 0
+        let trieNext = syllableTrie.next
+        let trieEnd = syllableTrie.isSyllable
+        trieNext.withUnsafeBufferPointer { nextBuf in
+            trieEnd.withUnsafeBufferPointer { endBuf in
+                bytes.withUnsafeBufferPointer { bBuf in
+                    for i in 0..<n {
+                        let cur = dp[i]
+                        guard cur < inf else { continue }
+                        let maxL = min(6, n &- i)
+                        var node = 0
+                        let nextCost = cur &+ 1
+                        for l in 1...maxL {
+                            let b = bBuf[i &+ l &- 1]
+                            guard b >= 97 && b <= 122 else { break }
+                            let child = Int(nextBuf[node &* 26 &+ Int(b &- 97)])
+                            if child == 0 { break }
+                            node = child
+                            if endBuf[node] && nextCost < dp[i &+ l] {
+                                dp[i &+ l] = nextCost
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return dp[n] < inf ? dp[n] : -1
+    }
+
     private static func pinyinSegmentMetrics(_ bytes: [UInt8]) -> (syllables: Int, fwdReach: Int, bwdReach: Int) {
         let n = bytes.count
         guard n > 0 else { return (0, 0, 0) }
@@ -765,14 +936,29 @@ struct PinyinDecoder {
         var dp = [Int](repeating: inf, count: n + 1)
         dp[0] = 0
         var fwdReach = 0
-        for i in 0..<n {
-            guard dp[i] < inf else { continue }
-            if i > fwdReach { fwdReach = i }
-            let maxL = min(6, n - i)
-            for l in 1...maxL {
-                let syl = String(decoding: bytes[i..<(i + l)], as: UTF8.self)
-                if validPinyinSyllables.contains(syl), dp[i] + 1 < dp[i + l] {
-                    dp[i + l] = dp[i] + 1
+        let trieNext = syllableTrie.next
+        let trieEnd = syllableTrie.isSyllable
+        trieNext.withUnsafeBufferPointer { nextBuf in
+            trieEnd.withUnsafeBufferPointer { endBuf in
+                bytes.withUnsafeBufferPointer { bBuf in
+                    for i in 0..<n {
+                        let cur = dp[i]
+                        guard cur < inf else { continue }
+                        if i > fwdReach { fwdReach = i }
+                        let maxL = min(6, n &- i)
+                        var node = 0
+                        let nextCost = cur &+ 1
+                        for l in 1...maxL {
+                            let b = bBuf[i &+ l &- 1]
+                            guard b >= 97 && b <= 122 else { break }
+                            let child = Int(nextBuf[node &* 26 &+ Int(b &- 97)])
+                            if child == 0 { break }
+                            node = child
+                            if endBuf[node] && nextCost < dp[i &+ l] {
+                                dp[i &+ l] = nextCost
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -786,14 +972,25 @@ struct PinyinDecoder {
         var bdp = [Bool](repeating: false, count: n + 1)
         bdp[n] = true
         var bwdReach = n
-        for i in stride(from: n - 1, through: 0, by: -1) {
-            let maxL = min(6, n - i)
-            for l in 1...maxL where bdp[i + l] {
-                let syl = String(decoding: bytes[i..<(i + l)], as: UTF8.self)
-                if validPinyinSyllables.contains(syl) {
-                    bdp[i] = true
-                    bwdReach = i
-                    break
+        trieNext.withUnsafeBufferPointer { nextBuf in
+            trieEnd.withUnsafeBufferPointer { endBuf in
+                bytes.withUnsafeBufferPointer { bBuf in
+                    for i in stride(from: n - 1, through: 0, by: -1) {
+                        let maxL = min(6, n &- i)
+                        var node = 0
+                        for l in 1...maxL {
+                            let b = bBuf[i &+ l &- 1]
+                            guard b >= 97 && b <= 122 else { break }
+                            let child = Int(nextBuf[node &* 26 &+ Int(b &- 97)])
+                            if child == 0 { break }
+                            node = child
+                            if endBuf[node] && bdp[i &+ l] {
+                                bdp[i] = true
+                                bwdReach = i
+                                break
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -819,12 +1016,12 @@ struct PinyinDecoder {
         var seen: [String: Int] = [raw: 0]
         func add(_ arr: [UInt8], _ penalty: Int) {
             guard !arr.isEmpty, arr.count <= 36 else { return }
+            let syl = pinyinSyllableCount(arr)
+            guard syl > 0 else { return }
             let s = String(decoding: arr, as: UTF8.self)
             if let prev = seen[s], prev <= penalty { return }
-            let m = pinyinSegmentMetrics(arr)
-            guard m.syllables > 0 else { return }
             seen[s] = penalty
-            out.append(SentenceVariant(key: s, penalty: penalty, syllables: m.syllables, phonetic: true))
+            out.append(SentenceVariant(key: s, penalty: penalty, syllables: syl, phonetic: true))
         }
 
         if bytes.contains(118) { // 'v'
@@ -904,13 +1101,13 @@ struct PinyinDecoder {
         var seen: [String: Int] = [raw: 0]
         func add(_ arr: [UInt8], _ penalty: Int) {
             guard !arr.isEmpty, arr.count <= 36 else { return }
+            let syl = pinyinSyllableCount(arr)
+            guard syl > 0 else { return }
+            if maxSyllables > 0 && syl > maxSyllables { return }
             let s = String(decoding: arr, as: UTF8.self)
             if let prev = seen[s], prev <= penalty { return }
-            let m = pinyinSegmentMetrics(arr)
-            guard m.syllables > 0 else { return }
-            if maxSyllables > 0 && m.syllables > maxSyllables { return }
             seen[s] = penalty
-            out.append(SentenceVariant(key: s, penalty: penalty, syllables: m.syllables, phonetic: false))
+            out.append(SentenceVariant(key: s, penalty: penalty, syllables: syl, phonetic: false))
         }
 
         // 1. Double-tap dedup
@@ -958,74 +1155,115 @@ struct PinyinDecoder {
         return out
     }
 
-    private func lmWordID(_ text: String, cache: inout [String: Int32]) -> UInt32? {
-        guard let lm, !text.isEmpty else { return nil }
+    @inline(__always)
+    private func lmWordIDInt32(_ text: String, cache: inout [String: Int32]) -> Int32 {
+        guard let lm, !text.isEmpty else { return -1 }
         if let hit = cache[text] {
-            return hit >= 0 ? UInt32(hit) : nil
+            return hit
         }
         if let id = lm.wordID(text) {
-            cache[text] = Int32(id)
-            return id
+            let v = Int32(id)
+            cache[text] = v
+            return v
         }
         cache[text] = -1
-        return nil
+        return -1
     }
 
-    private func lmScore2Q(_ w1: UInt32, _ w2: UInt32, cache: inout [UInt64: Int32]) -> Int32 {
-        guard let lm else { return 0 }
+    @inline(__always)
+    private func lmScore2QFast(
+        _ lm: LanguageModelPack,
+        w1: UInt32,
+        range: LanguageModelPack.BigramRange,
+        w2: UInt32,
+        uniProb2: Int32,
+        cache: inout [UInt64: Int32]
+    ) -> Int32 {
+        let span = range.hi &- range.lo
+        if span == 0 {
+            return range.boQ &+ uniProb2
+        }
+        if span <= 8 {
+            return lm.score2Q(range: range, w2: w2, uniProb2: uniProb2)
+        }
         let key = (UInt64(w1) << 32) | UInt64(w2)
         if let hit = cache[key] { return hit }
-        let val = lm.score2Q(w1, w2)
+        let val = lm.score2Q(range: range, w2: w2, uniProb2: uniProb2)
         cache[key] = val
         return val
     }
 
-    private func lmTransitionBoost(
-        prev: String,
-        cur: String,
-        idCache: inout [String: Int32],
-        score2Cache: inout [UInt64: Int32]
-    ) -> Int {
-        guard lm != nil,
-              let w1 = lmWordID(prev, cache: &idCache),
-              let w2 = lmWordID(cur, cache: &idCache) else { return 0 }
-        let s = Int64(lmScore2Q(w1, w2, cache: &score2Cache))
-        let boost = LanguageModelPack.floorDiv((s + 15000) * 560, 15000)
-        if boost < 0 { return 0 }
-        if boost > 560 { return 560 }
-        return Int(boost)
+    @inline(__always)
+    private func lmTrigramParentCached(
+        _ lm: LanguageModelPack,
+        w1: UInt32,
+        w2: UInt32,
+        cache: inout [UInt64: LanguageModelPack.TrigramParent]
+    ) -> LanguageModelPack.TrigramParent {
+        let key = (UInt64(w1) << 32) | UInt64(w2)
+        if let hit = cache[key] { return hit }
+        let val = lm.trigramParent(w1, w2)
+        cache[key] = val
+        return val
     }
 
-    private func lmTrigramDelta(
-        prev2: String,
-        prev1: String,
-        cur: String,
-        idCache: inout [String: Int32],
-        score2Cache: inout [UInt64: Int32]
-    ) -> Int {
-        guard let lm,
-              let w1 = lmWordID(prev2, cache: &idCache),
-              let w2 = lmWordID(prev1, cache: &idCache),
-              let w3 = lmWordID(cur, cache: &idCache) else { return 0 }
-        let s3 = Int64(lm.score3Q(w1, w2, w3))
-        let s2 = Int64(lmScore2Q(w2, w3, cache: &score2Cache))
-        let delta = LanguageModelPack.floorDiv((s3 - s2) * 212, Int64(LanguageModelPack.probScale))
-        if delta < -256 { return -256 }
-        if delta > 384 { return 384 }
-        return Int(delta)
+    @inline(__always)
+    private func baseSuccessors(
+        for path: Path,
+        byID: inout [Int32: [(Int, Int)]],
+        byText: inout [String: [(Int, Int)]]
+    ) throws -> [(Int, Int)] {
+        guard let base, !path.last.isEmpty else { return [] }
+        let bid = path.baseID
+        if bid >= 0 {
+            if let cached = byID[bid] { return cached }
+            let succ = try base.successors(Int(bid))
+            byID[bid] = succ
+            return succ
+        }
+        if bid == -1 {
+            return []
+        }
+        if let cached = byText[path.last] { return cached }
+        let succ: [(Int, Int)]
+        if let word = try base.find(path.last) {
+            succ = try base.successors(word.id)
+            byID[Int32(word.id)] = succ
+        } else {
+            succ = []
+        }
+        byText[path.last] = succ
+        return succ
+    }
+
+    @inline(__always)
+    private static func edgeWeight(_ transitions: [(Int, Int)], baseID: Int?) -> Int {
+        guard let bid = baseID, !transitions.isEmpty else { return 0 }
+        for pair in transitions where pair.0 == bid {
+            return pair.1
+        }
+        return 0
     }
 
     private func viterbiChineseOnly(_ raw: String, previous: String,
-                                    transitionCache: inout [String: [(Int, Int)]],
+                                    prevBaseID: Int32, prevLMID: Int32,
+                                    transitionCacheByID: inout [Int32: [(Int, Int)]],
+                                    transitionCacheByText: inout [String: [(Int, Int)]],
                                     lmIDCache: inout [String: Int32],
-                                    lm2Cache: inout [UInt64: Int32]) throws -> Path? {
+                                    lm2Cache: inout [UInt64: Int32],
+                                    tgParentCache: inout [UInt64: LanguageModelPack.TrigramParent],
+                                    segCache: inout [String: (hasPrefix: Bool, entries: [Entry])]) throws -> Path? {
         let keys = Array(raw.utf8)
         let n = keys.count
         guard (1...40).contains(n) else { return nil }
         var paths = [[Path]](repeating: [], count: n + 1)
-        paths[0] = [Path(previous)]
+        paths[0] = [Path(previous, baseID: prevBaseID, lmID: prevLMID)]
+        let activeLM = lm
+        let emptyRange = LanguageModelPack.BigramRange(lo: 0, hi: 0, boQ: 0, valid: false)
+        let emptyParent = LanguageModelPack.TrigramParent(tLo: 0, tHi: 0, boQ: 0, valid: false)
+
         func retain(_ path: Path, at end: Int) {
-            if let idx = paths[end].firstIndex(where: { $0.last == path.last }) {
+            if let idx = paths[end].firstIndex(where: { $0.hasSameLast(path) }) {
                 guard path.better(paths[end][idx]) else { return }
                 paths[end].remove(at: idx)
             }
@@ -1037,49 +1275,106 @@ struct PinyinDecoder {
         }
         for start in 0..<n where !paths[start].isEmpty {
             try Task.checkCancellation()
-            let transitions = try paths[start].map { path -> [(Int, Int)] in
-                guard !path.last.isEmpty, let base else { return [] }
-                if let cached = transitionCache[path.last] { return cached }
-                let succ: [(Int, Int)]
-                if let word = try base.find(path.last) {
-                    succ = try base.successors(word.id)
-                } else {
-                    succ = []
+            let beam = paths[start]
+            let beamCount = beam.count
+            var transitions = [[(Int, Int)]]()
+            transitions.reserveCapacity(beamCount)
+            var pathBgRanges = [LanguageModelPack.BigramRange]()
+            var pathTgParents = [LanguageModelPack.TrigramParent]()
+            if let activeLM {
+                pathBgRanges.reserveCapacity(beamCount)
+                pathTgParents.reserveCapacity(beamCount)
+                for path in beam {
+                    transitions.append(try baseSuccessors(for: path, byID: &transitionCacheByID, byText: &transitionCacheByText))
+                    if path.lmID >= 0 {
+                        let w1 = UInt32(path.lmID)
+                        pathBgRanges.append(activeLM.bigramRange(w1))
+                        if path.count >= 1, let prev2 = path.previous, prev2.lmID >= 0 {
+                            pathTgParents.append(lmTrigramParentCached(activeLM, w1: UInt32(prev2.lmID), w2: w1, cache: &tgParentCache))
+                        } else {
+                            pathTgParents.append(emptyParent)
+                        }
+                    } else {
+                        pathBgRanges.append(emptyRange)
+                        pathTgParents.append(emptyParent)
+                    }
                 }
-                transitionCache[path.last] = succ
-                return succ
+            } else {
+                for path in beam {
+                    transitions.append(try baseSuccessors(for: path, byID: &transitionCacheByID, byText: &transitionCacheByText))
+                }
             }
             for end in (start + 1)...n {
                 let key = String(decoding: keys[start..<end], as: UTF8.self)
-                let regular = try base?.lookup(key, short: false, complete: false, limit: 6)
-                let custom = try personal?.lookup(key, short: false, complete: false, limit: 6)
-                var domainExact = [MPYFile.Word]()
-                var domainMatched = false
-                for pack in domains {
-                    let d = try pack.lookup(key, short: false, complete: false, limit: 6)
-                    if d.hasPrefix { domainMatched = true }
-                    if !d.exact.isEmpty { domainExact += d.exact }
+                let segMatched: Bool
+                let topEntries: [Entry]
+                if let cached = segCache[key] {
+                    segMatched = cached.hasPrefix
+                    topEntries = cached.entries
+                } else {
+                    let regular = try base?.lookup(key, short: false, complete: false, limit: 6)
+                    let custom = try personal?.lookup(key, short: false, complete: false, limit: 6)
+                    var domainExact = [MPYFile.Word]()
+                    var domainMatched = false
+                    for pack in domains {
+                        let d = try pack.lookup(key, short: false, complete: false, limit: 6)
+                        if d.hasPrefix { domainMatched = true }
+                        if !d.exact.isEmpty { domainExact += d.exact }
+                    }
+                    segMatched = regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
+                    if segMatched {
+                        let merged = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: false)
+                        var filtered = [Entry]()
+                        filtered.reserveCapacity(min(6, merged.count))
+                        for e in merged where Self.containsHan(e.text) {
+                            filtered.append(e)
+                            if filtered.count == 6 { break }
+                        }
+                        topEntries = filtered
+                    } else {
+                        topEntries = []
+                    }
+                    segCache[key] = (segMatched, topEntries)
                 }
-                let matched = regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
-                if !matched { break }
-                let entries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: false)
-                    .filter { Self.containsHan($0.text) }
-                for entry in entries.prefix(6) {
-                    for (i, path) in paths[start].enumerated() {
-                        let baseEdge = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
-                        let lmW2 = (lm != nil && !path.last.isEmpty)
-                            ? lmTransitionBoost(prev: path.last, cur: entry.text, idCache: &lmIDCache, score2Cache: &lm2Cache)
-                            : 0
-                        let weight = max(baseEdge, lmW2)
+                if !segMatched { break }
+                for entry in topEntries {
+                    let entryBaseID = entry.baseID.map(Int32.init) ?? -1
+                    let entryScore = entry.score
+                    let curLMID: Int32
+                    let curUniProb: Int32
+                    if let activeLM {
+                        curLMID = lmWordIDInt32(entry.text, cache: &lmIDCache)
+                        curUniProb = curLMID >= 0 ? Int32(activeLM.unigramProbQ(UInt32(curLMID))) : 0
+                    } else {
+                        curLMID = -1
+                        curUniProb = 0
+                    }
+                    for i in 0..<beamCount {
+                        let path = beam[i]
+                        let baseEdge = Self.edgeWeight(transitions[i], baseID: entry.baseID)
+                        let weight: Int
                         let w3Delta: Int
-                        if lm != nil, path.count >= 1, let prev2 = path.previous?.last, !prev2.isEmpty, !path.last.isEmpty {
-                            w3Delta = lmTrigramDelta(prev2: prev2, prev1: path.last, cur: entry.text, idCache: &lmIDCache, score2Cache: &lm2Cache)
+                        if let activeLM, curLMID >= 0, path.lmID >= 0 {
+                            let w2 = UInt32(curLMID)
+                            let s2 = lmScore2QFast(activeLM, w1: UInt32(path.lmID), range: pathBgRanges[i], w2: w2, uniProb2: curUniProb, cache: &lm2Cache)
+                            let lmW2 = LanguageModelPack.transitionBoostForScore2Q(s2)
+                            weight = baseEdge >= lmW2 ? baseEdge : lmW2
+                            let parent = pathTgParents[i]
+                            w3Delta = parent.valid ? activeLM.trigramDelta(parent: parent, w3: w2, s2: s2) : 0
                         } else {
+                            weight = baseEdge
                             w3Delta = 0
                         }
                         let splitPenalty = path.count > 0 ? 768 : 0
-                        let score = path.score + entry.score + weight + w3Delta - splitPenalty
-                        retain(Path(entry.text, score: score, previous: path, keyStart: start, keyEnd: end), at: end)
+                        let score = path.score + entryScore + weight + w3Delta - splitPenalty
+                        if paths[end].count == 4 {
+                            let worst = paths[end][3]
+                            if score < worst.score || (score == worst.score && path.count + 1 > worst.count) {
+                                continue
+                            }
+                        }
+                        retain(Path(entry.text, score: score, previous: path, keyStart: start, keyEnd: end,
+                                    baseID: entryBaseID, lmID: curLMID), at: end)
                     }
                 }
             }
@@ -1087,11 +1382,14 @@ struct PinyinDecoder {
         return paths[n].first.flatMap { $0.count > 0 ? $0 : nil }
     }
 
-    private func repairSentence(_ raw: String, previous: String, generation: Int,
-                                bestPath: Path?, hasPrefixCompletions: Bool,
-                                transitionCache: inout [String: [(Int, Int)]],
+    private func repairSentence(_ raw: String, previous: String, prevBaseID: Int32, prevLMID: Int32,
+                                generation: Int, bestPath: Path?, hasPrefixCompletions: Bool,
+                                transitionCacheByID: inout [Int32: [(Int, Int)]],
+                                transitionCacheByText: inout [String: [(Int, Int)]],
                                 lmIDCache: inout [String: Int32],
-                                lm2Cache: inout [UInt64: Int32]) throws -> [(candidate: PinyinCandidate, score: Int, count: Int)] {
+                                lm2Cache: inout [UInt64: Int32],
+                                tgParentCache: inout [UInt64: LanguageModelPack.TrigramParent],
+                                segCache: inout [String: (hasPrefix: Bool, entries: [Entry])]) throws -> [(candidate: PinyinCandidate, score: Int, count: Int)] {
         let bytes = Array(raw.utf8)
         let n = bytes.count
         guard (4...32).contains(n), !bytes.contains(39) else { return [] }
@@ -1201,7 +1499,11 @@ struct PinyinDecoder {
         for v in unique {
             guard viterbiUsed < Self.repairViterbiBudget else { break }
             viterbiUsed += 1
-            guard let p = try viterbiChineseOnly(v.key, previous: previous, transitionCache: &transitionCache, lmIDCache: &lmIDCache, lm2Cache: &lm2Cache), p.count > 0 else { continue }
+            guard let p = try viterbiChineseOnly(
+                v.key, previous: previous, prevBaseID: prevBaseID, prevLMID: prevLMID,
+                transitionCacheByID: &transitionCacheByID, transitionCacheByText: &transitionCacheByText,
+                lmIDCache: &lmIDCache, lm2Cache: &lm2Cache, tgParentCache: &tgParentCache, segCache: &segCache
+            ), p.count > 0 else { continue }
             let text = p.text
             guard Self.containsHan(text), text.count >= 2 else { continue }
             let adjScore = p.score - v.penalty
@@ -1229,8 +1531,11 @@ struct PinyinDecoder {
             for pv in phon {
                 guard viterbiUsed < Self.repairViterbiBudget else { break }
                 viterbiUsed += 1
-                guard let p = try viterbiChineseOnly(pv.key, previous: previous, transitionCache: &transitionCache, lmIDCache: &lmIDCache, lm2Cache: &lm2Cache),
-                      p.count > 0, p.count < bPath.count else { continue }
+                guard let p = try viterbiChineseOnly(
+                    pv.key, previous: previous, prevBaseID: prevBaseID, prevLMID: prevLMID,
+                    transitionCacheByID: &transitionCacheByID, transitionCacheByText: &transitionCacheByText,
+                    lmIDCache: &lmIDCache, lm2Cache: &lm2Cache, tgParentCache: &tgParentCache, segCache: &segCache
+                ), p.count > 0, p.count < bPath.count else { continue }
                 let text = p.text
                 guard Self.containsHan(text), text.count >= 2 else { continue }
                 let adjScore = p.score - (bestBrokenPenalty + pv.penalty)
@@ -1275,6 +1580,34 @@ struct PinyinDecoder {
         let reusableSnap = cached.prefix
         let reusableEnd = reusableSnap?.raw.count ?? 0
 
+        let activeLM = lm
+        var transitionCacheByID = [Int32: [(Int, Int)]]()
+        var transitionCacheByText = [String: [(Int, Int)]]()
+        var lmIDCache = [String: Int32]()
+        var lm2Cache = [UInt64: Int32]()
+        var tgParentCache = [UInt64: LanguageModelPack.TrigramParent]()
+        if activeLM != nil {
+            lmIDCache.reserveCapacity(128)
+            lm2Cache.reserveCapacity(256)
+            tgParentCache.reserveCapacity(128)
+        }
+        var viterbiSegCache = [String: (hasPrefix: Bool, entries: [Entry])]()
+
+        let prevBaseID: Int32
+        let prevLMID: Int32
+        if previous.isEmpty {
+            prevBaseID = -1
+            prevLMID = -1
+        } else {
+            if let snapRoot = reusableSnap?.paths.first?.first {
+                prevBaseID = snapRoot.baseID
+                prevLMID = snapRoot.lmID
+            } else {
+                prevBaseID = (try base?.find(previous)?.id).map(Int32.init) ?? -1
+                prevLMID = lmWordIDInt32(previous, cache: &lmIDCache)
+            }
+        }
+
         var paths = [[Path]](repeating: [], count: keys.count + 1)
         var longestPrefix = [PinyinCandidate]()
         var firstSyllableChars = [PinyinCandidate]()
@@ -1285,14 +1618,11 @@ struct PinyinDecoder {
             longestPrefix = snap.bestPrefix.map { PinyinCandidate(text: $0.text, consumed: $0.consumed, last: $0.last, generation: generation) }
             firstSyllableChars = snap.firstSyllableChars.map { PinyinCandidate(text: $0.text, consumed: $0.consumed, last: $0.last, generation: generation) }
         } else {
-            paths[0] = [Path(previous)]
+            paths[0] = [Path(previous, baseID: prevBaseID, lmID: prevLMID)]
         }
 
         var zhAliveAt = [Bool](repeating: true, count: keys.count)
         var enAliveAt = [Bool](repeating: english != nil, count: keys.count)
-        var transitionCache = [String: [(Int, Int)]]()
-        var lmIDCache = [String: Int32]()
-        var lm2Cache = [UInt64: Int32]()
         var whole = [PinyinCandidate](), pinned = [PinyinCandidate]()
         var wholeExactCount = 0
         var hasExactZhFull = false
@@ -1301,26 +1631,37 @@ struct PinyinDecoder {
         var englishExact = [PinyinCandidate](), englishCompletions = [PinyinCandidate]()
         var hasExactBrandedEn = false
 
+        let hasLM = activeLM != nil
+        let beamLimit = hasLM ? 10 : 8
+        let emptyRange = LanguageModelPack.BigramRange(lo: 0, hi: 0, boQ: 0, valid: false)
+        let emptyParent = LanguageModelPack.TrigramParent(tLo: 0, tHi: 0, boQ: 0, valid: false)
+
         func candidate(_ text: String, _ count: Int, _ last: String) -> PinyinCandidate {
             PinyinCandidate(text: text, consumed: count, last: last, generation: generation)
         }
         func retain(_ path: Path, at end: Int) {
-            if lm != nil {
-                let prevLast = path.previous?.last ?? ""
-                if let exactIdx = paths[end].firstIndex(where: { $0.last == path.last && ($0.previous?.last ?? "") == prevLast }) {
-                    guard path.better(paths[end][exactIdx]) else { return }
-                    paths[end].remove(at: exactIdx)
-                } else {
-                    var sameLastCount = 0
-                    var worstSameLastIdx = -1
-                    for (idx, existing) in paths[end].enumerated() where existing.last == path.last {
-                        sameLastCount += 1
+            if hasLM {
+                var exactIdx = -1
+                var sameLastCount = 0
+                var worstSameLastIdx = -1
+                let count = paths[end].count
+                for idx in 0..<count {
+                    let existing = paths[end][idx]
+                    if existing.hasSameLast(path) {
+                        if Path.samePrevLast(existing.previous, path.previous) {
+                            exactIdx = idx
+                            break
+                        }
+                        sameLastCount &+= 1
                         worstSameLastIdx = idx
                     }
-                    if sameLastCount >= 2 && worstSameLastIdx >= 0 {
-                        guard path.better(paths[end][worstSameLastIdx]) else { return }
-                        paths[end].remove(at: worstSameLastIdx)
-                    }
+                }
+                if exactIdx >= 0 {
+                    guard path.better(paths[end][exactIdx]) else { return }
+                    paths[end].remove(at: exactIdx)
+                } else if sameLastCount >= 2 && worstSameLastIdx >= 0 {
+                    guard path.better(paths[end][worstSameLastIdx]) else { return }
+                    paths[end].remove(at: worstSameLastIdx)
                 }
                 let index = paths[end].firstIndex { path.better($0) } ?? paths[end].count
                 if index < 10 {
@@ -1328,7 +1669,7 @@ struct PinyinDecoder {
                     if paths[end].count > 10 { paths[end].removeLast() }
                 }
             } else {
-                if let index = paths[end].firstIndex(where: { $0.last == path.last }) {
+                if let index = paths[end].firstIndex(where: { $0.hasSameLast(path) }) {
                     guard path.better(paths[end][index]) else { return }
                     paths[end].remove(at: index)
                 }
@@ -1344,19 +1685,6 @@ struct PinyinDecoder {
             if keys[start] == 39 {
                 for path in paths[start] { retain(path, at: start + 1) }
                 continue
-            }
-            let initial = paths[start].first?.count == 0
-            let transitions = try paths[start].map { path -> [(Int, Int)] in
-                guard !path.last.isEmpty, let base else { return [] }
-                if let cachedTrans = transitionCache[path.last] { return cachedTrans }
-                let succ: [(Int, Int)]
-                if let word = try base.find(path.last) {
-                    succ = try base.successors(word.id)
-                } else {
-                    succ = []
-                }
-                transitionCache[path.last] = succ
-                return succ
             }
             let startEnd: Int
             var zhMatchedPrefix: Bool
@@ -1379,6 +1707,36 @@ struct PinyinDecoder {
                 zhAliveAt[start] = false
                 enAliveAt[start] = false
                 continue
+            }
+            let beam = paths[start]
+            let beamCount = beam.count
+            let initial = beam[0].count == 0
+            var transitions = [[(Int, Int)]]()
+            transitions.reserveCapacity(beamCount)
+            var pathBgRanges = [LanguageModelPack.BigramRange]()
+            var pathTgParents = [LanguageModelPack.TrigramParent]()
+            if let activeLM {
+                pathBgRanges.reserveCapacity(beamCount)
+                pathTgParents.reserveCapacity(beamCount)
+                for path in beam {
+                    transitions.append(try baseSuccessors(for: path, byID: &transitionCacheByID, byText: &transitionCacheByText))
+                    if path.lmID >= 0 {
+                        let w1 = UInt32(path.lmID)
+                        pathBgRanges.append(activeLM.bigramRange(w1))
+                        if path.count >= 1, let prev2 = path.previous, prev2.lmID >= 0 {
+                            pathTgParents.append(lmTrigramParentCached(activeLM, w1: UInt32(prev2.lmID), w2: w1, cache: &tgParentCache))
+                        } else {
+                            pathTgParents.append(emptyParent)
+                        }
+                    } else {
+                        pathBgRanges.append(emptyRange)
+                        pathTgParents.append(emptyParent)
+                    }
+                }
+            } else {
+                for path in beam {
+                    transitions.append(try baseSuccessors(for: path, byID: &transitionCacheByID, byText: &transitionCacheByText))
+                }
             }
             for end in startEnd...keys.count {
                 if keys[end - 1] == 39 { break }
@@ -1403,42 +1761,90 @@ struct PinyinDecoder {
                             if !d.exact.isEmpty { domainExact += d.exact }
                             if complete && !d.completions.isEmpty { domainComp += d.completions }
                         }
-                        matched = matched || regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
+                        let thisMatched = regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
+                        matched = matched || thisMatched
                         let rawEntries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: short)
-                        let entries = rawEntries.filter { entry in
-                            if short {
+                        if !short && personal == nil && domains.isEmpty {
+                            // Seed viterbiSegCache when regular.exact prefix(6) matches limit: 6 exactly.
+                            if thisMatched {
+                                var filtered = [Entry]()
+                                let cap = min(6, rawEntries.count)
+                                filtered.reserveCapacity(cap)
+                                for idx in 0..<cap {
+                                    let e = rawEntries[idx]
+                                    if Self.containsHan(e.text) {
+                                        filtered.append(e)
+                                    }
+                                }
+                                viterbiSegCache[key] = (true, filtered)
+                            } else {
+                                viterbiSegCache[key] = (false, [])
+                            }
+                        }
+                        let entries: [Entry]
+                        if !short {
+                            entries = rawEntries
+                            for entry in rawEntries {
+                                exactWords.insert(entry.text)
+                            }
+                        } else {
+                            entries = rawEntries.filter { entry in
                                 if !Self.containsHan(entry.text) { return false }
                                 if !complete && Self.hasASCIILetter(entry.text) { return false }
+                                return exactWords.insert(entry.text).inserted
                             }
-                            return exactWords.insert(entry.text).inserted
                         }
                         if !short && entries.contains(where: { Self.containsHan($0.text) }) {
                             segHasZhFullExact = true
                         }
-                        exact += entries.prefix(fetchLimit)
+                        if initial {
+                            exact += entries.prefix(fetchLimit)
+                        }
                         if complete {
                             completions += try merge(regular?.completions ?? [], custom?.completions ?? [], domainWords: domainComp, short: false)
                         }
+                        let isOneLetterMidShort = short && end - start == 1 && end < keys.count
+                        let isMidShort = short && end < keys.count
+                        let midShortPenalty = isOneLetterMidShort ? 576 : 0
                         for entry in entries.prefix(16) {
-                            let isOneLetterMidShort = short && end - start == 1 && end < keys.count
-                            let isMidShort = short && end < keys.count
-                            let midShortPenalty = isOneLetterMidShort ? 576 : 0
-                            for (i, path) in paths[start].enumerated() {
-                                let baseEdge = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
-                                let lmW2 = (lm != nil && !path.last.isEmpty)
-                                    ? lmTransitionBoost(prev: path.last, cur: entry.text, idCache: &lmIDCache, score2Cache: &lm2Cache)
-                                    : 0
-                                let weight = max(baseEdge, lmW2)
+                            let entryBaseID = entry.baseID.map(Int32.init) ?? -1
+                            let entryBaseScore = entry.score - midShortPenalty
+                            let curLMID: Int32
+                            let curUniProb: Int32
+                            if let activeLM {
+                                curLMID = lmWordIDInt32(entry.text, cache: &lmIDCache)
+                                curUniProb = curLMID >= 0 ? Int32(activeLM.unigramProbQ(UInt32(curLMID))) : 0
+                            } else {
+                                curLMID = -1
+                                curUniProb = 0
+                            }
+                            for i in 0..<beamCount {
+                                let path = beam[i]
+                                let baseEdge = Self.edgeWeight(transitions[i], baseID: entry.baseID)
+                                let weight: Int
                                 let w3Delta: Int
-                                if lm != nil, path.count >= 1, let prev2 = path.previous?.last, !prev2.isEmpty, !path.last.isEmpty {
-                                    w3Delta = lmTrigramDelta(prev2: prev2, prev1: path.last, cur: entry.text, idCache: &lmIDCache, score2Cache: &lm2Cache)
+                                if let activeLM, curLMID >= 0, path.lmID >= 0 {
+                                    let w2 = UInt32(curLMID)
+                                    let s2 = lmScore2QFast(activeLM, w1: UInt32(path.lmID), range: pathBgRanges[i], w2: w2, uniProb2: curUniProb, cache: &lm2Cache)
+                                    let lmW2 = LanguageModelPack.transitionBoostForScore2Q(s2)
+                                    weight = baseEdge >= lmW2 ? baseEdge : lmW2
+                                    let parent = pathTgParents[i]
+                                    w3Delta = parent.valid ? activeLM.trigramDelta(parent: parent, w3: w2, s2: s2) : 0
                                 } else {
+                                    weight = baseEdge
                                     w3Delta = 0
                                 }
                                 let splitPenalty = path.count > 0 ? 768 : 0
-                                let score = path.score + entry.score + weight + w3Delta - splitPenalty - midShortPenalty
+                                let score = path.score + entryBaseScore + weight + w3Delta - splitPenalty
+                                if paths[end].count == beamLimit {
+                                    let worst = paths[end][beamLimit &- 1]
+                                    if score < worst.score || (score == worst.score && path.count + 1 > worst.count) {
+                                        continue
+                                    }
+                                }
                                 retain(Path(entry.text, score: score, previous: path,
-                                            keyStart: start, keyEnd: end, midShort: isMidShort), at: end)
+                                            keyStart: start, keyEnd: end, midShort: isMidShort,
+                                            baseID: entryBaseID, lmID: curLMID), at: end)
                             }
                         }
                     }
@@ -1458,10 +1864,17 @@ struct PinyinDecoder {
                         if end - start >= 2 {
                             for word in allowedExact.prefix(4) {
                                 let eScore = Self.englishScore(word)
-                                for path in paths[start] {
+                                let eLMID = activeLM != nil ? lmWordIDInt32(word.text, cache: &lmIDCache) : -1
+                                for path in beam {
                                     let splitPenalty = path.count > 0 ? 768 : 0
                                     let score = path.score + eScore - splitPenalty
-                                    retain(Path(word.text, score: score, previous: path), at: end)
+                                    if paths[end].count == beamLimit {
+                                        let worst = paths[end][beamLimit &- 1]
+                                        if score < worst.score || (score == worst.score && path.count + 1 > worst.count) {
+                                            continue
+                                        }
+                                    }
+                                    retain(Path(word.text, score: score, previous: path, baseID: -2, lmID: eLMID), at: end)
                                 }
                             }
                         }
@@ -1491,39 +1904,50 @@ struct PinyinDecoder {
                 guard initial, matched else { continue }
                 var consumed = end
                 while consumed < keys.count && keys[consumed] == 39 { consumed += 1 }
-                func ranked(_ a: Entry, _ b: Entry) -> Bool {
-                    let baseA = transitions[0].first { $0.0 == a.baseID }?.1 ?? 0
-                    let baseB = transitions[0].first { $0.0 == b.baseID }?.1 ?? 0
-                    let wA = (lm != nil && !previous.isEmpty)
-                        ? max(baseA, lmTransitionBoost(prev: previous, cur: a.text, idCache: &lmIDCache, score2Cache: &lm2Cache))
-                        : baseA
-                    let wB = (lm != nil && !previous.isEmpty)
-                        ? max(baseB, lmTransitionBoost(prev: previous, cur: b.text, idCache: &lmIDCache, score2Cache: &lm2Cache))
-                        : baseB
-                    let left = a.score + wA
-                    let right = b.score + wB
-                    if left != right { return left > right }
-                    return a.text.utf8.lexicographicallyPrecedes(b.text.utf8)
+                let prevTrans = transitions[0]
+                let prevRange = (activeLM != nil && prevLMID >= 0) ? pathBgRanges[0] : emptyRange
+                func rankScore(_ e: Entry) -> Int {
+                    let baseW = Self.edgeWeight(prevTrans, baseID: e.baseID)
+                    if let activeLM, prevLMID >= 0 {
+                        let curID = lmWordIDInt32(e.text, cache: &lmIDCache)
+                        if curID >= 0 {
+                            let w2 = UInt32(curID)
+                            let s2 = lmScore2QFast(activeLM, w1: UInt32(prevLMID), range: prevRange, w2: w2,
+                                                   uniProb2: Int32(activeLM.unigramProbQ(w2)), cache: &lm2Cache)
+                            let lmW = LanguageModelPack.transitionBoostForScore2Q(s2)
+                            return e.score + (baseW >= lmW ? baseW : lmW)
+                        }
+                    }
+                    return e.score + baseW
                 }
-                exact.sort { $0.short == $1.short ? ranked($0, $1) : !$0.short }
-                let choices = exact.map { candidate($0.text, consumed, $0.text) }
+                let scoredExact = exact.map { ($0, rankScore($0)) }.sorted { a, b in
+                    if a.0.short != b.0.short { return !a.0.short }
+                    if a.1 != b.1 { return a.1 > b.1 }
+                    return a.0.text.utf8.lexicographicallyPrecedes(b.0.text.utf8)
+                }
+                let sortedExact = scoredExact.map { $0.0 }
+                let choices = sortedExact.map { candidate($0.text, consumed, $0.text) }
                 if consumed == keys.count {
-                    pinned = exact.filter { $0.pinned }.map { candidate($0.text, consumed, $0.text) }
-                    for e in exact where !e.short && Self.containsHan(e.text) {
+                    pinned = sortedExact.filter { $0.pinned }.map { candidate($0.text, consumed, $0.text) }
+                    for e in sortedExact where !e.short && Self.containsHan(e.text) {
                         hasExactZhFull = true
                         if e.freq > topExactZhFreq { topExactZhFreq = e.freq }
                     }
-                    wholeExactCount = exact.filter { !$0.short }.count
+                    wholeExactCount = sortedExact.filter { !$0.short }.count
                     let unique = completions.filter { exactWords.insert($0.text).inserted }
                     for e in unique where Self.containsHan(e.text) && e.freq > topCompletionFreq {
                         topCompletionFreq = e.freq
                     }
                     let compLimit = topLimit > 32 ? min(topLimit, 48) : 32
                     let top = unique.sorted(by: staticOrder).prefix(compLimit)
-                    whole = choices + top.sorted(by: ranked).map { candidate($0.text, consumed, $0.text) }
+                    let scoredTop = top.map { ($0, rankScore($0)) }.sorted { a, b in
+                        if a.1 != b.1 { return a.1 > b.1 }
+                        return a.0.text.utf8.lexicographicallyPrecedes(b.0.text.utf8)
+                    }
+                    whole = choices + scoredTop.map { candidate($0.0.text, consumed, $0.0.text) }
                 } else if !choices.isEmpty {
                     longestPrefix = choices
-                    let singleChars = exact.filter { !$0.short && $0.text.count == 1 && Self.containsHan($0.text) }
+                    let singleChars = sortedExact.filter { !$0.short && $0.text.count == 1 && Self.containsHan($0.text) }
                     if !singleChars.isEmpty {
                         firstSyllableChars = singleChars.map { candidate($0.text, consumed, $0.text) }
                     }
@@ -1540,7 +1964,7 @@ struct PinyinDecoder {
                     phoneticOnly: false, hasExactZhFull: false,
                     allowThreeLetterNeighbor: keys.count == 3,
                     minFreq: 1, probeBudget: Self.fuzzyTotalProbeBudget,
-                    transitionCache: &transitionCache
+                    transitionCache: &transitionCacheByText
                 )
             } else if topExactZhFreq < 5_000 {
                 fuzzy = try fuzzyChinese(
@@ -1549,7 +1973,7 @@ struct PinyinDecoder {
                     allowThreeLetterNeighbor: keys.count == 3,
                     minFreq: max(20_000, topExactZhFreq * 5),
                     probeBudget: Self.fuzzyTotalProbeBudget,
-                    transitionCache: &transitionCache
+                    transitionCache: &transitionCacheByText
                 )
             } else if topExactZhFreq < 30_000 {
                 fuzzy = try fuzzyChinese(
@@ -1558,7 +1982,7 @@ struct PinyinDecoder {
                     allowThreeLetterNeighbor: false,
                     minFreq: max(2_000, topExactZhFreq * 2),
                     probeBudget: Self.fuzzyTotalProbeBudget,
-                    transitionCache: &transitionCache
+                    transitionCache: &transitionCacheByText
                 )
             } else if topExactZhFreq < 100_000 {
                 fuzzy = try fuzzyChinese(
@@ -1567,7 +1991,7 @@ struct PinyinDecoder {
                     allowThreeLetterNeighbor: false,
                     minFreq: max(200_000, topExactZhFreq * 5),
                     probeBudget: 6,
-                    transitionCache: &transitionCache
+                    transitionCache: &transitionCacheByText
                 )
             }
         }
@@ -1581,11 +2005,16 @@ struct PinyinDecoder {
         var sentenceRepairs = [(candidate: PinyinCandidate, score: Int, count: Int)]()
         if pinned.isEmpty && !hasExactZhFull && !hasExactBrandedEn && !promoteFuzzy && !keys.contains(39) && (4...32).contains(keys.count) {
             if bestPath == nil || bestPath!.hasMidShort || bestPath!.count >= 2 {
-                sentenceRepairs = try repairSentence(raw, previous: previous, generation: generation,
-                                                     bestPath: bestPath, hasPrefixCompletions: !whole.isEmpty,
-                                                     transitionCache: &transitionCache,
-                                                     lmIDCache: &lmIDCache,
-                                                     lm2Cache: &lm2Cache)
+                sentenceRepairs = try repairSentence(
+                    raw, previous: previous, prevBaseID: prevBaseID, prevLMID: prevLMID,
+                    generation: generation, bestPath: bestPath, hasPrefixCompletions: !whole.isEmpty,
+                    transitionCacheByID: &transitionCacheByID,
+                    transitionCacheByText: &transitionCacheByText,
+                    lmIDCache: &lmIDCache,
+                    lm2Cache: &lm2Cache,
+                    tgParentCache: &tgParentCache,
+                    segCache: &viterbiSegCache
+                )
             }
         }
         let promoteSentenceRepair = !sentenceRepairs.isEmpty && (
