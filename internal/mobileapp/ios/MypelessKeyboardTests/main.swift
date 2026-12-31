@@ -3625,3 +3625,173 @@ do {
     check(embSrc.contains("hit === blurView"))
 }
 print("Keyboard gap precision, zero silent drop, hysteresis, edge snap & pinyin continuation tests passed")
+
+// MARK: - 37. In-Preedit Cursor Editing, Bidirectional Offset Mapping & Marked Text Internal Cursor
+
+do {
+    // 37.1 Middle insertion: "sh|nme" + "e" -> "shenme"
+    var s = PinyinSession()
+    for ch in "shnme" { _ = s.send(.type(String(ch))) }
+    check(s.raw == "shnme" && s.cursorOffset == 5 && s.isCursorAtEnd)
+    let genBeforeMove = s.generation
+    check(s.moveCursor(delta: -3))
+    check(s.cursorOffset == 2 && !s.isCursorAtEnd && s.raw == "shnme" && s.generation == genBeforeMove)
+    check(s.send(.type("e")).isEmpty)
+    check(s.raw == "shenme" && s.cursorOffset == 3 && s.generation == genBeforeMove + 1)
+    // Continue typing in middle: "she|nme" + "z" -> "sheznme", then delete removes "z"
+    check(s.send(.type("z")).isEmpty)
+    check(s.raw == "sheznme" && s.cursorOffset == 4)
+    check(s.send(.delete).isEmpty)
+    check(s.raw == "shenme" && s.cursorOffset == 3)
+
+    // 37.2 Middle deletion: "womeng|jintian" + delete -> "womenjintian"
+    var d = PinyinSession()
+    for ch in "womengjintian" { _ = d.send(.type(String(ch))) }
+    check(d.cursorOffset == 13)
+    check(d.setCursor(6))
+    check(d.cursorOffset == 6)
+    let genBeforeDel = d.generation
+    check(d.send(.delete).isEmpty)
+    check(d.raw == "womenjintian" && d.cursorOffset == 5 && d.generation == genBeforeDel + 1)
+
+    // 37.3 cursorOffset == 0 delete is a strict no-op (keeps composing, no host delete, no generation bump)
+    check(d.setCursor(0))
+    check(d.cursorOffset == 0)
+    let genAtZero = d.generation
+    check(!d.moveCursor(delta: -1) && d.cursorOffset == 0)
+    check(d.send(.delete).isEmpty)
+    check(d.composing && d.raw == "womenjintian" && d.cursorOffset == 0 && d.generation == genAtZero)
+    // Inserting at index 0 prepends cleanly
+    check(d.send(.type("a")).isEmpty)
+    check(d.raw == "awomenjintian" && d.cursorOffset == 1)
+
+    // 37.4 Clamping & no-op moveCursor/setCursor never increment generation
+    let genClamp = d.generation
+    check(d.setCursor(-5) && d.cursorOffset == 0 && d.generation == genClamp)
+    check(!d.setCursor(-5) && d.cursorOffset == 0 && d.generation == genClamp)
+    check(d.setCursor(999) && d.cursorOffset == d.raw.count && d.isCursorAtEnd && d.generation == genClamp)
+    check(!d.moveCursor(delta: 1) && d.cursorOffset == d.raw.count && d.generation == genClamp)
+    check(!d.setCursor(d.raw.count) && d.generation == genClamp)
+
+    // 37.5 Reset clears cursorOffset to 0
+    _ = d.send(.reset)
+    check(!d.composing && d.raw.isEmpty && d.cursorOffset == 0 && d.isCursorAtEnd)
+
+    // 37.6 choose() cursor behavior (at end, inside consumed prefix, after consumed prefix) & undo
+    var c = PinyinSession()
+    for ch in "nihao" { _ = c.send(.type(String(ch))) }
+    c.receive([PinyinCandidate(text: "你", consumed: 2, last: "你", generation: c.generation)], generation: c.generation)
+    // Cursor past consumed prefix: "niha|o" (4) minus 2 -> "ha|o" (2)
+    check(c.setCursor(4))
+    check(c.send(.pickCandidate(0)).isEmpty)
+    check(c.selected == "你" && c.raw == "hao" && c.cursorOffset == 2)
+    // Moving cursor to 0 after partial pick prevents undo pop on delete (no-op)
+    check(c.setCursor(0))
+    check(c.send(.delete).isEmpty)
+    check(c.selected == "你" && c.raw == "hao" && c.cursorOffset == 0)
+    // Undo immediately after partial pick when cursor wasn't moved restores full raw with cursor at end
+    _ = c.send(.reset)
+    for ch in "nihao" { _ = c.send(.type(String(ch))) }
+    c.receive([PinyinCandidate(text: "你", consumed: 2, last: "你", generation: c.generation)], generation: c.generation)
+    check(c.send(.pickCandidate(0)).isEmpty)
+    check(c.selected == "你" && c.raw == "hao" && c.cursorOffset == 3)
+    check(c.send(.delete).isEmpty)
+    check(c.selected.isEmpty && c.raw == "nihao" && c.cursorOffset == 5 && c.isCursorAtEnd)
+    // Cursor inside consumed prefix: "n|ihao" (1) <= 2 -> cursor moves to end of remaining "hao" (3)
+    c.receive([PinyinCandidate(text: "你", consumed: 2, last: "你", generation: c.generation)], generation: c.generation)
+    check(c.setCursor(1))
+    check(c.send(.pickCandidate(0)).isEmpty)
+    check(c.selected == "你" && c.raw == "hao" && c.cursorOffset == 3 && c.isCursorAtEnd)
+    // Completing full raw clears cursorOffset to 0
+    c.receive([PinyinCandidate(text: "好", consumed: 3, last: "好", generation: c.generation)], generation: c.generation)
+    check(c.send(.pickCandidate(0)) == [.insert("你好")])
+    check(!c.composing && c.cursorOffset == 0)
+
+    // 37.7 Bidirectional mapping: multi-syllable spaces & apostrophes
+    let roundTripCases = [
+        "nihao",
+        "womendouhenxihuan",
+        "xi'an",
+        "bei'jing",
+        "beijing'daxue",
+        "jintiantianqizhenhao",
+        "a",
+        "zh"
+    ]
+    for rawSample in roundTripCases {
+        let formatted = PinyinDecoder.formatPreedit(rawSample)
+        check(PinyinSession.displayCursorOffset(rawOffset: 0, in: formatted) == 0)
+        check(PinyinSession.displayCursorOffset(rawOffset: rawSample.count, in: formatted) == formatted.count)
+        for r in 0...rawSample.count {
+            let disp = PinyinSession.displayCursorOffset(rawOffset: r, in: formatted)
+            let back = PinyinSession.rawOffset(forDisplayOffset: disp, in: formatted, rawLength: rawSample.count)
+            check(back == r)
+        }
+        check(PinyinSession.rawOffset(forDisplayOffset: -3, in: formatted, rawLength: rawSample.count) == 0)
+        check(PinyinSession.rawOffset(forDisplayOffset: formatted.count + 10, in: formatted, rawLength: rawSample.count) == rawSample.count)
+    }
+    // Exact spot-checks for "ni hao" and "xi'an"
+    check(PinyinSession.displayCursorOffset(rawOffset: 2, in: "ni hao") == 2)
+    check(PinyinSession.displayCursorOffset(rawOffset: 3, in: "ni hao") == 4)
+    check(PinyinSession.rawOffset(forDisplayOffset: 3, in: "ni hao", rawLength: 5) == 2) // clicking space -> syllable boundary
+    check(PinyinSession.displayCursorOffset(rawOffset: 2, in: "xi'an") == 2)
+    check(PinyinSession.displayCursorOffset(rawOffset: 3, in: "xi'an") == 3)
+    check(PinyinSession.rawOffset(forDisplayOffset: 3, in: "xi'an", rawLength: 5) == 3)
+
+    // fullDisplayCursorOffset & rawOffset(forFullDisplayOffset:) with selected prefix
+    var p = PinyinSession()
+    for ch in "nihao" { _ = p.send(.type(String(ch))) }
+    p.receive([PinyinCandidate(text: "你", consumed: 2, last: "你", generation: p.generation)], generation: p.generation)
+    check(p.send(.pickCandidate(0)).isEmpty)
+    check(p.preedit == "你 hao")
+    check(p.fullDisplayCursorOffset() == 5)
+    check(p.rawOffset(forFullDisplayOffset: 0) == 0) // inside selected prefix
+    check(p.rawOffset(forFullDisplayOffset: 1) == 0) // right after selected prefix
+    check(p.rawOffset(forFullDisplayOffset: 2) == 0) // separator space
+    check(p.rawOffset(forFullDisplayOffset: 3) == 1) // "你 h|ao"
+    check(p.rawOffset(forFullDisplayOffset: 5) == 3) // "你 hao|"
+    check(p.setCursor(1))
+    check(p.fullDisplayCursorOffset() == 3)
+
+    // 37.8 matchMarkedTextInternalCursor: start, middle, end, context, external clicks, empty
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今天", after: "ni hao明天", markedText: "ni hao") == 0)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今天ni", after: " hao明天", markedText: "ni hao") == 2)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今天ni ", after: "hao明天", markedText: "ni hao") == 3)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今天ni hao", after: "明天", markedText: "ni hao") == 6)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "", after: "xi'an", markedText: "xi'an") == 0)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "xi'", after: "an", markedText: "xi'an") == 3)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "xi'an", after: "", markedText: "xi'an") == 5)
+    // External clicks must return nil
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今", after: "天ni hao明天", markedText: "ni hao") == nil)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "今天ni hao明", after: "天", markedText: "ni hao") == nil)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "完全无关", after: "内容", markedText: "ni hao") == nil)
+    check(PinyinSession.matchMarkedTextInternalCursor(before: "abc", after: "", markedText: "") == nil)
+    // End-to-end mapping from host markedText split back into rawOffset
+    if let split = PinyinSession.matchMarkedTextInternalCursor(before: "前缀你 h", after: "ao后缀", markedText: p.preedit) {
+        check(split == 3)
+        check(p.rawOffset(forFullDisplayOffset: split) == 1)
+    } else {
+        check(false)
+    }
+
+    // 37.9 Structural wiring assertions across iOS UI files
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let gridSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardGrid.swift"), encoding: .utf8)
+    let barSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/CandidateBar.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+    check(!gridSrc.contains("target.stroke == .space && !composing"))
+    check(!gridSrc.contains("!self.composing, self.activeTouches[track.id] === track"))
+    check(gridSrc.contains("step = 14.0"))
+    check(barSrc.contains("onPreeditCursorTap"))
+    check(barSrc.contains("Palette.blueAccent"))
+    check(kvcSrc.contains("matchMarkedTextInternalCursor"))
+    check(kvcSrc.contains("fullDisplayCursorOffset"))
+    check(kvcSrc.contains("handlePreeditCursorTap"))
+    check(embSrc.contains("onPreeditCursorTap"))
+    check(embSrc.contains("session.moveCursor(delta: delta)"))
+    check(embSrc.contains("session.raw.count >= 3"))
+}
+print("In-preedit cursor editing, bidirectional mapping and markedText internal cursor tests passed")

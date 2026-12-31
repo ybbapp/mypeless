@@ -1404,7 +1404,7 @@ final class KeyboardGrid: UIView {
                 track.deleteFiredDuringHold = true
                 commit(.delete)
                 armDeleteRepeat(for: track)
-            } else if target.stroke == .space && !composing {
+            } else if target.stroke == .space {
                 armSpaceTrackpad(for: track)
             }
         }
@@ -1635,12 +1635,12 @@ final class KeyboardGrid: UIView {
         }
     }
 
-    // MARK: - Spacebar Trackpad (340ms hold when idle)
+    // MARK: - Spacebar Trackpad (340ms hold, idle or composing)
 
     private func armSpaceTrackpad(for track: TouchTrack) {
         track.spaceHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.34, repeats: false) { [weak self, weak track] _ in
             guard let self, let track, self.window != nil,
-                  !self.composing, self.activeTouches[track.id] === track, !track.committed else { return }
+                  self.activeTouches[track.id] === track, !track.committed else { return }
             self.beginTrackpad(for: track)
         }
     }
@@ -1686,9 +1686,14 @@ final class KeyboardGrid: UIView {
             vx = abs(point.x - oldest.x) / CGFloat(now - oldest.time)
         }
 
-        let baseStep: CGFloat = bounds.height < 205 ? 11.0 : 9.0
-        let accel = max(0, vx - 350) / 140
-        let step = min(baseStep, max(5.0, baseStep - accel))
+        let step: CGFloat
+        if composing {
+            step = 14.0
+        } else {
+            let baseStep: CGFloat = bounds.height < 205 ? 11.0 : 9.0
+            let accel = max(0, vx - 350) / 140
+            step = min(baseStep, max(5.0, baseStep - accel))
+        }
 
         trackpadAccumulator += dx
         while abs(trackpadAccumulator) >= step {

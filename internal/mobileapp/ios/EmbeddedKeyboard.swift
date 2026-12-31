@@ -112,6 +112,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
         candidateBar.send = { [weak self] event in self?.handleSessionEvent(event) }
         candidateBar.onToggleExpand = { [weak self] in self?.toggleExpandedCandidates() }
+        candidateBar.onPreeditCursorTap = { [weak self] displayOffset in
+            self?.handlePreeditCursorTap(displayOffset)
+        }
         stripContainer.addSubview(candidateBar)
 
         englishSuggestions.isHidden = true
@@ -154,10 +157,20 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             self.emitEvent(["action": "delete"])
             self.emitEvent(["action": "commit", "text": ". "])
         }
+        keyboardGrid.onTrackpadChanged = { [weak self] _ in
+            guard let self, self.session.composing else { return }
+            self.refreshCandidates()
+        }
         keyboardGrid.onMoveCursor = { [weak self] delta in
-            self?.directEnglishBuffer = ""
-            self?.englishSuggestions.cancel()
-            self?.emitEvent(["action": "moveCursor", "delta": delta])
+            guard let self else { return false }
+            if self.session.composing && self.session.enabled && !self.secureField {
+                guard self.session.moveCursor(delta: delta) else { return false }
+                self.refreshCandidates()
+                return true
+            }
+            self.directEnglishBuffer = ""
+            self.englishSuggestions.cancel()
+            self.emitEvent(["action": "moveCursor", "delta": delta])
             return true
         }
         bodyContainer.addSubview(keyboardGrid)
@@ -773,8 +786,25 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private var shouldShowInlinePreedit: Bool {
+        session.composing && (!session.isCursorAtEnd || keyboardGrid.isTrackpadActive || session.raw.count >= 3)
+    }
+
+    private func handlePreeditCursorTap(_ displayOffset: Int) {
+        guard session.enabled, session.composing else { return }
+        let target = session.rawOffset(forFullDisplayOffset: displayOffset)
+        if session.setCursor(target) {
+            refreshCandidates()
+        }
+    }
+
     private func refreshCandidates() {
-        candidateBar.show(session, limit: hitLimit, expanded: expandedCandidates, showInlinePreedit: false)
+        candidateBar.show(
+            session,
+            limit: hitLimit,
+            expanded: expandedCandidates,
+            showInlinePreedit: shouldShowInlinePreedit
+        )
         if expandedCandidates {
             candidateGrid.update(candidates: session.displayCandidates, composing: session.composing, preserveOffset: false)
         }
