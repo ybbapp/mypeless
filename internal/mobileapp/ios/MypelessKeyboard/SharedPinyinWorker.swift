@@ -50,6 +50,34 @@ actor PinyinWorker {
         lexicon = value
     }
 
+    func clearTransientCache() {
+        cachedDecoder?.clearCache()
+        cachedDecoder = nil
+        cachedDecoderKey = nil
+    }
+
+    private var cachedDecoder: PinyinDecoder?
+    private var cachedDecoderKey: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier])?
+
+    private func decoder() -> PinyinDecoder {
+        let key: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier]) = (
+            base.map(ObjectIdentifier.init),
+            personal.map(ObjectIdentifier.init),
+            english.map(ObjectIdentifier.init),
+            assoc.map(ObjectIdentifier.init),
+            domains.map(ObjectIdentifier.init)
+        )
+        if let existing = cachedDecoder, let existingKey = cachedDecoderKey,
+           existingKey.0 == key.0 && existingKey.1 == key.1 && existingKey.2 == key.2 &&
+           existingKey.3 == key.3 && existingKey.4 == key.4 {
+            return existing
+        }
+        let created = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains)
+        cachedDecoder = created
+        cachedDecoderKey = key
+        return created
+    }
+
     // O(1) non-blocking atomic handle swap (<0.01ms); Keychain reads, disk checks,
     // SHA-256 verification, and pack downloads all execute off-actor.
     // On UNIX, atomically renaming a replacement file leaves existing mmap'd inodes
@@ -70,6 +98,7 @@ actor PinyinWorker {
             self.overrideEnglish = baseOverride.english
             self.overrideAssoc = baseOverride.assoc
         }
+        clearTransientCache()
     }
 
     func activeBaseOverrideFlags() -> (base: Bool, english: Bool, assoc: Bool) {
@@ -78,7 +107,7 @@ actor PinyinWorker {
 
     func query(_ session: PinyinSession, limit: Int, extraAssociations: [String] = []) throws -> [PinyinCandidate] {
         try Task.checkCancellation()
-        let decoder = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains)
+        let decoder = self.decoder()
         if session.raw.isEmpty {
             return session.previous.isEmpty ? [] : try decoder.nextForContext(
                 session.previous,
@@ -688,9 +717,13 @@ actor ExternalPackLoader {
               let baseURL = store.installedBasePackURL(id: "base-zh"),
               let englishURL = store.installedBasePackURL(id: "base-en"),
               let assocURL = store.installedBasePackURL(id: "assoc-zh"),
-              let newBase = try? MPYFile(url: baseURL, personal: false, bundled: false),
-              let newEnglish = try? MPYFile(url: englishURL, personal: false, bundled: false),
-              let newAssoc = try? AssocPack(url: assocURL, bundled: false) else {
+              // Files committed via IMEPackStore.commitBasePackFile already passed streaming
+              // 64 KiB SHA-256 + magic + atomic manifest verification. Use bundled: true here
+              // for O(1) header validation (~4 KiB) instead of touching all 46.4 MiB pages on
+              // every .appex cold start (prevents iOS Keyboard Extension Jetsam OOM).
+              let newBase = try? MPYFile(url: baseURL, personal: false, bundled: true),
+              let newEnglish = try? MPYFile(url: englishURL, personal: false, bundled: true),
+              let newAssoc = try? AssocPack(url: assocURL, bundled: true) else {
             return (nil, nil, nil)
         }
         return (newBase, newEnglish, newAssoc)

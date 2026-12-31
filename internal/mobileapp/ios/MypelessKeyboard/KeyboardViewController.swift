@@ -101,8 +101,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private static let routeFreshnessWindowSeconds: TimeInterval = 30.0
     private static let persistedProcessingMaxAgeSeconds: TimeInterval = 90.0
     private static var warmRouteCache: WarmRouteCache?
+    private static var suspendedComposing: PinyinSession.SuspendedComposingRecord?
     private let persistedProcessingTaskKey = "mypeless.ime.activeProcessingTask"
     private let persistedRouteSnapshotKey = "mypeless.ime.routeSnapshot.v1"
+    private let suspendedComposingKey = "mypeless.ime.suspendedComposing.v1"
 
     private var hostProxyState: HostVoiceBridgeSpec.HostProxyStateSnapshot?
     private var lastConfigRevision = -1
@@ -110,6 +112,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var lastVerifiedConfigRevision = -1
     private var forceNextRouteRefresh = false
     private var pendingTextPolishSource: String?
+    private var pendingTextPolishRawText: String?
+    private var pendingTextPolishStyle: PolishStyle = .natural
     private var processingStartedAt: TimeInterval = 0
     private var proxyRequestID: String?
     private var proxyAudioPath: String?
@@ -216,8 +220,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var packRefreshTask: Task<Void, Never>?
     private var domainSyncTask: Task<Void, Never>?
     private var domainSyncHostKey: String?
-    private var baseSyncTask: Task<Void, Never>?
-    private var baseSyncHostKey: String?
     private var activeDecodeID = 0
     private var decodeWatchdog: DispatchWorkItem?
     private var appearGeneration = 0
@@ -359,6 +361,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.onOpenSettings = { [weak self] in self?.openSettingsPage() }
         topStrip.onStartVoice = { [weak self] in self?.startVoice() }
         topStrip.onPolish = { [weak self] in self?.polish() }
+        topStrip.onPolishWithStyle = { [weak self] style in self?.polish(style: style) }
+        topStrip.onRepolishWithStyle = { [weak self] style in self?.repolishFromRevert(style: style) }
         topStrip.onExitVoice = { [weak self] in self?.reject() }
         topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
         topStrip.onSkipPolish = { [weak self] in self?.skipPolish() }
@@ -486,6 +490,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyResponseNotification), name: .imeProxyResponse, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyStateUpdatedNotification), name: .imeProxyStateUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostDidEnterBackground), name: .NSExtensionHostDidEnterBackground, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleHostWillResignActive), name: .NSExtensionHostWillResignActive, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleHostDidBecomeActive), name: .NSExtensionHostDidBecomeActive, object: nil)
         lightFeedback.prepare()
         loadSupplementaryLexicon()
     }
@@ -536,12 +542,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         grid.prepareHaptics()
         lightFeedback.prepare()
-        resetTyping(newField: true)
-        grid.reset(preferredLayout: fieldProfile.preferredLayout)
-        // Shield initial slide-up transition from spurious host selectionDidChange wiping first keystroke.
-        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.12
-
-        syncContextAssociation(allowDuringSelfEdit: true)
+        let resumedComposing = !hasLiveProcessing && restoreSuspendedComposingIfValid(clearZombieOnMismatch: true)
+        if !resumedComposing {
+            resetTyping(newField: true)
+            grid.reset(preferredLayout: fieldProfile.preferredLayout)
+            // Shield initial slide-up transition from spurious host selectionDidChange wiping first keystroke.
+            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.12
+            syncContextAssociation(allowDuringSelfEdit: true)
+        } else {
+            grid.reset(preferredLayout: fieldProfile.preferredLayout)
+            grid.show(session)
+        }
         // Preserve in-process warm route cache across keyboard dismiss/reappear to avoid amnesia re-probes.
         if !hasFullAccess {
             Self.warmRouteCache = nil
@@ -603,6 +614,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        verifyAndRecoverGeometry()
         if !session.composing && queued.isEmpty {
             let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
             if latestProfile != fieldProfile {
@@ -616,15 +628,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         } else {
             grid.syncGlobe()
         }
-        if hasFullAccess {
-            triggerBasePackSync(hostConfig: host)
-        }
+        // Full 44 MiB base pack downloads are owned by the Host App to avoid Jetsam OOM in .appex.
+        // The extension only performs zero-network refreshPacks() to mmap already-committed packs.
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         visible = false
         appearGeneration += 1
-        resetTyping()
+        topStrip.dismissPolishStylePicker()
+        if session.composing && !secure && !showingVoice && session.enabled {
+            saveSuspendedComposingSnapshot()
+            resetTyping(newField: true, clearProxyMarkedText: false)
+        } else {
+            clearSuspendedComposingSnapshot()
+            resetTyping()
+        }
         grid.suspend()
         candidateGrid.stopDeleting()
         popupOverlay.dismissAll()
@@ -632,8 +650,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         packRefreshTask?.cancel(); packRefreshTask = nil
         domainSyncTask?.cancel(); domainSyncTask = nil
         domainSyncHostKey = nil
-        baseSyncTask?.cancel(); baseSyncTask = nil
-        baseSyncHostKey = nil
         receivingResult = false
         receiveQueued = false
         initialClipboardProbeArmed = false
@@ -674,6 +690,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             textPolishActive = false
             textPolishPreview = ""
             pendingTextPolishSource = nil
+            pendingTextPolishRawText = nil
+            pendingTextPolishStyle = .natural
             processingStartedAt = 0
             liveTelemetryPatch = IMEStreamTelemetry()
             closeCapture(cancelHostSession: true)
@@ -692,8 +710,160 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         super.viewWillDisappear(animated)
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        if candidateExpanded {
+            setCandidateExpanded(false, animated: false)
+        }
+        candidateGrid.update(candidates: [], composing: false, preserveOffset: false)
+        topStrip.englishSuggestions.cancel()
+        cachedClipPreviewText = nil
+        cachedExtractedLink = nil
+        cachedPolishHasContext = nil
+        expansionTask?.cancel()
+        expansionTask = nil
+        expandedFetched = false
+        Task.detached(priority: .utility) { [worker] in
+            await worker.clearTransientCache()
+        }
+    }
+
     @objc private func handleHostDidEnterBackground() {
         flushUserLexiconAsync()
+    }
+
+    @objc private func handleHostWillResignActive() {
+        if session.composing && !secure && !showingVoice && session.enabled {
+            saveSuspendedComposingSnapshot()
+        }
+        flushUserLexiconAsync()
+    }
+
+    @objc private func handleHostDidBecomeActive() {
+        guard visible else { return }
+        selfEditUntil = max(selfEditUntil, ProcessInfo.processInfo.systemUptime + 0.35)
+        if !session.composing && !secure && !showingVoice && phase == .idle {
+            _ = restoreSuspendedComposingIfValid(clearZombieOnMismatch: true)
+        } else if session.composing && markedTextActive && !secure && !showingVoice && session.enabled {
+            syncMarkedText(force: true)
+            if session.candidates.isEmpty && decoding == nil {
+                decode(limit: candidateExpanded ? 100 : 64, isExpansion: false)
+            }
+            topStrip.candidateBar.show(
+                session,
+                limit: lastLimitHit,
+                expanded: candidateExpanded,
+                showInlinePreedit: shouldShowInlinePreedit
+            )
+            syncTopStripMode()
+        }
+        verifyAndRecoverGeometry()
+    }
+
+    private func verifyAndRecoverGeometry() {
+        guard visible, isViewLoaded else { return }
+        let bodyZero = body.bounds.width <= 0.5 || body.bounds.height <= 0.5
+        let sigZero = (lastLayoutSignature?.bodySize.width ?? 0) <= 0.5 || (lastLayoutSignature?.bodySize.height ?? 0) <= 0.5
+        let gridEmpty = grid.frame.isEmpty
+        let gridUnexpectedlyHidden = !showingVoice && !drawerOpen && !candidateExpanded && grid.isHidden
+        guard bodyZero || sigZero || gridEmpty || gridUnexpectedlyHidden else { return }
+        lastLayoutSignature = nil
+        if gridUnexpectedlyHidden {
+            grid.isHidden = false
+        }
+        UIView.performWithoutAnimation {
+            updateHeights()
+            layoutKeyboard()
+            view.layoutIfNeeded()
+            layoutOneHanded()
+            grid.setNeedsLayout()
+            topStrip.reconcileVisibility()
+        }
+    }
+
+    private func saveSuspendedComposingSnapshot() {
+        guard session.composing, !secure, !showingVoice, session.enabled else { return }
+        let effectiveMarked = lastMarkedText.isEmpty ? session.preedit : lastMarkedText
+        guard let snapshot = session.makeComposingSnapshot(lastMarkedText: effectiveMarked) else { return }
+        let record = PinyinSession.SuspendedComposingRecord(
+            documentID: textDocumentProxy.documentIdentifier.uuidString,
+            snapshot: snapshot,
+            savedAt: Date().timeIntervalSince1970
+        )
+        Self.suspendedComposing = record
+        if let data = try? JSONEncoder().encode(record) {
+            sharedDefaults.set(data, forKey: suspendedComposingKey)
+        }
+    }
+
+    private func loadSuspendedComposingSnapshot() -> PinyinSession.SuspendedComposingRecord? {
+        if let mem = Self.suspendedComposing {
+            return mem
+        }
+        if let data = sharedDefaults.data(forKey: suspendedComposingKey),
+           let decoded = try? JSONDecoder().decode(PinyinSession.SuspendedComposingRecord.self, from: data) {
+            return decoded
+        }
+        return nil
+    }
+
+    private func clearSuspendedComposingSnapshot() {
+        Self.suspendedComposing = nil
+        sharedDefaults.removeObject(forKey: suspendedComposingKey)
+    }
+
+    private func restoreSuspendedComposingIfValid(clearZombieOnMismatch: Bool) -> Bool {
+        guard let record = loadSuspendedComposingSnapshot() else { return false }
+        clearSuspendedComposingSnapshot()
+        guard !secure, !showingVoice, phase == .idle else {
+            return false
+        }
+        let proxy = textDocumentProxy
+        let before = proxy.documentContextBeforeInput ?? ""
+        let after = proxy.documentContextAfterInput ?? ""
+        let hasSelection = proxy.selectedText?.isEmpty == false
+        let now = Date().timeIntervalSince1970
+        guard let split = record.matchedCursor(
+            currentDocumentID: proxy.documentIdentifier.uuidString,
+            beforeInput: before,
+            afterInput: after,
+            hasSelection: hasSelection,
+            now: now
+        ) else {
+            if clearZombieOnMismatch {
+                proxy.unmarkText()
+            }
+            return false
+        }
+        cancelTyping()
+        session.setSecure(false)
+        applyFieldProfile(forceReset: false)
+        guard session.restore(from: record.snapshot) else {
+            if clearZombieOnMismatch {
+                proxy.unmarkText()
+            }
+            return false
+        }
+        if record.snapshot.lastMarkedText == session.preedit {
+            let targetCursor = session.rawOffset(forFullDisplayOffset: split)
+            _ = session.setCursor(targetCursor)
+        }
+        rememberDocument()
+        markedTextActive = true
+        lastMarkedText = record.snapshot.lastMarkedText
+        lastMarkedCursorUTF16 = (String(lastMarkedText.prefix(split)) as NSString).length
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
+        syncMarkedText(force: true)
+        topStrip.setVoiceEnabled(true)
+        topStrip.candidateBar.show(
+            session,
+            limit: false,
+            expanded: false,
+            showInlinePreedit: shouldShowInlinePreedit
+        )
+        syncTopStripMode()
+        decode(limit: 64, isExpansion: false)
+        return true
     }
 
     private func flushUserLexiconAsync() {
@@ -850,7 +1020,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         self.refreshRoutes()
                     }
                     self.triggerDomainSync(hostConfig: self.host)
-                    self.triggerBasePackSync(hostConfig: self.host)
                     if self.phase == .idle && !self.showingVoice {
                         self.updateStatusDot()
                         self.updatePolish()
@@ -2919,6 +3088,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             ]
             if let origin { payload["origin"] = origin }
             if let src = pendingTextPolishSource { payload["sourceText"] = src }
+            if let rawSrc = pendingTextPolishRawText { payload["rawSourceText"] = rawSrc }
+            if !pendingTextPolishStyle.rawValue.isEmpty { payload["polishStyle"] = pendingTextPolishStyle.rawValue }
             sharedDefaults.set(payload, forKey: persistedProcessingTaskKey)
         } else if let sid = hostBridgeSessionID {
             var payload: [String: Any] = [
@@ -2988,12 +3159,16 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let isTextPolish = saved["isTextPolish"] as? Bool ?? false
         let savedOrigin = saved["origin"] as? String
         let savedSourceText = saved["sourceText"] as? String
+        let savedRawSourceText = saved["rawSourceText"] as? String
+        let savedPolishStyle = PolishStyle.from(rawValue: saved["polishStyle"] as? String ?? "")
         let startedAt = saved["startedAt"] as? Double ?? stamp
         generation += 1
         let current = generation
         origin = savedOrigin
         textPolishActive = isTextPolish
         pendingTextPolishSource = savedSourceText
+        pendingTextPolishRawText = savedRawSourceText
+        pendingTextPolishStyle = savedPolishStyle
         processingStartedAt = startedAt
         phase = .processing
         showingVoice = true
@@ -3063,7 +3238,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                             for _ in src { proxy.deleteBackward() }
                         }
                         proxy.insertText(result.text)
-                        self.armRevertToRaw(finalText: result.text, rawText: src, aiModel: result.aiModel, polished: result.text != src)
+                        let originalDraft = savedRawSourceText ?? src
+                        self.armRevertToRaw(finalText: result.text, rawText: originalDraft, aiModel: result.aiModel, polished: result.text != originalDraft, appliedStyle: savedPolishStyle)
                         self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
                     } else {
                         // Show completed polish result in recovery bar so it is never lost across dismissals.
@@ -3121,7 +3297,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
-                    self.triggerBasePackSync(hostConfig: hostConfig)
                 }
                 if self.phase == .opening, self.hostBridgeSessionID == nil, self.sharedID == nil, self.web == nil, !self.awaitingHostPing {
                     if self.drawerOpen {
@@ -3186,43 +3361,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func triggerBasePackSync(hostConfig: [String: Any]?) {
-        guard hasFullAccess else { return }
-        let key: String
-        if let ip = (hostConfig?["ip"] as? String) ?? (hostConfig?["lanIP"] as? String),
-           let port = (hostConfig?["computePort"] as? Int) ?? (hostConfig?["computePort"] as? NSNumber)?.intValue {
-            key = "\(ip):\(port)"
-        } else {
-            key = "none"
-        }
-        if baseSyncTask != nil && baseSyncHostKey == key {
-            return
-        }
-        baseSyncTask?.cancel()
-        baseSyncHostKey = key
-        let currentAppear = appearGeneration
-        baseSyncTask = Task.detached(priority: .utility) { [weak self, packLoader, worker] in
-            if let store = try? IMEPackStore(),
-               let installed = store.installedBaseManifest(),
-               store.hasCompleteBasePacks(for: installed) {
-                await MainActor.run { [weak self] in
-                    guard let self, self.appearGeneration == currentAppear, self.baseSyncHostKey == key else { return }
-                    self.baseSyncTask = nil
-                }
-                return
-            }
-            await packLoader.syncBasePacks(
-                hostConfig: hostConfig,
-                allowCloudFallback: true,
-                shared: true,
-                into: worker
-            )
-            await MainActor.run { [weak self] in
-                guard let self, self.appearGeneration == currentAppear, self.baseSyncHostKey == key else { return }
-                self.baseSyncTask = nil
-            }
-        }
-    }
+    // Base pack downloads (44 MiB) are intentionally excluded from the .appex extension process
+    // to stay well under iOS Keyboard Extension Jetsam memory limits. The Host App owns syncing
+    // into the App Group container; this extension only runs zero-network refreshPacks().
 
     private func updateStatusDot() {
         let tone = currentDotTone
@@ -3905,7 +4046,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func armRevertToRaw(finalText: String, rawText: String?, aiModel: String?, polished: Bool) {
+    private func armRevertToRaw(finalText: String, rawText: String?, aiModel: String?, polished: Bool, appliedStyle: PolishStyle = .natural) {
         dismissRevertToRaw(syncStrip: false)
         let now = ProcessInfo.processInfo.systemUptime
         guard let state = RevertToRawState.make(
@@ -3917,7 +4058,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             now: now
         ) else { return }
         revertToRawState = state
-        topStrip.setRevertToRawVisible(true)
+        topStrip.setRevertToRawVisible(true, appliedStyle: appliedStyle)
         revertExpiryTimer = Timer.scheduledTimer(withTimeInterval: RevertToRawState.displayDuration, repeats: false) { [weak self] _ in
             self?.dismissRevertToRaw()
         }
@@ -4004,6 +4145,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         textPolishActive = false
         textPolishPreview = ""
         pendingTextPolishSource = nil
+        pendingTextPolishRawText = nil
+        pendingTextPolishStyle = .natural
         processingStartedAt = 0
         voicePopQueue.reset()
         inlineTracker.reset()
@@ -4112,6 +4255,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         textPolishActive = false
         textPolishPreview = ""
         pendingTextPolishSource = nil
+        pendingTextPolishRawText = nil
+        pendingTextPolishStyle = .natural
         processingStartedAt = 0
         setDrawerOpen(false)
         showingVoice = false
@@ -4173,6 +4318,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func polish() {
+        polish(style: .natural)
+    }
+
+    private func polish(style: PolishStyle) {
+        topStrip.dismissPolishStylePicker()
         dismissRevertToRaw(syncStrip: false)
         guard phase == .idle, pending == nil, canUseAIPolish, hasFullAccess, prepareVoice() else { return }
         generation += 1
@@ -4185,18 +4335,54 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         inlineTracker.reset()
         voicePopQueue.reset()
         textPolishActive = true
-        submit(text: text)
+        submit(text: text, rawSourceText: text, polishStyle: style)
     }
 
-    private func submit(text: String? = nil, pcm: Data? = nil, shared: String? = nil) {
+    private func repolishFromRevert(style: PolishStyle) {
+        guard visible, !secure, phase == .idle, pending == nil, canUseAIPolish, hasFullAccess,
+              let state = revertToRawState else {
+            dismissRevertToRaw()
+            return
+        }
+        guard state.resolveRevert(
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            beforeInput: textDocumentProxy.documentContextBeforeInput,
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false,
+            now: ProcessInfo.processInfo.systemUptime
+        ) != nil else {
+            dismissRevertToRaw()
+            return
+        }
+        let rawText = state.rawText
+        let previousFinalText = state.finalText
+        dismissRevertToRaw(syncStrip: false)
+        guard prepareVoice() else { return }
+        generation += 1
+        guard fingerprint != nil else {
+            fail("请将光标移到文字末尾")
+            return
+        }
+        liveText = ""
+        origin = fingerprint
+        inlineTracker.reset()
+        voicePopQueue.reset()
+        textPolishActive = true
+        submit(text: previousFinalText, rawSourceText: rawText, polishStyle: style)
+    }
+
+    private func submit(text: String? = nil, rawSourceText: String? = nil, polishStyle: PolishStyle = .natural,
+                        pcm: Data? = nil, shared: String? = nil) {
         guard hasFullAccess else { fail("请检查完全访问权限"); return }
         if shared != nil && host == nil { fail("请检查电脑连接"); return }
         generation += 1
         let current = generation, context = origin
         let isTextPolish = text != nil
+        let requestText = rawSourceText ?? text
         textPolishActive = isTextPolish
         textPolishPreview = ""
         pendingTextPolishSource = text
+        pendingTextPolishRawText = requestText
+        pendingTextPolishStyle = polishStyle
         processingStartedAt = Date().timeIntervalSince1970
         clearPersistedProcessingTask()
         phase = .processing
@@ -4276,7 +4462,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     for _ in text { proxy.deleteBackward() }
                 }
                 proxy.insertText(result.text)
-                self.armRevertToRaw(finalText: result.text, rawText: text, aiModel: result.aiModel, polished: result.text != text)
+                let originalDraft = requestText ?? text
+                self.armRevertToRaw(finalText: result.text, rawText: originalDraft, aiModel: result.aiModel, polished: result.text != originalDraft, appliedStyle: polishStyle)
                 self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
             } else {
                 let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)
@@ -4294,7 +4481,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if let shared {
                 self.submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
             } else {
-                self.submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
+                self.submission = IMECompute().sendStream(host, text: requestText, audio: pcm, polishStyle: polishStyle.rawValue, onEvent: handleEvent, onTelemetry: handleTelemetry, done: complete)
             }
         }
         if shared == nil && isHostProxyFresh() {
@@ -4320,7 +4507,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 "deviceName": mypelessDeviceName(),
                 "time": Date().timeIntervalSince1970
             ]
-            if let text { reqPayload["text"] = text }
+            if let requestText { reqPayload["text"] = requestText }
+            if !polishStyle.rawValue.isEmpty { reqPayload["polishStyle"] = polishStyle.rawValue }
             if let tempURL { reqPayload["audioPath"] = tempURL.path; reqPayload["format"] = "pcm16" }
             proxyRequestID = pid
             proxyAudioPath = tempURL?.path

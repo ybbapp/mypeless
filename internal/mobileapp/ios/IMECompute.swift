@@ -39,6 +39,48 @@ func mypelessDeviceName() -> String {
     return UIDevice.current.model
 }
 
+enum PolishStyle: String, CaseIterable, Equatable, Sendable {
+    case natural = ""
+    case concise = "concise"
+    case structured = "structured"
+    case rich = "rich"
+
+    var label: String {
+        switch self {
+        case .natural: return "自然"
+        case .concise: return "精简"
+        case .structured: return "结构化"
+        case .rich: return "丰富"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .natural: return "自然润色"
+        case .concise: return "精简润色"
+        case .structured: return "结构化润色"
+        case .rich: return "丰富润色"
+        }
+    }
+
+    static func apply(to payload: inout [String: Any], style: PolishStyle) {
+        apply(to: &payload, rawStyle: style.rawValue)
+    }
+
+    static func apply(to payload: inout [String: Any], rawStyle: String) {
+        let trimmed = rawStyle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            payload.removeValue(forKey: "polishStyle")
+            return
+        }
+        payload["polishStyle"] = trimmed
+    }
+
+    static func from(rawValue: String) -> PolishStyle {
+        PolishStyle(rawValue: rawValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .natural
+    }
+}
+
 enum IMEStore {
     private static let channelSuffix = MypelessBundleIdentity.notificationSuffix()
 
@@ -360,8 +402,9 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
     }
 
     @discardableResult func send(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool = false,
+                                 polishStyle: String = "",
                                  delta: ((String) -> Void)? = nil, done: @escaping (String?) -> Void) -> IMERouteTask? {
-        request(config, text: text, audio: audio, preview: preview, delta: delta) { json in
+        request(config, text: text, audio: audio, preview: preview, polishStyle: polishStyle, delta: delta) { json in
             let result = (json?["finalText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? (json?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             done(result)
@@ -369,6 +412,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
     }
 
     @discardableResult func sendStream(_ config: [String: Any], text: String? = nil, audio: Data? = nil,
+                                       polishStyle: String = "",
                                        onEvent: ((IMEStreamEvent) -> Void)? = nil,
                                        onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
                                        done: @escaping (IMEStreamResult?) -> Void) -> IMERouteTask? {
@@ -390,7 +434,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             latestTelemetry.merge(patch)
             onTelemetry?(patch)
         }
-        return request(config, text: text, audio: audio, preview: false, onEvent: wrappedEvent, onTelemetry: wrappedTelemetry) { json in
+        return request(config, text: text, audio: audio, preview: false, polishStyle: polishStyle, onEvent: wrappedEvent, onTelemetry: wrappedTelemetry) { json in
             guard let json else { done(nil); return }
             done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta, fallbackTelemetry: latestTelemetry))
         }
@@ -431,6 +475,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
 
     private func request(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
                          action: String? = nil, id: String? = nil,
+                         polishStyle: String = "",
                          delta: ((String) -> Void)? = nil,
                          onEvent: ((IMEStreamEvent) -> Void)? = nil,
                          onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
@@ -444,7 +489,8 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             var target = config
             target["ip"] = ip
             route.selected = self.submit(target, text: text, audio: audio, preview: preview,
-                                         action: action, id: id, delta: delta, onEvent: onEvent, onTelemetry: onTelemetry, done: done)
+                                         action: action, id: id, polishStyle: polishStyle,
+                                         delta: delta, onEvent: onEvent, onTelemetry: onTelemetry, done: done)
         }
         guard let primary = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String else { done(nil); return nil }
@@ -495,6 +541,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
 
     private func submit(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
                          action: String? = nil, id: String? = nil,
+                         polishStyle: String = "",
                          delta: ((String) -> Void)? = nil,
                          onEvent: ((IMEStreamEvent) -> Void)? = nil,
                          onTelemetry: ((IMEStreamTelemetry) -> Void)? = nil,
@@ -525,8 +572,9 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             request.httpBody = audio
         } else if action == nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            var payload = metadata
-            payload["text"] = text
+            var payload: [String: Any] = metadata
+            payload["text"] = text ?? ""
+            PolishStyle.apply(to: &payload, rawStyle: polishStyle)
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
         if delta != nil || onEvent != nil || onTelemetry != nil {
