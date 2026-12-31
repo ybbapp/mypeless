@@ -45,6 +45,7 @@ func WithHTTPClient(client *http.Client) Option {
 	return func(c *OpenAIClient) {
 		if client != nil {
 			c.httpClient = client
+			c.hasCustomHTTPClient = true
 		}
 	}
 }
@@ -62,9 +63,12 @@ func WithClock(clock func() time.Time) Option {
 type OpenAIClient struct {
 	secrets                   domain.SecretStore
 	httpClient                *http.Client
+	hasCustomHTTPClient       bool
 	now                       func() time.Time
 	cacheKeyMu                sync.RWMutex
 	unsupportedPromptCacheKey map[string]bool
+	localIMECache             localFastModelCache
+	localIMEConfig            *localIMEPredictConfig
 }
 
 func (c *OpenAIClient) clock() time.Time {
@@ -156,13 +160,15 @@ func (m chatMessage) MarshalJSON() ([]byte, error) {
 }
 
 type chatCompletionRequest struct {
-	StreamOptions  map[string]bool `json:"stream_options,omitempty"`
-	Temperature    *float64        `json:"temperature,omitempty"`
-	PromptCacheKey string          `json:"prompt_cache_key,omitempty"`
-	Model          string          `json:"model"`
-	Messages       []chatMessage   `json:"messages"`
-	MaxTokens      int             `json:"max_tokens,omitempty"`
-	Stream         bool            `json:"stream,omitempty"`
+	StreamOptions      map[string]bool `json:"stream_options,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	PromptCacheKey     string          `json:"prompt_cache_key,omitempty"`
+	ChatTemplateKwargs map[string]any  `json:"chat_template_kwargs,omitempty"`
+	Model              string          `json:"model"`
+	Messages           []chatMessage   `json:"messages"`
+	MaxTokens          int             `json:"max_tokens,omitempty"`
+	Stream             bool            `json:"stream,omitempty"`
+	bearerToken        string          `json:"-"`
 }
 
 type chatCompletionResponse struct {
@@ -420,6 +426,9 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	if err != nil {
 		return "", err
 	}
+	if apiKey == "" && payload.bearerToken != "" {
+		apiKey = payload.bearerToken
+	}
 
 	callCtx, cancel := withDefaultTimeout(ctx, defaultNonStreamTimeout)
 	defer cancel()
@@ -447,14 +456,19 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	resp, err := send()
 	hasCacheKey := payload.PromptCacheKey != ""
 	hasStreamOpts := stream && payload.StreamOptions != nil
-	if err == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (hasCacheKey || hasStreamOpts) {
+	hasTemplateKwargs := len(payload.ChatTemplateKwargs) > 0
+	if err == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (hasCacheKey || hasStreamOpts || hasTemplateKwargs) {
 		errSnippet := readBoundedErrorSnippet(resp.Body)
 		_ = resp.Body.Close()
 		lowerErr := strings.ToLower(errSnippet)
 		streamOptsErr := strings.Contains(lowerErr, "stream_options")
 		cacheKeyErr := isPromptCacheKeyError(lowerErr)
+		templateKwargsErr := strings.Contains(lowerErr, "chat_template_kwargs")
 
-		if hasStreamOpts && streamOptsErr && !cacheKeyErr {
+		if hasTemplateKwargs && templateKwargsErr && !cacheKeyErr && !streamOptsErr {
+			payload.ChatTemplateKwargs = nil
+			resp, err = send()
+		} else if hasStreamOpts && streamOptsErr && !cacheKeyErr {
 			payload.StreamOptions = nil
 			resp, err = send()
 			if err == nil && hasCacheKey && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
@@ -473,6 +487,13 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 			resp, err = send()
 			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				c.markPromptCacheKeyUnsupported(baseURL, payload.Model)
+			} else if err == nil && hasTemplateKwargs && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+				_ = resp.Body.Close()
+				payload.ChatTemplateKwargs = nil
+				resp, err = send()
+				if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					c.markPromptCacheKeyUnsupported(baseURL, payload.Model)
+				}
 			} else if err == nil && hasStreamOpts && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
 				_ = resp.Body.Close()
 				payload.StreamOptions = nil
@@ -481,6 +502,9 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 					c.markPromptCacheKeyUnsupported(baseURL, payload.Model)
 				}
 			}
+		} else if hasTemplateKwargs {
+			payload.ChatTemplateKwargs = nil
+			resp, err = send()
 		} else if hasStreamOpts {
 			payload.StreamOptions = nil
 			resp, err = send()

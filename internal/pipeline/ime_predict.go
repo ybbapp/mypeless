@@ -193,13 +193,25 @@ func (c *Controller) PredictIMECandidate(ctx context.Context, req domain.IMEPred
 }
 
 var (
-	imePredictThinkRe            = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	imePredictThinkRe            = regexp.MustCompile(`(?is)<think\b[^>]*>.*?</think>`)
+	imePredictThinkOpenRe        = regexp.MustCompile(`(?is)<think\b[^>]*>.*$`)
+	imePredictThinkCloseRe       = regexp.MustCompile(`(?is)^.*</think>`)
+	imePredictCandidateIndexRe   = regexp.MustCompile(`^[1-3]\s*[:：.、]\s*`)
 	imePredictExplanationPrefix  = []string{"好的", "建议", "候选", "答案"}
 	imePredictValidPinyinSyllSet = buildValidPinyinSyllableSet()
 )
 
-func sanitizeIMEPredictOutput(raw string, req domain.IMEPredictRequest) (string, bool) {
+func stripIMEPredictThinking(raw string) string {
 	s := imePredictThinkRe.ReplaceAllString(raw, "")
+	if imePredictThinkCloseRe.MatchString(s) {
+		s = imePredictThinkCloseRe.ReplaceAllString(s, "")
+	}
+	s = imePredictThinkOpenRe.ReplaceAllString(s, "")
+	return s
+}
+
+func sanitizeIMEPredictOutput(raw string, req domain.IMEPredictRequest) (string, bool) {
+	s := stripIMEPredictThinking(raw)
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", false
@@ -216,6 +228,11 @@ func sanitizeIMEPredictOutput(raw string, req domain.IMEPredictRequest) (string,
 		return r
 	}, s)
 	s = trimIMEPredictWrappers(s)
+	s = imePredictCandidateIndexRe.ReplaceAllString(s, "")
+	s = trimIMEPredictWrappers(s)
+	if req.ContextBefore != "" && strings.HasPrefix(s, req.ContextBefore) {
+		s = trimIMEPredictWrappers(strings.TrimPrefix(s, req.ContextBefore))
+	}
 	if s == "" {
 		return "", false
 	}
