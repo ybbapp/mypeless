@@ -525,6 +525,13 @@ func sorted(entries []entry) []entry {
 }
 
 func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
+	return src.buildProfile(aosp, host, profileFull)
+}
+
+func (src sources) buildProfile(aosp []byte, host, profile string) (map[string][]byte, error) {
+	if err := validateProfile(profile); err != nil {
+		return nil, err
+	}
 	old, err := parse(aosp)
 	if err != nil {
 		return nil, err
@@ -541,10 +548,18 @@ func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
 		return nil, err
 	}
 	files := map[string][]byte{}
-	words := dictionaryWithLM(sorted(zh), baseSoftLimit, lm)
+	var words []imepack.Word
+	if profile == profileSeed {
+		words = dictionaryWithBudget(sorted(zh), seedBaseLimit, lm, seedBaseMultiCharCap, seedBaseEdgeReserve, seedBaseMaxEdges, false)
+	} else {
+		words = dictionaryWithLM(sorted(zh), baseSoftLimit, lm)
+	}
 	files["base-zh.pack"], err = imepack.Encode(false, 1, words)
 	if err != nil {
 		return nil, err
+	}
+	if profile == profileSeed && len(files["base-zh.pack"]) > seedBaseLimit {
+		return nil, fmt.Errorf("seed base-zh.pack %d exceeds limit %d", len(files["base-zh.pack"]), seedBaseLimit)
 	}
 	// The desktop resolves Latin runs directly and expects one syllable per Han rune.
 	var tsv bytes.Buffer
@@ -567,9 +582,18 @@ func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
 		rows++
 	}
 	files["readings.tsv"] = tsv.Bytes()
-	files["base-en.pack"], err = imepack.Encode(false, 1, dictionary(sorted(en), imepack.MaxEnglish))
+	var enWords []imepack.Word
+	if profile == profileSeed {
+		enWords = dictionaryWithCap(sorted(en), seedEnglishLimit, seedEnglishMaxWords)
+	} else {
+		enWords = dictionary(sorted(en), imepack.MaxEnglish)
+	}
+	files["base-en.pack"], err = imepack.Encode(false, 1, enWords)
 	if err != nil {
 		return nil, err
+	}
+	if profile == profileSeed && len(files["base-en.pack"]) > seedEnglishLimit {
+		return nil, fmt.Errorf("seed base-en.pack %d exceeds limit %d", len(files["base-en.pack"]), seedEnglishLimit)
 	}
 	var packs []imepack.Recommendation
 	for _, id := range []string{"tech-ai-dev", "tech-semi-ee"} {
@@ -589,10 +613,18 @@ func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
 		return nil, err
 	}
 	if lm != nil {
-		files["assoc-zh.pack"], err = associationsFromLM(lm, words)
+		if profile == profileSeed {
+			files["assoc-zh.pack"], err = associationsFromLMBudget(lm, words, seedAssocMaxEdges, seedAssocMinEdges, seedAssocLimit)
+		} else {
+			files["assoc-zh.pack"], err = associationsFromLM(lm, words)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("association build (use --no-assoc to skip): %w", err)
 		}
+	}
+	files[imeBaseManifestFile], err = encodeIMEBaseManifest(profile, files)
+	if err != nil {
+		return nil, err
 	}
 	hashes := map[string]any{}
 	for name, b := range files {

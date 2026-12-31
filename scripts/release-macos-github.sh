@@ -161,6 +161,67 @@ if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     fi
 fi
 
+ime_full_dist="${IME_FULL_DIST:-$HOME/Library/Caches/mypeless/ime/v2}"
+ime_seed_dist="${IME_SEED_DIST:-$ime_full_dist/seed}"
+ime_base_manifest="$ime_full_dist/ime-base-manifest.json"
+ime_pack_assets=(
+    "$ime_full_dist/base-zh.pack"
+    "$ime_full_dist/base-en.pack"
+    "$ime_full_dist/assoc-zh.pack"
+)
+
+if [[ ! -f "$ime_base_manifest" ]]; then
+    echo "Error: missing full IME base manifest: $ime_base_manifest. Run 'make ime-build-all' first." >&2
+    exit 1
+fi
+if [[ ! -f "$ime_seed_dist/ime-base-manifest.json" || ! -f "$ime_seed_dist/base-zh.pack" ]]; then
+    echo "Error: missing seed IME packs in $ime_seed_dist. Run 'make ime-build-all' first." >&2
+    exit 1
+fi
+python3 - "$ime_full_dist" "$ime_seed_dist" <<'PY'
+import hashlib, json, pathlib, sys
+
+def verify_dir(dist: pathlib.Path, want_tier: str, total_limit=None):
+    manifest_path = dist / 'ime-base-manifest.json'
+    if not manifest_path.is_file():
+        sys.exit(f'Error: missing {manifest_path}. Run make ime-build-all first.')
+    meta = json.loads(manifest_path.read_text())
+    if meta.get('schema') != 1 or meta.get('tier') != want_tier or not isinstance(meta.get('version'), str) or not meta['version']:
+        sys.exit(f'Error: invalid {manifest_path}: schema={meta.get("schema")!r}, tier={meta.get("tier")!r}, version={meta.get("version")!r}')
+    packs = meta.get('packs')
+    if not isinstance(packs, list):
+        sys.exit(f'Error: invalid packs list in {manifest_path}')
+    by_id = {p.get('id'): p for p in packs if isinstance(p, dict)}
+    expected = [
+        ('base-zh', 'base-zh.pack', 'mpy1', b'MPY1'),
+        ('base-en', 'base-en.pack', 'mpy1', b'MPY1'),
+        ('assoc-zh', 'assoc-zh.pack', 'mpa1', b'MPA1'),
+    ]
+    total = 0
+    for pid, fname, fmt, magic in expected:
+        spec = by_id.get(pid)
+        if spec is None:
+            sys.exit(f'Error: {manifest_path} missing pack id={pid}. Run make ime-build-all first.')
+        if spec.get('file') != fname or spec.get('format') != fmt:
+            sys.exit(f'Error: {manifest_path} invalid entry for {pid}: {spec!r}')
+        p = dist / fname
+        if not p.is_file():
+            sys.exit(f'Error: missing IME pack {p}. Run make ime-build-all first.')
+        data = p.read_bytes()
+        if data[:4] != magic:
+            sys.exit(f'Error: invalid magic for {p}: {data[:4]!r}')
+        sha = hashlib.sha256(data).hexdigest()
+        if spec.get('bytes') != len(data) or spec.get('sha256') != sha:
+            sys.exit(f'Error: SHA-256 or byte mismatch for {p} against {manifest_path}')
+        total += len(data)
+    if total_limit is not None and total > total_limit:
+        sys.exit(f'Error: seed IME packs in {dist} total {total} bytes (exceeds {total_limit})')
+
+verify_dir(pathlib.Path(sys.argv[1]), 'full')
+verify_dir(pathlib.Path(sys.argv[2]), 'seed', total_limit=3 * 1024 * 1024)
+PY
+echo "[ime] Verified full packs ($ime_full_dist) and seed packs ($ime_seed_dist)."
+
 log_dir=$(mktemp -d "${TMPDIR:-/tmp}/mypeless-release-logs.XXXXXX")
 
 job_names=("macos" "windows")
@@ -353,6 +414,7 @@ binary_assets=(
     "$win_archive"
     "$win_install_ps1"
     "$win_exe"
+    "${ime_pack_assets[@]}"
 )
 if [[ -f "$dmg" ]]; then
     binary_assets+=("$dmg")
@@ -372,6 +434,7 @@ fi
 manifest_assets=(
     "$manifest"
     "$win_manifest"
+    "$ime_base_manifest"
 )
 if [[ -n "$android_manifest" && -f "$android_manifest" ]]; then
     manifest_assets+=("$android_manifest")

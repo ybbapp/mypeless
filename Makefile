@@ -96,10 +96,15 @@ web-deploy-beta: web-version-sync ## Deploy the Beta Worker
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
 	BUILD_MODE=release ./scripts/release-macos-github.sh
 
-.PHONY: ime-fetch ime-build ime-check
+.PHONY: ime-fetch ime-build ime-check ime-build-seed ime-check-seed ime-build-all
+IME_DIST_DEFAULT := $(HOME)/Library/Caches/mypeless/ime/v2
+IME_SEED_DIST_DEFAULT := $(if $(IME_DIST),$(IME_DIST),$(IME_DIST_DEFAULT))/seed
 IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
 	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
 	$(if $(IME_INPUT),--input "$(IME_INPUT)") $(if $(IME_DIST),--out "$(IME_DIST)")
+IME_SEED_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
+	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
+	$(if $(IME_INPUT),--input "$(IME_INPUT)") --profile=seed --out "$(or $(IME_SEED_DIST),$(IME_SEED_DIST_DEFAULT))"
 ime-fetch: ## Cache and verify the locked IME sources
 	$(GO_ENV) go run ./cmd/ime-dict-build --fetch $(IME_FLAGS)
 
@@ -108,3 +113,11 @@ ime-build: ## Generate bilingual MPY1, MPA1 and desktop readings (optional IME_I
 
 ime-check: ## Build twice, compare bytes and check dictionary lookups
 	$(GO_ENV) go run ./cmd/ime-dict-build --check $(IME_FLAGS)
+
+ime-build-seed: ## Generate lightweight offline seed packs (<= 3.0 MiB, optional IME_SEED_DIST)
+	$(GO_ENV) go run ./cmd/ime-dict-build $(IME_SEED_FLAGS)
+
+ime-check-seed: ## Build seed packs twice, compare bytes and check coverage and size budgets
+	$(GO_ENV) go run ./cmd/ime-dict-build --check $(IME_SEED_FLAGS)
+
+ime-build-all: ime-build ime-build-seed ## Generate both full and seed IME packs with manifests

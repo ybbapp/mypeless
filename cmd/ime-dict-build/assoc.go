@@ -124,6 +124,10 @@ func associations(data []byte, words []imepack.Word) ([]byte, error) {
 }
 
 func associationsFromLM(lm *languageModel, words []imepack.Word) ([]byte, error) {
+	return associationsFromLMBudget(lm, words, 360000, 300000, imepack.MaxAssoc)
+}
+
+func associationsFromLMBudget(lm *languageModel, words []imepack.Word, maxEdges, minEdges, maxBytes int) ([]byte, error) {
 	vocab := make(map[string]int, len(words))
 	for i, w := range words {
 		if han(w.Text) {
@@ -167,21 +171,47 @@ func associationsFromLM(lm *languageModel, words []imepack.Word) ([]byte, error)
 	}
 	slices.SortFunc(pairs, func(a, b pair) int { return cmp.Or(cmp.Compare(b.score, a.score), a.from-b.from, a.to-b.to) })
 	out := map[string][]imepack.Edge{}
+	poolSet := map[string]bool{}
+	size := 64
 	count := 0
 	for _, p := range pairs {
 		src := words[p.from].Text
+		dst := words[p.to].Text
 		if len(out[src]) >= 16 {
 			continue
 		}
+		extra := 8
+		if len(out[src]) == 0 {
+			extra += 12
+			if !poolSet[src] {
+				extra += len(src)
+			}
+		}
+		if !poolSet[dst] && dst != src {
+			extra += len(dst)
+		}
+		if maxBytes > 0 && size+extra > maxBytes {
+			continue
+		}
+		size += extra
+		poolSet[src] = true
+		poolSet[dst] = true
 		weight := max(1, 20000+int(p.score*1000))
-		out[src] = append(out[src], imepack.Edge{Target: words[p.to].Text, Weight: weight})
+		out[src] = append(out[src], imepack.Edge{Target: dst, Weight: weight})
 		count++
-		if count == 360000 {
+		if count == maxEdges {
 			break
 		}
 	}
-	if count < 300000 {
-		return nil, fmt.Errorf("only %d associations", count)
+	if count < minEdges {
+		return nil, fmt.Errorf("only %d associations (want >= %d)", count, minEdges)
 	}
-	return imepack.EncodeAssoc(out)
+	b, err := imepack.EncodeAssoc(out)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && len(b) > maxBytes {
+		return nil, fmt.Errorf("assoc-zh.pack %d exceeds budget %d", len(b), maxBytes)
+	}
+	return b, nil
 }
