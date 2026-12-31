@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -19,19 +24,90 @@ import (
 )
 
 const (
-	defaultInterleavedPasteWait   = 180 * time.Millisecond
-	defaultInterleavedRestoreWait = 280 * time.Millisecond
+	defaultInterleavedPasteWait     = 180 * time.Millisecond
+	defaultInterleavedRestoreWait   = 600 * time.Millisecond
+	defaultTerminalImagePasteWait   = 900 * time.Millisecond
+	defaultTerminalImageRestoreWait = 1200 * time.Millisecond
+	defaultTerminalFilePasteSpacing = 350 * time.Millisecond
+
+	multimodalDropDirName    = "mypeless-drops"
+	multimodalDropFilePrefix = "mypeless-img-"
+	multimodalDropTTL        = 30 * time.Minute
 )
 
 var (
 	imgMarkerRe        = regexp.MustCompile(`\[img_(\d+)\]`)
 	multiInlineSpaceRe = regexp.MustCompile(`[ \t]{2,}`)
+	multimodalDropSeq  atomic.Uint64
 )
 
 // imageClipboardDesktop is implemented by platform desktops that support
 // writing raw PNG image bytes directly to the system clipboard.
 type imageClipboardDesktop interface {
 	clipboardWritePNG(pngData []byte, expected *int, transient bool) (*int, error)
+}
+
+// fileImageClipboardDesktop is an optional capability implemented by platform
+// desktops that can write both public.file-url (pointing to a staged PNG file)
+// and raw public.png bytes to the clipboard in a single pasteboard item.
+type fileImageClipboardDesktop interface {
+	clipboardWritePNGAndFile(pngData []byte, filePath string, expected *int, transient bool) (*int, error)
+}
+
+func stageMultimodalDropPNG(pngData []byte) (string, error) {
+	dir := filepath.Join(os.TempDir(), multimodalDropDirName)
+	return stageMultimodalDropPNGInDir(dir, time.Now(), pngData)
+}
+
+func stageMultimodalDropPNGInDir(dir string, now time.Time, pngData []byte) (string, error) {
+	if len(pngData) == 0 {
+		return "", errors.New("empty PNG data")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	pruneMultimodalDropDir(dir, now)
+
+	seq := multimodalDropSeq.Add(1)
+	name := fmt.Sprintf("%s%d-%d.png", multimodalDropFilePrefix, now.UnixNano(), seq)
+	stagedPath := filepath.Join(dir, name)
+	f, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(pngData); err != nil {
+		_ = f.Close()
+		_ = os.Remove(stagedPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", err
+	}
+	return stagedPath, nil
+}
+
+func pruneMultimodalDropDir(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, multimodalDropFilePrefix) || !strings.HasSuffix(name, ".png") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) > multimodalDropTTL {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // InterleavedStep describes one step in a multimodal paste sequence:
@@ -204,11 +280,13 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 	}
 
 	imgDesk, hasImgClip := d.(imageClipboardDesktop)
+	fileImgDesk, hasFileImgClip := d.(fileImageClipboardDesktop)
 	steps := SplitInterleavedSegments(req.Text, images)
 	if len(steps) == 0 {
 		return domain.InjectionResult{Status: domain.OutputSkipped}, nil
 	}
 
+	isTerminal := isTerminalAllowlistBundle(actual.BundleID)
 	pasteWait := b.interleavedPasteWait
 	if pasteWait <= 0 {
 		pasteWait = defaultInterleavedPasteWait
@@ -216,6 +294,12 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 	restoreWait := b.interleavedRestoreWait
 	if restoreWait <= 0 {
 		restoreWait = defaultInterleavedRestoreWait
+	}
+	terminalImagePasteWait := b.getTerminalImagePasteWait()
+	terminalImageRestoreWait := b.getTerminalImageRestoreWait()
+	imageHold := pasteWait
+	if isTerminal {
+		imageHold = terminalImagePasteWait
 	}
 
 	var snapshot clipboardSnapshot
@@ -233,6 +317,7 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 	}
 
 	var lastChange *int
+	var lastImagePasteAt time.Time
 	sent := false
 	prepared := false
 	defer func() {
@@ -241,9 +326,16 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 		}
 		if err != nil {
 			err = errors.Join(err, d.clipboardRestore(snapshot, *lastChange))
-		} else {
-			b.scheduleClipboardRestoreAfter(d, snapshot, *lastChange, restoreWait)
+			return
 		}
+		delay := restoreWait
+		if isTerminal && !lastImagePasteAt.IsZero() {
+			elapsed := max(time.Duration(0), b.now().Sub(lastImagePasteAt))
+			if rem := terminalImageRestoreWait - elapsed; rem > delay {
+				delay = rem
+			}
+		}
+		b.scheduleClipboardRestoreAfter(d, snapshot, *lastChange, delay)
 	}()
 
 	ensurePrepared := func() error {
@@ -255,6 +347,21 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 		}
 		prepared = true
 		return nil
+	}
+
+	waitForImageHold := func(minHold time.Duration) error {
+		if lastImagePasteAt.IsZero() || minHold <= 0 {
+			return nil
+		}
+		rem := minHold - b.now().Sub(lastImagePasteAt)
+		if rem <= 0 {
+			return nil
+		}
+		if !b.sleepCtx(ctx, rem) {
+			return ctx.Err()
+		}
+		_, err := liveTarget(d, req.Target)
+		return err
 	}
 
 	typeSegment := func(text string) error {
@@ -281,6 +388,9 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 	}
 
 	pasteTextSegment := func(text string) error {
+		if err := waitForImageHold(imageHold); err != nil {
+			return err
+		}
 		change, err := d.clipboardWrite(text, nil, true)
 		if change != nil {
 			lastChange = change
@@ -297,6 +407,29 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 		sent = true
 		_ = b.sleepCtx(ctx, pasteWait)
 		return nil
+	}
+
+	writeImage := func(pngData []byte) (*int, error) {
+		if isTerminal && hasFileImgClip {
+			stageFn := b.stageMultimodalPNG
+			if stageFn == nil {
+				stageFn = stageMultimodalDropPNG
+			}
+			stagedPath, stageErr := stageFn(pngData)
+			if stageErr == nil && stagedPath != "" {
+				change, writeErr := fileImgDesk.clipboardWritePNGAndFile(pngData, stagedPath, nil, true)
+				if writeErr == nil {
+					return change, nil
+				}
+				if change != nil {
+					lastChange = change
+				}
+				slog.Warn("multimodal file+PNG clipboard write failed, falling back to PNG-only", "error", writeErr)
+			} else if stageErr != nil {
+				slog.Warn("multimodal PNG staging failed, falling back to PNG-only", "error", stageErr)
+			}
+		}
+		return imgDesk.clipboardWritePNG(pngData, nil, true)
 	}
 
 	for i, step := range steps {
@@ -331,7 +464,10 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 			if pngErr != nil {
 				return failedOutput(pngErr, sent)
 			}
-			change, writeErr := imgDesk.clipboardWritePNG(pngData, nil, true)
+			if err := waitForImageHold(imageHold); err != nil {
+				return failedOutput(err, sent)
+			}
+			change, writeErr := writeImage(pngData)
 			if change != nil {
 				lastChange = change
 			}
@@ -345,6 +481,7 @@ func (b *bridge) InjectMultimodal(ctx context.Context, req domain.InjectionReque
 				return failedOutput(err, sent)
 			}
 			sent = true
+			lastImagePasteAt = b.now()
 			if i < len(steps)-1 {
 				_ = b.sleepCtx(ctx, pasteWait)
 			}

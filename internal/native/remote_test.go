@@ -6,9 +6,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -1143,4 +1147,157 @@ func TestMouseSubpixelAccumulationPersistentSourceAndWarpWake(t *testing.T) {
 	if sourceCalls != 1 {
 		t.Fatalf("expected persistent CGEventSource created once, got %d", sourceCalls)
 	}
+}
+
+type pasteFileFakeDesktop struct {
+	fakeDesktop
+	writeTimes []time.Time
+	pasteTimes []time.Time
+	files      []string
+}
+
+func (f *pasteFileFakeDesktop) frontmostBundleID() string {
+	return f.app.BundleID
+}
+
+func (f *pasteFileFakeDesktop) clipboardWriteFile(path, mime string, expected *int) (*int, error) {
+	if expected != nil && f.board.change != *expected {
+		return nil, errClipboardChanged
+	}
+	f.board.change++
+	f.files = append(f.files, path)
+	f.writeTimes = append(f.writeTimes, time.Now())
+	f.board.items = [][]clipboardFlavor{{{kind: fileURLType, data: []byte("file://" + path)}}}
+	ch := f.board.change
+	return &ch, nil
+}
+
+func (f *pasteFileFakeDesktop) paste(_ int) error {
+	f.pastes++
+	f.pasteTimes = append(f.pasteTimes, time.Now())
+	return f.pasteErr
+}
+
+func TestPasteFileTerminalRestoreDelayAndSpacing(t *testing.T) {
+	dir := t.TempDir()
+	file1 := filepath.Join(dir, "photo1.png")
+	file2 := filepath.Join(dir, "photo2.png")
+	if err := os.WriteFile(file1, []byte("png1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file2, []byte("png2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("terminal holds clipboard restore for 1200ms and spaces back-to-back drops", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			desk := &pasteFileFakeDesktop{
+				fakeDesktop: fakeDesktop{
+					app:    domain.ActiveAppContext{ProcessID: 42, BundleID: "dev.herdr.app"},
+					access: domain.PermissionGranted,
+					board: clipboardSnapshot{
+						change: 1,
+						items:  [][]clipboardFlavor{{{kind: plainTextType, data: []byte("ORIGINAL")}}},
+					},
+				},
+			}
+			b := &bridge{
+				platform:   func() (desktop, error) { return desk, nil },
+				pasteDelay: 250 * time.Millisecond,
+			}
+
+			if err := b.PasteFile(context.Background(), file1, "image/png"); err != nil {
+				t.Fatalf("first PasteFile failed: %v", err)
+			}
+			// Simulate rapid second drop 40ms later.
+			time.Sleep(40 * time.Millisecond)
+			if err := b.PasteFile(context.Background(), file2, "image/png"); err != nil {
+				t.Fatalf("second PasteFile failed: %v", err)
+			}
+			if len(desk.writeTimes) != 2 || len(desk.pasteTimes) != 2 {
+				t.Fatalf("expected 2 file writes and 2 pastes, got writes=%d pastes=%d", len(desk.writeTimes), len(desk.pasteTimes))
+			}
+			if spacing := desk.writeTimes[1].Sub(desk.pasteTimes[0]); spacing < defaultTerminalFilePasteSpacing {
+				t.Fatalf("terminal back-to-back PasteFile spacing = %v, want >= %v", spacing, defaultTerminalFilePasteSpacing)
+			}
+
+			// Must NOT restore at 600ms or 1199ms after second paste.
+			time.Sleep(600 * time.Millisecond)
+			synctest.Wait()
+			b.inject.Lock()
+			r600 := desk.restoreCalls
+			b.inject.Unlock()
+			if r600 != 0 {
+				t.Fatalf("terminal PasteFile restored too early at 600ms (calls=%d)", r600)
+			}
+
+			time.Sleep(599 * time.Millisecond) // total 1199ms
+			synctest.Wait()
+			b.inject.Lock()
+			r1199 := desk.restoreCalls
+			b.inject.Unlock()
+			if r1199 != 0 {
+				t.Fatalf("terminal PasteFile restored too early at 1199ms (calls=%d)", r1199)
+			}
+
+			// Must restore ORIGINAL clipboard at 1200ms.
+			time.Sleep(1 * time.Millisecond)
+			synctest.Wait()
+			b.inject.Lock()
+			r1200 := desk.restoreCalls
+			restored := string(desk.board.items[0][0].data)
+			b.inject.Unlock()
+			if r1200 != 1 || restored != "ORIGINAL" {
+				t.Fatalf("expected restore to ORIGINAL at 1200ms, got calls=%d text=%q", r1200, restored)
+			}
+		})
+	})
+
+	t.Run("non-terminal keeps 600ms restore delay and zero spacing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			desk := &pasteFileFakeDesktop{
+				fakeDesktop: fakeDesktop{
+					app:    domain.ActiveAppContext{ProcessID: 42, BundleID: "com.apple.Notes"},
+					access: domain.PermissionGranted,
+					board: clipboardSnapshot{
+						change: 1,
+						items:  [][]clipboardFlavor{{{kind: plainTextType, data: []byte("ORIGINAL")}}},
+					},
+				},
+			}
+			b := &bridge{
+				platform:   func() (desktop, error) { return desk, nil },
+				pasteDelay: 250 * time.Millisecond,
+			}
+
+			if err := b.PasteFile(context.Background(), file1, "image/png"); err != nil {
+				t.Fatalf("first PasteFile failed: %v", err)
+			}
+			if err := b.PasteFile(context.Background(), file2, "image/png"); err != nil {
+				t.Fatalf("second PasteFile failed: %v", err)
+			}
+			if spacing := desk.writeTimes[1].Sub(desk.pasteTimes[0]); spacing != 0 {
+				t.Fatalf("non-terminal PasteFile spacing = %v, want 0", spacing)
+			}
+
+			time.Sleep(599 * time.Millisecond)
+			synctest.Wait()
+			b.inject.Lock()
+			r599 := desk.restoreCalls
+			b.inject.Unlock()
+			if r599 != 0 {
+				t.Fatalf("non-terminal PasteFile restored too early at 599ms (calls=%d)", r599)
+			}
+
+			time.Sleep(1 * time.Millisecond) // total 600ms
+			synctest.Wait()
+			b.inject.Lock()
+			r600 := desk.restoreCalls
+			restored := string(desk.board.items[0][0].data)
+			b.inject.Unlock()
+			if r600 != 1 || restored != "ORIGINAL" {
+				t.Fatalf("expected non-terminal restore to ORIGINAL at 600ms, got calls=%d text=%q", r600, restored)
+			}
+		})
+	})
 }

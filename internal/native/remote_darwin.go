@@ -832,6 +832,51 @@ func (b *bridge) TypeRemoteText(ctx context.Context, text string) error {
 	return desk.typeRemoteText(ctx, text)
 }
 
+const defaultFilePasteRestoreWait = 600 * time.Millisecond
+
+type fileClipboardDesktop interface {
+	desktop
+	clipboardWriteFile(path, mime string, expected *int) (*int, error)
+}
+
+type frontmostBundleReader interface {
+	frontmostBundleID() string
+}
+
+func (d *macDesktop) frontmostBundleID() string {
+	defer autoreleasePool()()
+	app := send[objc.ID](workspace(), "frontmostApplication")
+	if app == 0 {
+		return ""
+	}
+	return goString(send[objc.ID](app, "bundleIdentifier"))
+}
+
+func (b *bridge) filePasteDesktop(ctx context.Context) (fileClipboardDesktop, error) {
+	backend, err := b.backend(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if desk, ok := backend.(*macDesktop); ok {
+		if !desk.api.axTrusted() {
+			desk.mouse.mu.Lock()
+			desk.mouse.leftDown, desk.mouse.rightDown = false, false
+			desk.mouse.mu.Unlock()
+			desk.clearHeldModifiers()
+			return nil, domain.ErrPermissionRequired
+		}
+		return desk, nil
+	}
+	desk, ok := backend.(fileClipboardDesktop)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	if desk.permission(domain.PermissionAccessibility) != domain.PermissionGranted {
+		return nil, domain.ErrPermissionRequired
+	}
+	return desk, nil
+}
+
 func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	if path == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
 		return errRemote
@@ -845,12 +890,29 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	b.inject.Lock()
 	defer b.inject.Unlock()
 
-	desk, err := b.remote(ctx)
+	desk, err := b.filePasteDesktop(ctx)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	var bundleID string
+	if reader, ok := desk.(frontmostBundleReader); ok {
+		bundleID = reader.frontmostBundleID()
+	} else if app, appErr := desk.activeApp(false); appErr == nil {
+		bundleID = app.BundleID
+	}
+	isTerminal := isTerminalAllowlistBundle(bundleID)
+
+	if isTerminal && !b.lastFilePasteAt.IsZero() {
+		spacing := b.getTerminalFilePasteSpacing()
+		if rem := spacing - b.now().Sub(b.lastFilePasteAt); rem > 0 {
+			if !b.sleepCtx(ctx, rem) {
+				return ctx.Err()
+			}
+		}
 	}
 
 	snapshot, err := desk.clipboardSnapshot()
@@ -872,7 +934,10 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 			if err != nil {
 				err = errors.Join(err, desk.clipboardRestore(snapshot, *change))
 			} else {
-				delay := max(b.pasteDelay, 600*time.Millisecond)
+				delay := max(b.pasteDelay, defaultFilePasteRestoreWait)
+				if isTerminal {
+					delay = max(delay, b.getTerminalImageRestoreWait())
+				}
 				b.scheduleClipboardRestoreAfter(desk, snapshot, *change, delay)
 			}
 		}()
@@ -883,7 +948,13 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return desk.paste(0)
+	if err := desk.paste(0); err != nil {
+		return err
+	}
+	if isTerminal {
+		b.lastFilePasteAt = b.now()
+	}
+	return nil
 }
 
 // macOS IOKit/hidsystem/ev_keymap.h NX_KEYTYPE_* constants for
