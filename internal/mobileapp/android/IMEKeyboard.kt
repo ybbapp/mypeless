@@ -773,6 +773,7 @@ internal class KeyboardSurface(
                 leftKey.label = ""
                 leftKey.highlighted = shift
             }
+            layoutKeyRects()
             updateCaseInPlace()
         }
     }
@@ -1098,7 +1099,12 @@ internal class KeyboardSurface(
                 val firstLetter = rowKeys[1]
                 val lastLetter = rowKeys[rowKeys.lastIndex - 1]
                 val rightFn = rowKeys.last()
-                if (firstLetter.kind == KeyKind.CHAR && leftFn.control) {
+                if (firstLetter.kind == KeyKind.CHAR &&
+                    IMEKeyboardLayoutSpec.shouldExpandRow2LeftLetter(
+                        leftIsControl = leftFn.control,
+                        leftIsApostrophe = leftFn.kind == KeyKind.APOSTROPHE
+                    )
+                ) {
                     leftFn.hitRect.right -= expandTolerance
                     firstLetter.hitRect.left -= expandTolerance
                 }
@@ -1135,6 +1141,15 @@ internal class KeyboardSurface(
         if (keys.isEmpty() || width <= 0 || height <= 0) return null
         val clampedX = x.coerceIn(0f, width - 0.5f)
         val clampedY = y.coerceIn(0f, height - 0.5f)
+
+        // Key-face invariant: any tap directly inside a keycap's visualRect ALWAYS hits that key
+        // with zero thumb Y bias and zero pinyin continuation bias.
+        for (key in keys) {
+            if (key.visualRect.contains(clampedX, clampedY)) {
+                return key
+            }
+        }
+
         var hit: KeySpec? = null
         for (key in keys) {
             if (key.hitRect.contains(clampedX, clampedY)) {
@@ -1142,25 +1157,81 @@ internal class KeyboardSurface(
                 break
             }
         }
-        if (hit != null) {
-            // Smooth inter-key gap attribution inside letter rows: when tapping the visual gap
-            // outside visualRect between adjacent letters on the same row, resolve to nearest center.
-            if (page == KeyboardPage.LETTERS && hit.row in 0..2 && hit.isChar && !hit.visualRect.contains(clampedX, clampedY)) {
-                var best = hit
-                var bestDist = abs(hit.visualRect.centerX() - clampedX)
-                for (k in keys) {
-                    if (k.row == hit.row && k.isChar) {
-                        val d = abs(k.visualRect.centerX() - clampedX)
-                        if (d < bestDist) {
-                            bestDist = d
-                            best = k
+
+        // Preserve one-handed side rail gaps cleanly without snapping across to letter keys.
+        if (hit != null && hit.row == -1) return hit
+
+        if (page == KeyboardPage.LETTERS) {
+            // Preserve Row 1 outer 5% indent margins for `a` and `l` when vertically aligned with Row 1.
+            if (hit != null && hit.row == 1 && hit.isChar &&
+                clampedY >= hit.visualRect.top && clampedY <= hit.visualRect.bottom &&
+                (clampedX < hit.visualRect.left || clampedX > hit.visualRect.right)
+            ) {
+                return hit
+            }
+
+            // Inter-key visual gap: apply -2.0dp thumb parallax Y bias + 2D distance to visualRect.
+            val density = resources.displayMetrics.density
+            val adjY = (clampedY + keyboard.dpf(IMEKeyboardLayoutSpec.THUMB_Y_BIAS_DP)).coerceIn(0f, height - 0.5f)
+            var geomBest: KeySpec? = null
+            var geomBestDist = Float.MAX_VALUE
+            var geomBestCenterDist = Float.MAX_VALUE
+            for (k in keys) {
+                if (k.row !in 0..3) continue
+                val r = k.visualRect
+                val d = IMEKeyboardLayoutSpec.distanceToRect(clampedX, adjY, r.left, r.top, r.right, r.bottom)
+                val cd = hypot((clampedX - r.centerX()).toDouble(), (adjY - r.centerY()).toDouble()).toFloat()
+                if (d < geomBestDist - 0.001f || (abs(d - geomBestDist) <= 0.001f && cd < geomBestCenterDist)) {
+                    geomBestDist = d
+                    geomBestCenterDist = cd
+                    geomBest = k
+                }
+            }
+
+            // Apply -4.5dp Mandarin pinyin continuation weighting strictly inside letter-to-letter gaps.
+            if (geomBest != null && geomBest.row in 0..2 && geomBest.kind == KeyKind.CHAR &&
+                ime.imeSession.chinese && geomBest.value.length == 1
+            ) {
+                val mask = PinyinContinuationSpec.validContinuationMask(ime.imeSession.raw)
+                if (mask != 0) {
+                    val maxCandidateDist = geomBestDist + IMEKeyboardLayoutSpec.PINYIN_GAP_BIAS_DP * density + 2f * density
+                    var weightedBest = geomBest
+                    var weightedBestScore = IMEKeyboardLayoutSpec.effectiveGapDistance(
+                        rawDistPx = geomBestDist,
+                        letter = geomBest.value[0],
+                        chinesePinyinActive = true,
+                        continuationMask = mask,
+                        density = density
+                    )
+                    var weightedBestCenterDist = geomBestCenterDist
+                    for (k in keys) {
+                        if (k.row !in 0..2 || k.kind != KeyKind.CHAR || k.value.length != 1) continue
+                        val r = k.visualRect
+                        val d = IMEKeyboardLayoutSpec.distanceToRect(clampedX, adjY, r.left, r.top, r.right, r.bottom)
+                        if (d > maxCandidateDist) continue
+                        val score = IMEKeyboardLayoutSpec.effectiveGapDistance(
+                            rawDistPx = d,
+                            letter = k.value[0],
+                            chinesePinyinActive = true,
+                            continuationMask = mask,
+                            density = density
+                        )
+                        val cd = hypot((clampedX - r.centerX()).toDouble(), (adjY - r.centerY()).toDouble()).toFloat()
+                        if (score < weightedBestScore - 0.001f ||
+                            (abs(score - weightedBestScore) <= 0.001f && cd < weightedBestCenterDist)
+                        ) {
+                            weightedBestScore = score
+                            weightedBestCenterDist = cd
+                            weightedBest = k
                         }
                     }
+                    return weightedBest
                 }
-                return best
             }
-            return hit
+            if (geomBest != null) return geomBest
         }
+
+        if (hit != null) return hit
         // Same-row nearest-key fallback within the active span so seam taps never drop.
         val rowH = ((height - keyboard.bodyBottomPad).coerceAtLeast(1)).toFloat() / 4f
         val rowIdx = (clampedY / rowH).toInt().coerceIn(0, 3)
@@ -1168,31 +1239,30 @@ internal class KeyboardSurface(
             .minByOrNull { abs(it.hitRect.centerX() - clampedX) }
     }
 
-    private fun shouldSuppressFastTypingSwitch(key: KeySpec, x: Float, y: Float, nowMs: Long): Boolean {
+    /**
+     * Zero-silent-drop guard for bottom-row `123` / `中⇄英` immediately after a letter key.
+     * Any tap inside `key.visualRect` ALWAYS fires immediately; only a composing tap strictly
+     * inside the top visual gap within 70ms redirects upward to the Row 2 character key
+     * directly above (falling back to [key] when that slot is not a character key).
+     */
+    private fun resolveFastTypingSwitchKey(key: KeySpec, x: Float, y: Float, nowMs: Long): KeySpec {
         val isPageSwitch = page == KeyboardPage.LETTERS &&
             (key.kind == KeyKind.PAGE_NUMBERS || key.kind == KeyKind.PAGE_SYMBOLS)
         val isSwitch = key.kind == KeyKind.LANG_TOGGLE || isPageSwitch
-        if (!isSwitch) return false
+        if (!isSwitch) return key
         val elapsed = if (lastLetterKeyMs > 0L) nowMs - lastLetterKeyMs else Long.MAX_VALUE
-        // Tightened 75ms window suppressing only extreme inner/top edges so deliberate quick switches never drop.
-        if (elapsed !in 0L until 75L) return false
-        val r = key.hitRect
-        if (r.width() <= 0f || r.height() <= 0f) return false
-        val nx = (x - r.left) / r.width()
-        val ny = (y - r.top) / r.height()
-        val composing = ime.imeSession.composing
-        val topLimit = if (composing) 0.12f else 0.08f
-        val sideLimit = if (composing) 0.08f else 0.06f
-        val nearLeft = !isPageSwitch && nx < sideLimit
-        val nearRight = nx > 1f - sideLimit
-        if (!nearLeft && !nearRight && ny >= topLimit) return false
-        return IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(
-            elapsedSinceLetterMs = elapsed,
-            composing = composing,
-            nx = nx,
-            ny = ny,
-            isLeftEdgeKey = isPageSwitch
-        )
+        if (!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(
+                elapsedSinceLetterMs = elapsed,
+                composing = ime.imeSession.composing,
+                y = y,
+                visualTop = key.visualRect.top
+            )
+        ) {
+            return key
+        }
+        val row2Above = keys.firstOrNull { it.row == 2 && x >= it.hitRect.left && x < it.hitRect.right }
+            ?: keys.filter { it.row == 2 }.minByOrNull { abs(it.hitRect.centerX() - x) }
+        return if (row2Above != null && row2Above.kind == KeyKind.CHAR) row2Above else key
     }
 
     private fun activeCompoundSwipeTrack(key: KeySpec): PointerTrack? {
@@ -1262,10 +1332,8 @@ internal class KeyboardSurface(
                 val y = event.getY(actionIndex)
                 val downNowMs = SystemClock.uptimeMillis()
                 if (trackpadActive) return true // Ignore secondary fingers while gliding cursor
-                val key = hitTest(x, y) ?: return true
-                if (shouldSuppressFastTypingSwitch(key, x, y, downNowMs)) {
-                    return true
-                }
+                val rawHit = hitTest(x, y) ?: return true
+                val key = resolveFastTypingSwitchKey(rawHit, x, y, downNowMs)
 
                 // Two-finger Rollover: snapshot and commit held char/punct/space/Shift keys in press order (seq)
                 // so fast alternating thumbs and chorded Shift+letter never drop or reorder keys.
@@ -1354,7 +1422,7 @@ internal class KeyboardSurface(
                 }
                 val cancelTop = -keyboard.dpf(24f)
                 val cancelBottom = height + keyboard.dpf(16f)
-                val cancelSide = keyboard.dpf(18f)
+                val cancelSide = keyboard.dpf(IMEKeyboardLayoutSpec.CHAR_CANCEL_SIDE_DP)
                 val holdSlop = keyboard.dpf(12f)
                 val keySlop = keyboard.dpf(14f)
                 val deleteSlop = keyboard.dpf(18f)
@@ -1454,9 +1522,23 @@ internal class KeyboardSurface(
                             continue
                         }
                         val hovered = hitTest(x, y)
-                        if (hovered != null && hovered.isChar) {
-                            if (hovered !== track.currentKey) {
-                                startKeyTrail(track.currentKey)
+                        if (hovered != null && hovered.isChar && hovered !== track.currentKey) {
+                            val current = track.currentKey
+                            val shouldSwitch = current == null || IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+                                stillOnStartKey = current === track.startKey,
+                                downX = track.downX,
+                                downY = track.downY,
+                                curX = x,
+                                curY = y,
+                                startKeyWidthPx = track.startKey.visualRect.width(),
+                                currentCenterX = current.visualRect.centerX(),
+                                currentCenterY = current.visualRect.centerY(),
+                                nextCenterX = hovered.visualRect.centerX(),
+                                nextCenterY = hovered.visualRect.centerY(),
+                                density = density
+                            )
+                            if (shouldSwitch) {
+                                startKeyTrail(current)
                                 keyReleaseTimes.remove(hovered.id)
                                 track.currentKey = hovered
                                 if (hovered.showsPopup) {

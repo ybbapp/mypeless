@@ -3,7 +3,7 @@ package dev.mygo
 import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -54,6 +54,9 @@ internal class EmbeddedKeyboardController(
     private var candidateExpanded = false
     private var imeInsets = ImeInsets(0, 0, 0)
     private var lastReportedHeightDp = -1.0
+    private val touchScreenLoc = IntArray(2)
+    private var touchXs = FloatArray(4)
+    private var touchYs = FloatArray(4)
 
     private val decodeLock = Any()
     private data class DecodeJob(
@@ -132,10 +135,45 @@ internal class EmbeddedKeyboardController(
 
     fun ownsTouch(event: MotionEvent): Boolean {
         val view = wrapper ?: return false
-        if (!visible || view.visibility != View.VISIBLE) return false
-        val rect = Rect()
-        if (!view.getGlobalVisibleRect(rect)) return false
-        return rect.contains(event.rawX.toInt(), event.rawY.toInt())
+        if (!visible || view.visibility != View.VISIBLE || !view.isShown) return false
+        val w = view.width
+        val h = view.height
+        if (w <= 0 || h <= 0) return false
+        val count = event.pointerCount
+        if (count <= 0) return false
+        view.getLocationOnScreen(touchScreenLoc)
+        val left = touchScreenLoc[0].toFloat()
+        val top = touchScreenLoc[1].toFloat()
+        val right = left + w.toFloat()
+        val bottom = top + h.toFloat()
+        if (touchXs.size < count) {
+            touchXs = FloatArray(count)
+            touchYs = FloatArray(count)
+        }
+        val useApi29Raw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val rawX0 = if (useApi29Raw) 0f else event.rawX
+        val rawY0 = if (useApi29Raw) 0f else event.rawY
+        val localX0 = if (useApi29Raw) 0f else event.x
+        val localY0 = if (useApi29Raw) 0f else event.y
+        for (i in 0 until count) {
+            if (useApi29Raw) {
+                touchXs[i] = event.getRawX(i)
+                touchYs[i] = event.getRawY(i)
+            } else {
+                touchXs[i] = IMELayoutSpec.computeRawPointerCoord(rawX0, localX0, event.getX(i))
+                touchYs[i] = IMELayoutSpec.computeRawPointerCoord(rawY0, localY0, event.getY(i))
+            }
+        }
+        return IMELayoutSpec.containsAnyPointer(
+            rectLeft = left,
+            rectTop = top,
+            rectRight = right,
+            rectBottom = bottom,
+            actionIndex = event.actionIndex,
+            pointerXs = touchXs,
+            pointerYs = touchYs,
+            pointerCount = count
+        )
     }
 
     fun show(args: JSONObject) {
