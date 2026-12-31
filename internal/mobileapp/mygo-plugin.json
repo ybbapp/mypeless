@@ -9,6 +9,8 @@
         "ios/MypelessKeyboard/InputFieldProfile.swift",
         "ios/MypelessKeyboard/MypelessGlyphs.swift",
         "ios/MypelessKeyboard/KeyPopupView.swift",
+        "ios/MypelessKeyboard/TopStripView.swift",
+        "ios/MypelessKeyboard/DrawerPanelView.swift",
         "ios/MypelessKeyboard/CandidateBar.swift",
         "ios/MypelessKeyboard/CandidateGridPanel.swift",
         "ios/MypelessKeyboard/KeyboardGrid.swift",
