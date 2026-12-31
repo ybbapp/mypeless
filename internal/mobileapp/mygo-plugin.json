@@ -18,6 +18,7 @@
         "ios/MypelessKeyboard/PinyinDecoder.swift",
         "ios/MypelessKeyboard/PinyinSession.swift",
         "ios/MypelessKeyboard/SharedPinyinWorker.swift",
+        "ios/MypelessKeyboard/AIPredictController.swift",
         "ios/MypelessKeyboard/EnglishSuggestions.swift",
         "ios/MypelessKeyboard/SupplementaryLexicon.swift",
         "ios/MypelessLiveActivity/MypelessActivityAttributes.swift"

@@ -1086,6 +1086,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         for (k, v) in prefs {
             if k == "keyboardHeight" {
                 current[k] = Self.normalizeKeyboardHeight(v) ?? "standard"
+            } else if k == "aiCandidateEnabled", let enabled = v as? Bool {
+                current[k] = enabled
             } else {
                 current[k] = v
             }
@@ -1099,6 +1101,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             if let height = Self.normalizeKeyboardHeight(current["keyboardHeight"]) {
                 suite.set(height, forKey: "keyboardHeight")
             }
+            if let aiEnabled = current["aiCandidateEnabled"] as? Bool {
+                suite.set(aiEnabled, forKey: "aiCandidateEnabled")
+            }
+        }
+        if prefs["aiCandidateEnabled"] != nil {
+            IMEStore.notifyConfigUpdated()
         }
     }
 
@@ -1118,7 +1126,55 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             prefs["keyboardHeight"] = fromGroup
         }
         prefs["keyboardHeight"] = Self.normalizeKeyboardHeight(prefs["keyboardHeight"]) ?? "standard"
+        if prefs["aiCandidateEnabled"] == nil, let suite,
+           suite.object(forKey: "aiCandidateEnabled") != nil {
+            prefs["aiCandidateEnabled"] = suite.bool(forKey: "aiCandidateEnabled")
+        }
+        if prefs["aiCandidateEnabled"] == nil {
+            prefs["aiCandidateEnabled"] = true
+        }
         return prefs
+    }
+
+    private func buildIMEDictStatus(syncingOverride: Bool? = nil) async -> [String: Any] {
+        let syncing: Bool
+        if let syncingOverride {
+            syncing = syncingOverride
+        } else {
+            syncing = await MainActor.run { self.embeddedKeyboard }.isDictSyncing()
+        }
+        let bundledBaseURL = PinyinWorker.resolveAppexBundle().url(forResource: "base-zh", withExtension: "pack")
+        let unsyncedLocal: Int = await withCheckedContinuation { cont in
+            lexiconQueue.async { [weak self] in
+                cont.resume(returning: self?.lexiconStore().unsyncedWordCount() ?? 0)
+            }
+        }
+        return await withCheckedContinuation { cont in
+            IMEPackStore.writer.async {
+                if let store = try? IMEPackStore() {
+                    cont.resume(returning: store.dictStatusSnapshot(
+                        bundledBaseZhURL: bundledBaseURL,
+                        unsyncedLocalCount: unsyncedLocal,
+                        syncing: syncing
+                    ))
+                } else {
+                    cont.resume(returning: [
+                        "tier": "seed",
+                        "version": "seed",
+                        "wordCountEstimate": 20_000,
+                        "lmInstalled": false,
+                        "lmVersion": "",
+                        "personalCount": unsyncedLocal,
+                        "domainCount": 0,
+                        "domainNames": [String](),
+                        "syncing": syncing,
+                        "lastSyncAt": Int64(0),
+                        "lastSyncSource": "seed",
+                        "lastError": ""
+                    ])
+                }
+            }
+        }
     }
 
     private func cancelBridgeWindowWait() {
@@ -1360,10 +1416,14 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 let pixelLongEdge = Int(max(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height))
                 reply(.success(["zeroCopy": true, "maxRefreshHz": UIScreen.main.maximumFramesPerSecond, "hevcMain10": false, "hevcMain444": false, "pixelLongEdge": pixelLongEdge]))
             case "applyIMEPack", "imePackState":
-                IMEPackStore.writer.async {
+                IMEPackStore.writer.async { [weak self] in
                     do {
                         let store = try IMEPackStore()
                         let state = try store.call(method == "imePackState" ? nil : args)
+                        if method == "applyIMEPack" {
+                            IMEPackStore.postBasePacksUpdatedNotification()
+                            self?.embeddedKeyboard.refreshExternalPacks()
+                        }
                         reply(.success(state))
                     } catch MPYError.tooLarge {
                         reply(.failure(PluginFailure("too_large", "共享钥匙串个人词包上限为 48 KiB，已停用个人词库")))
@@ -1373,6 +1433,57 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                         reply(.failure(PluginFailure("invalid")))
                     } catch {
                         reply(.failure(PluginFailure("unavailable", "个人词库未同步")))
+                    }
+                }
+                return
+            case "imeDictStatus":
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else {
+                        reply(.failure(PluginFailure("unavailable")))
+                        return
+                    }
+                    let snapshot = await self.buildIMEDictStatus()
+                    reply(.success(snapshot))
+                }
+                return
+            case "imeDictSyncNow":
+                let allowCloudFallback = (args["allowCloudFallback"] as? Bool) ?? true
+                let force = (args["force"] as? Bool) ?? true
+                let hostCfg = resolveHostConfig(preferredToken: nil)
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else {
+                        reply(.failure(PluginFailure("unavailable")))
+                        return
+                    }
+                    let initialSnapshot = await self.buildIMEDictStatus(syncingOverride: true)
+                    PluginHost.emit("remoteinput", "imeDictStatus", initialSnapshot)
+                    reply(.success(initialSnapshot))
+                    await MainActor.run {
+                        self.embeddedKeyboard.syncBasePacks(
+                            hostConfig: hostCfg,
+                            allowCloudFallback: allowCloudFallback,
+                            force: force
+                        ) { [weak self] in
+                            guard let self else { return }
+                            Task.detached(priority: .utility) {
+                                let finalSnapshot = await self.buildIMEDictStatus(syncingOverride: false)
+                                PluginHost.emit("remoteinput", "imeDictStatus", finalSnapshot)
+                            }
+                        }
+                    }
+                }
+                return
+            case "imeSyncUserDomains":
+                let hostCfg = resolveHostConfig(preferredToken: nil)
+                embeddedKeyboard.syncUserDomains(hostConfig: hostCfg) { [weak self] in
+                    guard let self else {
+                        reply(.success(nil))
+                        return
+                    }
+                    Task.detached(priority: .utility) {
+                        let finalSnapshot = await self.buildIMEDictStatus()
+                        PluginHost.emit("remoteinput", "imeDictStatus", finalSnapshot)
+                        reply(.success(finalSnapshot))
                     }
                 }
                 return
@@ -2926,6 +3037,7 @@ private final class HostVoiceBridge {
         text: String? = nil,
         audio: Data? = nil,
         audioPath: String? = nil,
+        extraFields: [String: Any] = [:],
         onEvent: @escaping (IMEStreamEvent) -> Void,
         onDone: @escaping (IMEStreamResult?, String?) -> Void
     ) {
@@ -2936,6 +3048,9 @@ private final class HostVoiceBridge {
             "appName": "Mypeless Keyboard",
             "deviceName": mypelessDeviceName()
         ]
+        for (k, v) in extraFields {
+            payload[k] = v
+        }
         if let text { payload["text"] = text }
         if let audioPath, !audioPath.isEmpty {
             payload["audioPath"] = audioPath
@@ -2969,6 +3084,44 @@ private final class HostVoiceBridge {
                 guard self.owner?.canProxyCompute == true else {
                     IMEStore.removeTempProxyAudio(audioPath)
                     self.publishProxyState(["id": id, "type": "result", "ok": false, "error": "host_offline"])
+                    return
+                }
+                if op == "ime_predict" {
+                    var extra = [String: Any]()
+                    if let rawPinyin = req["rawPinyin"] as? String { extra["rawPinyin"] = rawPinyin }
+                    if let selectedPrefix = req["selectedPrefix"] as? String { extra["selectedPrefix"] = selectedPrefix }
+                    if let topLocal = req["topLocal"] as? [String] { extra["topLocal"] = topLocal }
+                    if let contextBefore = req["contextBefore"] as? String { extra["contextBefore"] = contextBefore }
+                    if let hostId = req["hostId"] as? String { extra["hostId"] = hostId }
+                    self.sendComputeProxy(
+                        id: id,
+                        op: "ime_predict",
+                        extraFields: extra,
+                        onEvent: { _ in },
+                        onDone: { [weak self] result, err in
+                            guard let self else { return }
+                            if let result,
+                               let candidates = result.rawJSON["candidates"] as? [[String: Any]],
+                               !candidates.isEmpty {
+                                let latencyMs = (result.rawJSON["latencyMs"] as? Int)
+                                    ?? (result.rawJSON["latencyMs"] as? NSNumber)?.intValue ?? 0
+                                self.publishProxyState([
+                                    "id": id,
+                                    "type": "result",
+                                    "ok": true,
+                                    "candidates": candidates,
+                                    "latencyMs": latencyMs
+                                ])
+                            } else {
+                                self.publishProxyState([
+                                    "id": id,
+                                    "type": "result",
+                                    "ok": false,
+                                    "error": err ?? "no_candidate"
+                                ])
+                            }
+                        }
+                    )
                     return
                 }
                 // Immediate ack so the keyboard knows the host is alive within 300ms.
