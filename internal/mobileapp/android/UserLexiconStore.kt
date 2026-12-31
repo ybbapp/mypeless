@@ -598,6 +598,12 @@ internal class UserLexiconStore(root: File) {
         return result.toList()
     }
 
+    /** O(1) lock-free count of locally learned words. */
+    fun wordCount(): Int = snapshot.words.size
+
+    /** Count of locally learned words not yet synced to desktop personal-ime.pack. */
+    fun unsyncedWordCount(): Int = snapshot.words.values.count { it.syncedCount == 0 }
+
     /** Lock-free bigram association lookup against the latest immutable snapshot. */
     fun associations(after: String, limit: Int): List<String> {
         if (limit <= 0) return emptyList()

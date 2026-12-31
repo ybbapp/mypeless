@@ -8,7 +8,8 @@ internal data class Candidate(
     val last: String,
     val generation: Long,
     val baseID: Int = -1,
-    val personalID: Int = -1
+    val personalID: Int = -1,
+    val isAI: Boolean = false
 )
 
 internal class PinyinDecoder(
@@ -16,7 +17,8 @@ internal class PinyinDecoder(
     private val personal: PinyinPack?,
     private val domains: List<PinyinPack> = emptyList(),
     private val english: PinyinPack? = null,
-    private val assoc: AssocPack? = null
+    private val assoc: AssocPack? = null,
+    private val lm: LanguageModelPack? = null
 ) {
     private data class Entry(
         val text: String,
@@ -46,6 +48,98 @@ internal class PinyinDecoder(
 
     private val order = compareByDescending<Path> { it.score }.thenBy { it.count }
         .thenComparator { a, b -> compareUTF8(a.text, b.text) }
+
+    /**
+     * Per-`decode()` ephemeral LM lookup cache (`lmIDCache` + `lm2Cache`) so each
+     * unique word and bigram is queried from the mmap'd `LanguageModelPack` at most once.
+     */
+    private class LmScorer(private val lm: LanguageModelPack) {
+        private val idCache = HashMap<String, Int>(64)
+        private val score2Cache = HashMap<Long, Int>(128)
+
+        fun wordID(text: String): Int {
+            if (text.isEmpty()) return -1
+            return idCache.getOrPut(text) { lm.wordID(text) }
+        }
+
+        private fun score2Q(w1: Int, w2: Int): Int {
+            val key = (w1.toLong() shl 32) or (w2.toLong() and 0xFFFFFFFFL)
+            return score2Cache.getOrPut(key) { lm.score2Q(w1, w2) }
+        }
+
+        fun transitionBoost(from: String, to: String): Int {
+            if (from.isEmpty() || to.isEmpty()) return 0
+            val w1 = wordID(from)
+            if (w1 < 0) return 0
+            val w2 = wordID(to)
+            if (w2 < 0) return 0
+            return LanguageModelPack.transitionBoostForScore2Q(score2Q(w1, w2))
+        }
+
+        fun trigramDelta(prev2: String, prev1: String, cur: String): Int {
+            if (prev2.isEmpty() || prev1.isEmpty() || cur.isEmpty()) return 0
+            val w1 = wordID(prev2)
+            if (w1 < 0) return 0
+            val w2 = wordID(prev1)
+            if (w2 < 0) return 0
+            val w3 = wordID(cur)
+            if (w3 < 0) return 0
+            val s2 = score2Q(w2, w3)
+            val s3 = lm.score3QWithScore2Q(w1, w2, w3, s2)
+            return LanguageModelPack.trigramDeltaForDiff(s3 - s2)
+        }
+    }
+
+    /**
+     * Inserts [candidate] into a Viterbi column preserving up to the top-2 best histories
+     * (distinct `previous?.last`) per `candidate.last` so inline 3-gram scoring retains
+     * competing 2-word contexts without beam explosion.
+     */
+    private fun insertBeamPath(column: MutableMap<String, MutableList<Path>>, candidate: Path) {
+        val bucket = column.getOrPut(candidate.last) { ArrayList(2) }
+        val prevLast = candidate.previous?.last.orEmpty()
+        for (i in bucket.indices) {
+            val existing = bucket[i]
+            if (existing.previous?.last.orEmpty() == prevLast) {
+                if (order.compare(candidate, existing) < 0) {
+                    bucket[i] = candidate
+                    if (bucket.size == 2 && order.compare(bucket[1], bucket[0]) < 0) {
+                        val tmp = bucket[0]
+                        bucket[0] = bucket[1]
+                        bucket[1] = tmp
+                    }
+                }
+                return
+            }
+        }
+        if (bucket.size < 2) {
+            bucket.add(candidate)
+            if (bucket.size == 2 && order.compare(bucket[1], bucket[0]) < 0) {
+                val tmp = bucket[0]
+                bucket[0] = bucket[1]
+                bucket[1] = tmp
+            }
+            return
+        }
+        if (order.compare(candidate, bucket[1]) < 0) {
+            bucket[1] = candidate
+            if (order.compare(bucket[1], bucket[0]) < 0) {
+                val tmp = bucket[0]
+                bucket[0] = bucket[1]
+                bucket[1] = tmp
+            }
+        }
+    }
+
+    private fun extractBeam(column: Map<String, List<Path>>, width: Int): List<Path> {
+        if (column.isEmpty()) return emptyList()
+        val all = ArrayList<Path>(column.size * 2)
+        for (bucket in column.values) {
+            all.addAll(bucket)
+        }
+        all.sortWith(order)
+        return if (all.size <= width) all else all.subList(0, width)
+    }
 
     private val mountedDomains = domains.take(4)
 
@@ -314,7 +408,8 @@ internal class PinyinDecoder(
     private fun viterbiChineseOnly(
         raw: String,
         previous: String,
-        transitions: MutableMap<String, Map<String, Int>>
+        transitions: MutableMap<String, Map<String, Int>>,
+        lmScorer: LmScorer? = null
     ): Path? {
         val n = raw.length
         if (n !in 1..40) return null
@@ -324,7 +419,10 @@ internal class PinyinDecoder(
             if (personal != null) add(personal to 0)
         }
         if (packs.isEmpty()) return null
-        fun weight(from: String, to: String): Int = transitions.getOrPut(from) { transitionMap(from) }[to] ?: 0
+        fun weight(from: String, to: String): Int {
+            val baseW = transitions.getOrPut(from) { transitionMap(from) }[to] ?: 0
+            return if (lmScorer == null) baseW else maxOf(baseW, lmScorer.transitionBoost(from, to))
+        }
         val paths = Array(n + 1) { HashMap<String, Path>() }
         paths[0][previous] = Path(null, previous, 0)
         for (start in 0 until n) {
@@ -357,7 +455,11 @@ internal class PinyinDecoder(
                 for (entry in entries) {
                     for (path in beam) {
                         val splitPenalty = if (path.count > 0) 768 else 0
-                        val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty
+                        val prev2 = if (path.count >= 1) path.previous?.last.orEmpty() else ""
+                        val delta3 = if (lmScorer != null && prev2.isNotEmpty()) {
+                            lmScorer.trigramDelta(prev2, path.last, entry.text)
+                        } else 0
+                        val score = path.score + entry.score + weight(path.last, entry.text) + delta3 - splitPenalty
                         val old = paths[end][entry.text]
                         if (old != null && old.score > score) continue
                         val cand = Path(path, entry.text, score, start, end, false)
@@ -375,7 +477,8 @@ internal class PinyinDecoder(
         previous: String,
         bestPath: Path?,
         hasPrefixCompletions: Boolean,
-        transitions: MutableMap<String, Map<String, Int>>
+        transitions: MutableMap<String, Map<String, Int>>,
+        lmScorer: LmScorer? = null
     ): List<RepairedSentence> {
         val n = raw.length
         if (n !in 4..32 || '\'' in raw) return emptyList()
@@ -483,7 +586,7 @@ internal class PinyinDecoder(
         for (v in unique) {
             if (viterbiUsed >= REPAIR_VITERBI_BUDGET) break
             viterbiUsed++
-            val p = viterbiChineseOnly(v.key, previous, transitions) ?: continue
+            val p = viterbiChineseOnly(v.key, previous, transitions, lmScorer) ?: continue
             if (p.count == 0) continue
             val text = p.text
             if (!containsHan(text) || text.length < 2) continue
@@ -518,7 +621,7 @@ internal class PinyinDecoder(
             for (pv in phon) {
                 if (viterbiUsed >= REPAIR_VITERBI_BUDGET) break
                 viterbiUsed++
-                val p = viterbiChineseOnly(pv.key, previous, transitions) ?: continue
+                val p = viterbiChineseOnly(pv.key, previous, transitions, lmScorer) ?: continue
                 if (p.count == 0 || p.count >= bestBrokenPath.count) continue
                 val text = p.text
                 if (!containsHan(text) || text.length < 2) continue
@@ -558,8 +661,12 @@ internal class PinyinDecoder(
         val reusableEnd = reusableSnap?.raw?.length ?: 0
 
         val transitions = mutableMapOf<String, Map<String, Int>>()
-        fun weight(from: String, to: String): Int = transitions.getOrPut(from) { transitionMap(from) }[to] ?: 0
-        val paths = Array(raw.length + 1) { mutableMapOf<String, Path>() }
+        val lmScorer = lm?.let(::LmScorer)
+        fun weight(from: String, to: String): Int {
+            val baseW = transitions.getOrPut(from) { transitionMap(from) }[to] ?: 0
+            return if (lmScorer == null) baseW else maxOf(baseW, lmScorer.transitionBoost(from, to))
+        }
+        val paths = Array(raw.length + 1) { HashMap<String, MutableList<Path>>() }
         val savedBeams = Array<List<Path>>(raw.length) { emptyList() }
         val zhAliveAt = BooleanArray(raw.length) { true }
         val enAliveAt = BooleanArray(raw.length) { english != null }
@@ -572,7 +679,7 @@ internal class PinyinDecoder(
             for (i in 0 until reusableEnd) {
                 savedBeams[i] = reusableSnap.beams[i]
                 for (p in reusableSnap.beams[i]) {
-                    paths[i][p.last] = p
+                    insertBeamPath(paths[i], p)
                 }
             }
             partial = reusableSnap.bestPrefix.map { it.copy(generation = generation) }
@@ -582,7 +689,7 @@ internal class PinyinDecoder(
             fallbackFirstSyllableLen = reusableSnap.fallbackFirstSyllableLen
             fallbackFirstSyllableChars = reusableSnap.fallbackFirstSyllableChars.map { it.copy(generation = generation) }
         } else {
-            paths[0][previous] = Path(null, previous, 0)
+            insertBeamPath(paths[0], Path(null, previous, 0))
         }
 
         val whole = mutableListOf<Candidate>()
@@ -596,13 +703,13 @@ internal class PinyinDecoder(
             val beam = if (reusableSnap != null && start < reusableEnd) {
                 savedBeams[start]
             } else {
-                val b = paths[start].values.sortedWith(order).take(8)
+                val b = extractBeam(paths[start], VITERBI_BEAM_WIDTH)
                 savedBeams[start] = b
                 b
             }
             paths[start].clear()
             if (raw[start] == '\'') {
-                beam.forEach { paths[start + 1][it.last] = it }
+                beam.forEach { insertBeamPath(paths[start + 1], it) }
                 continue
             }
             val startEnd: Int
@@ -714,11 +821,13 @@ internal class PinyinDecoder(
                         val midShortPenalty = if (isOneLetterMidShort) 576 else 0
                         for (path in beam) {
                             val splitPenalty = if (path.count > 0) 768 else 0
-                            val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty - midShortPenalty
-                            val old = paths[end][entry.text]
-                            if (old != null && old.score > score) continue
+                            val prev2 = if (path.count >= 1) path.previous?.last.orEmpty() else ""
+                            val delta3 = if (lmScorer != null && prev2.isNotEmpty()) {
+                                lmScorer.trigramDelta(prev2, path.last, entry.text)
+                            } else 0
+                            val score = path.score + entry.score + weight(path.last, entry.text) + delta3 - splitPenalty - midShortPenalty
                             val candidate = Path(path, entry.text, score, start, end, isMidShort)
-                            if (old == null || order.compare(candidate, old) < 0) paths[end][entry.text] = candidate
+                            insertBeamPath(paths[end], candidate)
                         }
                     }
                 }
@@ -726,15 +835,14 @@ internal class PinyinDecoder(
                     for (path in beam) {
                         val splitPenalty = if (path.count > 0) 768 else 0
                         val score = path.score + enSeg.score - splitPenalty
-                        val old = paths[end][enSeg.text]
-                        if (old != null && old.score > score) continue
                         val candidate = Path(path, enSeg.text, score)
-                        if (old == null || order.compare(candidate, old) < 0) paths[end][enSeg.text] = candidate
+                        insertBeamPath(paths[end], candidate)
                     }
                 }
             }
         }
-        val best = paths.last().values.filter { it.count > 0 }.minWithOrNull(order)
+        val finalPaths = paths.last().values.flatMap { it }.filter { it.count > 0 }.sortedWith(order)
+        val best = finalPaths.firstOrNull()
         if (targetFirstLen > 0 && firstSyllableChars.isEmpty()) {
             val firstSeg = raw.substring(0, targetFirstLen)
             if (firstSeg in VALID_PINYIN_SYLLABLES) {
@@ -820,13 +928,14 @@ internal class PinyinDecoder(
         val promoteFuzzy = !hasExactZhFull && fuzzy.isNotEmpty() && !blockedByHighFreqCompletion && (
             best == null ||
             (best.count >= 2 && fuzzy[0].score > best.score) ||
-            (best.count == 1 && !containsHan(best.text) && !hasUpperAscii(best.text) && fuzzy[0].score > best.score)
+            (best.count == 1 && !containsHan(best.text) && !hasUpperAscii(best.text) && fuzzy[0].score > best.score) ||
+            (best.count == 1 && containsHan(best.text) && fuzzy[0].score > best.score + 256)
         )
 
         val sentenceRepairs = if (pinned.isEmpty() && !hasExactZhFull && !hasExactBrandedEn && !promoteFuzzy &&
             '\'' !in raw && raw.length in 4..32 && (best == null || best.hasMidShort || best.count >= 2)
         ) {
-            repairSentence(raw, generation, previous, best, hasPrefixCompletions = whole.isNotEmpty(), transitions = transitions)
+            repairSentence(raw, generation, previous, best, hasPrefixCompletions = whole.isNotEmpty(), transitions = transitions, lmScorer = lmScorer)
         } else emptyList()
         val promoteSentenceRepair = sentenceRepairs.isNotEmpty() && (
             best == null || best.hasMidShort || sentenceRepairs[0].score > best.score
@@ -1008,6 +1117,7 @@ internal class PinyinDecoder(
     }
 
     companion object {
+        private const val VITERBI_BEAM_WIDTH = 10
         private const val FUZZY_TOTAL_PROBE_BUDGET = 24
         private const val REPAIR_VITERBI_BUDGET = 6
         private const val QWERTY_LEN_MIN = 4

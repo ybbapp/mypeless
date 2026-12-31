@@ -177,18 +177,24 @@ class RemoteInput : MyGoPlugin {
                 recommendations.add(IMEPackStore.DomainRecommendation(id, rev, bytes, sha, url))
             }
             packs.apply(op, source, epoch, recommendations = recommendations)
+            SharedPinyinEngine.notifyBasePacksUpdated()
             val saved = packs.recommendations()
             if (saved.isNotEmpty()) {
                 domainSyncQueue.execute { syncRecommendedDomainsOnWifi(saved) }
             }
             return
         }
-        if (op != "install") return packs.apply(op, source, epoch)
+        if (op != "install") {
+            packs.apply(op, source, epoch)
+            SharedPinyinEngine.notifyBasePacksUpdated()
+            return
+        }
         val data = args.getString("data")
         require(data.length <= (PinyinPack.PERSONAL_LIMIT + 2) / 3 * 4)
         val bytes = Base64.decode(data, Base64.NO_WRAP)
         require(Base64.encodeToString(bytes, Base64.NO_WRAP) == data)
         packs.apply(op, source, epoch, args.get("base") as Int, args.get("rev") as String, args.getString("sha"), bytes)
+        SharedPinyinEngine.notifyBasePacksUpdated()
     }
 
     private fun isOnWifi(): Boolean {
@@ -243,6 +249,7 @@ class RemoteInput : MyGoPlugin {
                     val bytes = out.toByteArray()
                     if (bytes.size.toLong() == rec.bytes) {
                         packs.installDomain(rec, bytes)
+                        SharedPinyinEngine.notifyBasePacksUpdated()
                     }
                 } finally {
                     conn.disconnect()
@@ -262,6 +269,60 @@ class RemoteInput : MyGoPlugin {
             .put("domains", domains)
     }
 
+    private fun readBundledSeedWordCount(): Int? = runCatching {
+        PluginHost.context.assets.open("ime/base-zh.pack").use { input ->
+            val head = ByteArray(32)
+            var read = 0
+            while (read < head.size) {
+                val n = input.read(head, read, head.size - read)
+                if (n <= 0) return@runCatching null
+                read += n
+            }
+            IMEPackStore.readMpy1WordCount(head)
+        }
+    }.getOrNull()
+
+    private fun imeDictStatus(syncingOverride: Boolean? = null): JSONObject {
+        val manifest = packs.installedBaseManifest()
+        val isFull = manifest != null
+        val tier = if (isFull) IMEPackStore.BASE_TIER_FULL else "seed"
+        val version = manifest?.version ?: "seed"
+        val wordCountEstimate = if (isFull) {
+            IMEPackStore.readMpy1WordCount(packs.basePackFile(IMEPackStore.BASE_ID_ZH)) ?: 260_000
+        } else {
+            readBundledSeedWordCount() ?: 20_000
+        }
+        val lmInstalled = packs.isLmInstalled()
+        val lmVersion = if (lmInstalled) packs.installedLmVersion() else ""
+        val syncedPersonalWords = runCatching {
+            val active = packs.active()
+            if (active.source.isEmpty()) 0 else IMEPackStore.readMpy1WordCount(packs.file(active)) ?: 0
+        }.getOrDefault(0)
+        val personalCount = if (syncedPersonalWords > 0) {
+            syncedPersonalWords + userLexicon.unsyncedWordCount()
+        } else {
+            userLexicon.wordCount()
+        }
+        val domainNames = packs.installedDomainIds()
+        val domainsArr = JSONArray().apply { domainNames.forEach { put(it) } }
+        val meta = packs.readSyncMeta()
+        val syncSource = if (!isFull && meta.lastSyncAt == 0L) "seed" else meta.lastSyncSource
+        val syncing = syncingOverride ?: IMEBasePackSyncer.isRunning()
+        return JSONObject()
+            .put("tier", tier)
+            .put("version", version)
+            .put("wordCountEstimate", wordCountEstimate)
+            .put("lmInstalled", lmInstalled)
+            .put("lmVersion", lmVersion)
+            .put("personalCount", personalCount)
+            .put("domainCount", domainNames.size)
+            .put("domainNames", domainsArr)
+            .put("syncing", syncing)
+            .put("lastSyncAt", meta.lastSyncAt)
+            .put("lastSyncSource", syncSource)
+            .put("lastError", meta.lastError)
+    }
+
     private fun saveIMEConfig(config: JSONObject) {
         val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
         val hasHost = config.optString("ip").isNotEmpty() || (config.optJSONArray("hosts")?.length() ?: 0) > 0
@@ -273,9 +334,17 @@ class RemoteInput : MyGoPlugin {
         edit.apply()
         HostComputeBridge.notifyConfigUpdated(config)
         if (hasHost) {
-            IMEBasePackSyncer.triggerSync(PluginHost.context, allowCloudFallback = true, force = true) {
-                SharedPinyinEngine.notifyBasePacksUpdated()
-            }
+            IMEBasePackSyncer.triggerSync(
+                context = PluginHost.context,
+                allowCloudFallback = true,
+                force = true,
+                onUpdated = { SharedPinyinEngine.notifyBasePacksUpdated() },
+                onComplete = {
+                    packQueue.execute {
+                        runCatching { PluginHost.emit("remoteinput", "imeDictStatus", imeDictStatus()) }
+                    }
+                }
+            )
         }
     }
 
@@ -291,6 +360,9 @@ class RemoteInput : MyGoPlugin {
         if (args.has("clipboardPreview") && !args.isNull("clipboardPreview")) {
             edit.putBoolean("clipboardPreview", args.optBoolean("clipboardPreview"))
         }
+        if (args.has("aiCandidateEnabled") && !args.isNull("aiCandidateEnabled")) {
+            edit.putBoolean("aiCandidateEnabled", args.optBoolean("aiCandidateEnabled"))
+        }
         edit.apply()
     }
 
@@ -300,6 +372,9 @@ class RemoteInput : MyGoPlugin {
         val out = JSONObject().put("keyboardHeight", height)
         if (prefs.contains("clipboardPreview")) {
             out.put("clipboardPreview", prefs.getBoolean("clipboardPreview", false))
+        }
+        if (prefs.contains("aiCandidateEnabled")) {
+            out.put("aiCandidateEnabled", prefs.getBoolean("aiCandidateEnabled", true))
         }
         return out
     }
@@ -476,6 +551,59 @@ class RemoteInput : MyGoPlugin {
                     try {
                         if (method == "applyIMEPack") applyIMEPack(args)
                         reply.success(imePackState())
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "imeDictStatus" -> return packQueue.execute {
+                    try {
+                        reply.success(imeDictStatus())
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "imeDictSyncNow" -> return packQueue.execute {
+                    try {
+                        val allowCloud = args.optBoolean("allowCloudFallback", true)
+                        val force = args.optBoolean("force", true)
+                        val initial = imeDictStatus(syncingOverride = true)
+                        PluginHost.emit("remoteinput", "imeDictStatus", initial)
+                        reply.success(initial)
+                        val savedRecs = packs.recommendations()
+                        if (savedRecs.isNotEmpty()) {
+                            domainSyncQueue.execute { syncRecommendedDomainsOnWifi(savedRecs) }
+                        }
+                        IMEBasePackSyncer.triggerSync(
+                            context = PluginHost.context,
+                            allowCloudFallback = allowCloud,
+                            force = force,
+                            onUpdated = { SharedPinyinEngine.notifyBasePacksUpdated() },
+                            onComplete = {
+                                packQueue.execute {
+                                    runCatching {
+                                        PluginHost.emit("remoteinput", "imeDictStatus", imeDictStatus(syncingOverride = false))
+                                    }
+                                }
+                            }
+                        )
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "imeSyncUserDomains" -> return domainSyncQueue.execute {
+                    try {
+                        val res = IMEBasePackSyncer.syncUserDomainsNow(PluginHost.context)
+                        if (res == BasePackSyncResult.UPDATED) {
+                            packQueue.execute {
+                                runCatching {
+                                    PluginHost.emit("remoteinput", "imeDictStatus", imeDictStatus())
+                                }
+                            }
+                        }
+                        val out = imePackState()
+                            .put("updated", res == BasePackSyncResult.UPDATED)
+                            .put("revision", packs.userDomainsManifest()?.revision ?: "empty")
+                        reply.success(out)
                     } catch (_: Exception) {
                         reply.failure(PluginFailure(method))
                     }

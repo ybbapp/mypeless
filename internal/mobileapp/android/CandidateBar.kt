@@ -1,5 +1,6 @@
 package dev.mygo
 
+import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -7,6 +8,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -180,12 +182,37 @@ internal class CandidateBar(
         setPadding(keyboard.dp(4), 0, keyboard.dp(18), 0)
     }
 
-    private val scrollView = HorizontalScrollView(context).apply {
+    private val scrollView = object : HorizontalScrollView(context) {
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> isUserInteracting = true
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isUserInteracting = false
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> isUserInteracting = true
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isUserInteracting = false
+            }
+            return super.onTouchEvent(ev)
+        }
+    }.apply {
         isHorizontalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_ALWAYS
         isFillViewport = false
         addView(strip, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
     }
+
+    var isUserInteracting: Boolean = false
+        private set
+
+    fun canAcceptAIInjection(): Boolean = AIPredictPolicy.canInjectInBar(
+        isUserInteracting = isUserInteracting,
+        scrollXPx = scrollView.scrollX,
+        maxScrollPx = keyboard.dp(AIPredictPolicy.MAX_SCROLL_DP.toInt())
+    )
 
     private val fadeOverlay = View(context).apply {
         isClickable = false
@@ -221,10 +248,15 @@ internal class CandidateBar(
     private val boundItems = ArrayList<Candidate>(64)
     private var boundEnglishMode = false
     private var lastScrollKey: String = ""
-    private var lastRenderedTexts: List<String> = emptyList()
+    private var lastRenderedSignatures: List<Pair<String, Boolean>> = emptyList()
     private var lastRenderedComposing: Boolean = false
     private var lastRenderedEnglish: Boolean = false
     private var lastRenderedPreedit: Boolean = false
+    private var lastAIKey: String = ""
+    private var aiInsertedAtMs: Long = 0L
+
+    private val aiPillFill: Int = Color.parseColor(if (keyboard.dark) "#2460A5FA" else "#143B82F6")
+    private val aiPillBorder: Int = Color.parseColor(if (keyboard.dark) "#5760A5FA" else "#473B82F6")
 
     init {
         orientation = HORIZONTAL
@@ -270,6 +302,9 @@ internal class CandidateBar(
                 visibility = GONE
                 setOnClickListener {
                     val item = boundItems.getOrNull(idx) ?: return@setOnClickListener
+                    if (AIPredictPolicy.isTapBlockedByMistapGuard(item, aiInsertedAtMs, SystemClock.uptimeMillis())) {
+                        return@setOnClickListener
+                    }
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
                     if (boundEnglishMode) ime.imeApplyEnglishSuggestion(item)
@@ -315,14 +350,14 @@ internal class CandidateBar(
         boundItems.clear()
         boundItems.addAll(items)
 
-        val nextTexts = items.map { it.text }
-        val needsCellUpdate = nextTexts != lastRenderedTexts ||
+        val nextSignatures = items.map { it.text to it.isAI }
+        val needsCellUpdate = nextSignatures != lastRenderedSignatures ||
             composing != lastRenderedComposing ||
             isEnglishMode != lastRenderedEnglish ||
             showPreedit != lastRenderedPreedit
 
         if (needsCellUpdate) {
-            lastRenderedTexts = nextTexts
+            lastRenderedSignatures = nextSignatures
             lastRenderedComposing = composing
             lastRenderedEnglish = isEnglishMode
             lastRenderedPreedit = showPreedit
@@ -334,11 +369,12 @@ internal class CandidateBar(
 
             ensurePoolSize(items.size, divHeight)
 
+            var hasAIItem = false
             for (idx in items.indices) {
                 val item = items[idx]
                 if (idx > 0) {
                     val div = dividerPool[idx - 1]
-                    val hideDivider = composing && idx == 1
+                    val hideDivider = (composing && idx == 1) || item.isAI || items[idx - 1].isAI
                     val targetDivVis = if (hideDivider) INVISIBLE else VISIBLE
                     if (div.visibility != targetDivVis) div.visibility = targetDivVis
                     val lp = div.layoutParams
@@ -349,32 +385,75 @@ internal class CandidateBar(
                 }
                 val cell = cellPool[idx]
                 val isPrimary = composing && idx == 0
+                val isAI = item.isAI
+                val displayText = if (isAI) "✦ ${item.text}" else item.text
                 if (cell.visibility != VISIBLE) cell.visibility = VISIBLE
-                if (cell.text.toString() != item.text) cell.text = item.text
+                if (cell.text.toString() != displayText) cell.text = displayText
                 if (cell.minWidth != minW) cell.minWidth = minW
                 val targetSize = when {
-                    showPreedit -> if (item.text.length > 5) 14f else 15.5f
-                    item.text.length > 6 -> 15f
+                    showPreedit -> if (displayText.length > 5) 14f else 15.5f
+                    displayText.length > 6 -> 15f
                     else -> 17f
                 }
-                val targetTypeface = if (isPrimary) keyboard.mediumTypeface else Typeface.DEFAULT
-                val targetColor = if (isPrimary) keyboard.accentText else keyboard.ink
-                val styleKey = "${if (isPrimary) "P" else "N"}:$vInset:$hPad:$targetSize"
+                val targetTypeface = if (isPrimary || isAI) keyboard.mediumTypeface else Typeface.DEFAULT
+                val targetColor = if (isPrimary || isAI) keyboard.accentText else keyboard.ink
+                val modeTag = when {
+                    isPrimary -> "P"
+                    isAI -> "A"
+                    else -> "N"
+                }
+                val cellHPad = if (isAI) keyboard.dp(if (showPreedit) 10 else 11) else hPad
+                val styleKey = "$modeTag:$vInset:$cellHPad:$targetSize"
                 if (cell.tag != styleKey) {
                     cell.tag = styleKey
                     cell.textSize = targetSize
                     cell.typeface = targetTypeface
                     cell.setTextColor(targetColor)
-                    cell.background = if (isPrimary) {
-                        keyboard.flatRipple(fill = keyboard.accentSoft, radiusDp = 8, hInsetDp = 2f, vInsetDp = vInset)
-                    } else {
-                        keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = vInset)
+                    cell.background = when {
+                        isPrimary -> keyboard.flatRipple(fill = keyboard.accentSoft, radiusDp = 8, hInsetDp = 2f, vInsetDp = vInset)
+                        isAI -> keyboard.flatRipple(
+                            fill = aiPillFill,
+                            radiusDp = 8,
+                            hInsetDp = 2f,
+                            vInsetDp = vInset,
+                            border = aiPillBorder,
+                            borderWidthDp = 0.75f
+                        )
+                        else -> keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = vInset)
                     }
-                    cell.setPadding(hPad, 0, hPad, 0)
+                    cell.setPadding(cellHPad, 0, cellHPad, 0)
+                }
+                if (isAI) {
+                    hasAIItem = true
+                    val aiKey = "$scrollResetKey:${item.text}"
+                    if (aiKey != lastAIKey) {
+                        lastAIKey = aiKey
+                        aiInsertedAtMs = SystemClock.uptimeMillis()
+                        cell.animate().cancel()
+                        if (ValueAnimator.areAnimatorsEnabled()) {
+                            cell.alpha = 0f
+                            cell.animate()
+                                .alpha(1f)
+                                .setDuration(AIPredictPolicy.FADE_IN_DURATION_MS)
+                                .start()
+                        } else {
+                            cell.alpha = 1f
+                        }
+                    }
+                } else {
+                    cell.animate().cancel()
+                    if (cell.alpha != 1f) cell.alpha = 1f
                 }
             }
+            if (!hasAIItem) {
+                lastAIKey = ""
+                aiInsertedAtMs = 0L
+            }
             for (idx in items.size until cellPool.size) {
-                if (cellPool[idx].visibility != GONE) cellPool[idx].visibility = GONE
+                val cell = cellPool[idx]
+                cell.animate().cancel()
+                if (cell.alpha != 1f) cell.alpha = 1f
+                if (cell.visibility != GONE) cell.visibility = GONE
                 if (idx > 0 && idx - 1 < dividerPool.size && dividerPool[idx - 1].visibility != GONE) {
                     dividerPool[idx - 1].visibility = GONE
                 }

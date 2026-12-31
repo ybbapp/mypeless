@@ -53,18 +53,29 @@ class MypelessIME : InputMethodService() {
         override val imeSession: PinyinSession get() = input.session
         override val currentEditorInfo: EditorInfo? get() = currentInputEditorInfo
         override fun imeTextBeforeCursor(maxChars: Int): String = input.textBeforeCursor(maxChars)?.toString().orEmpty()
-        override fun imeType(text: String) = input.type(text)
-        override fun imeCommitDirect(text: String) = input.commitDirect(text)
+        override fun imeType(text: String) {
+            aiPredict.cancel()
+            input.type(text)
+        }
+        override fun imeCommitDirect(text: String) {
+            aiPredict.cancel()
+            input.commitDirect(text)
+        }
         override fun imeReplaceTrailingSpaceWithPeriod(): Boolean = input.replaceTrailingSpaceWithPeriod()
         override fun imeBackspace() {
+            aiPredict.cancel()
             cachedPolishHasContext = null
             input.backspace()
         }
         override fun imeReturnKey() {
+            aiPredict.cancel()
             cachedPolishHasContext = false
             input.returnKey()
         }
-        override fun imeToggleLanguage(onAfter: () -> Unit) = input.toggle(onAfter)
+        override fun imeToggleLanguage(onAfter: () -> Unit) {
+            aiPredict.cancel()
+            input.toggle(onAfter)
+        }
         override fun imeSettle(onAfter: () -> Unit) = input.settle(onAfter)
         override fun imeApplyEnglishSuggestion(item: Candidate) = input.applyEnglishSuggestion(item)
         override fun onCandidatePicked(item: Candidate) = this@MypelessIME.onCandidatePicked(item)
@@ -110,6 +121,42 @@ class MypelessIME : InputMethodService() {
     private val probes = Executors.newFixedThreadPool(8)
     private val contextAssocWorker = Executors.newSingleThreadExecutor()
     private val lexiconWorker = Executors.newSingleThreadExecutor()
+    private val aiPredictWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mypeless-ai-predict").apply { isDaemon = true }
+    }
+    private val aiPredict = AIPredictController(
+        scheduler = { delayMs, task ->
+            main.postDelayed(task, delayMs)
+            val cancel: () -> Unit = { main.removeCallbacks(task) }
+            cancel
+        },
+        fetcher = { request, onResult ->
+            val route = (activeRoute ?: target())?.takeIf { it.aiPredictSupported }
+            val cancelHandle = ComputeCancelHandle()
+            val submitted = runCatching {
+                aiPredictWorker.execute {
+                    if (cancelHandle.cancelled) return@execute
+                    val text = runCatching {
+                        predictIMECandidate(
+                            directRoute = route,
+                            request = request,
+                            cancelHandle = cancelHandle,
+                            timeoutMs = AIPredictPolicy.REQUEST_TIMEOUT_MS
+                        )
+                    }.getOrNull()
+                    if (!cancelHandle.cancelled) {
+                        main.post { onResult(text) }
+                    }
+                }
+            }.isSuccess
+            if (!submitted) {
+                main.post { onResult(null) }
+            }
+            val cancel: () -> Unit = { cancelHandle.cancel() }
+            cancel
+        },
+        nowMs = { SystemClock.uptimeMillis() }
+    )
     @Volatile private var userLexicon: UserLexiconStore? = null
 
     private fun ensureUserLexiconOnBackground(): UserLexiconStore {
@@ -815,6 +862,7 @@ class MypelessIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         // Switching to a new input field: reset local composing flags only, never pollute the new editor.
+        aiPredict.cancel()
         cachedPolishHasContext = null
         resetComposingTracking()
         clearContextAssociations(clearDismissed = true)
@@ -829,6 +877,7 @@ class MypelessIME : InputMethodService() {
         lastWindowInsets = null
         currentProfile = InputFieldProfile.classify(info.inputType)
         if (currentProfile.secure) {
+            aiPredict.clearCache()
             clearSensitiveClipCache()
         }
         val preserveVoice = hasActiveVoiceFlow && !currentProfile.secure
@@ -1006,6 +1055,7 @@ class MypelessIME : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        aiPredict.cancel()
         clearInlineSuggestions(refresh = false)
         observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
         observedDecorView = null
@@ -1086,6 +1136,7 @@ class MypelessIME : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
+        aiPredict.cancel()
         clearInlineSuggestions(refresh = false)
         observedDecorView?.removeOnLayoutChangeListener(imeInsetsLayoutListener)
         observedDecorView = null
@@ -1122,6 +1173,7 @@ class MypelessIME : InputMethodService() {
     }
 
     override fun onWindowHidden() {
+        aiPredict.clearCache()
         flushUserLexiconAsync()
         super.onWindowHidden()
     }
@@ -1157,6 +1209,8 @@ class MypelessIME : InputMethodService() {
         contextAssocWorker.shutdownNow()
         flushUserLexiconAsync()
         lexiconWorker.shutdown()
+        aiPredict.clearCache()
+        aiPredictWorker.shutdownNow()
         probes.shutdownNow()
         super.onDestroy()
     }
@@ -1759,6 +1813,7 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun onCandidatePicked(item: Candidate) {
+        aiPredict.cancel()
         dismissVoiceRevertOffer(refresh = false)
         val wasExpanded = candidateExpanded
         val prevContext = input.session.previous.ifEmpty { lastContextAssocTail }
@@ -2123,6 +2178,61 @@ class MypelessIME : InputMethodService() {
             }
         }
         refreshTopStrip()
+        scheduleOrCancelAIPredict()
+    }
+
+    private fun isAIPredictBackendAvailable(): Boolean =
+        (activeRoute ?: target())?.aiPredictSupported == true || HostComputeBridge.isProxyReady()
+
+    private fun scheduleOrCancelAIPredict() {
+        if (!::keyboard.isInitialized) return
+        val session = input.session
+        if (session.secure) {
+            aiPredict.clearCache()
+            return
+        }
+        if (session.stale) {
+            aiPredict.cancel()
+            return
+        }
+        val aiEnabled = imePrefs.getBoolean("aiCandidateEnabled", true)
+        val contextBefore = if (aiEnabled && session.composing && session.raw.length >= AIPredictPolicy.MIN_CLEAN_RAW_LEN) {
+            runCatching { currentInputConnection?.getTextBeforeCursor(40, 0)?.toString().orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+        aiPredict.onStateChanged(
+            enabled = aiEnabled,
+            effectiveChinese = session.chinese,
+            composing = session.composing,
+            secure = session.secure,
+            voice = session.voice || voiceVisible,
+            drawerOpen = drawerVisible,
+            candidateExpanded = candidateExpanded,
+            trackpadActive = keyboard.isTrackpadActive,
+            isCursorAtEnd = session.isCursorAtEnd,
+            generation = session.generation,
+            rawPinyin = session.raw,
+            selectedPrefix = session.selectedText,
+            topLocal = session.allChoices.filterNot { it.isAI }.take(3).map { it.text },
+            contextBefore = contextBefore,
+            backendAvailable = isAIPredictBackendAvailable(),
+            onSuggestionReady = { gen, raw, aiText ->
+                if (
+                    !::keyboard.isInitialized ||
+                    voiceVisible ||
+                    drawerVisible ||
+                    candidateExpanded ||
+                    keyboard.isTrackpadActive ||
+                    !keyboard.topStrip.candidateBar.canAcceptAIInjection()
+                ) {
+                    return@onStateChanged
+                }
+                if (input.session.injectAICandidate(gen, raw, aiText)) {
+                    refreshTopStrip()
+                }
+            }
+        )
     }
 
     internal fun refreshTopStrip() {

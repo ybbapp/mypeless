@@ -11,6 +11,7 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -40,6 +41,43 @@ internal class EmbeddedKeyboardController(
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val lexiconQueue = Executors.newSingleThreadExecutor()
+    private val aiPredictWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mypeless-embedded-ai-predict").apply { isDaemon = true }
+    }
+    @Volatile private var directAiRoute: ComputeRoute? = null
+    private val aiPredict = AIPredictController(
+        scheduler = { delayMs, task ->
+            main.postDelayed(task, delayMs)
+            val cancel: () -> Unit = { main.removeCallbacks(task) }
+            cancel
+        },
+        fetcher = { request, onResult ->
+            val route = directAiRoute?.takeIf { it.aiPredictSupported }
+            val cancelHandle = ComputeCancelHandle()
+            val submitted = runCatching {
+                aiPredictWorker.execute {
+                    if (cancelHandle.cancelled) return@execute
+                    val text = runCatching {
+                        predictIMECandidate(
+                            directRoute = route,
+                            request = request,
+                            cancelHandle = cancelHandle,
+                            timeoutMs = AIPredictPolicy.REQUEST_TIMEOUT_MS
+                        )
+                    }.getOrNull()
+                    if (!cancelHandle.cancelled) {
+                        main.post { onResult(text) }
+                    }
+                }
+            }.isSuccess
+            if (!submitted) {
+                main.post { onResult(null) }
+            }
+            val cancel: () -> Unit = { cancelHandle.cancel() }
+            cancel
+        },
+        nowMs = { SystemClock.uptimeMillis() }
+    )
     private val engine by lazy { SharedPinyinEngine(appContext, packs) }
     private val imePrefs by lazy { appContext.getSharedPreferences("mypeless_ime_prefs", Context.MODE_PRIVATE) }
     private val clipboard by lazy { appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
@@ -395,6 +433,7 @@ internal class EmbeddedKeyboardController(
                 engine.invalidatePackCache()
                 engine.decoder()
             }
+            probeDirectAiRouteAsync()
         }
         IMEBasePackSyncer.triggerSyncIfMissing(appContext) {
             worker.execute {
@@ -448,6 +487,7 @@ internal class EmbeddedKeyboardController(
     }
 
     private fun hideOnMain() {
+        aiPredict.clearCache()
         synchronized(decodeLock) { nextDecodeJob = null }
         clearEnglishSuggestions(notify = false)
         candidateExpanded = false
@@ -589,11 +629,78 @@ internal class EmbeddedKeyboardController(
                 if (!visible) return@post
                 imeSession.acceptPrepared(job.generation, results)
                 refreshTopStrip()
+                scheduleOrCancelAIPredict()
             }
         }
     }
 
+    private fun probeDirectAiRouteAsync() {
+        val snap = readIMEConfigSnapshot(appContext) ?: run {
+            directAiRoute = null
+            return
+        }
+        val ranked = rankComputeRoutes(snap.routes, "", snap.activeHostID)
+        for (route in ranked.take(2)) {
+            if (runCatching { route.discover() }.isSuccess) {
+                directAiRoute = route
+                return
+            }
+        }
+    }
+
+    private fun scheduleOrCancelAIPredict() {
+        if (!visible) {
+            aiPredict.cancel()
+            return
+        }
+        if (secureField) {
+            aiPredict.clearCache()
+            return
+        }
+        val kb = keyboardView ?: return
+        if (imeSession.stale) {
+            aiPredict.cancel()
+            return
+        }
+        val aiEnabled = imePrefs.getBoolean("aiCandidateEnabled", true)
+        val backendAvailable = directAiRoute?.aiPredictSupported == true || HostComputeBridge.isProxyReady()
+        aiPredict.onStateChanged(
+            enabled = aiEnabled,
+            effectiveChinese = imeSession.chinese,
+            composing = imeSession.composing,
+            secure = secureField,
+            voice = imeSession.voice,
+            drawerOpen = drawerVisible,
+            candidateExpanded = candidateExpanded,
+            trackpadActive = kb.isTrackpadActive,
+            isCursorAtEnd = imeSession.isCursorAtEnd,
+            generation = imeSession.generation,
+            rawPinyin = imeSession.raw,
+            selectedPrefix = imeSession.selectedText,
+            topLocal = imeSession.allChoices.filterNot { it.isAI }.take(3).map { it.text },
+            contextBefore = imeTextBeforeCursor(40),
+            backendAvailable = backendAvailable,
+            onSuggestionReady = { gen, raw, aiText ->
+                val activeKb = keyboardView ?: return@onStateChanged
+                if (
+                    !visible ||
+                    secureField ||
+                    drawerVisible ||
+                    candidateExpanded ||
+                    activeKb.isTrackpadActive ||
+                    !activeKb.topStrip.candidateBar.canAcceptAIInjection()
+                ) {
+                    return@onStateChanged
+                }
+                if (imeSession.injectAICandidate(gen, raw, aiText)) {
+                    refreshTopStrip()
+                }
+            }
+        )
+    }
+
     private fun afterSessionMutation() {
+        aiPredict.cancel()
         if (imeSession.composing) {
             emitPreedit(imeSession.preview, imeSession.fullDisplayCursorOffset())
         } else {
@@ -684,6 +791,7 @@ internal class EmbeddedKeyboardController(
     }
 
     override fun onCandidatePicked(item: Candidate) {
+        aiPredict.cancel()
         if (imeSession.choose(item)) {
             if (!imeSession.composing && candidateExpanded) {
                 candidateExpanded = false

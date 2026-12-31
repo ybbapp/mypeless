@@ -1,6 +1,7 @@
 package dev.mygo
 
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +32,11 @@ internal object HostComputeBridge {
         @Volatile var lastAIModel = ""
     }
 
+    private class PendingPredictRequest {
+        val latch = CountDownLatch(1)
+        val text = AtomicReference<String?>(null)
+    }
+
     @Volatile var connected: Boolean = false
         private set
 
@@ -57,6 +63,7 @@ internal object HostComputeBridge {
 
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val pending = ConcurrentHashMap<String, PendingRequest>()
+    private val pendingPredict = ConcurrentHashMap<String, PendingPredictRequest>()
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -115,6 +122,30 @@ internal object HostComputeBridge {
     fun handleProxyResponse(args: JSONObject) {
         val id = args.optString("id")
         if (id.isEmpty()) return
+        val predictReq = pendingPredict[id]
+        if (predictReq != null) {
+            if (args.optString("type") == "result") {
+                pendingPredict.remove(id)
+                if (args.optBoolean("ok", false)) {
+                    var best: String? = null
+                    args.optJSONArray("candidates")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val candidate = arr.optJSONObject(i)?.optString("text")?.trim().orEmpty()
+                            if (candidate.isNotEmpty()) {
+                                best = candidate
+                                break
+                            }
+                        }
+                    }
+                    if (best.isNullOrEmpty()) {
+                        best = args.optString("text").trim().ifEmpty { null }
+                    }
+                    predictReq.text.set(best)
+                }
+                predictReq.latch.countDown()
+            }
+            return
+        }
         val req = pending[id] ?: return
         when (args.optString("type")) {
             "event" -> {
@@ -162,12 +193,71 @@ internal object HostComputeBridge {
             removed.error.set("cancelled")
             removed.latch.countDown()
         }
+        val removedPredict = pendingPredict.remove(id)
+        if (removedPredict != null) {
+            removedPredict.latch.countDown()
+        }
         runCatching {
             PluginHost.emit(
                 "remoteinput",
                 "computeProxyRequest",
                 JSONObject().put("id", id).put("op", "cancel")
             )
+        }
+    }
+
+    fun submitIMEPredict(
+        rawPinyin: String,
+        selectedPrefix: String = "",
+        topLocal: List<String> = emptyList(),
+        contextBefore: String = "",
+        cancelHandle: ComputeCancelHandle? = null,
+        timeoutMs: Long = AIPredictPolicy.REQUEST_TIMEOUT_MS.toLong()
+    ): String? {
+        if (!isProxyReady() || cancelHandle?.cancelled == true) return null
+        val id = "ime-pred-" + UUID.randomUUID().toString()
+        val payload = JSONObject()
+            .put("id", id)
+            .put("op", "ime_predict")
+            .put("rawPinyin", rawPinyin)
+        if (selectedPrefix.isNotEmpty()) {
+            payload.put("selectedPrefix", selectedPrefix)
+        }
+        if (topLocal.isNotEmpty()) {
+            val arr = JSONArray()
+            topLocal.take(3).forEach { arr.put(it) }
+            payload.put("topLocal", arr)
+        }
+        if (contextBefore.isNotEmpty()) {
+            payload.put("contextBefore", contextBefore)
+        }
+        val req = PendingPredictRequest()
+        pendingPredict[id] = req
+        return try {
+            PluginHost.emit("remoteinput", "computeProxyRequest", payload)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(200L))
+            while (true) {
+                if (cancelHandle?.cancelled == true) {
+                    cancelRequest(id)
+                    return null
+                }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    cancelRequest(id)
+                    return null
+                }
+                if (req.latch.await(minOf(50L, remainingMs), TimeUnit.MILLISECONDS)) {
+                    break
+                }
+            }
+            req.text.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            cancelRequest(id)
+            null
+        } catch (_: Throwable) {
+            pendingPredict.remove(id)
+            null
         }
     }
 

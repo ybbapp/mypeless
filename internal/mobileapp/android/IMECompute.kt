@@ -3,6 +3,7 @@ package dev.mygo
 import android.content.Context
 import android.net.Uri
 import android.util.Patterns
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -191,13 +192,21 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
         private set
     @Volatile var sameSubnet = false
         private set
+    @Volatile var aiConfigured = false
+        private set
+    @Volatile var caps: Set<String> = emptySet()
+        private set
+    @Volatile private var verifiedOnce = false
 
-    private fun open(path: String, timeout: Int): HttpURLConnection {
+    val aiPredictSupported: Boolean
+        get() = "ime_predict" in caps
+
+    private fun open(path: String, timeout: Int, connectTimeoutMs: Int = 1500): HttpURLConnection {
         val url = URL("http", ip, port, "/api/compute/$path")
         return (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
             instanceFollowRedirects = false
             useCaches = false
-            connectTimeout = 1500
+            connectTimeout = connectTimeoutMs
             readTimeout = timeout
         }
     }
@@ -215,6 +224,7 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
             val proof = probe.getHeaderField("X-Mypeless-Proof")
             check(code == 204 && proof == expected)
             runCatching { probe.inputStream?.close() }
+            verifiedOnce = true
             keepAlive = true
         } finally {
             if (!keepAlive) {
@@ -226,9 +236,88 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
 
     fun discover() {
         val start = System.nanoTime()
-        requestJson("ping", timeout = 2000)
+        val ping = requestJson("ping", timeout = 2000)
         latency = (System.nanoTime() - start) / 1_000_000
         sameSubnet = isSameSubnetLAN(ip)
+        aiConfigured = ping.optBoolean("aiConfigured", false)
+        val parsedCaps = HashSet<String>()
+        ping.optJSONArray("caps")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val cap = arr.optString(i)
+                if (cap.isNotEmpty()) parsedCaps.add(cap)
+            }
+        }
+        caps = parsedCaps
+    }
+
+    /**
+     * Direct LAN `POST /api/compute/ime/predict` with Keep-Alive reuse and 1400ms timeout.
+     * Returns the top AI sentence candidate text, or `null` on HTTP 204 / cancel / error.
+     */
+    fun predictIMECandidate(
+        rawPinyin: String,
+        selectedPrefix: String = "",
+        topLocal: List<String> = emptyList(),
+        contextBefore: String = "",
+        cancelHandle: ComputeCancelHandle? = null,
+        timeoutMs: Int = AIPredictPolicy.REQUEST_TIMEOUT_MS
+    ): String? {
+        if (!aiPredictSupported || cancelHandle?.cancelled == true) return null
+        if (!verifiedOnce) {
+            verify()
+        }
+        if (cancelHandle?.cancelled == true) return null
+        val payload = JSONObject()
+            .put("rawPinyin", rawPinyin)
+            .put("hostId", id)
+        if (selectedPrefix.isNotEmpty()) {
+            payload.put("selectedPrefix", selectedPrefix)
+        }
+        if (topLocal.isNotEmpty()) {
+            val arr = JSONArray()
+            topLocal.take(3).forEach { arr.put(it) }
+            payload.put("topLocal", arr)
+        }
+        if (contextBefore.isNotEmpty()) {
+            payload.put("contextBefore", contextBefore)
+        }
+        val body = payload.toString().toByteArray(Charsets.UTF_8)
+        val http = open("ime/predict", timeout = timeoutMs, connectTimeoutMs = minOf(800, timeoutMs))
+        cancelHandle?.attach(http)
+        var keepAlive = false
+        try {
+            http.requestMethod = "POST"
+            http.doOutput = true
+            http.setFixedLengthStreamingMode(body.size)
+            http.setRequestProperty("Authorization", "Bearer $token")
+            http.setRequestProperty("X-Mypeless-Device-ID", device)
+            http.setRequestProperty("Content-Type", "application/json")
+            http.outputStream.use { it.write(body) }
+            val code = http.responseCode
+            if (code == HttpURLConnection.HTTP_NO_CONTENT) {
+                runCatching { http.inputStream?.close() }
+                keepAlive = cancelHandle?.cancelled != true
+                return null
+            }
+            if (code != HttpURLConnection.HTTP_OK) return null
+            val rawResp = http.inputStream.bufferedReader().use { it.readText() }
+            keepAlive = cancelHandle?.cancelled != true
+            if (cancelHandle?.cancelled == true || rawResp.isBlank()) return null
+            val obj = JSONObject(rawResp)
+            if (!obj.optBoolean("ok", false)) return null
+            val candidates = obj.optJSONArray("candidates") ?: return null
+            for (i in 0 until candidates.length()) {
+                val text = candidates.optJSONObject(i)?.optString("text")?.trim().orEmpty()
+                if (text.isNotEmpty()) return text
+            }
+            return null
+        } finally {
+            cancelHandle?.detach(http)
+            if (!keepAlive || cancelHandle?.cancelled == true) {
+                runCatching { http.errorStream?.close() }
+                http.disconnect()
+            }
+        }
     }
 
     fun shared(action: String, session: String = ""): JSONObject {
@@ -397,4 +486,45 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
             }
         }
     }
+}
+
+/**
+ * Resolves an AI sentence candidate using direct LAN `POST /api/compute/ime/predict` when
+ * the active [ComputeRoute] advertises `"ime_predict"` in `caps`, falling back to
+ * [HostComputeBridge.submitIMEPredict] (`op = "ime_predict"`) when WebRTC compute proxy is ready.
+ */
+internal fun predictIMECandidate(
+    directRoute: ComputeRoute?,
+    request: AIPredictRequest,
+    cancelHandle: ComputeCancelHandle? = null,
+    timeoutMs: Int = AIPredictPolicy.REQUEST_TIMEOUT_MS
+): String? {
+    if (cancelHandle?.cancelled == true) return null
+    if (directRoute != null && directRoute.aiPredictSupported) {
+        val direct = runCatching {
+            directRoute.predictIMECandidate(
+                rawPinyin = request.rawPinyin,
+                selectedPrefix = request.selectedPrefix,
+                topLocal = request.topLocal,
+                contextBefore = request.contextBefore,
+                cancelHandle = cancelHandle,
+                timeoutMs = timeoutMs
+            )
+        }
+        if (direct.isSuccess) return direct.getOrNull()
+        if (cancelHandle?.cancelled == true) return null
+    }
+    if (HostComputeBridge.isProxyReady()) {
+        return runCatching {
+            HostComputeBridge.submitIMEPredict(
+                rawPinyin = request.rawPinyin,
+                selectedPrefix = request.selectedPrefix,
+                topLocal = request.topLocal,
+                contextBefore = request.contextBefore,
+                cancelHandle = cancelHandle,
+                timeoutMs = timeoutMs.toLong()
+            )
+        }.getOrNull()
+    }
+    return null
 }

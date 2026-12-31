@@ -26,6 +26,7 @@ internal class SharedPinyinEngine(
     private var overrideBase: PinyinPack? = null
     private var overrideEnglish: PinyinPack? = null
     private var overrideAssoc: AssocPack? = null
+    private var overrideLm: LanguageModelPack? = null
     private var lastSeenGlobalBaseVersion: Long = -1L
 
     private var loadedPersonalVersion: Version? = null
@@ -45,9 +46,19 @@ internal class SharedPinyinEngine(
         if (!manifestFile.isFile) return ""
         return runCatching {
             val mStat = Os.stat(manifestFile.path)
-            val sb = StringBuilder(96)
+            val sb = StringBuilder(128)
             sb.append(mStat.st_ino).append(':').append(mStat.st_mtime).append(':').append(mStat.st_size)
             for (id in IMEPackStore.BASE_PACK_IDS) {
+                val f = store.basePackFile(id)
+                sb.append('|').append(id).append(':')
+                if (f.isFile) {
+                    val pStat = Os.stat(f.path)
+                    sb.append(pStat.st_ino).append(':').append(pStat.st_size)
+                } else {
+                    sb.append("missing")
+                }
+            }
+            for (id in IMEPackStore.OPTIONAL_PACK_IDS) {
                 val f = store.basePackFile(id)
                 sb.append('|').append(id).append(':')
                 if (f.isFile) {
@@ -66,6 +77,7 @@ internal class SharedPinyinEngine(
             overrideBase = null
             overrideEnglish = null
             overrideAssoc = null
+            overrideLm = null
             return
         }
         val manifest = runCatching { store.installedBaseManifest() }.getOrNull()
@@ -73,6 +85,7 @@ internal class SharedPinyinEngine(
             overrideBase = null
             overrideEnglish = null
             overrideAssoc = null
+            overrideLm = null
             return
         }
         overrideBase = runCatching {
@@ -93,6 +106,10 @@ internal class SharedPinyinEngine(
         }.getOrNull()
         overrideAssoc = runCatching {
             AssocPack.open(store.basePackFile(IMEPackStore.BASE_ID_ASSOC))
+        }.getOrNull()
+        overrideLm = runCatching {
+            val lmFile = store.basePackFile(IMEPackStore.OPTIONAL_ID_LM_ZH)
+            if (lmFile.isFile) LanguageModelPack.open(lmFile) else null
         }.getOrNull()
     }
 
@@ -157,7 +174,8 @@ internal class SharedPinyinEngine(
                 personalPack,
                 domainPacks,
                 overrideEnglish ?: bundledEnglish,
-                overrideAssoc ?: bundledAssoc
+                overrideAssoc ?: bundledAssoc,
+                overrideLm
             )
         }
         return cachedDecoder!!
