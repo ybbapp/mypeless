@@ -4384,7 +4384,11 @@ do {
     check(topStripSrc.contains("var onPolishWithStyle: ((PolishStyle) -> Void)?"))
     check(topStripSrc.contains("var onRepolishWithStyle: ((PolishStyle) -> Void)?"))
     check(topStripSrc.contains("guard !embeddedMode, polishVisible else { return }"))
-    check(topStripSrc.contains("func setRevertToRawVisible(_ visible: Bool, appliedStyle: PolishStyle = .natural)"))
+    check(topStripSrc.contains("func setRevertToRawVisible(_ visible: Bool, appliedStyle: PolishStyle = .natural, sameText: Bool = false)"))
+    check(topStripSrc.contains("TopStripButtonGeometry.compute("))
+    check(!topStripSrc.contains("polishButton.center = CGPoint(x: rightEdge - btnSize / 2, y: topY + h / 2)"))
+    check(topStripSrc.contains("polishButton.center = CGPoint(x: geom.polishFrameInIdleContainer.midX, y: geom.polishFrameInIdleContainer.midY)"))
+    check(kvcSrc.contains("allowSameText: true"))
 
     // KeyboardViewController lifecycle & memory warning guards
     check(kvcSrc.contains("override func didReceiveMemoryWarning()"))
@@ -4395,3 +4399,155 @@ do {
     check(kvcSrc.contains("repolishFromRevert(style:"))
 }
 print("OOV recall, composing suspend/resume, Jetsam guards and PolishStyle tests passed")
+
+// MARK: - 41. TopStripButtonGeometry Coordinate Invariants & Explicit Same-Text Polish Bar
+
+do {
+    let cases: [(topInset: CGFloat, stripHeight: CGFloat, expectCompact: Bool, width: CGFloat)] = [
+        (0, 38, true, 844),   // landscape compact
+        (0, 36, true, 667),   // SE landscape compact
+        (2, 44, false, 390),  // portrait heightPreset = .compact
+        (2, 34, true, 1024),  // iPad landscape compact
+        (2, 36, true, 1024),  // iPad landscape standard
+        (6, 46, false, 390),  // portrait standard (v0.3.218 regression case)
+        (6, 46, false, 320),  // narrow iPhone portrait
+        (6, 46, false, 430)   // Pro Max portrait
+    ]
+    for c in cases {
+        let totalH = c.topInset + c.stripHeight
+        for voiceW in [CGFloat(36), CGFloat(98)] {
+            let geom = TopStripButtonGeometry.compute(
+                stripWidth: c.width,
+                totalHeight: totalH,
+                topInset: c.topInset,
+                isIdleFamily: true,
+                polishVisible: true,
+                voiceWidth: voiceW
+            )
+            check(geom.compact == c.expectCompact)
+            // Strict TopStripView coordinate equality across all three anchor buttons
+            let d = geom.drawerFrame
+            let v = geom.voiceFrame
+            let p = geom.polishFrameInTopStrip
+            check(abs(d.minY - v.minY) < 0.001)
+            check(abs(d.minY - p.minY) < 0.001)
+            check(abs(d.midY - v.midY) < 0.001)
+            check(abs(d.midY - p.midY) < 0.001)
+            check(abs(d.maxY - v.maxY) < 0.001)
+            check(abs(d.maxY - p.maxY) < 0.001)
+            check(abs(d.height - geom.btnSize) < 0.001)
+            check(abs(v.height - geom.btnSize) < 0.001)
+            check(abs(p.height - geom.btnSize) < 0.001)
+            // Must never overflow top strip bottom or top inset band
+            check(d.minY >= c.topInset)
+            check(v.minY >= c.topInset)
+            check(p.minY >= c.topInset)
+            check(d.maxY <= totalH)
+            check(v.maxY <= totalH)
+            check(p.maxY <= totalH)
+            // Idle container local frame must stay within [0, stripHeight]
+            check(geom.polishFrameInIdleContainer.minY >= 0)
+            check(geom.polishFrameInIdleContainer.maxY <= c.stripHeight)
+            check(geom.polishFrameInIdleContainer.offsetBy(dx: 0, dy: c.topInset) == p)
+            // Strict non-overlapping horizontal order: drawer < voice < polish
+            check(d.maxX < v.minX)
+            check(v.maxX < p.minX)
+            check(abs((p.minX - v.maxX) - TopStripButtonGeometry.polishVoiceGap) < 0.001)
+        }
+        // When polish is hidden, voice aligns strictly to right edge
+        let noPolish = TopStripButtonGeometry.compute(
+            stripWidth: c.width,
+            totalHeight: totalH,
+            topInset: c.topInset,
+            isIdleFamily: true,
+            polishVisible: false,
+            voiceWidth: 96
+        )
+        check(abs(noPolish.voiceFrame.maxX - (c.width - TopStripButtonGeometry.horizontalPadding)) < 0.001)
+        check(abs(noPolish.drawerFrame.midY - noPolish.voiceFrame.midY) < 0.001)
+    }
+
+    // Explicit text polish returning identical text still keeps post-polish direction bar alive
+    let docID = UUID()
+    let now: TimeInterval = 1200.0
+    let sample = "OOV 人名随便拼（双端）：直接打"
+    // Voice dictation auto-polish (allowSameText default false) still suppresses identical result
+    check(RevertToRawState.make(
+        finalText: sample,
+        rawText: sample,
+        polished: false,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now
+    ) == nil)
+    check(RevertToRawState.make(
+        finalText: sample,
+        rawText: sample,
+        polished: true,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now
+    ) == nil)
+    // Explicit text polish (allowSameText: true) keeps action bar even when result == raw
+    let sameState = RevertToRawState.make(
+        finalText: sample,
+        rawText: sample,
+        polished: false,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now,
+        allowSameText: true,
+        appliedStyleRaw: ""
+    )!
+    check(sameState.isSameText)
+    check(sameState.appliedStyleRaw == "")
+    check(!sameState.isExpired(now: now + 5.9))
+    check(sameState.isExpired(now: now + 6.0))
+    // Re-polish guard still validates document & cursor suffix for same-text state
+    let resolvedSame = sameState.resolveRevert(
+        currentDocumentID: docID,
+        beforeInput: "前文" + sample,
+        hasSelection: false,
+        now: now + 1.0
+    )
+    check(resolvedSame?.deleteCount == sample.count && resolvedSame?.replacement == sample)
+    check(sameState.resolveRevert(
+        currentDocumentID: UUID(),
+        beforeInput: sample,
+        hasSelection: false,
+        now: now + 1.0
+    ) == nil)
+    // Different text with allowSameText: true sets isSameText == false and preserves appliedStyleRaw
+    let diffState = RevertToRawState.make(
+        finalText: "更精简的表达",
+        rawText: sample,
+        polished: true,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now,
+        allowSameText: true,
+        appliedStyleRaw: "concise"
+    )!
+    check(!diffState.isSameText)
+    check(diffState.appliedStyleRaw == "concise")
+    // Empty raw or empty final is always rejected even with allowSameText: true
+    check(RevertToRawState.make(
+        finalText: sample,
+        rawText: "  ",
+        polished: false,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now,
+        allowSameText: true
+    ) == nil)
+    check(RevertToRawState.make(
+        finalText: "",
+        rawText: sample,
+        polished: false,
+        aiModel: "GPT-6 Luna",
+        documentID: docID,
+        now: now,
+        allowSameText: true
+    ) == nil)
+}
+print("TopStripButtonGeometry coordinate invariants and explicit same-text polish bar tests passed")

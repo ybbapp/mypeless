@@ -1678,9 +1678,37 @@ class MypelessIME : InputMethodService() {
         }
     }
 
+    private fun createTextPolishRevertOffer(
+        finalText: String,
+        rawText: String,
+        aiModel: String,
+        nowMs: Long,
+        connectionToken: Int
+    ): VoiceRevertOffer? {
+        if (finalText.isEmpty() || rawText.isEmpty()) return null
+        return VoiceRevertPolicy.create(
+            finalText = finalText,
+            rawText = rawText,
+            aiModel = aiModel,
+            polished = true,
+            nowMs = nowMs,
+            connectionToken = connectionToken
+        ) ?: VoiceRevertOffer(
+            finalText = finalText,
+            rawText = rawText,
+            aiModel = aiModel,
+            expiresAtMs = nowMs + VoiceRevertPolicy.TTL_MS,
+            connectionToken = connectionToken
+        )
+    }
+
     internal fun revertPolishedToRaw() {
         val offer = voiceRevertOffer ?: return
         dismissVoiceRevertOffer(refresh = false)
+        if (offer.finalText == offer.rawText) {
+            refreshTopStrip()
+            return
+        }
         val ic = currentInputConnection
         val now = SystemClock.uptimeMillis()
         val sel = ic?.let { runCatching { it.getSelectedText(0)?.toString() }.getOrNull() }
@@ -2232,7 +2260,8 @@ class MypelessIME : InputMethodService() {
                 clipExtractedUrl = null,
                 canPolish = false,
                 revertLabel = activeRevert.pillLabel,
-                revertStyle = lastRevertPolishStyle
+                revertStyle = lastRevertPolishStyle,
+                revertSameText = activeRevert.finalText == activeRevert.rawText
             )
             return
         }
@@ -3311,28 +3340,31 @@ class MypelessIME : InputMethodService() {
                 before.isNotEmpty() && curBefore.endsWith(before)
             ) {
                 val now = SystemClock.uptimeMillis()
-                selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
-                val replaced = runCatching {
-                    ic.beginBatchEdit()
-                    try {
-                        if (!ic.deleteSurroundingText(before.length, 0)) {
-                            false
-                        } else if (!ic.commitText(finalText, 1)) {
-                            ic.commitText(before, 1)
-                            false
-                        } else {
-                            true
+                val replaced = if (finalText == before) {
+                    true
+                } else {
+                    selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
+                    runCatching {
+                        ic.beginBatchEdit()
+                        try {
+                            if (!ic.deleteSurroundingText(before.length, 0)) {
+                                false
+                            } else if (!ic.commitText(finalText, 1)) {
+                                ic.commitText(before, 1)
+                                false
+                            } else {
+                                true
+                            }
+                        } finally {
+                            ic.endBatchEdit()
                         }
-                    } finally {
-                        ic.endBatchEdit()
-                    }
-                }.getOrDefault(false)
+                    }.getOrDefault(false)
+                }
                 if (replaced) {
-                    val offer = VoiceRevertPolicy.create(
+                    val offer = createTextPolishRevertOffer(
                         finalText = finalText,
                         rawText = polishRawSource.ifEmpty { rawText },
                         aiModel = aiModel,
-                        polished = finalText != polishRawSource.ifEmpty { rawText },
                         nowMs = now,
                         connectionToken = System.identityHashCode(ic)
                     )
@@ -3391,25 +3423,28 @@ class MypelessIME : InputMethodService() {
             }
             if (connection !== source || !matches) return voice("光标或文字已改变，可点击复制或重试")
             val now = SystemClock.uptimeMillis()
-            selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
-            connection.beginBatchEdit()
-            try {
-                val delete = !selected
-                if (delete && !connection.deleteSurroundingText(before.length, 0)) return voice("当前应用不支持替换")
-                if (!connection.commitText(result, 1)) {
-                    if (delete) connection.commitText(before, 1)
-                    return voice("当前应用不支持插入")
+            if (selected || result != before) {
+                selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
+                connection.beginBatchEdit()
+                try {
+                    val delete = !selected
+                    if (delete && !connection.deleteSurroundingText(before.length, 0)) return voice("当前应用不支持替换")
+                    if (!connection.commitText(result, 1)) {
+                        if (delete) connection.commitText(before, 1)
+                        return voice("当前应用不支持插入")
+                    }
+                    resetComposingTracking()
+                } finally {
+                    connection.endBatchEdit()
                 }
+            } else {
                 resetComposingTracking()
-            } finally {
-                connection.endBatchEdit()
             }
             val rawOriginal = polishRawSource.ifEmpty { before }
-            val offer = VoiceRevertPolicy.create(
+            val offer = createTextPolishRevertOffer(
                 finalText = result,
                 rawText = rawOriginal,
                 aiModel = voiceQueue.aiModel,
-                polished = result != rawOriginal,
                 nowMs = now,
                 connectionToken = System.identityHashCode(connection)
             )

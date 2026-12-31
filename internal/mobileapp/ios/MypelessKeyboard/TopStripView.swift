@@ -437,6 +437,7 @@ final class TopStripView: UIView {
     private var clipDisplay: ClipboardDisplay = .none
     private var autofillPrompt: InputFieldProfile.AutofillPrompt?
     private var revertToRawVisible = false
+    private var revertSameText = false
     private var lastAppliedPolishStyle: PolishStyle = .natural
 
     // Standalone compact inline AI polish direction picker & post-polish multi-action bar (never shown in embeddedMode)
@@ -512,9 +513,13 @@ final class TopStripView: UIView {
         polishButton.normalFill = Palette.indigoSoft
         polishButton.pressedFill = Palette.indigoSoftPressed
         polishButton.defaultBorderColor = Palette.indigoSoftBorder
+        polishButton.hitOutset = UIEdgeInsets(top: -5, left: -4, bottom: -5, right: -6)
         polishButton.isHidden = true
         polishButton.alpha = 0
         polishButton.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
+        polishButton.addAction(UIAction { [weak self] _ in
+            self?.suppressNextPolishTap = false
+        }, for: .touchDown)
         polishButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             if self.suppressNextPolishTap {
@@ -526,6 +531,7 @@ final class TopStripView: UIView {
         }, for: .touchUpInside)
         let polishLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePolishLongPress(_:)))
         polishLongPress.minimumPressDuration = 0.26
+        polishLongPress.cancelsTouchesInView = true
         polishButton.addGestureRecognizer(polishLongPress)
         idleContainer.addSubview(polishButton)
 
@@ -638,7 +644,12 @@ final class TopStripView: UIView {
         revertActionRawButton.layer.cornerCurve = .continuous
         revertActionRawButton.accessibilityLabel = "已润色，轻点换用原稿"
         revertActionRawButton.addAction(UIAction { [weak self] _ in
-            self?.onRevertToRaw?()
+            guard let self else { return }
+            if self.revertSameText {
+                self.onDismissRevertToRaw?()
+            } else {
+                self.onRevertToRaw?()
+            }
         }, for: .touchUpInside)
         revertActionBar.addSubview(revertActionRawButton)
 
@@ -741,6 +752,15 @@ final class TopStripView: UIView {
     private func updatePolishStyleBarAppearance() {
         polishStyleBar.layer.borderColor = Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor
         revertActionBar.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        if revertSameText {
+            revertActionRawButton.setTitle("已润色", for: .normal)
+            revertActionRawButton.setTitleColor(Palette.secondary, for: .normal)
+            revertActionRawButton.accessibilityLabel = "润色结果与原文相同，轻点关闭"
+        } else {
+            revertActionRawButton.setTitle("用原稿", for: .normal)
+            revertActionRawButton.setTitleColor(Palette.primary, for: .normal)
+            revertActionRawButton.accessibilityLabel = "已润色，轻点换用原稿"
+        }
         for (style, btn) in polishStyleButtons {
             let isNatural = style == .natural
             btn.backgroundColor = isNatural ? Palette.indigoSoft : .clear
@@ -974,6 +994,7 @@ final class TopStripView: UIView {
     private func applyEmbeddedMode() {
         if embeddedMode && polishStylePickerVisible {
             polishStylePickerVisible = false
+            suppressNextPolishTap = false
             polishStyleBar.isHidden = true
         }
         statusDot.isHidden = embeddedMode
@@ -1086,6 +1107,7 @@ final class TopStripView: UIView {
     func setPolishVisible(_ visible: Bool, animated: Bool = true) {
         if !visible && polishStylePickerVisible {
             polishStylePickerVisible = false
+            suppressNextPolishTap = false
             polishStyleBar.isHidden = true
             syncStandaloneFullStripAnchorVisibility(for: mode)
         }
@@ -1244,10 +1266,12 @@ final class TopStripView: UIView {
         setNeedsLayout()
     }
 
-    func setRevertToRawVisible(_ visible: Bool, appliedStyle: PolishStyle = .natural) {
+    func setRevertToRawVisible(_ visible: Bool, appliedStyle: PolishStyle = .natural, sameText: Bool = false) {
         let styleChanged = lastAppliedPolishStyle != appliedStyle
+        let sameChanged = revertSameText != sameText
         lastAppliedPolishStyle = appliedStyle
-        if revertToRawVisible == visible && !styleChanged {
+        revertSameText = sameText
+        if revertToRawVisible == visible && !styleChanged && !sameChanged {
             let showLegacy = embeddedMode && mode == .idle && revertToRawVisible
             let showActionBar = !embeddedMode && mode == .idle && revertToRawVisible && !polishStylePickerVisible
             if revertCapsule.isHidden == showLegacy || revertActionBar.isHidden == showActionBar {
@@ -1260,14 +1284,25 @@ final class TopStripView: UIView {
         revertToRawVisible = visible
         if visible {
             updatePolishStyleBarAppearance()
-            revertCapsule.configure(
-                symbolName: "sparkles",
-                iconTint: Palette.indigoIcon,
-                preferredTitles: ["已润色 · 用原稿", "用原稿"],
-                compactTitles: ["用原稿"],
-                accessibilityLabel: "已润色，轻点换用原稿",
-                closeAccessibilityLabel: "关闭换用原稿提示"
-            )
+            if sameText {
+                revertCapsule.configure(
+                    symbolName: "sparkles",
+                    iconTint: Palette.indigoIcon,
+                    preferredTitles: ["已润色"],
+                    compactTitles: ["已润色"],
+                    accessibilityLabel: "润色结果与原文相同，轻点关闭",
+                    closeAccessibilityLabel: "关闭润色提示"
+                )
+            } else {
+                revertCapsule.configure(
+                    symbolName: "sparkles",
+                    iconTint: Palette.indigoIcon,
+                    preferredTitles: ["已润色 · 用原稿", "用原稿"],
+                    compactTitles: ["用原稿"],
+                    accessibilityLabel: "已润色，轻点换用原稿",
+                    closeAccessibilityLabel: "关闭换用原稿提示"
+                )
+            }
             revertCapsule.alpha = 1
             revertActionBar.alpha = 1
             revertCapsule.isHidden = !(embeddedMode && mode == .idle)
@@ -1444,6 +1479,7 @@ final class TopStripView: UIView {
         let targetMode = mode
         if targetMode != .idle && targetMode != .clipboard && targetMode != .autofill {
             polishStylePickerVisible = false
+            suppressNextPolishTap = false
         }
         let targetAnchor = anchorState(for: targetMode)
         let defaultDrawerLabel = embeddedMode ? "快捷功能" : "快捷功能与主机切换"
@@ -1635,16 +1671,16 @@ final class TopStripView: UIView {
     private func shouldVoiceBeCompactForIdle() -> Bool {
         let w = bounds.width
         let totalH = bounds.height
-        let topY = min(contentTopInset, max(0, totalH - 1))
-        let h = max(0, totalH - topY)
-        guard w > 0, h > 0 else { return false }
-        let compact = h < 40
-        let padX: CGFloat = 10
-        let btnSize: CGFloat = compact ? min(30, h - 4) : min(36, h - 10)
+        let baseGeom = TopStripButtonGeometry.compute(
+            stripWidth: w,
+            totalHeight: totalH,
+            topInset: contentTopInset,
+            isIdleFamily: true,
+            polishVisible: polishVisible
+        )
+        guard w > 0, baseGeom.stripHeight > 0 else { return false }
+        let compact = baseGeom.compact
         let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
-        let rightEdge = w - padX
-        let voiceRightEdge = polishVisible ? (rightEdge - btnSize - 8) : rightEdge
-        let maxVoiceSpace = voiceRightEdge - (padX + btnSize + 10)
         let titleText = voiceTitleLabel.text ?? "语音输入"
         let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
         let leadPad: CGFloat = compact ? 10 : 12
@@ -1652,7 +1688,7 @@ final class TopStripView: UIView {
         let iconGap: CGFloat = 5
         let trailPad: CGFloat = compact ? 11 : 13
         let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
-        return hasCenterCapsule || maxVoiceSpace < pillNaturalW
+        return hasCenterCapsule || baseGeom.maxVoiceSpace < pillNaturalW
     }
 
     private func updateGlyphsIfNeeded(compact: Bool) {
@@ -1667,7 +1703,7 @@ final class TopStripView: UIView {
         let indigoIcon = Palette.indigoIcon.resolvedColor(with: traitCollection)
 
         drawerIconView.image = MypelessGlyphs.brandMark(size: compact ? 18 : 21, dark: dark)
-        polishIconView.image = MypelessGlyphs.spark(size: compact ? 15 : 17, color: indigoIcon)
+        polishIconView.image = MypelessGlyphs.spark(size: compact ? 16 : 18.5, color: indigoIcon)
         voiceIconView.image = MypelessGlyphs.waveform(size: compact ? 15 : 17, color: mintIcon)
         voiceTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13.5, weight: .semibold)
 
@@ -1709,23 +1745,31 @@ final class TopStripView: UIView {
         super.layoutSubviews()
         let w = bounds.width
         let totalH = bounds.height
-        let topY = min(contentTopInset, max(0, totalH - 1))
-        let h = max(0, totalH - topY)
+        let isIdleFamily = mode == .idle || mode == .clipboard || mode == .autofill
+        let baseGeom = TopStripButtonGeometry.compute(
+            stripWidth: w,
+            totalHeight: totalH,
+            topInset: contentTopInset,
+            isIdleFamily: isIdleFamily,
+            polishVisible: polishVisible
+        )
+        let topY = baseGeom.contentOriginY
+        let h = baseGeom.stripHeight
         guard w > 0, h > 0 else { return }
 
-        let compact = h < 40
+        let compact = baseGeom.compact
         updateGlyphsIfNeeded(compact: compact)
 
         let hairline = 1 / max(traitCollection.displayScale, 2)
         bottomHairline.frame = CGRect(x: 6, y: totalH - hairline, width: max(0, w - 12), height: hairline)
 
-        // Common Squircle button metrics (34-36pt portrait; 30pt landscape)
-        let padX: CGFloat = 10
-        let btnSize: CGFloat = compact ? min(30, h - 4) : min(36, h - 10)
+        // Common Squircle button metrics (single source of truth via TopStripButtonGeometry)
+        let padX = TopStripButtonGeometry.horizontalPadding
+        let btnSize = baseGeom.btnSize
         let btnY = (h - btnSize) / 2
-        let iconSquircleRadius: CGFloat = compact ? 9 : 10
-        let pillSquircleRadius: CGFloat = compact ? 9.5 : 11
-        let divH: CGFloat = compact ? 15 : 18
+        let iconSquircleRadius = baseGeom.iconSquircleRadius
+        let pillSquircleRadius = baseGeom.pillSquircleRadius
+        let divH = baseGeom.dividerHeight
 
         // Reserve identical left/right anchor slots in .association & .englishSuggestions (0pt jump!)
         let isSuggestionMode = mode == .association || mode == .englishSuggestions
@@ -1746,10 +1790,31 @@ final class TopStripView: UIView {
         drawerContainer.frame = contentRect
         voiceContainer.frame = contentRect
 
+        // Persistent Right Morphing Voice Pill metrics (computed before placing so all anchors share TopStripButtonGeometry)
+        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
+        let titleText = voiceTitleLabel.text ?? "语音输入"
+        let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
+        let leadPad: CGFloat = compact ? 10 : 12
+        let iconW: CGFloat = compact ? 16 : 18
+        let iconGap: CGFloat = 5
+        let trailPad: CGFloat = compact ? 11 : 13
+        let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
+
+        let shouldBeCompact = !isIdleFamily || hasCenterCapsule || baseGeom.maxVoiceSpace < pillNaturalW
+        let voiceW = shouldBeCompact ? btnSize : pillNaturalW
+        let geom = TopStripButtonGeometry.compute(
+            stripWidth: w,
+            totalHeight: totalH,
+            topInset: contentTopInset,
+            isIdleFamily: isIdleFamily,
+            polishVisible: polishVisible,
+            voiceWidth: voiceW
+        )
+
         // Persistent Left Anchor (brandMark + statusDot), 0pt center jump across .idle / .association / .englishSuggestions
         drawerButton.squircleRadius = iconSquircleRadius
-        drawerButton.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
-        drawerButton.center = CGPoint(x: padX + btnSize / 2, y: topY + h / 2)
+        drawerButton.bounds = CGRect(origin: .zero, size: geom.drawerFrame.size)
+        drawerButton.center = CGPoint(x: geom.drawerFrame.midX, y: geom.drawerFrame.midY)
         drawerIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
         drawerIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
         let dotSize: CGFloat = 6.5
@@ -1759,28 +1824,14 @@ final class TopStripView: UIView {
         statusDot.center = CGPoint(x: btnSize - dotSize / 2 + 1.0, y: dotSize / 2 - 1.0)
         drawerAnchorDivider.frame = CGRect(x: padX + btnSize + 6, y: topY + (h - divH) / 2, width: hairline, height: divH)
 
-        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
-        let rightEdge = w - padX
-        polishButton.squircleRadius = iconSquircleRadius
-        polishButton.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
-        polishButton.center = CGPoint(x: rightEdge - btnSize / 2, y: topY + h / 2)
+        // AI Polish button lives inside idleContainer (local coordinate space [0, h] — never double-add topY!)
+        polishButton.squircleRadius = pillSquircleRadius
+        polishButton.bounds = CGRect(origin: .zero, size: geom.polishFrameInIdleContainer.size)
+        polishButton.center = CGPoint(x: geom.polishFrameInIdleContainer.midX, y: geom.polishFrameInIdleContainer.midY)
         polishIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
         polishIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
 
-        // Persistent Right Morphing Voice Pill: anchored strictly to rightEdge (0pt jump!)
-        let isIdleFamily = mode == .idle || mode == .clipboard || mode == .autofill
-        let voiceRightEdge = (isIdleFamily && polishVisible) ? (rightEdge - btnSize - 8) : rightEdge
-        let maxVoiceSpace = voiceRightEdge - (padX + btnSize + 10)
-        let titleText = voiceTitleLabel.text ?? "语音输入"
-        let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
-        let leadPad: CGFloat = compact ? 10 : 12
-        let iconW: CGFloat = compact ? 16 : 18
-        let iconGap: CGFloat = 5
-        let trailPad: CGFloat = compact ? 11 : 13
-        let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
-
-        let shouldBeCompact = !isIdleFamily || hasCenterCapsule || maxVoiceSpace < pillNaturalW
-        let voiceW = shouldBeCompact ? btnSize : pillNaturalW
+        // Persistent Right Morphing Voice Pill: anchored strictly to voiceRightEdge (0pt jump!)
         let targetVoiceRadius: CGFloat
         if isSuggestionMode || mode == .composing || mode == .candidateExpanded {
             targetVoiceRadius = btnSize / 2
@@ -1788,8 +1839,8 @@ final class TopStripView: UIView {
             targetVoiceRadius = shouldBeCompact ? iconSquircleRadius : pillSquircleRadius
         }
         voiceButton.squircleRadius = targetVoiceRadius
-        voiceButton.bounds = CGRect(x: 0, y: 0, width: voiceW, height: btnSize)
-        voiceButton.center = CGPoint(x: voiceRightEdge - voiceW / 2, y: topY + h / 2)
+        voiceButton.bounds = CGRect(origin: .zero, size: geom.voiceFrame.size)
+        voiceButton.center = CGPoint(x: geom.voiceFrame.midX, y: geom.voiceFrame.midY)
         if shouldBeCompact {
             voiceIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
             voiceIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
@@ -1807,7 +1858,7 @@ final class TopStripView: UIView {
         let armedDotSize: CGFloat = 6.0
         voiceArmedDot.layer.cornerRadius = armedDotSize / 2
         voiceArmedDot.frame = CGRect(x: voiceW - armedDotSize + 0.5, y: -0.5, width: armedDotSize, height: armedDotSize)
-        voiceLeadingDivider.frame = CGRect(x: voiceRightEdge - voiceW - 6 - hairline, y: topY + (h - divH) / 2, width: hairline, height: divH)
+        voiceLeadingDivider.frame = CGRect(x: geom.voiceFrame.minX - 6 - hairline, y: topY + (h - divH) / 2, width: hairline, height: divH)
 
         // Ensure persistent anchors stay on top of mode containers
         bringSubviewToFront(drawerAnchorDivider)
@@ -1816,8 +1867,8 @@ final class TopStripView: UIView {
         bringSubviewToFront(voiceButton)
 
         // Center capsules (clipboard or autofill) between drawerButton and compact voiceButton
-        let leftBound = padX + btnSize + 8
-        let rightBound = (voiceRightEdge - voiceW) - 8
+        let leftBound = geom.centerCapsuleLeftBound
+        let rightBound = geom.centerCapsuleRightBound
         if !clipCapsule.isHidden {
             clipCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
