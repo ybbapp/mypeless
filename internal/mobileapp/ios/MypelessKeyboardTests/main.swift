@@ -3792,7 +3792,7 @@ do {
     check(kvcSrc.contains("handlePreeditCursorTap"))
     check(embSrc.contains("onPreeditCursorTap"))
     check(embSrc.contains("session.moveCursor(delta: delta)"))
-    check(embSrc.contains("session.raw.count >= 3"))
+    check(embSrc.contains("private var shouldShowInlinePreedit: Bool {\n        false\n    }"))
 }
 print("In-preedit cursor editing, bidirectional mapping and markedText internal cursor tests passed")
 
@@ -4074,3 +4074,50 @@ do {
     check(kvcSrc.contains("triggerBasePackSync"))
 }
 print("Base pack manifest validation, streaming SHA-256 verification, atomic commit and PinyinWorker hot-swap tests passed")
+
+// MARK: - 39. Embedded Keyboard Alignment with Standalone TopStripView & DrawerPanelView
+
+do {
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let topStripSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/TopStripView.swift"), encoding: .utf8)
+    let drawerSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/DrawerPanelView.swift"), encoding: .utf8)
+    let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+
+    // TopStripView lightweight embeddedMode keeps standalone defaults untouched
+    check(topStripSrc.contains("var embeddedMode: Bool = false"))
+    check(topStripSrc.contains("statusDot.isHidden = embeddedMode"))
+    check(topStripSrc.contains("drawerHostPill.isHidden = true"))
+    check(topStripSrc.contains("drawerTitleLabel.text = \"键盘工具\""))
+    check(topStripSrc.contains("let defaultDrawerLabel = embeddedMode ? \"快捷功能\" : \"快捷功能与主机切换\""))
+
+    // DrawerPanelView embeddedMode hides polish and keeps symmetric 2 + 3 workbench
+    check(drawerSrc.contains("var embeddedMode: Bool = false"))
+    check(drawerSrc.contains("polishCard.isHidden = embeddedMode"))
+    check(drawerSrc.contains("let topCards = [clipboardCard, phrasesCard]"))
+    check(drawerSrc.contains("let bottomCards = [oneHandedCard, numpadCard, hideCard]"))
+    check(drawerSrc.contains("let effectiveFullAccess = embeddedMode ? true : hasFullAccess"))
+
+    // EmbeddedKeyboard reuses TopStripView + DrawerPanelView directly
+    check(embSrc.contains("private let topStrip = TopStripView()"))
+    check(embSrc.contains("private let drawerPanel = DrawerPanelView()"))
+    check(embSrc.contains("topStrip.embeddedMode = true"))
+    check(embSrc.contains("drawerPanel.embeddedMode = true"))
+    check(!embSrc.contains("stripContainer"))
+    check(embSrc.contains("topStrip.onStartVoice = { [weak self] in self?.emitEvent([\"action\": \"voiceStart\"]) }"))
+    check(embSrc.contains("topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }"))
+    check(embSrc.contains("topStrip.setMode(.trackpad)"))
+    check(embSrc.contains("topStrip.setMode(.drawer)"))
+    check(embSrc.contains("topStrip.setMode(.hidden, animated: false)"))
+    check(embSrc.contains("topStrip.setVoiceEnabled(!secure)"))
+    check(embSrc.contains("drawerPanel.updatePhrases(supplementaryLexicon.commonPhrases(secure: secureField))"))
+    check(embSrc.contains("UIPasteboard.general.string"))
+    check(embSrc.contains("keyboardGrid.toggleNumpad()"))
+    check(embSrc.contains("emitEvent([\"action\": \"hide\"])"))
+    check(embSrc.contains("setOneHandedMode(oneHandedMode.next)"))
+    check(embSrc.contains("private var shouldShowInlinePreedit: Bool {\n        false\n    }"))
+    // EmbeddedKeyboard must not pull in extension-only ClipboardLinkExtractor
+    check(!embSrc.contains("ClipboardLinkExtractor"))
+}
+print("Embedded keyboard alignment tests passed")

@@ -1,7 +1,7 @@
 import UIKit
 
 // Outer narrow-edge snapper for the embedded keyboard body area, deferring
-// to stripContainer (candidate bar / English suggestions) and one-handed rail buttons.
+// to topStrip (candidate bar / English suggestions / toolbar) and one-handed rail buttons.
 private final class EmbeddedBodyContainerView: UIView {
     weak var edgeSnapGrid: KeyboardGrid?
     weak var stripView: UIView?
@@ -23,7 +23,7 @@ private final class EmbeddedBodyContainerView: UIView {
     }
 }
 
-// Hosts the native Mypeless keyboard (CandidateBar + EnglishSuggestions + CandidateGridPanel +
+// Hosts the native Mypeless keyboard (TopStripView + DrawerPanelView + CandidateGridPanel +
 // KeyboardGrid + OneHandedRail + KeyPopupView) docked flush to the bottom of the host UIWindow,
 // reusing the exact shared PinyinWorker, ExternalPackLoader, UserLexiconStore, and KeyboardLayoutSpec.
 final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
@@ -33,11 +33,10 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let topHairline = UIView()
     private let contentStack = UIView()
-    private let stripContainer = UIView()
+    private let topStrip = TopStripView()
     private let bodyContainer = EmbeddedBodyContainerView()
 
-    private let candidateBar = CandidateBar()
-    private let englishSuggestions = EnglishSuggestions()
+    private let drawerPanel = DrawerPanelView()
     private let candidateGrid = CandidateGridPanel()
     private let keyboardGrid = KeyboardGrid()
     private let oneHandedRail = UIView()
@@ -48,6 +47,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private let worker = PinyinWorker(packBundle: PinyinWorker.resolveAppexBundle())
     private let packLoader = ExternalPackLoader()
     private let lexiconQueue = DispatchQueue(label: "mypeless.embedded.lexicon", qos: .utility)
+    private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
     private var lexiconStore: UserLexiconStore?
     private var supplementaryLexicon = SupplementaryLexicon.empty
     private var backgroundObserver: NSObjectProtocol?
@@ -62,6 +62,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private var returnKeyTitle = "换行"
     private var returnKeyIsAction = false
     private var directEnglishBuffer = ""
+    private var drawerOpen = false
     private var expandedCandidates = false
     private var hitLimit = false
     private var decodeTask: Task<Void, Never>?
@@ -101,38 +102,36 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         contentStack.clipsToBounds = false
         addSubview(contentStack)
 
-        stripContainer.backgroundColor = .clear
-        contentStack.addSubview(stripContainer)
+        topStrip.embeddedMode = true
+        topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
+        topStrip.onStartVoice = { [weak self] in self?.emitEvent(["action": "voiceStart"]) }
+        topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
+        topStrip.candidateBar.send = { [weak self] event in self?.handleSessionEvent(event) }
+        topStrip.candidateBar.onToggleExpand = { [weak self] in self?.toggleExpandedCandidates() }
+        topStrip.candidateBar.onPreeditCursorTap = { [weak self] displayOffset in
+            self?.handlePreeditCursorTap(displayOffset)
+        }
+        topStrip.englishSuggestions.offlineSuggest = { [weak self] word in
+            guard let self else { return [] }
+            return await self.worker.suggestEnglish(word)
+        }
+        topStrip.englishSuggestions.lexiconLookup = { [weak self] word in
+            guard let self else { return .empty }
+            return self.supplementaryLexicon.match(word, secure: self.secureField)
+        }
+        topStrip.englishSuggestions.pick = { [weak self] word, prefix in
+            self?.applyEnglishSuggestion(word, prefix: prefix)
+        }
+        topStrip.englishSuggestions.onAvailabilityChanged = { [weak self] _ in
+            self?.syncTopStripMode()
+        }
+        contentStack.addSubview(topStrip)
 
         bodyContainer.backgroundColor = .clear
         bodyContainer.clipsToBounds = false
         bodyContainer.edgeSnapGrid = keyboardGrid
-        bodyContainer.stripView = stripContainer
+        bodyContainer.stripView = topStrip
         contentStack.addSubview(bodyContainer)
-
-        candidateBar.send = { [weak self] event in self?.handleSessionEvent(event) }
-        candidateBar.onToggleExpand = { [weak self] in self?.toggleExpandedCandidates() }
-        candidateBar.onPreeditCursorTap = { [weak self] displayOffset in
-            self?.handlePreeditCursorTap(displayOffset)
-        }
-        stripContainer.addSubview(candidateBar)
-
-        englishSuggestions.isHidden = true
-        englishSuggestions.offlineSuggest = { [weak self] word in
-            guard let self else { return [] }
-            return await self.worker.suggestEnglish(word)
-        }
-        englishSuggestions.lexiconLookup = { [weak self] word in
-            guard let self else { return .empty }
-            return self.supplementaryLexicon.match(word, secure: self.secureField)
-        }
-        englishSuggestions.pick = { [weak self] word, prefix in
-            self?.applyEnglishSuggestion(word, prefix: prefix)
-        }
-        englishSuggestions.onAvailabilityChanged = { [weak self] _ in
-            self?.syncStripVisibility()
-        }
-        stripContainer.addSubview(englishSuggestions)
 
         keyboardGrid.embeddedMode = true
         keyboardGrid.embeddedShowsGlobe = true
@@ -153,14 +152,23 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         keyboardGrid.onDoubleSpacePeriod = { [weak self] in
             guard let self else { return }
             self.directEnglishBuffer = ""
-            self.englishSuggestions.cancel()
+            self.topStrip.englishSuggestions.cancel()
             self.emitEvent(["action": "delete"])
             self.emitEvent(["action": "commit", "text": ". "])
         }
-        keyboardGrid.onTrackpadChanged = { [weak self] _ in
-            guard let self, self.session.composing else { return }
-            self.emitPreedit(self.session.preedit, cursor: self.session.fullDisplayCursorOffset())
-            self.refreshCandidates()
+        keyboardGrid.onTrackpadChanged = { [weak self] active in
+            guard let self else { return }
+            if active {
+                if self.expandedCandidates { self.setExpandedCandidates(false) }
+                if self.drawerOpen { self.setDrawerOpen(false) }
+            } else {
+                self.refreshEnglishSuggestions()
+            }
+            if self.session.composing {
+                self.emitPreedit(self.session.preedit, cursor: self.session.fullDisplayCursorOffset())
+                self.refreshCandidates()
+            }
+            self.syncTopStripMode()
         }
         keyboardGrid.onMoveCursor = { [weak self] delta in
             guard let self else { return false }
@@ -171,7 +179,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                 return true
             }
             self.directEnglishBuffer = ""
-            self.englishSuggestions.cancel()
+            self.topStrip.englishSuggestions.cancel()
             self.emitEvent(["action": "moveCursor", "delta": delta])
             return true
         }
@@ -191,6 +199,18 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             self?.setExpandedCandidates(false)
         }
         bodyContainer.addSubview(candidateGrid)
+
+        drawerPanel.isHidden = true
+        drawerPanel.embeddedMode = true
+        drawerPanel.onPaste = { [weak self] in self?.pasteFromDrawer() }
+        drawerPanel.onPickPhrase = { [weak self] text in self?.insertCommonPhrase(text) }
+        drawerPanel.onCycleOneHanded = { [weak self] in self?.cycleOneHandedMode() }
+        drawerPanel.onToggleNumpad = { [weak self] in self?.toggleNumpadFromDrawer() }
+        drawerPanel.onDismissKeyboard = { [weak self] in self?.dismissKeyboardFromDrawer() }
+        drawerPanel.onPageChanged = { [weak self] _ in self?.syncTopStripMode() }
+        bodyContainer.addSubview(drawerPanel)
+
+        lightFeedback.prepare()
 
         popupOverlay.isUserInteractionEnabled = false
         addSubview(popupOverlay)
@@ -244,6 +264,10 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         supplementaryLexicon = built
         Task.detached(priority: .utility) { [worker] in
             await worker.setLexicon(built)
+        }
+        if drawerOpen {
+            drawerPanel.updatePhrases(built.commonPhrases(secure: secureField))
+            refreshDrawerCardState()
         }
         if !secureField && !session.effectiveChinese && !isHidden {
             refreshEnglishSuggestions(force: true)
@@ -320,7 +344,133 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         guard oneHandedMode != mode else { return }
         oneHandedMode = mode
         sharedDefaults.set(mode.rawValue, forKey: oneHandedDefaultsKey)
+        if drawerOpen {
+            refreshDrawerCardState()
+        }
         setNeedsLayout()
+    }
+
+    private func cycleOneHandedMode() {
+        setOneHandedMode(oneHandedMode.next)
+        refreshDrawerCardState()
+        setDrawerOpen(false)
+    }
+
+    private func toggleDrawer() {
+        setDrawerOpen(!drawerOpen)
+    }
+
+    private func setDrawerOpen(_ open: Bool) {
+        guard drawerOpen != open else { return }
+        drawerOpen = open
+        if open {
+            if expandedCandidates {
+                expandedCandidates = false
+                candidateGrid.stopDeleting()
+                candidateGrid.isHidden = true
+                topStrip.candidateBar.setExpanded(false, animated: false)
+            }
+            keyboardGrid.suspend()
+            drawerPanel.clearBanner()
+            drawerPanel.showPage(.grid, notify: false)
+            drawerPanel.updatePhrases(supplementaryLexicon.commonPhrases(secure: secureField))
+            refreshDrawerCardState()
+            drawerPanel.isHidden = false
+            keyboardGrid.isHidden = true
+            oneHandedRail.isHidden = true
+        } else {
+            drawerPanel.clearBanner()
+            drawerPanel.isHidden = true
+            keyboardGrid.isHidden = expandedCandidates
+        }
+        setNeedsLayout()
+        syncTopStripMode()
+    }
+
+    private func refreshDrawerCardState() {
+        drawerPanel.updateCardState(
+            oneHandedMode: oneHandedMode,
+            numpadActive: keyboardGrid.isNumpadPage,
+            hasFullAccess: true,
+            hasClipboardLink: false,
+            phraseCount: supplementaryLexicon.commonPhrases(secure: secureField).count
+        )
+    }
+
+    private func toggleNumpadFromDrawer() {
+        keyboardGrid.toggleNumpad()
+        setDrawerOpen(false)
+    }
+
+    private func dismissKeyboardFromDrawer() {
+        setDrawerOpen(false)
+        emitEvent(["action": "hide"])
+    }
+
+    private func pasteFromDrawer() {
+        guard !secureField else { return }
+        guard let raw = UIPasteboard.general.string else {
+            lightFeedback.impactOccurred(intensity: 0.45)
+            drawerPanel.showBanner("剪贴板暂无可粘贴文字")
+            return
+        }
+        let safeText = Self.capUTF8(raw, maxBytes: 64 * 1024)
+        guard !safeText.isEmpty else {
+            lightFeedback.impactOccurred(intensity: 0.45)
+            drawerPanel.showBanner("剪贴板暂无可粘贴文字")
+            return
+        }
+        insertDrawerText(safeText)
+    }
+
+    private func insertCommonPhrase(_ text: String) {
+        guard !secureField, !text.isEmpty else { return }
+        insertDrawerText(text)
+    }
+
+    private func insertDrawerText(_ text: String) {
+        if drawerOpen { setDrawerOpen(false) }
+        if expandedCandidates { setExpandedCandidates(false) }
+        if session.composing {
+            _ = session.send(.reset)
+            emitPreedit("")
+        }
+        if !session.effectiveChinese {
+            updateDirectEnglishBuffer(committed: text)
+        } else {
+            directEnglishBuffer = ""
+        }
+        emitEvent(["action": "commit", "text": text])
+        lightFeedback.impactOccurred(intensity: 0.5)
+        refreshCandidates()
+        if !session.enabled {
+            refreshEnglishSuggestions()
+        }
+        syncTopStripMode()
+    }
+
+    private static func capUTF8(_ text: String, maxBytes: Int) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        var bytes = 0
+        var end = text.startIndex
+        for idx in text.indices {
+            let charBytes = text[idx].utf8.count
+            if bytes + charBytes > maxBytes { break }
+            bytes += charBytes
+            end = text.index(after: idx)
+        }
+        return String(text[..<end])
+    }
+
+    private func returnToIdleToolbar() {
+        guard !session.composing else { return }
+        decodeTask?.cancel()
+        decodeTask = nil
+        cancelDecodeWatchdog()
+        _ = session.send(.reset)
+        topStrip.candidateBar.show(session, limit: false, expanded: false, showInlinePreedit: shouldShowInlinePreedit)
+        topStrip.englishSuggestions.cancel()
+        syncTopStripMode()
     }
 
     private func effectiveEnglishContext() -> String? {
@@ -354,25 +504,55 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         }
         emitEvent(["action": "commit", "text": word + " "])
         directEnglishBuffer = ""
-        englishSuggestions.cancel()
-        syncStripVisibility()
+        topStrip.englishSuggestions.cancel()
+        syncTopStripMode()
     }
 
     private func refreshEnglishSuggestions(force: Bool = false) {
-        let enabled = !session.effectiveChinese && !secureField && !expandedCandidates
+        let enabled = !session.effectiveChinese && !secureField && !expandedCandidates && !drawerOpen
         if !enabled {
-            englishSuggestions.cancel()
-            syncStripVisibility()
+            topStrip.englishSuggestions.cancel()
+            syncTopStripMode()
             return
         }
-        englishSuggestions.update(beforeInput: effectiveEnglishContext(), enabled: true, allowSpelling: true, force: force)
-        syncStripVisibility()
+        topStrip.englishSuggestions.update(beforeInput: effectiveEnglishContext(), enabled: true, allowSpelling: true, force: force)
+        syncTopStripMode()
     }
 
-    private func syncStripVisibility() {
-        let showEnglish = !session.effectiveChinese && !secureField && !expandedCandidates && englishSuggestions.hasSuggestions
-        englishSuggestions.isHidden = !showEnglish
-        candidateBar.isHidden = showEnglish
+    private func syncTopStripMode() {
+        if secureField {
+            topStrip.setMode(.hidden, animated: false)
+            return
+        }
+        if keyboardGrid.isTrackpadActive {
+            if session.enabled && session.composing {
+                topStrip.setMode(.composing)
+            } else {
+                topStrip.setMode(.trackpad)
+            }
+            return
+        }
+        if drawerOpen {
+            topStrip.setMode(.drawer)
+            return
+        }
+        if expandedCandidates {
+            topStrip.setMode(.candidateExpanded)
+            return
+        }
+        if session.enabled && session.composing {
+            topStrip.setMode(.composing)
+            return
+        }
+        if session.enabled && (!session.displayCandidates.isEmpty || (decodeTask != nil && !session.previous.isEmpty)) {
+            topStrip.setMode(.association)
+            return
+        }
+        if !session.enabled && topStrip.englishSuggestions.hasSuggestions {
+            topStrip.setMode(.englishSuggestions)
+            return
+        }
+        topStrip.setMode(.idle)
     }
 
     func configure(
@@ -403,9 +583,17 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             self.secureField = secure
             session.setSecure(secure)
             if secure {
+                if drawerOpen {
+                    drawerOpen = false
+                    drawerPanel.clearBanner()
+                    drawerPanel.isHidden = true
+                    keyboardGrid.isHidden = false
+                }
                 expandedCandidates = false
+                candidateGrid.isHidden = true
+                topStrip.candidateBar.setExpanded(false, animated: false)
                 directEnglishBuffer = ""
-                englishSuggestions.cancel()
+                topStrip.englishSuggestions.cancel()
                 emitPreedit("")
             }
         } else if !session.composing && mirrorMode && !secure {
@@ -419,10 +607,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             }
         }
 
+        topStrip.setVoiceEnabled(!secure)
         keyboardGrid.show(session)
         keyboardGrid.refresh()
         refreshCandidates()
-        syncStripVisibility()
+        syncTopStripMode()
         setNeedsLayout()
 
         Task.detached(priority: .utility) { [worker, packLoader] in
@@ -432,13 +621,20 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
     func prepareHapticsForShow() {
         keyboardGrid.prepareHaptics()
+        lightFeedback.prepare()
     }
 
     func resetForShow() {
+        drawerOpen = false
+        drawerPanel.clearBanner()
+        drawerPanel.isHidden = true
         expandedCandidates = false
+        candidateGrid.isHidden = true
+        keyboardGrid.isHidden = false
+        topStrip.candidateBar.setExpanded(false, animated: false)
         hitLimit = false
         directEnglishBuffer = ""
-        englishSuggestions.cancel()
+        topStrip.englishSuggestions.cancel()
         decodeTask?.cancel()
         decodeTask = nil
         cancelDecodeWatchdog()
@@ -446,9 +642,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         _ = session.send(.reset)
         keyboardGrid.reset(preferredLayout: .letters)
         keyboardGrid.prepareHaptics()
+        lightFeedback.prepare()
         keyboardGrid.show(session)
+        topStrip.setVoiceEnabled(!secureField)
         refreshCandidates()
-        syncStripVisibility()
+        syncTopStripMode()
         emitPreedit("")
         setNeedsLayout()
     }
@@ -459,10 +657,16 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         cancelDecodeWatchdog()
         queuedEvents.removeAll()
         directEnglishBuffer = ""
-        englishSuggestions.cancel()
+        topStrip.englishSuggestions.cancel()
         keyboardGrid.suspend()
         candidateGrid.stopDeleting()
+        drawerOpen = false
+        drawerPanel.clearBanner()
+        drawerPanel.isHidden = true
         expandedCandidates = false
+        candidateGrid.isHidden = true
+        keyboardGrid.isHidden = false
+        topStrip.candidateBar.setExpanded(false, animated: false)
         hitLimit = false
         _ = session.send(.reset)
         lastReportedHeight = -1
@@ -515,11 +719,11 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
         let hit = super.hitTest(point, with: event)
         if hit == nil || hit === self || hit === blurView || hit === contentStack || hit === bodyContainer {
-            if !expandedCandidates, !keyboardGrid.isHidden, keyboardGrid.alpha > 0.01 {
+            if !expandedCandidates, !drawerOpen, !keyboardGrid.isHidden, keyboardGrid.alpha > 0.01 {
                 let ptInGrid = convert(point, to: keyboardGrid)
-                if ptInGrid.y < 0, !stripContainer.isHidden, stripContainer.alpha > 0.01 {
-                    let ptInStrip = convert(point, to: stripContainer)
-                    if stripContainer.hitTest(ptInStrip, with: event) != nil {
+                if ptInGrid.y < 0, !topStrip.isHidden, topStrip.alpha > 0.01 {
+                    let ptInStrip = convert(point, to: topStrip)
+                    if topStrip.hitTest(ptInStrip, with: event) != nil {
                         return hit
                     }
                 }
@@ -545,19 +749,19 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         let contentHeight = max(0, bounds.height - safeBottom)
         contentStack.frame = CGRect(x: 0, y: 0, width: bounds.width, height: contentHeight)
 
-        let stripY = metrics.topInset
-        let stripH = metrics.stripHeight
-        stripContainer.frame = CGRect(x: 0, y: stripY, width: bounds.width, height: stripH)
-        stripContainer.isHidden = stripH <= 0
-        candidateBar.frame = stripContainer.bounds
-        englishSuggestions.frame = stripContainer.bounds
+        let stripTopInset: CGFloat = secureField ? 0 : metrics.topInset
+        let fullStripH: CGFloat = secureField ? 0 : (metrics.topInset + metrics.stripHeight)
+        topStrip.contentTopInset = stripTopInset
+        topStrip.frame = CGRect(x: 0, y: 0, width: bounds.width, height: fullStripH)
+        topStrip.isHidden = fullStripH <= 0
 
-        let bodyY = stripY + stripH
+        let bodyY = fullStripH
         let bodyH = max(0, contentHeight - bodyY)
         bodyContainer.frame = CGRect(x: 0, y: bodyY, width: bounds.width, height: bodyH)
         candidateGrid.frame = bodyContainer.bounds
+        drawerPanel.frame = bodyContainer.bounds
 
-        let effectiveOneHanded: OneHandedMode = (isCompact || isPadLandscape || expandedCandidates) ? .off : oneHandedMode
+        let effectiveOneHanded: OneHandedMode = (isCompact || isPadLandscape || expandedCandidates || drawerOpen) ? .off : oneHandedMode
         if effectiveOneHanded == .off {
             oneHandedRail.isHidden = true
             keyboardGrid.snapLeftEdge = true
@@ -617,17 +821,23 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         let allow = expanded && !session.displayCandidates.isEmpty && !secureField
         guard expandedCandidates != allow else { return }
         expandedCandidates = allow
-        keyboardGrid.isHidden = allow
+        if allow && drawerOpen {
+            drawerOpen = false
+            drawerPanel.clearBanner()
+            drawerPanel.isHidden = true
+        }
+        keyboardGrid.isHidden = allow || drawerOpen
         candidateGrid.isHidden = !allow
+        topStrip.candidateBar.setExpanded(allow, animated: false)
         if allow {
             keyboardGrid.suspend()
-            englishSuggestions.cancel()
+            topStrip.englishSuggestions.cancel()
             scheduleDecode(expanded: true)
         } else {
             candidateGrid.stopDeleting()
         }
         refreshCandidates()
-        syncStripVisibility()
+        syncTopStripMode()
         setNeedsLayout()
     }
 
@@ -723,7 +933,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         refreshCandidates()
 
         if session.enabled && (session.composing || !session.previous.isEmpty) {
-            englishSuggestions.cancel()
+            topStrip.englishSuggestions.cancel()
             scheduleDecode(expanded: expandedCandidates)
         } else {
             decodeTask?.cancel()
@@ -731,7 +941,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             cancelDecodeWatchdog()
             refreshEnglishSuggestions()
         }
-        syncStripVisibility()
+        syncTopStripMode()
     }
 
     private func scheduleDecode(expanded: Bool) {
@@ -774,7 +984,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                     guard self.session.generation == generation else { return }
                     self.session.receive(finalResults, generation: generation)
                     self.refreshCandidates()
-                    self.syncStripVisibility()
+                    self.syncTopStripMode()
                     let pending = self.queuedEvents
                     self.queuedEvents.removeAll()
                     for ev in pending {
@@ -816,7 +1026,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func refreshCandidates() {
-        candidateBar.show(
+        topStrip.candidateBar.show(
             session,
             limit: hitLimit,
             expanded: expandedCandidates,
