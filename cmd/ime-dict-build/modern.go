@@ -529,6 +529,10 @@ func (src sources) build(aosp []byte, host string) (map[string][]byte, error) {
 }
 
 func (src sources) buildProfile(aosp []byte, host, profile string) (map[string][]byte, error) {
+	return src.buildProfileWithOptions(aosp, host, profile, false)
+}
+
+func (src sources) buildProfileWithOptions(aosp []byte, host, profile string, noLM bool) (map[string][]byte, error) {
 	if err := validateProfile(profile); err != nil {
 		return nil, err
 	}
@@ -620,6 +624,12 @@ func (src sources) buildProfile(aosp []byte, host, profile string) (map[string][
 		}
 		if err != nil {
 			return nil, fmt.Errorf("association build (use --no-assoc to skip): %w", err)
+		}
+		if profile == profileFull && !noLM {
+			files["lm-zh.pack"], err = buildLMPack(lm, words)
+			if err != nil {
+				return nil, fmt.Errorf("lm build (use --no-lm to skip): %w", err)
+			}
 		}
 	}
 	files[imeBaseManifestFile], err = encodeIMEBaseManifest(profile, files)

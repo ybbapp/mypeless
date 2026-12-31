@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/ybbapp/mypeless/internal/imepack"
 	"golang.org/x/text/unicode/norm"
 )
@@ -419,6 +421,69 @@ func TestIMEBaseManifestDeterministicAndVerified(t *testing.T) {
 	if err := verifyIMEBaseManifest(rawOnly, "full", onlyZH); err != nil {
 		t.Fatalf("verify single-pack manifest failed: %v", err)
 	}
+
+	// Verify full profile emits optional_packs:[lm-zh] without changing Packs or Version,
+	// while seed profile omits optional_packs completely.
+	lmPack, err := imepack.EncodeLM(imepack.LMInput{
+		UnkProb: -6.272,
+		Unigrams: []imepack.LMUnigram{
+			{Text: "今天", Prob: -2.0, BO: -0.4},
+			{Text: "天气", Prob: -2.5, BO: -0.3},
+		},
+		Bigrams: []imepack.LMBigram{
+			{W1: 0, W2: 1, Prob: -1.0, BO: 0.0},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullWithLM := map[string][]byte{
+		"base-zh.pack":  zh,
+		"base-en.pack":  en,
+		"assoc-zh.pack": assoc,
+		"lm-zh.pack":    lmPack,
+	}
+	rawFullNoLM, err := encodeIMEBaseManifest("full", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawFullWithLM, err := encodeIMEBaseManifest("full", fullWithLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawFullNoLM, []byte("optional_packs")) {
+		t.Fatalf("manifest without lm-zh should omit optional_packs:\n%s", rawFullNoLM)
+	}
+	var mNoLM, mWithLM imeBaseManifest
+	if err := json.Unmarshal(rawFullNoLM, &mNoLM); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawFullWithLM, &mWithLM); err != nil {
+		t.Fatal(err)
+	}
+	if mWithLM.Version != mNoLM.Version || len(mWithLM.Packs) != 3 {
+		t.Fatalf("optional lm-zh changed core Version/Packs: %+v vs %+v", mWithLM, mNoLM)
+	}
+	if len(mWithLM.OptionalPacks) != 1 ||
+		mWithLM.OptionalPacks[0].ID != "lm-zh" ||
+		mWithLM.OptionalPacks[0].File != "lm-zh.pack" ||
+		mWithLM.OptionalPacks[0].Format != "mlm1" ||
+		mWithLM.OptionalPacks[0].Bytes != len(lmPack) ||
+		mWithLM.OptionalPacks[0].SHA256 != digest(lmPack) ||
+		mWithLM.OptionalPacks[0].Path != "/api/compute/ime/packs/lm-zh.pack" {
+		t.Fatalf("unexpected optional_packs: %+v", mWithLM.OptionalPacks)
+	}
+	if err := verifyIMEBaseManifest(rawFullWithLM, "full", fullWithLM); err != nil {
+		t.Fatalf("verifyIMEBaseManifest with lm-zh failed: %v", err)
+	}
+	// Seed tier must omit optional_packs even if lm-zh.pack is present in map.
+	rawSeedWithLM, err := encodeIMEBaseManifest("seed", fullWithLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawSeedWithLM, []byte("optional_packs")) {
+		t.Fatalf("seed manifest must omit optional_packs:\n%s", rawSeedWithLM)
+	}
 }
 
 func TestDictionaryWithBudgetAndCap(t *testing.T) {
@@ -513,5 +578,123 @@ func TestAssociationsFromLMBudget(t *testing.T) {
 	links := a.Next("今天", 5)
 	if len(links) != 3 || links[0].Target != "天气" || links[1].Target != "晚上" || links[2].Target != "下午" {
 		t.Fatalf("unexpected budgeted associations: %v", links)
+	}
+}
+
+func makeSyntheticARPATarZst(t *testing.T, arpa string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(zw)
+	body := []byte(arpa)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "lm_sc.arpa",
+		Mode: 0o644,
+		Size: int64(len(body)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestLoadARPA3GramAndBuildLMPack(t *testing.T) {
+	arpa := strings.Join([]string{
+		`\data\`,
+		`ngram 1=6`,
+		`ngram 2=4`,
+		`ngram 3=2`,
+		``,
+		`\1-grams:`,
+		`-6.271928	<unk>	0`,
+		`-2.0	今天	-0.4`,
+		`-2.5	天气	-0.3`,
+		`-3.2	真好	-0.1`,
+		`-4.0	真号	0`,
+		`-3.5	词外	-0.2`,
+		``,
+		`\2-grams:`,
+		`-1.0	今天 天气	-0.5`,
+		`-1.5	天气 真好	0`,
+		`-3.8	天气 真号	-0.1`,
+		`-1.2	今天 词外	-0.2`,
+		``,
+		`\3-grams:`,
+		`-0.3	今天 天气 真好`,
+		`-0.4	今天 词外 真好`,
+		``,
+		`\end\`,
+		``,
+	}, "\n")
+
+	archive := makeSyntheticARPATarZst(t, arpa)
+	lm, err := loadLanguageModel(archive)
+	if err != nil {
+		t.Fatalf("loadLanguageModel failed: %v", err)
+	}
+	if !lm.hasUnkProb || lm.unkProb > -6.27 || lm.unkProb < -6.28 {
+		t.Fatalf("unexpected unkProb: has=%v val=%v", lm.hasUnkProb, lm.unkProb)
+	}
+	if len(lm.tokens) != 5 || len(lm.bigrams) != 4 || len(lm.trigrams) != 2 {
+		t.Fatalf("unexpected ARPA counts: V=%d B=%d T=%d", len(lm.tokens), len(lm.bigrams), len(lm.trigrams))
+	}
+
+	// Intersect with base-zh vocabulary excluding "词外" and including a non-Han English word.
+	words := []imepack.Word{
+		{Text: "今天", Freq: 1000},
+		{Text: "天气", Freq: 900},
+		{Text: "真好", Freq: 800},
+		{Text: "真号", Freq: 100},
+		{Text: "GitHub", Freq: 500},
+	}
+	raw1, err := buildLMPack(lm, words)
+	if err != nil {
+		t.Fatalf("buildLMPack failed: %v", err)
+	}
+	raw2, err := buildLMPack(lm, words)
+	if err != nil {
+		t.Fatalf("buildLMPack second run failed: %v", err)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatal("buildLMPack output is not deterministic")
+	}
+
+	opened, err := imepack.OpenLM(raw1, true)
+	if err != nil {
+		t.Fatalf("OpenLM failed: %v", err)
+	}
+	if err := opened.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if opened.UnigramCount() != 4 || opened.BigramCount() != 3 || opened.TrigramParentCount() != 2 || opened.TrigramCount() != 1 {
+		t.Fatalf("unexpected MLM1 counts: V=%d B=%d P=%d T=%d",
+			opened.UnigramCount(), opened.BigramCount(), opened.TrigramParentCount(), opened.TrigramCount())
+	}
+	if _, ok := opened.WordID("词外"); ok {
+		t.Fatal("out-of-vocabulary word 词外 should have been filtered out")
+	}
+	wToday, _ := opened.WordID("今天")
+	wWeather, _ := opened.WordID("天气")
+	wGood, _ := opened.WordID("真好")
+	wBad, _ := opened.WordID("真号")
+	if got := opened.Score3Q(wToday, wWeather, wGood); got != -900 {
+		t.Fatalf("Score3Q(今天, 天气, 真好) = %d, want -900", got)
+	}
+	if got := opened.TrigramDelta(wToday, wWeather, wGood); got != 254 {
+		t.Fatalf("TrigramDelta(今天, 天气, 真好) = %d, want 254", got)
+	}
+	if got := opened.TrigramDelta(wToday, wWeather, wBad); got != -106 {
+		t.Fatalf("TrigramDelta backoff(今天, 天气, 真号) = %d, want -106", got)
 	}
 }

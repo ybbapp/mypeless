@@ -20,13 +20,23 @@ var reviewed = map[string][]string{"今天": {"天气", "晚上", "下午"}, "�
 type lmBigram struct {
 	from, to uint32
 	prob     float32
+	bo       float32
+}
+
+type lmTrigram struct {
+	w1, w2, w3 uint32
+	prob       float32
 }
 
 type languageModel struct {
-	tokens   []string
-	index    map[string]uint32
-	unigrams []float32
-	bigrams  []lmBigram
+	tokens     []string
+	index      map[string]uint32
+	unigrams   []float32
+	unigramBOs []float32
+	bigrams    []lmBigram
+	trigrams   []lmTrigram
+	unkProb    float32
+	hasUnkProb bool
 }
 
 func (lm *languageModel) unigramProb(text string) (float32, bool) {
@@ -55,26 +65,30 @@ func loadLanguageModel(data []byte) (*languageModel, error) {
 		return nil, fmt.Errorf("unexpected model %s", h.Name)
 	}
 	lm := &languageModel{
-		tokens:   make([]string, 0, 280000),
-		index:    make(map[string]uint32, 280000),
-		unigrams: make([]float32, 0, 280000),
-		bigrams:  make([]lmBigram, 0, 4800000),
+		tokens:     make([]string, 0, 280000),
+		index:      make(map[string]uint32, 280000),
+		unigrams:   make([]float32, 0, 280000),
+		unigramBOs: make([]float32, 0, 280000),
+		bigrams:    make([]lmBigram, 0, 4800000),
+		trigrams:   make([]lmTrigram, 0, 2200000),
 	}
 	scan := bufio.NewScanner(tr)
+	scan.Buffer(make([]byte, 256<<10), 1<<20)
 	section := 0
 	for scan.Scan() {
 		line := scan.Text()
-		if line == "\\1-grams:" {
+		switch line {
+		case "\\1-grams:":
 			section = 1
 			continue
-		}
-		if line == "\\2-grams:" {
+		case "\\2-grams:":
 			section = 2
 			continue
-		}
-		if line == "\\3-grams:" {
+		case "\\3-grams:":
 			section = 3
-			break
+			continue
+		case "\\end\\":
+			goto done
 		}
 		if section == 0 {
 			continue
@@ -87,25 +101,55 @@ func loadLanguageModel(data []byte) (*languageModel, error) {
 		if err != nil {
 			return nil, err
 		}
-		if section == 1 {
+		switch section {
+		case 1:
 			text := f[1]
+			if text == "<unk>" {
+				lm.unkProb = float32(prob)
+				lm.hasUnkProb = true
+				continue
+			}
 			if !han(text) {
 				continue
+			}
+			var bo float64
+			if len(f) >= 3 {
+				bo, err = strconv.ParseFloat(f[2], 64)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if _, exists := lm.index[text]; !exists {
 				lm.index[text] = uint32(len(lm.tokens))
 				lm.tokens = append(lm.tokens, text)
 				lm.unigrams = append(lm.unigrams, float32(prob))
+				lm.unigramBOs = append(lm.unigramBOs, float32(bo))
 			}
-			continue
+		case 2:
+			from, okFrom := lm.index[f[1]]
+			to, okTo := lm.index[f[2]]
+			if !okFrom || !okTo {
+				continue
+			}
+			var bo float64
+			if len(f) >= 4 {
+				bo, err = strconv.ParseFloat(f[3], 64)
+				if err != nil {
+					return nil, err
+				}
+			}
+			lm.bigrams = append(lm.bigrams, lmBigram{from: from, to: to, prob: float32(prob), bo: float32(bo)})
+		case 3:
+			w1, ok1 := lm.index[f[1]]
+			w2, ok2 := lm.index[f[2]]
+			w3, ok3 := lm.index[f[3]]
+			if !ok1 || !ok2 || !ok3 {
+				continue
+			}
+			lm.trigrams = append(lm.trigrams, lmTrigram{w1: w1, w2: w2, w3: w3, prob: float32(prob)})
 		}
-		from, okFrom := lm.index[f[1]]
-		to, okTo := lm.index[f[2]]
-		if !okFrom || !okTo {
-			continue
-		}
-		lm.bigrams = append(lm.bigrams, lmBigram{from: from, to: to, prob: float32(prob)})
 	}
+done:
 	if err = scan.Err(); err != nil {
 		return nil, err
 	}
