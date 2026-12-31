@@ -1055,6 +1055,11 @@ class MypelessIME : InputMethodService() {
             inspectClipboardForPrompt()
             refreshSyncedClipboardOffer()
         }
+        if (!currentProfile.secure) {
+            IMEBasePackSyncer.triggerSyncIfMissing(this) {
+                SharedPinyinEngine.notifyBasePacksUpdated()
+            }
+        }
         val proxyReady = HostComputeBridge.isProxyReady()
         lastProxyReady = proxyReady
         if (prevChoice != choice || !shouldSkipDiscoverOnStart()) {

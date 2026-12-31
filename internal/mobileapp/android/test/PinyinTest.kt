@@ -1,12 +1,16 @@
 package dev.mygo
 
+import com.sun.net.httpserver.HttpServer
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 // Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, SyncedClipboardStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, ClipboardLinkExtractor.kt, and VoicePopQueue.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
@@ -1830,6 +1834,7 @@ private fun testVoiceInlineEngine() {
 
 fun main(args: Array<String>) {
     testVoiceInlineEngine()
+    testBasePackSync()
     testLayoutSpec()
     testInputFieldProfile()
     testClipboardLinkExtractor()
@@ -2901,4 +2906,317 @@ private fun testPreeditCursorEditing(decoder: PinyinDecoder) {
     check(!ComposingSelectionPolicy.isInsideComposingSpan(true, start + 1, start + 4, start, end, len))
 
     println("In-preedit cursor editing & composing selection policy tests passed")
+}
+
+private fun makeSyntheticBaseBytes(magic: String, size: Int, seed: Int): ByteArray {
+    val out = ByteArray(size)
+    magic.toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+    var x = seed
+    for (i in 4 until size) {
+        x = (x * 1103515245 + 12345) and 0x7fffffff
+        out[i] = (x ushr 16).toByte()
+    }
+    return out
+}
+
+private fun testBasePackSync() {
+    // 1. Manifest JSON parsing, serialization round-trip, and strict whitelist validation
+    val zhBytes = makeSyntheticBaseBytes("MPY1", 70 * 1024 + 37, 11) // > 64 KiB to test multi-chunk streaming
+    val enBytes = makeSyntheticBaseBytes("MPY1", 4 * 1024 + 13, 29)
+    val assocBytes = makeSyntheticBaseBytes("MPA1", 2 * 1024 + 7, 47)
+
+    val zhEntry = BasePackEntry(
+        id = "base-zh",
+        file = "base-zh.pack",
+        format = "mpy1",
+        bytes = zhBytes.size.toLong(),
+        sha256 = IMEPackStore.sha256Hex(zhBytes),
+        path = "/api/compute/ime/packs/base-zh.pack"
+    )
+    val enEntry = BasePackEntry(
+        id = "base-en",
+        file = "base-en.pack",
+        format = "mpy1",
+        bytes = enBytes.size.toLong(),
+        sha256 = IMEPackStore.sha256Hex(enBytes),
+        path = "/api/compute/ime/packs/base-en.pack"
+    )
+    val assocEntry = BasePackEntry(
+        id = "assoc-zh",
+        file = "assoc-zh.pack",
+        format = "mpa1",
+        bytes = assocBytes.size.toLong(),
+        sha256 = IMEPackStore.sha256Hex(assocBytes),
+        path = "/api/compute/ime/packs/assoc-zh.pack"
+    )
+    val validManifest = BasePackManifest(
+        schema = 1,
+        version = "v2-20261231-full",
+        tier = "full",
+        packs = listOf(zhEntry, enEntry, assocEntry)
+    )
+    val serialized = IMEPackStore.serializeBasePackManifest(validManifest)
+    val parsed = IMEPackStore.parseBasePackManifest(serialized)
+    check(parsed == validManifest) { "Manifest round-trip mismatch: $parsed != $validManifest" }
+
+    // Realistic full pack sizes contract check
+    val contractJson = """
+        {
+          "schema": 1,
+          "version": "v2-test",
+          "tier": "full",
+          "packs": [
+            {"id": "base-zh", "file": "base-zh.pack", "format": "mpy1", "bytes": 36616411, "sha256": "${"a".repeat(64)}", "path": "/api/compute/ime/packs/base-zh.pack"},
+            {"id": "base-en", "file": "base-en.pack", "format": "mpy1", "bytes": 5991066, "sha256": "${"b".repeat(64)}", "path": "/api/compute/ime/packs/base-en.pack"},
+            {"id": "assoc-zh", "file": "assoc-zh.pack", "format": "mpa1", "bytes": 3782926, "sha256": "${"c".repeat(64)}", "path": "/api/compute/ime/packs/assoc-zh.pack"}
+          ]
+        }
+    """.trimIndent()
+    val contractParsed = IMEPackStore.parseBasePackManifest(contractJson)
+    check(contractParsed.schema == 1 && contractParsed.tier == "full" && contractParsed.packs.size == 3)
+
+    // Invalid schema, tier, version, count, duplicate id
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("\"schema\": 1", "\"schema\": 2")) }
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("\"tier\": \"full\"", "\"tier\": \"seed\"")) }
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("\"version\": \"v2-test\"", "\"version\": \"\"")) }
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("\"version\": \"v2-test\"", "\"version\": \"bad version\"")) }
+    rejected { IMEPackStore.validateBasePackManifest(validManifest.copy(packs = listOf(zhEntry, enEntry))) }
+    rejected { IMEPackStore.validateBasePackManifest(validManifest.copy(packs = listOf(zhEntry, zhEntry, assocEntry))) }
+
+    // Invalid id, path traversal, format mismatch, oversized/undersized bytes, invalid sha256
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(id = "extra", file = "extra.pack", path = "/api/compute/ime/packs/extra.pack")) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(file = "../base-zh.pack")) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(path = "/api/compute/ime/packs/../base-zh.pack")) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(path = "/other/base-zh.pack")) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(format = "mpa1")) }
+    rejected { IMEPackStore.validateBasePackEntry(assocEntry.copy(format = "mpy1")) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(bytes = IMEPackStore.BASE_ZH_MAX_BYTES + 1L)) }
+    rejected { IMEPackStore.validateBasePackEntry(enEntry.copy(bytes = IMEPackStore.BASE_EN_MAX_BYTES + 1L)) }
+    rejected { IMEPackStore.validateBasePackEntry(assocEntry.copy(bytes = IMEPackStore.BASE_ASSOC_MAX_BYTES + 1L)) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(bytes = 95L)) }
+    rejected { IMEPackStore.validateBasePackEntry(assocEntry.copy(bytes = 63L)) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(sha256 = "A".repeat(64))) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(sha256 = "a".repeat(63))) }
+    rejected { IMEPackStore.validateBasePackEntry(zhEntry.copy(sha256 = "g".repeat(64))) }
+
+    // Strict JSON parser rejections (trailing chars, duplicate key, float bytes)
+    rejected { IMEPackStore.parseBasePackManifest("$serialized {}") }
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("\"schema\": 1,", "\"schema\": 1, \"schema\": 1,")) }
+    rejected { IMEPackStore.parseBasePackManifest(contractJson.replace("36616411", "36616411.5")) }
+
+    // 2. Streaming 64 KiB verifyBasePackFile + atomic commitBasePackFile / commitBaseManifest
+    val root = Files.createTempDirectory("ime-base-sync-test").toFile()
+    try {
+        val store = IMEPackStore(root) { from, to ->
+            Files.move(File(from).toPath(), File(to).toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        check(store.installedBaseManifest() == null)
+        check(store.baseFingerprint().isEmpty())
+
+        val zhPart = store.basePackPartFile("base-zh")
+        val enPart = store.basePackPartFile("base-en")
+        val assocPart = store.basePackPartFile("assoc-zh")
+        store.baseDir.mkdirs()
+
+        // Valid MPY1 (> 64 KiB) & MPA1 pass
+        zhPart.writeBytes(zhBytes)
+        enPart.writeBytes(enBytes)
+        assocPart.writeBytes(assocBytes)
+        check(store.verifyBasePackFile(zhPart, zhEntry))
+        check(store.verifyBasePackFile(enPart, enEntry))
+        check(store.verifyBasePackFile(assocPart, assocEntry))
+
+        // Corrupt byte past 64 KiB boundary rejected
+        val corruptPast64k = zhBytes.clone()
+        corruptPast64k[65536 + 5] = corruptPast64k[65536 + 5].toInt().inv().toByte()
+        val badFile = File(store.baseDir, "bad-zh.pack.part")
+        badFile.writeBytes(corruptPast64k)
+        check(!store.verifyBasePackFile(badFile, zhEntry))
+        rejected { store.commitBasePackFile(badFile, zhEntry) }
+
+        // Wrong magic rejected even if sha256 matches
+        val wrongMagic = zhBytes.clone()
+        "MPA1".toByteArray(Charsets.US_ASCII).copyInto(wrongMagic, 0)
+        badFile.writeBytes(wrongMagic)
+        check(!store.verifyBasePackFile(badFile, zhEntry.copy(sha256 = IMEPackStore.sha256Hex(wrongMagic))))
+
+        // Wrong sha256 rejected
+        check(!store.verifyBasePackFile(zhPart, zhEntry.copy(sha256 = "0".repeat(64))))
+
+        // Truncated / extended length rejected
+        badFile.writeBytes(zhBytes.copyOf(zhBytes.size - 1))
+        check(!store.verifyBasePackFile(badFile, zhEntry))
+        badFile.writeBytes(zhBytes + byteArrayOf(0))
+        check(!store.verifyBasePackFile(badFile, zhEntry))
+        badFile.delete()
+
+        // Cannot commit manifest before all 3 packs exist
+        rejected { store.commitBaseManifest(serialized.encodeToByteArray(), validManifest) }
+        store.commitBasePackFile(zhPart, zhEntry)
+        check(!zhPart.exists() && store.basePackFile("base-zh").length() == zhEntry.bytes)
+        store.commitBasePackFile(enPart, enEntry)
+        rejected { store.commitBaseManifest(serialized.encodeToByteArray(), validManifest) }
+        store.commitBasePackFile(assocPart, assocEntry)
+
+        // Commit manifest atomically and verify round-trip
+        store.commitBaseManifest(serialized.encodeToByteArray(), validManifest)
+        check(store.installedBaseManifest() == validManifest)
+        val fp1 = store.baseFingerprint()
+        check(fp1.isNotEmpty())
+
+        // Removing a pack invalidates installedBaseManifest()
+        check(store.basePackFile("assoc-zh").delete())
+        check(store.installedBaseManifest() == null)
+    } finally {
+        root.deleteRecursively()
+    }
+
+    // 3. Local HttpServer verifying manifest auth header, Range 206 resume, 200 overwrite,
+    //    corrupt .part recovery, version short-circuit, and upgrade to v2
+    val httpRoot = Files.createTempDirectory("ime-base-http-test").toFile()
+    val serverToken = "test-compute-token-123"
+    val packsMap = mutableMapOf(
+        "base-zh.pack" to zhBytes,
+        "base-en.pack" to enBytes,
+        "assoc-zh.pack" to assocBytes
+    )
+    val manifestRef = AtomicReference(serialized)
+    val manifestAuthSeen = AtomicReference("")
+    val observedRangeHeader = AtomicReference("")
+    val packHitCount = AtomicInteger(0)
+    val forceFull200OnEn = AtomicInteger(1)
+
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/api/compute/ime/packs/manifest") { ex ->
+        manifestAuthSeen.set(ex.requestHeaders.getFirst("Authorization").orEmpty())
+        if (ex.requestHeaders.getFirst("Authorization") != "Bearer $serverToken") {
+            ex.sendResponseHeaders(401, -1)
+            ex.close()
+            return@createContext
+        }
+        val body = manifestRef.get().encodeToByteArray()
+        ex.responseHeaders.add("Content-Type", "application/json")
+        ex.sendResponseHeaders(200, body.size.toLong())
+        ex.responseBody.use { it.write(body) }
+    }
+    server.createContext("/api/compute/ime/packs/") { ex ->
+        packHitCount.incrementAndGet()
+        if (ex.requestHeaders.getFirst("Authorization") != "Bearer $serverToken") {
+            ex.sendResponseHeaders(401, -1)
+            ex.close()
+            return@createContext
+        }
+        val name = ex.requestURI.path.removePrefix("/api/compute/ime/packs/")
+        val data = packsMap[name]
+        if (data == null) {
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+            return@createContext
+        }
+        val range = ex.requestHeaders.getFirst("Range")
+        if (name == "base-zh.pack" && range != null) {
+            observedRangeHeader.set(range)
+        }
+        val ignoreRangeForEn = name == "base-en.pack" && forceFull200OnEn.getAndSet(0) > 0
+        if (!ignoreRangeForEn && range != null && range.startsWith("bytes=") && range.endsWith("-")) {
+            val offset = range.removePrefix("bytes=").removeSuffix("-").toIntOrNull()
+            if (offset != null && offset in 1 until data.size) {
+                val slice = data.copyOfRange(offset, data.size)
+                ex.responseHeaders.add("Content-Range", "bytes $offset-${data.size - 1}/${data.size}")
+                ex.sendResponseHeaders(206, slice.size.toLong())
+                ex.responseBody.use { it.write(slice) }
+                return@createContext
+            }
+        }
+        ex.sendResponseHeaders(200, data.size.toLong())
+        ex.responseBody.use { it.write(data) }
+    }
+    server.start()
+    try {
+        val port = server.address.port
+        val store = IMEPackStore(httpRoot) { from, to ->
+            Files.move(File(from).toPath(), File(to).toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        store.baseDir.mkdirs()
+
+        // Pre-seed valid partial base-zh.pack.part (64 KiB + 17 bytes) -> expect Range 206 resume
+        val partialOffset = 64 * 1024 + 17
+        store.basePackPartFile("base-zh").writeBytes(zhBytes.copyOfRange(0, partialOffset))
+
+        // Pre-seed partial base-en.pack.part -> server responds 200 full body -> expect clean overwrite
+        store.basePackPartFile("base-en").writeBytes(byteArrayOf(1, 2, 3, 4))
+
+        // Pre-seed corrupt assoc-zh.pack.part of smaller size -> attempt 1 fails sha, attempt 2 re-downloads cleanly
+        store.basePackPartFile("assoc-zh").writeBytes(ByteArray(128) { 0x5A })
+
+        val fetched = BasePackHttpClient.fetchManifest(
+            url = "http://127.0.0.1:$port/api/compute/ime/packs/manifest",
+            bearerToken = serverToken
+        )
+        check(manifestAuthSeen.get() == "Bearer $serverToken")
+        check(fetched.manifest == validManifest)
+
+        val result1 = BasePackHttpClient.syncPacks(
+            manifestResponse = fetched,
+            store = store,
+            packUrlFor = { entry -> "http://127.0.0.1:$port${entry.path}" },
+            bearerToken = serverToken
+        )
+        check(result1 == BasePackSyncResult.UPDATED) { "Expected UPDATED, got $result1" }
+        check(observedRangeHeader.get() == "bytes=$partialOffset-") {
+            "Expected Range bytes=$partialOffset-, got '${observedRangeHeader.get()}'"
+        }
+        check(store.installedBaseManifest() == validManifest)
+        check(store.verifyBasePackFile(store.basePackFile("base-zh"), zhEntry))
+        check(store.verifyBasePackFile(store.basePackFile("base-en"), enEntry))
+        check(store.verifyBasePackFile(store.basePackFile("assoc-zh"), assocEntry))
+        check(!store.basePackPartFile("base-zh").exists())
+        check(!store.basePackPartFile("base-en").exists())
+        check(!store.basePackPartFile("assoc-zh").exists())
+
+        // Same version -> zero HTTP pack traffic
+        val hitsBefore = packHitCount.get()
+        val result2 = BasePackHttpClient.syncPacks(
+            manifestResponse = fetched,
+            store = store,
+            packUrlFor = { entry -> "http://127.0.0.1:$port${entry.path}" },
+            bearerToken = serverToken
+        )
+        check(result2 == BasePackSyncResult.UP_TO_DATE)
+        check(packHitCount.get() == hitsBefore) { "Expected zero pack hits on matching version" }
+
+        // Upgrade version v2 with updated assoc-zh
+        val assocV2Bytes = makeSyntheticBaseBytes("MPA1", 2 * 1024 + 99, 101)
+        val assocV2Entry = assocEntry.copy(
+            bytes = assocV2Bytes.size.toLong(),
+            sha256 = IMEPackStore.sha256Hex(assocV2Bytes)
+        )
+        val v2Manifest = validManifest.copy(
+            version = "v2-20261231-full-r2",
+            packs = listOf(zhEntry, enEntry, assocV2Entry)
+        )
+        packsMap["assoc-zh.pack"] = assocV2Bytes
+        manifestRef.set(IMEPackStore.serializeBasePackManifest(v2Manifest))
+
+        val fetchedV2 = BasePackHttpClient.fetchManifest(
+            url = "http://127.0.0.1:$port/api/compute/ime/packs/manifest",
+            bearerToken = serverToken
+        )
+        val hitsBeforeV2 = packHitCount.get()
+        val resultV2 = BasePackHttpClient.syncPacks(
+            manifestResponse = fetchedV2,
+            store = store,
+            packUrlFor = { entry -> "http://127.0.0.1:$port${entry.path}" },
+            bearerToken = serverToken
+        )
+        check(resultV2 == BasePackSyncResult.UPDATED)
+        check(packHitCount.get() == hitsBeforeV2 + 1) { "Expected only changed assoc-zh to be downloaded" }
+        check(store.installedBaseManifest() == v2Manifest)
+        check(store.verifyBasePackFile(store.basePackFile("assoc-zh"), assocV2Entry))
+    } finally {
+        server.stop(0)
+        httpRoot.deleteRecursively()
+    }
+
+    println("Base pack manifest, streaming verification & HTTP Range resume tests passed")
 }
