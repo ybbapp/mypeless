@@ -333,7 +333,7 @@ watch_bundle_id="${host_bundle_id}.watchkitapp"
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
-    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" "$src/UserLexiconStore.swift" "$src/SyncedClipboardStore.swift" \
+    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/LanguageModelPack.swift" "$src/IMEPackStore.swift" "$src/UserLexiconStore.swift" "$src/SyncedClipboardStore.swift" \
     "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
 if [[ "$include_live_activity" == "1" ]]; then
     echo "Building MypelessLiveActivity.appex ($live_activity_bundle_id)..."

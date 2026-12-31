@@ -46,11 +46,15 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
     private let worker = PinyinWorker(packBundle: PinyinWorker.resolveAppexBundle())
     private let packLoader = ExternalPackLoader()
+    private let aiPredict = AIPredictController()
     private let lexiconQueue = DispatchQueue(label: "mypeless.embedded.lexicon", qos: .utility)
     private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
     private var lexiconStore: UserLexiconStore?
     private var supplementaryLexicon = SupplementaryLexicon.empty
     private var backgroundObserver: NSObjectProtocol?
+    private var aiRouteTask: IMERouteTask?
+    private var aiRoute: IMEEndpoint?
+    private var aiRouteCheckedAt: TimeInterval = 0
 
     private var session = PinyinSession()
     private var heightPreset: KeyboardHeightPreset = .standard
@@ -226,6 +230,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.aiPredict.handleBackgroundOrSecure()
             self?.flushUserLexiconAsync()
         }
         lexiconQueue.async { [weak self] in
@@ -241,16 +246,137 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         triggerBasePackSync(allowCloudFallback: true)
     }
 
-    func triggerBasePackSync(hostConfig: [String: Any]? = nil, allowCloudFallback: Bool = true) {
+    func triggerBasePackSync(
+        hostConfig: [String: Any]? = nil,
+        allowCloudFallback: Bool = true,
+        force: Bool = false,
+        completion: (() -> Void)? = nil
+    ) {
         Task.detached(priority: .utility) { [worker, packLoader] in
             let resolved = hostConfig ?? IMEStore.load()
-            await packLoader.syncBasePacks(
+            _ = await packLoader.syncBasePacks(
                 hostConfig: resolved,
                 allowCloudFallback: allowCloudFallback,
                 shared: true,
+                force: force,
                 into: worker
             )
+            _ = await packLoader.syncUserDomains(hostConfig: resolved, into: worker)
+            await packLoader.syncRecommendedDomains(hostConfig: resolved, into: worker)
+            completion?()
         }
+    }
+
+    func triggerUserDomainsSync(hostConfig: [String: Any]? = nil, completion: (() -> Void)? = nil) {
+        Task.detached(priority: .utility) { [worker, packLoader] in
+            let resolved = hostConfig ?? IMEStore.load()
+            _ = await packLoader.syncUserDomains(hostConfig: resolved, into: worker)
+            completion?()
+        }
+    }
+
+    func refreshExternalPacks() {
+        Task.detached(priority: .utility) { [worker, packLoader] in
+            await packLoader.refreshPacks(shared: true, into: worker)
+        }
+    }
+
+    func isDictSyncing() async -> Bool {
+        await packLoader.isSyncing()
+    }
+
+    private func isAICandidateEnabled() -> Bool {
+        if sharedDefaults.object(forKey: "aiCandidateEnabled") != nil {
+            return sharedDefaults.bool(forKey: "aiCandidateEnabled")
+        }
+        return true
+    }
+
+    private func refreshAIRouteIfNeeded(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || aiRoute == nil || (now - aiRouteCheckedAt) >= 30 else { return }
+        aiRouteCheckedAt = now
+        aiRouteTask?.cancel()
+        aiRouteTask = nil
+        guard let config = IMEStore.load() else {
+            aiRoute = nil
+            return
+        }
+        let deviceID = config["deviceID"] as? String
+        let hosts: [[String: Any]] = (config["hosts"] as? [[String: Any]] ?? [config]).map {
+            var item = $0
+            if let deviceID { item["deviceID"] = deviceID }
+            return item
+        }
+        guard !hosts.isEmpty else {
+            aiRoute = nil
+            return
+        }
+        let activeID = (config["activeHostID"] as? String)?.lowercased()
+        aiRouteTask = IMECompute().discover(hosts) { [weak self] found in
+            guard let self else { return }
+            self.aiRouteTask = nil
+            let ranked = IMEEndpoint.rankEndpoints(found, activeHostID: activeID)
+            self.aiRoute = ranked.first
+        }
+    }
+
+    private func scheduleAIPredictIfNeeded() {
+        guard !isHidden, !secureField else {
+            aiPredict.handleBackgroundOrSecure()
+            return
+        }
+        guard let route = aiRoute, route.aiPredictSupported else {
+            aiPredict.cancel()
+            return
+        }
+        let ctx = AIPredictController.TriggerContext(
+            aiCandidateEnabled: isAICandidateEnabled(),
+            effectiveChinese: session.effectiveChinese,
+            composing: session.composing,
+            secure: secureField,
+            voice: false,
+            drawerOpen: drawerOpen,
+            candidateExpanded: expandedCandidates,
+            isTrackpadActive: keyboardGrid.isTrackpadActive,
+            isCursorAtEnd: session.isCursorAtEnd,
+            raw: session.raw,
+            selectedPrefix: session.selected,
+            topLocal: Array(session.candidates.prefix(3).map(\.text)),
+            contextBefore: contextBefore,
+            generation: session.generation,
+            canTransport: true
+        )
+        let routeConfig = route.config
+        let hostID = route.tokenID
+        aiPredict.schedule(
+            context: ctx,
+            transport: { request, done in
+                let task = IMECompute().predictIMECandidate(
+                    routeConfig,
+                    rawPinyin: request.rawPinyin,
+                    selectedPrefix: request.selectedPrefix,
+                    topLocal: request.topLocal,
+                    contextBefore: request.contextBefore,
+                    hostID: hostID
+                ) { result in
+                    done(result?.candidates.first?.text)
+                }
+                return { task?.cancel() }
+            },
+            onSuggestion: { [weak self] text, gen, raw in
+                guard let self,
+                      !self.isHidden, !self.secureField, !self.drawerOpen,
+                      !self.expandedCandidates, !self.keyboardGrid.isTrackpadActive,
+                      self.session.composing, self.session.generation == gen, self.session.raw == raw,
+                      !self.topStrip.candidateBar.isUserInteractingOrScrolled else {
+                    return
+                }
+                if self.session.injectAICandidate(text, generation: gen, raw: raw) {
+                    self.refreshCandidates()
+                }
+            }
+        )
     }
 
     deinit {
@@ -583,6 +709,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             self.secureField = secure
             session.setSecure(secure)
             if secure {
+                aiPredict.handleBackgroundOrSecure()
                 if drawerOpen {
                     drawerOpen = false
                     drawerPanel.clearBanner()
@@ -638,6 +765,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         decodeTask?.cancel()
         decodeTask = nil
         cancelDecodeWatchdog()
+        aiPredict.cancel()
+        refreshAIRouteIfNeeded()
         queuedEvents.removeAll()
         _ = session.send(.reset)
         keyboardGrid.reset(preferredLayout: .letters)
@@ -655,6 +784,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         decodeTask?.cancel()
         decodeTask = nil
         cancelDecodeWatchdog()
+        aiPredict.handleBackgroundOrSecure()
+        aiRouteTask?.cancel()
+        aiRouteTask = nil
         queuedEvents.removeAll()
         directEnglishBuffer = ""
         topStrip.englishSuggestions.cancel()
@@ -875,6 +1007,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             }
         }
         hitLimit = false
+        aiPredict.cancel()
         let actions = session.send(event)
         let committed = session.lastCommit
 
@@ -985,6 +1118,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                     self.session.receive(finalResults, generation: generation)
                     self.refreshCandidates()
                     self.syncTopStripMode()
+                    if !expanded {
+                        self.scheduleAIPredictIfNeeded()
+                    }
                     let pending = self.queuedEvents
                     self.queuedEvents.removeAll()
                     for ev in pending {
@@ -1097,22 +1233,71 @@ final class EmbeddedKeyboardManager {
         }
     }
 
-    func syncBasePacks(hostConfig: [String: Any]? = nil, allowCloudFallback: Bool = true) {
+    func isDictSyncing() async -> Bool {
+        let activeView: EmbeddedKeyboardHostView? = await MainActor.run { self.container }
+        if let activeView {
+            return await activeView.isDictSyncing()
+        }
+        return await basePackLoader.isSyncing()
+    }
+
+    func refreshExternalPacks() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            self?.container?.refreshExternalPacks()
+        }
+    }
+
+    func syncBasePacks(
+        hostConfig: [String: Any]? = nil,
+        allowCloudFallback: Bool = true,
+        force: Bool = false,
+        onComplete: (() -> Void)? = nil
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                onComplete?()
+                return
+            }
             if let view = self.container {
-                view.triggerBasePackSync(hostConfig: hostConfig, allowCloudFallback: allowCloudFallback)
+                view.triggerBasePackSync(
+                    hostConfig: hostConfig,
+                    allowCloudFallback: allowCloudFallback,
+                    force: force,
+                    completion: onComplete
+                )
                 return
             }
             let loader = self.basePackLoader
             Task.detached(priority: .utility) {
                 let resolved = hostConfig ?? IMEStore.load()
-                await loader.syncBasePacks(
+                _ = await loader.syncBasePacks(
                     hostConfig: resolved,
                     allowCloudFallback: allowCloudFallback,
                     shared: true,
+                    force: force,
                     into: nil
                 )
+                _ = await loader.syncUserDomains(hostConfig: resolved, into: nil)
+                onComplete?()
+            }
+        }
+    }
+
+    func syncUserDomains(hostConfig: [String: Any]? = nil, onComplete: (() -> Void)? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                onComplete?()
+                return
+            }
+            if let view = self.container {
+                view.triggerUserDomainsSync(hostConfig: hostConfig, completion: onComplete)
+                return
+            }
+            let loader = self.basePackLoader
+            Task.detached(priority: .utility) {
+                let resolved = hostConfig ?? IMEStore.load()
+                _ = await loader.syncUserDomains(hostConfig: resolved, into: nil)
+                onComplete?()
             }
         }
     }

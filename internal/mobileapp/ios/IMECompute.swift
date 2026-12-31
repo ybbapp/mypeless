@@ -786,12 +786,23 @@ final class IMERecorder {
     }
 }
 
+struct IMEPredictCandidateItem: Equatable {
+    let text: String
+    let reason: String
+}
+
+struct IMEPredictResult: Equatable {
+    let candidates: [IMEPredictCandidateItem]
+    let latencyMs: Int
+}
+
 struct IMEEndpoint {
     let index: Int
     let config: [String: Any]
     let local: Bool
     let milliseconds: Int
     let ai: Bool?
+    let caps: [String]
     let stt: String
     let sttModel: String
     let sttLabel: String
@@ -806,12 +817,17 @@ struct IMEEndpoint {
     let capsuleStageDetail: String
     let sharedMicActive: Bool
 
+    var aiPredictSupported: Bool {
+        caps.contains("ime_predict")
+    }
+
     init(
         index: Int,
         config: [String: Any],
         local: Bool,
         milliseconds: Int,
         ai: Bool?,
+        caps: [String] = [],
         stt: String = "",
         sttModel: String = "",
         sttLabel: String = "",
@@ -831,6 +847,7 @@ struct IMEEndpoint {
         self.local = local
         self.milliseconds = milliseconds
         self.ai = ai
+        self.caps = caps
         self.stt = stt
         self.sttModel = sttModel
         self.sttLabel = sttLabel
@@ -856,12 +873,14 @@ struct IMEEndpoint {
             return nil
         }
         let aiConfigured = (json["aiConfigured"] as? Bool) ?? (json["ai"] as? Bool)
+        let caps = (json["caps"] as? [String]) ?? []
         self.init(
             index: index,
             config: config,
             local: local,
             milliseconds: milliseconds,
             ai: aiConfigured,
+            caps: caps,
             stt: str("stt"),
             sttModel: str("sttModel"),
             sttLabel: str("sttLabel"),
@@ -895,6 +914,7 @@ struct IMEEndpoint {
             "ip": (config["ip"] as? String) ?? "",
             "local": local,
             "milliseconds": milliseconds,
+            "caps": caps,
             "stt": stt,
             "sttModel": sttModel,
             "sttLabel": sttLabel,
@@ -932,6 +952,7 @@ struct IMEEndpoint {
             local: dict["local"] as? Bool ?? false,
             milliseconds: dict["milliseconds"] as? Int ?? 0,
             ai: dict["ai"] as? Bool,
+            caps: dict["caps"] as? [String] ?? [],
             stt: dict["stt"] as? String ?? "",
             sttModel: dict["sttModel"] as? String ?? "",
             sttLabel: dict["sttLabel"] as? String ?? "",
@@ -1079,5 +1100,89 @@ extension IMECompute {
             done(sorted)
         }
         return batch
+    }
+
+    // Low-latency private LAN sentence rerank/predict (`POST /api/compute/ime/predict`).
+    // Uses process-wide HTTP/1.1 Keep-Alive `sharedSession` with a strict 1400ms client timeout.
+    // Returns nil silently on 204 No Content, timeout, cancellation, or error.
+    @discardableResult
+    func predictIMECandidate(
+        _ config: [String: Any],
+        rawPinyin: String,
+        selectedPrefix: String,
+        topLocal: [String],
+        contextBefore: String,
+        hostID: String = "",
+        timeout: TimeInterval = 1.4,
+        done: @escaping (IMEPredictResult?) -> Void
+    ) -> URLSessionDataTask? {
+        guard let ip = (config["ip"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
+              let port = (config["computePort"] as? Int) ?? (config["computePort"] as? NSNumber)?.intValue,
+              (1...65535).contains(port),
+              let token = (config["computeToken"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
+              let device = (config["deviceID"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) else {
+            DispatchQueue.main.async { done(nil) }
+            return nil
+        }
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = ip.contains(":") ? "[\(ip)]" : ip
+        comps.port = port
+        comps.path = "/api/compute/ime/predict"
+        guard let endpoint = comps.url else {
+            DispatchQueue.main.async { done(nil) }
+            return nil
+        }
+
+        var payload: [String: Any] = [
+            "rawPinyin": rawPinyin,
+            "topLocal": Array(topLocal.prefix(3))
+        ]
+        if !selectedPrefix.isEmpty {
+            payload["selectedPrefix"] = String(selectedPrefix.prefix(32))
+        }
+        if !contextBefore.isEmpty {
+            payload["contextBefore"] = String(contextBefore.suffix(40))
+        }
+        if !hostID.isEmpty {
+            payload["hostId"] = hostID
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload), body.count <= 4096 else {
+            DispatchQueue.main.async { done(nil) }
+            return nil
+        }
+
+        var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let task = Self.sharedSession.dataTask(with: req) { data, response, error in
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data, data.count <= 16384,
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  json["ok"] as? Bool == true,
+                  let rawCands = json["candidates"] as? [[String: Any]] else {
+                DispatchQueue.main.async { done(nil) }
+                return
+            }
+            var items = [IMEPredictCandidateItem]()
+            for entry in rawCands {
+                if let text = (entry["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    let reason = (entry["reason"] as? String) ?? ""
+                    items.append(IMEPredictCandidateItem(text: text, reason: reason))
+                }
+            }
+            let latencyMs = (json["latencyMs"] as? Int) ?? (json["latencyMs"] as? NSNumber)?.intValue ?? 0
+            let parsed: IMEPredictResult? = items.isEmpty ? nil : IMEPredictResult(candidates: items, latencyMs: latencyMs)
+            DispatchQueue.main.async { done(parsed) }
+        }
+        task.resume()
+        return task
     }
 }

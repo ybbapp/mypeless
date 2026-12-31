@@ -8,10 +8,16 @@ private final class CandidateChip: UIButton {
             if oldValue != isPrimary { updateAppearance() }
         }
     }
+    var isAI = false {
+        didSet {
+            if oldValue != isAI { updateAppearance() }
+        }
+    }
     var candidateIndex: Int = 0
     private var cachedText: String?
     private var cachedFontSize: CGFloat = 0
     private var cachedPrimaryWeight = false
+    private var cachedIsAI = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -45,20 +51,39 @@ private final class CandidateChip: UIButton {
         }
     }
 
-    func configure(text: String, index: Int, primary: Bool, fontSize: CGFloat) {
+    func configure(text: String, index: Int, primary: Bool, isAI: Bool, fontSize: CGFloat) {
         candidateIndex = index
         if isPrimary != primary {
             isPrimary = primary
         }
-        if cachedText != text {
-            cachedText = text
-            textLabel.text = text
-            accessibilityLabel = text
+        if self.isAI != isAI {
+            self.isAI = isAI
         }
-        if cachedFontSize != fontSize || cachedPrimaryWeight != primary {
+        if cachedText != text || cachedFontSize != fontSize || cachedPrimaryWeight != primary || cachedIsAI != isAI {
+            cachedText = text
             cachedFontSize = fontSize
             cachedPrimaryWeight = primary
-            textLabel.font = .systemFont(ofSize: fontSize, weight: primary ? .semibold : .regular)
+            cachedIsAI = isAI
+            let font = UIFont.systemFont(ofSize: fontSize, weight: primary ? .semibold : .regular)
+            if isAI {
+                let sparkleFont = UIFont.systemFont(ofSize: max(12, fontSize - 2), weight: .semibold)
+                let attr = NSMutableAttributedString(string: "✦ ", attributes: [
+                    .font: sparkleFont,
+                    .foregroundColor: Palette.blueAccent
+                ])
+                attr.append(NSAttributedString(string: text, attributes: [
+                    .font: font,
+                    .foregroundColor: Palette.primary
+                ]))
+                textLabel.attributedText = attr
+                accessibilityLabel = "AI 候选 " + text
+            } else {
+                textLabel.attributedText = nil
+                textLabel.font = font
+                textLabel.textColor = Palette.primary
+                textLabel.text = text
+                accessibilityLabel = text
+            }
         }
         if !isEnabled {
             isEnabled = true
@@ -66,11 +91,20 @@ private final class CandidateChip: UIButton {
     }
 
     func updateAppearance() {
+        let dark = traitCollection.userInterfaceStyle == .dark
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if isHighlighted && isEnabled {
             pill.backgroundColor = Palette.candidatePressed
             pill.layer.borderColor = UIColor.clear.cgColor
+        } else if isAI {
+            // Compact accent-tinted pill for private LAN ✦ AI candidate (light: #3B82F6 8%/28%, dark: #60A5FA 14%/34%).
+            pill.backgroundColor = dark
+                ? UIColor(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.14)
+                : UIColor(red: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.08)
+            pill.layer.borderColor = (dark
+                ? UIColor(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.34)
+                : UIColor(red: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.28)).cgColor
         } else if isPrimary {
             pill.backgroundColor = Palette.candidatePrimary
             pill.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
@@ -231,13 +265,24 @@ final class CandidateBar: UIView {
         let text: String
         let compact: Bool
         let primary: Bool
+        let isAI: Bool
+    }
+    private struct RenderedCandidateKey: Equatable {
+        let text: String
+        let isAI: Bool
     }
     private var widthCache = [WidthCacheKey: CGFloat]()
     private static let maxWidthCacheEntries = 512
 
     private var candidates = [PinyinCandidate]()
-    private var renderedTexts = [String]()
+    private var renderedKeys = [RenderedCandidateKey]()
+    private var aiInsertedAt: TimeInterval?
     private var renderedComposing = false
+
+    var isUserInteractingOrScrolled: Bool {
+        let scrolledRight = (scrollView.contentOffset.x + scrollView.contentInset.left) > 4
+        return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating || scrolledRight
+    }
     private var isComposing = false
     private var isExpanded = false
     private var isStale = false
@@ -452,10 +497,24 @@ final class CandidateBar: UIView {
             updatePreeditCursor()
         }
 
+        let prevRenderedKeys = renderedKeys
         let chipsChanged = candidatesChanged(list) || isComposing != renderedComposing || prevPreedit != showsPreeditStrip || prevComposing != isComposing
+        let newSlot2AI: Bool = {
+            guard isComposing, list.count > 1, list[1].isAI else { return false }
+            if prevRenderedKeys.count > 1 && prevRenderedKeys[1].isAI && prevRenderedKeys[1].text == list[1].text {
+                return false
+            }
+            return true
+        }()
+        if !isComposing || !list.contains(where: \.isAI) {
+            aiInsertedAt = nil
+        } else if newSlot2AI {
+            aiInsertedAt = ProcessInfo.processInfo.systemUptime
+        }
+
         candidates = list
         if chipsChanged {
-            renderedTexts = list.map(\.text)
+            renderedKeys = list.map { RenderedCandidateKey(text: $0.text, isAI: $0.isAI) }
             renderedComposing = isComposing
             UIView.performWithoutAnimation {
                 rebuildChips()
@@ -464,6 +523,18 @@ final class CandidateBar: UIView {
                 if freshResult && abs(scrollView.contentOffset.x - originX) > 0.5 {
                     layoutIfNeeded()
                     scrollView.setContentOffset(CGPoint(x: originX, y: 0), animated: false)
+                }
+            }
+            if newSlot2AI && chipPool.count > 1 {
+                let aiChip = chipPool[1]
+                if !UIAccessibility.isReduceMotionEnabled {
+                    aiChip.layer.removeAllAnimations()
+                    aiChip.alpha = 0
+                    UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]) {
+                        aiChip.alpha = 1
+                    }
+                } else {
+                    aiChip.alpha = 1
                 }
             }
         } else if freshResult && !list.isEmpty {
@@ -477,9 +548,11 @@ final class CandidateBar: UIView {
     }
 
     private func candidatesChanged(_ list: [PinyinCandidate]) -> Bool {
-        guard list.count == renderedTexts.count else { return true }
-        for i in 0..<list.count where list[i].text != renderedTexts[i] {
-            return true
+        guard list.count == renderedKeys.count else { return true }
+        for i in 0..<list.count {
+            if list[i].text != renderedKeys[i].text || list[i].isAI != renderedKeys[i].isAI {
+                return true
+            }
         }
         return false
     }
@@ -489,6 +562,12 @@ final class CandidateBar: UIView {
             let chip = CandidateChip()
             chip.addAction(UIAction { [weak self, weak chip] _ in
                 guard let self, let chip, !self.isStale else { return }
+                if chip.isAI && AIPredictController.isWithinMistapGuard(
+                    insertedAt: self.aiInsertedAt,
+                    now: ProcessInfo.processInfo.systemUptime
+                ) {
+                    return
+                }
                 self.feedback.selectionChanged()
                 self.send?(.pickCandidate(chip.candidateIndex))
             }, for: .touchUpInside)
@@ -497,6 +576,7 @@ final class CandidateBar: UIView {
         }
         let chip = chipPool[index]
         if chip.isHidden { chip.isHidden = false }
+        if chip.alpha != 1.0 { chip.alpha = 1.0 }
         return chip
     }
 
@@ -518,7 +598,7 @@ final class CandidateBar: UIView {
         for (i, item) in candidates.enumerated() {
             let chip = borrowChip(at: i)
             let primary = isComposing && i == 0
-            chip.configure(text: item.text, index: i, primary: primary, fontSize: size)
+            chip.configure(text: item.text, index: i, primary: primary, isAI: item.isAI, fontSize: size)
         }
         for i in candidates.count..<chipPool.count {
             if !chipPool[i].isHidden {
@@ -639,13 +719,14 @@ final class CandidateBar: UIView {
         var totalChipW: CGFloat = 0
         for (i, item) in candidates.enumerated() {
             let primary = isComposing && i == 0
-            let key = WidthCacheKey(text: item.text, compact: compact, primary: primary)
+            let key = WidthCacheKey(text: item.text, compact: compact, primary: primary, isAI: item.isAI)
             let w: CGFloat
             if let cached = widthCache[key] {
                 w = cached
             } else {
                 let font = UIFont.systemFont(ofSize: size, weight: primary ? .semibold : .regular)
-                let textW = ceil((item.text as NSString).size(withAttributes: [.font: font]).width)
+                let displayText = item.isAI ? ("✦ " + item.text) : item.text
+                let textW = ceil((displayText as NSString).size(withAttributes: [.font: font]).width)
                 let measured = max(chipMinW, textW + chipPadW)
                 if widthCache.count >= Self.maxWidthCacheEntries {
                     widthCache.removeAll(keepingCapacity: true)
@@ -714,7 +795,7 @@ final class CandidateBar: UIView {
                 chip.frame = targetFrame
             }
             x += w
-            if i + 1 < candidates.count && !(isComposing && i == 0) {
+            if i + 1 < candidates.count && !(isComposing && i == 0) && !candidates[i].isAI && !candidates[i + 1].isAI {
                 let line = borrowDivider(at: divCount)
                 divCount += 1
                 let lineFrame = CGRect(x: x - hairline / 2, y: divY, width: hairline, height: divH)

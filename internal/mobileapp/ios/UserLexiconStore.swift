@@ -554,6 +554,16 @@ final class UserLexiconStore {
         learnedMatches(forPinyin: pinyin, limit: limit).map(\.text)
     }
 
+    func wordCount() -> Int {
+        currentSnapshot().words.count
+    }
+
+    func unsyncedWordCount() -> Int {
+        currentSnapshot().words.values.reduce(0) { partial, record in
+            partial + (record.syncedCount == 0 ? 1 : 0)
+        }
+    }
+
     func associations(after prevContext: String, limit: Int) -> [String] {
         let snap = currentSnapshot()
         guard limit > 0 else { return [] }

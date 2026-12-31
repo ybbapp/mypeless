@@ -268,6 +268,24 @@ struct PinyinSession {
         page = 0
     }
 
+    @discardableResult
+    mutating func injectAICandidate(_ text: String, generation token: Int, raw expectedRaw: String) -> Bool {
+        guard enabled, composing, isCursorAtEnd,
+              generation == token, raw == expectedRaw else {
+            return false
+        }
+        guard let updated = AIPredictController.injectAICandidate(
+            text,
+            raw: raw,
+            generation: token,
+            into: candidates
+        ) else {
+            return false
+        }
+        candidates = updated
+        return true
+    }
+
     mutating func beginVoice(commit: (String) -> Bool) -> Bool {
         guard !secure, !composing || commit(rawPreedit) else { return false }
         lastCommit = nil

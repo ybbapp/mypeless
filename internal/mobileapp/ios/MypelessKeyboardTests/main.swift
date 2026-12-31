@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift SyncedClipboardStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/SharedPinyinWorker.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift LanguageModelPack.swift IMEPackStore.swift UserLexiconStore.swift SyncedClipboardStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/SharedPinyinWorker.swift MypelessKeyboard/AIPredictController.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -4551,3 +4551,690 @@ do {
     ) == nil)
 }
 print("TopStripButtonGeometry coordinate invariants and explicit same-text polish bar tests passed")
+
+// MARK: - 41. MLM1 LanguageModelPack (Zero-Copy mmap + Go Golden Vectors + Viterbi 2/3-gram Fusion)
+
+private func quantizeLMProb(_ log10Val: Double) -> Int16 {
+    let scaled = (log10Val * Double(LanguageModelPack.probScale)).rounded(.toNearestOrAwayFromZero)
+    if scaled < -32767 { return -32767 }
+    if scaled > 0 { return 0 }
+    return Int16(scaled)
+}
+
+private func buildMLM1(
+    unkProb: Double = -6.272,
+    unigrams: [(text: String, prob: Double, bo: Double)],
+    bigrams: [(w1: Int, w2: Int, prob: Double, bo: Double)] = [],
+    trigrams: [(w1: Int, w2: Int, w3: Int, prob: Double)] = []
+) -> Data {
+    func align4(_ n: Int) -> Int { (n + 3) & ~3 }
+    func appendLE<T: FixedWidthInteger>(_ val: T, to data: inout Data) {
+        var le = val.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    let indexed = unigrams.enumerated().map { (orig: $0.offset, text: $0.element.text, probQ: quantizeLMProb($0.element.prob), boQ: quantizeLMProb($0.element.bo)) }
+        .sorted { $0.text.utf8.lexicographicallyPrecedes($1.text.utf8) }
+    var remap = [Int](repeating: 0, count: indexed.count)
+    for (newIdx, item) in indexed.enumerated() {
+        remap[item.orig] = newIdx
+    }
+
+    var pool = Data()
+    var textOffsets = [UInt32]()
+    for item in indexed {
+        textOffsets.append(UInt32(pool.count))
+        pool.append(contentsOf: item.text.utf8)
+    }
+    let poolBytes = align4(pool.count)
+    if poolBytes > pool.count {
+        pool.append(Data(count: poolBytes - pool.count))
+    }
+
+    let canonBg = bigrams.map { (w1: UInt32(remap[$0.w1]), w2: UInt32(remap[$0.w2]), probQ: quantizeLMProb($0.prob), boQ: quantizeLMProb($0.bo)) }
+        .sorted { ($0.w1, $0.w2) < ($1.w1, $1.w2) }
+    var bgStarts = [UInt32](repeating: 0, count: indexed.count + 1)
+    var cur = 0
+    for w1 in 0..<indexed.count {
+        bgStarts[w1] = UInt32(cur)
+        while cur < canonBg.count && Int(canonBg[cur].w1) == w1 { cur += 1 }
+    }
+    bgStarts[indexed.count] = UInt32(canonBg.count)
+
+    func findBg(_ w1: UInt32, _ w2: UInt32) -> UInt32 {
+        let lo = Int(bgStarts[Int(w1)]), hi = Int(bgStarts[Int(w1) + 1])
+        for i in lo..<hi where canonBg[i].w2 == w2 { return UInt32(i) }
+        preconditionFailure("missing bigram parent")
+    }
+
+    let canonTg = trigrams.map { (bgIdx: findBg(UInt32(remap[$0.w1]), UInt32(remap[$0.w2])), w3: UInt32(remap[$0.w3]), probQ: quantizeLMProb($0.prob)) }
+        .sorted { ($0.bgIdx, $0.w3) < ($1.bgIdx, $1.w3) }
+
+    var tpBgIdx = [UInt32]()
+    var tpTgStart = [UInt32]()
+    var tpBoQ = [Int16]()
+    var tgCursor = 0
+    for bIdx in 0..<canonBg.count {
+        let hasTG = tgCursor < canonTg.count && Int(canonTg[tgCursor].bgIdx) == bIdx
+        if canonBg[bIdx].boQ == 0 && !hasTG { continue }
+        tpBgIdx.append(UInt32(bIdx))
+        tpTgStart.append(UInt32(tgCursor))
+        tpBoQ.append(canonBg[bIdx].boQ)
+        while tgCursor < canonTg.count && Int(canonTg[tgCursor].bgIdx) == bIdx { tgCursor += 1 }
+    }
+    tpTgStart.append(UInt32(canonTg.count))
+
+    let vCount = indexed.count
+    let bCount = canonBg.count
+    let pCount = tpBgIdx.count
+    let tCount = canonTg.count
+    let totalSize = 96
+        + (vCount + 1) * 16
+        + poolBytes
+        + bCount * 4
+        + align4(bCount * 2)
+        + pCount * 4
+        + (pCount + 1) * 4
+        + align4(pCount * 2)
+        + tCount * 4
+        + align4(tCount * 2)
+
+    var out = Data()
+    out.reserveCapacity(totalSize)
+    out.append(contentsOf: "MLM1".utf8)
+    appendLE(UInt16(1), to: &out)
+    appendLE(UInt16(0), to: &out)
+    appendLE(UInt32(totalSize), to: &out)
+    appendLE(UInt32(vCount), to: &out)
+    appendLE(UInt32(bCount), to: &out)
+    appendLE(UInt32(pCount), to: &out)
+    appendLE(UInt32(tCount), to: &out)
+    appendLE(UInt32(poolBytes), to: &out)
+    appendLE(UInt16(bitPattern: LanguageModelPack.probScale), to: &out)
+    appendLE(UInt16(bitPattern: quantizeLMProb(unkProb)), to: &out)
+    out.append(Data(count: 28)) // reserved 36..<64
+    out.append(Data(count: 32)) // sha256 placeholder 64..<96
+
+    for (i, item) in indexed.enumerated() {
+        appendLE(textOffsets[i], to: &out)
+        appendLE(UInt16(item.text.utf8.count), to: &out)
+        appendLE(UInt16(0), to: &out)
+        appendLE(UInt16(bitPattern: item.probQ), to: &out)
+        appendLE(UInt16(bitPattern: item.boQ), to: &out)
+        appendLE(bgStarts[i], to: &out)
+    }
+    // Sentinel row V
+    out.append(Data(count: 12))
+    appendLE(UInt32(bCount), to: &out)
+
+    out.append(pool)
+    for bg in canonBg { appendLE(bg.w2, to: &out) }
+    for bg in canonBg { appendLE(UInt16(bitPattern: bg.probQ), to: &out) }
+    if bCount & 1 == 1 { out.append(Data(count: 2)) }
+    for idx in tpBgIdx { appendLE(idx, to: &out) }
+    for st in tpTgStart { appendLE(st, to: &out) }
+    for bo in tpBoQ { appendLE(UInt16(bitPattern: bo), to: &out) }
+    if pCount & 1 == 1 { out.append(Data(count: 2)) }
+    for tg in canonTg { appendLE(tg.w3, to: &out) }
+    for tg in canonTg { appendLE(UInt16(bitPattern: tg.probQ), to: &out) }
+    if tCount & 1 == 1 { out.append(Data(count: 2)) }
+
+    precondition(out.count == totalSize)
+    let digest = Data(SHA256.hash(data: out))
+    out.replaceSubrange(64..<96, with: digest)
+    return out
+}
+
+do {
+    // Golden vector test matching Go internal/imepack/lm_test.go::TestMLM1GoldenRoundTripAndFormulas bit-for-bit!
+    let mlmData = buildMLM1(
+        unkProb: -6.272,
+        unigrams: [
+            (text: "真好", prob: -3.2, bo: -0.1), // orig 0
+            (text: "今天", prob: -2.0, bo: -0.4), // orig 1
+            (text: "天气", prob: -2.5, bo: -0.3), // orig 2
+            (text: "真号", prob: -4.0, bo: 0.0),  // orig 3
+            (text: "下雨", prob: -3.5, bo: -0.2)  // orig 4
+        ],
+        bigrams: [
+            (w1: 1, w2: 2, prob: -1.0, bo: -0.5),
+            (w1: 2, w2: 0, prob: -1.5, bo: 0.0),
+            (w1: 2, w2: 3, prob: -3.8, bo: -0.1),
+            (w1: 1, w2: 4, prob: -2.5, bo: -0.25)
+        ],
+        trigrams: [
+            (w1: 1, w2: 2, w3: 0, prob: -0.3)
+        ]
+    )
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mlm1-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let lmFileURL = tmpDir.appendingPathComponent("lm-zh.pack")
+    try mlmData.write(to: lmFileURL)
+
+    // O(1) mmap open (`verifyFull: false`) & full verified open (`verifyFull: true`)
+    let lm = try LanguageModelPack(url: lmFileURL, verifyFull: false)
+    check(lm.isMemoryMapped)
+    check(lm.unigramCount == 5 && lm.bigramCount == 4 && lm.tgParentCount == 3 && lm.trigramCount == 1)
+    check(lm.probScale == 3000 && lm.unkProbQ == -18816)
+    let lmFull = try LanguageModelPack(url: lmFileURL, verifyFull: true)
+    check(lmFull.sha == lm.sha)
+    check(LanguageModelPack.readHeaderSHA(at: lmFileURL) == lm.sha)
+
+    let wToday = lm.wordID("今天")!
+    let wWeather = lm.wordID("天气")!
+    let wGood = lm.wordID("真好")!
+    let wBad = lm.wordID("真号")!
+    let wRain = lm.wordID("下雨")!
+    check(lm.wordText(wToday) == "今天")
+    check(lm.wordID("不存在") == nil && lm.wordID("") == nil)
+
+    // Exact Go golden assertions
+    check(lm.score2Q(wToday, wWeather) == -3000)
+    check(lm.transitionBoost(prev: wToday, cur: wWeather) == 448)
+    check(lm.score2Q(wToday, wRain) == -7500)
+    check(lm.transitionBoost(prev: wToday, cur: wRain) == 280)
+    check(lm.score2Q(wToday, wGood) == -10800)
+    check(lm.transitionBoost(prev: wToday, cur: wGood) == 156)
+    check(lm.score3Q(wToday, wWeather, wGood) == -900)
+    check(lm.trigramDelta(prev2: wToday, prev1: wWeather, cur: wGood) == 254)
+    check(lm.score3Q(wToday, wWeather, wBad) == -12900)
+    check(lm.trigramDelta(prev2: wToday, prev1: wWeather, cur: wBad) == -106)
+    // Negative non-exact floor division (-21.2 -> -22, NOT -21)
+    check(lm.trigramDelta(prev2: wWeather, prev1: wBad, cur: wToday) == -22)
+    // Zero-bo parent backoff & missing bigram backoff
+    check(lm.score3Q(wWeather, wGood, wToday) == lm.score2Q(wGood, wToday))
+    check(lm.trigramDelta(prev2: wWeather, prev1: wGood, cur: wToday) == 0)
+    check(lm.score3Q(wGood, wWeather, wRain) == lm.score2Q(wWeather, wRain))
+    check(lm.trigramDelta(prev2: wGood, prev1: wWeather, cur: wRain) == 0)
+    // OOV bounds
+    check(lm.transitionBoost(prev: 999_999, cur: wToday) == 0)
+    check(lm.trigramDelta(prev2: 999_999, prev1: wToday, cur: wWeather) == 0)
+
+    // Clamping bounds test
+    let clampData = buildMLM1(
+        unkProb: -6.0,
+        unigrams: [
+            (text: "a", prob: -6.0, bo: -2.0),
+            (text: "b", prob: -6.0, bo: -2.0),
+            (text: "c", prob: -6.0, bo: -2.0)
+        ],
+        bigrams: [
+            (w1: 0, w2: 1, prob: 0.0, bo: -4.0),
+            (w1: 1, w2: 2, prob: -6.0, bo: -0.01)
+        ],
+        trigrams: [
+            (w1: 0, w2: 1, w3: 2, prob: 0.0)
+        ]
+    )
+    let lmClamp = try LanguageModelPack(data: clampData, verifyFull: true)
+    check(lmClamp.transitionBoost(prev: 0, cur: 1) == 560)
+    check(lmClamp.transitionBoost(prev: 1, cur: 2) == 0)
+    check(lmClamp.trigramDelta(prev2: 0, prev1: 1, cur: 2) == 384)
+    check(lmClamp.trigramDelta(prev2: 0, prev1: 1, cur: 0) == -256)
+
+    // Corrupted SHA fails verifyFull=true, passes O(1) verifyFull=false
+    var badSHA = mlmData
+    badSHA[64] ^= 0x01
+    var caughtBadSHA = false
+    do { _ = try LanguageModelPack(data: badSHA, verifyFull: true) } catch { caughtBadSHA = true }
+    check(caughtBadSHA)
+    _ = try LanguageModelPack(data: badSHA, verifyFull: false)
+
+    // Odd B/P/T alignment padding check (non-zero pad byte rejected)
+    let oddData = buildMLM1(
+        unkProb: -6.0,
+        unigrams: [(text: "甲", prob: -1.0, bo: -0.1), (text: "乙", prob: -1.2, bo: -0.1), (text: "丙", prob: -1.3, bo: 0.0)],
+        bigrams: [(w1: 0, w2: 1, prob: -0.4, bo: -0.2)],
+        trigrams: [(w1: 0, w2: 1, w3: 2, prob: -0.1)]
+    )
+    _ = try LanguageModelPack(data: oddData, verifyFull: true)
+    var badPad = oddData
+    badPad[badPad.count - 1] = 0x77 // T=1 odd pad byte
+    var caughtPad = false
+    do { _ = try LanguageModelPack(data: badPad, verifyFull: false) } catch { caughtPad = true }
+    check(caughtPad)
+
+    // Viterbi 2-gram + 3-gram disambiguation test:
+    // Without LM, "真号" has higher unigram freq (4000) than "真好" (1000), so "今天天气真号" wins.
+    // With LM, strong 3-gram ("今天", "天气", "真好") + 2-gram ("天气", "真好") flips winner to "今天天气真好"!
+    let sentRows: [Row] = [
+        ("今天", "jintian", "jt", 5000),
+        ("天气", "tianqi", "tq", 5000),
+        ("真好", "zhenhao", "zh", 1000),
+        ("真号", "zhenhao", "zh", 4000)
+    ]
+    let sentPack = try MPYFile(data: pack(sentRows), personal: false)
+    let decNoLM = PinyinDecoder(base: sentPack, personal: nil, lm: nil)
+    let candsNoLM = try decNoLM.decode("jintiantianqizhenhao")
+    check(candsNoLM.first?.text == "今天天气真号")
+
+    let decWithLM = PinyinDecoder(base: sentPack, personal: nil, lm: lm)
+    let candsWithLM = try decWithLM.decode("jintiantianqizhenhao")
+    check(candsWithLM.first?.text == "今天天气真好")
+
+    // Verify PinyinWorker caches decoder key with ObjectIdentifier(lm) and hot-swaps cleanly
+    let lmWorker = PinyinWorker()
+    let lmWorkerSem = DispatchSemaphore(value: 0)
+    var lmWorkerErr: Error?
+    Task {
+        do {
+            await lmWorker.installExternalPacks(baseOverride: (base: sentPack, english: nil, assoc: nil), lmOverride: .some(nil))
+            var s = PinyinSession()
+            for ch in "jintiantianqizhenhao" { _ = s.send(.type(String(ch))) }
+            let before = try await lmWorker.query(s, limit: 16)
+            check(before.first?.text == "今天天气真号")
+            let hasBefore = await lmWorker.hasActiveLMOverride()
+            check(!hasBefore)
+
+            await lmWorker.installExternalPacks(lmOverride: .some(lm))
+            let hasAfter = await lmWorker.hasActiveLMOverride()
+            check(hasAfter)
+            let after = try await lmWorker.query(s, limit: 16)
+            check(after.first?.text == "今天天气真好")
+        } catch {
+            lmWorkerErr = error
+        }
+        lmWorkerSem.signal()
+    }
+    check(lmWorkerSem.wait(timeout: .now() + 5.0) == .success && lmWorkerErr == nil)
+}
+print("MLM1 LanguageModelPack zero-copy mmap, Go golden formulas & Viterbi 3-gram fusion tests passed")
+
+// MARK: - 42. optional_packs Compat, LAN User Domains, O(1) imeDictStatus & sync-meta Tests
+
+do {
+    let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ime-domains-status-\(UUID().uuidString)", isDirectory: true)
+    let baseDir = tmpRoot.appendingPathComponent("base", isDirectory: true)
+    let domainsDir = tmpRoot.appendingPathComponent("domains", isDirectory: true)
+    let lexDir = tmpRoot.appendingPathComponent("lexicon", isDirectory: true)
+    try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: domainsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+    final class MemStorage: IMEEnvelopeStorage {
+        var bytes: Data?
+        func read() throws -> Data? { bytes }
+        func write(_ data: Data) throws { bytes = data }
+        func remove() throws { bytes = nil }
+    }
+
+    let store = IMEPackStore(
+        root: tmpRoot,
+        keychain: MemStorage(),
+        manifestKeychain: MemStorage(),
+        domainsRoot: domainsDir,
+        baseRoot: baseDir
+    )
+
+    // Verify cloud URL priority
+    check(IMEPackStore.cloudPrimaryBaseURL == "https://github.com/ybbapp/mypeless/releases/download/ime-packs-latest/")
+    check(IMEPackStore.cloudFallbackBaseURL == "https://github.com/ybbapp/mypeless/releases/latest/download/")
+    check(IMEPackStore.cloudBaseURLs == [IMEPackStore.cloudPrimaryBaseURL, IMEPackStore.cloudFallbackBaseURL])
+
+    // Build core 3 packs + optional lm-zh.pack
+    let zhData = pack([("中国", "zhongguo", "zg", 500), ("中文", "zhongwen", "zw", 400), ("你好", "nihao", "nh", 300)])
+    let enData = pack([("hello", "hello", "h", 100)])
+    let assocData = try AssocPack.encode(entries: [(source: "你好", targets: [("世界", 100)])])
+    let lmData = buildMLM1(
+        unigrams: [(text: "中国", prob: -2.0, bo: -0.2), (text: "中文", prob: -2.5, bo: 0.0)],
+        bigrams: [(w1: 0, w2: 1, prob: -1.0, bo: 0.0)]
+    )
+    func sha256Hex(_ d: Data) -> String { Data(SHA256.hash(data: d)).map { String(format: "%02x", $0) }.joined() }
+
+    let zhEntry = BasePackEntry(id: "base-zh", file: "base-zh.pack", format: "mpy1", bytes: zhData.count, sha256: sha256Hex(zhData), path: "/api/compute/ime/packs/base-zh.pack")
+    let enEntry = BasePackEntry(id: "base-en", file: "base-en.pack", format: "mpy1", bytes: enData.count, sha256: sha256Hex(enData), path: "/api/compute/ime/packs/base-en.pack")
+    let assocEntry = BasePackEntry(id: "assoc-zh", file: "assoc-zh.pack", format: "mpa1", bytes: assocData.count, sha256: sha256Hex(assocData), path: "/api/compute/ime/packs/assoc-zh.pack")
+    let lmEntry = BasePackEntry(id: "lm-zh", file: "lm-zh.pack", format: "mlm1", bytes: lmData.count, sha256: sha256Hex(lmData), path: "/api/compute/ime/packs/lm-zh.pack")
+
+    // Legacy 3-pack manifest (without optional_packs) parses cleanly
+    let legacyManifest = BasePackManifest(schema: 1, version: "v2-legacy000001", tier: "full", packs: [zhEntry, enEntry, assocEntry])
+    let legacyJSON = try JSONEncoder().encode(legacyManifest)
+    let parsedLegacy = try IMEPackStore.parseBaseManifest(from: legacyJSON)
+    check(parsedLegacy.optionalPacks == nil && parsedLegacy.packs.count == 3)
+
+    // New manifest with optional_packs parses cleanly, while 4 packs in `packs` MUST fail!
+    let newManifest = BasePackManifest(schema: 1, version: "v2-modern000001", tier: "full", packs: [zhEntry, enEntry, assocEntry], optionalPacks: [lmEntry])
+    let newJSON = try JSONEncoder().encode(newManifest)
+    let parsedNew = try IMEPackStore.parseBaseManifest(from: newJSON)
+    check(parsedNew.optionalEntry(id: "lm-zh") == lmEntry && parsedNew.packs.count == 3)
+
+    let broken4Pack = BasePackManifest(schema: 1, version: "v2-broken000001", tier: "full", packs: [zhEntry, enEntry, assocEntry, lmEntry])
+    check(!broken4Pack.isValid)
+
+    // O(1) word count & seed status BEFORE installing full packs
+    let lexStore = UserLexiconStore(root: lexDir)
+    lexStore.recordCommit(text: "向量库", pinyin: "xiangliangku", prevContext: nil, secure: false)
+    lexStore.recordCommit(text: "向量库", pinyin: "xiangliangku", prevContext: nil, secure: false)
+    check(lexStore.wordCount() == 1 && lexStore.unsyncedWordCount() == 1)
+
+    let seedZhURL = tmpRoot.appendingPathComponent("seed-base-zh.pack")
+    try zhData.write(to: seedZhURL)
+    check(IMEPackStore.readMPY1WordCount(at: seedZhURL) == 3)
+    let seedStatus = store.dictStatusSnapshot(bundledBaseZhURL: seedZhURL, lexiconStore: lexStore, syncing: false)
+    check(seedStatus["tier"] as? String == "seed")
+    check(seedStatus["version"] as? String == "seed")
+    check(seedStatus["wordCountEstimate"] as? Int == 3)
+    check(seedStatus["lmInstalled"] as? Bool == false)
+    check(seedStatus["lmVersion"] as? String == "")
+    check(seedStatus["personalCount"] as? Int == 1)
+    check(seedStatus["domainCount"] as? Int == 0)
+    check(seedStatus["syncing"] as? Bool == false)
+    check(seedStatus["lastSyncAt"] as? Int64 == 0)
+    check(seedStatus["lastSyncSource"] as? String == "seed")
+    check(seedStatus["lastError"] as? String == "")
+
+    // Commit core 3 packs + optional lm-zh.pack + sync-meta.json
+    let tmpZh = baseDir.appendingPathComponent("base-zh.pack.part")
+    let tmpEn = baseDir.appendingPathComponent("base-en.pack.part")
+    let tmpAssoc = baseDir.appendingPathComponent("assoc-zh.pack.part")
+    let tmpLM = baseDir.appendingPathComponent("lm-zh.pack.part")
+    try zhData.write(to: tmpZh)
+    try enData.write(to: tmpEn)
+    try assocData.write(to: tmpAssoc)
+    try lmData.write(to: tmpLM)
+    try store.commitBasePackFile(id: "base-zh", tempFileURL: tmpZh, entry: zhEntry)
+    try store.commitBasePackFile(id: "base-en", tempFileURL: tmpEn, entry: enEntry)
+    try store.commitBasePackFile(id: "assoc-zh", tempFileURL: tmpAssoc, entry: assocEntry)
+    try store.commitBasePackFile(id: "lm-zh", tempFileURL: tmpLM, entry: lmEntry)
+    try store.commitBaseManifest(newManifest)
+    store.writeSyncMeta(BaseSyncMeta(lastSyncAt: 1_735_689_600_000, lastSyncSource: "lan", lastError: ""))
+
+    // Verify LAN User Domains validation, priority (user-* FIRST up to 4), and clean pruning
+    check(IMEPackStore.validUserDomainID("user-medical-1"))
+    check(!IMEPackStore.validUserDomainID("user-"))
+    check(!IMEPackStore.validUserDomainID("tech-ai-dev"))
+    check(!IMEPackStore.validUserDomainID("user-Upper"))
+    check(!IMEPackStore.validUserDomainID("user-" + String(repeating: "a", count: 49)))
+
+    let u1Data = pack([("心肌梗死", "xinjigengsi", "xjgs", 500)])
+    let u2Data = pack([("核磁共振", "hecigongzhen", "hcgz", 500)])
+    let r1Data = pack([("大模型", "damoxing", "dmx", 500)])
+    let r2Data = pack([("微调", "weitiao", "wt", 500)])
+    let r3Data = pack([("量化", "lianghua", "lh", 500)])
+
+    // Register 3 recommended packs via host RPC contract first, then install domain packs
+    let srcID = String(repeating: "a", count: 32)
+    _ = try store.call(["op": "select", "source": srcID, "epoch": "1"])
+    _ = try store.call([
+        "op": "recommend", "source": srcID, "epoch": "1",
+        "packs": [
+            ["id": "tech-ai", "rev": "1", "bytes": r1Data.count, "sha": sha256Hex(r1Data), "url": "https://example.com/tech-ai.pack"],
+            ["id": "tech-ml", "rev": "1", "bytes": r2Data.count, "sha": sha256Hex(r2Data), "url": "https://example.com/tech-ml.pack"],
+            ["id": "tech-quant", "rev": "1", "bytes": r3Data.count, "sha": sha256Hex(r3Data), "url": "https://example.com/tech-quant.pack"]
+        ]
+    ])
+    _ = try store.installDomainPack(id: "tech-ai", expectedSHA: sha256Hex(r1Data), expectedBytes: r1Data.count, data: r1Data)
+    _ = try store.installDomainPack(id: "tech-ml", expectedSHA: sha256Hex(r2Data), expectedBytes: r2Data.count, data: r2Data)
+    _ = try store.installDomainPack(id: "tech-quant", expectedSHA: sha256Hex(r3Data), expectedBytes: r3Data.count, data: r3Data)
+    _ = try store.installDomainPack(id: "user-med", expectedSHA: sha256Hex(u1Data), expectedBytes: u1Data.count, data: u1Data)
+    _ = try store.installDomainPack(id: "user-bio", expectedSHA: sha256Hex(u2Data), expectedBytes: u2Data.count, data: u2Data)
+
+    // Register 2 user domains -> user-med & user-bio MUST come first, then 2 recommended (capped at 4)!
+    let userManifest = UserDomainsManifest(
+        schema: 1,
+        revision: "u-rev1",
+        packs: [
+            UserDomainPackEntry(id: "user-med", file: "user-med.pack", bytes: u1Data.count, sha256: sha256Hex(u1Data), path: "/api/compute/ime/domains/user-med.pack"),
+            UserDomainPackEntry(id: "user-bio", file: "user-bio.pack", bytes: u2Data.count, sha256: sha256Hex(u2Data), path: "/api/compute/ime/domains/user-bio.pack")
+        ]
+    )
+    try store.saveUserDomainsManifest(userManifest)
+    // Subsequent recommend push must preserve user-*.pack files!
+    _ = try store.call([
+        "op": "recommend", "source": srcID, "epoch": "1",
+        "packs": [
+            ["id": "tech-ai", "rev": "1", "bytes": r1Data.count, "sha": sha256Hex(r1Data), "url": "https://example.com/tech-ai.pack"],
+            ["id": "tech-ml", "rev": "1", "bytes": r2Data.count, "sha": sha256Hex(r2Data), "url": "https://example.com/tech-ml.pack"],
+            ["id": "tech-quant", "rev": "1", "bytes": r3Data.count, "sha": sha256Hex(r3Data), "url": "https://example.com/tech-quant.pack"]
+        ]
+    ])
+    let orderedIDs = store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent }
+    check(orderedIDs == ["user-med", "user-bio", "tech-ai", "tech-ml"])
+
+    // Full imeDictStatus check
+    let fullStatus = store.dictStatusSnapshot(bundledBaseZhURL: seedZhURL, lexiconStore: lexStore, syncing: true)
+    check(fullStatus["tier"] as? String == "full")
+    check(fullStatus["version"] as? String == "v2-modern000001")
+    check(fullStatus["wordCountEstimate"] as? Int == 3)
+    check(fullStatus["lmInstalled"] as? Bool == true)
+    check(fullStatus["lmVersion"] as? String == String(lmEntry.sha256.prefix(12)))
+    check(fullStatus["domainCount"] as? Int == 4)
+    check(fullStatus["domainNames"] as? [String] == ["user-med", "user-bio", "tech-ai", "tech-ml"])
+    check(fullStatus["syncing"] as? Bool == true)
+    check(fullStatus["lastSyncAt"] as? Int64 == 1_735_689_600_000)
+    check(fullStatus["lastSyncSource"] as? String == "lan")
+    check(fullStatus["lastError"] as? String == "")
+
+    // Prune deleted user domain (`user-bio` removed) while preserving `user-med` & recommended packs
+    let prunedManifest = UserDomainsManifest(
+        schema: 1,
+        revision: "u-rev2",
+        packs: [
+            UserDomainPackEntry(id: "user-med", file: "user-med.pack", bytes: u1Data.count, sha256: sha256Hex(u1Data), path: "/api/compute/ime/domains/user-med.pack")
+        ]
+    )
+    try store.saveUserDomainsManifest(prunedManifest)
+    check(!FileManager.default.fileExists(atPath: domainsDir.appendingPathComponent("user-bio.pack").path))
+    let afterPrune = store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent }
+    check(afterPrune == ["user-med", "tech-ai", "tech-ml", "tech-quant"])
+
+    // ExternalPackLoader refreshes both core base packs AND optional lm-zh.pack lazily
+    let loader = ExternalPackLoader(storeFactory: { store })
+    let worker = PinyinWorker()
+    let loaderSem = DispatchSemaphore(value: 0)
+    Task {
+        await loader.refreshPacks(shared: true, into: worker)
+        let flags = await worker.activeBaseOverrideFlags()
+        check(flags.base && flags.english && flags.assoc)
+        let hasLM = await worker.hasActiveLMOverride()
+        check(hasLM)
+        loaderSem.signal()
+    }
+    check(loaderSem.wait(timeout: .now() + 5.0) == .success)
+}
+print("optional_packs compat, LAN user domains priority/pruning & O(1) imeDictStatus tests passed")
+
+// MARK: - 43. Private LAN ✦ AI Candidate (Debounce/Cancel/LRU/Slot #2/120ms Mis-tap/Self-Learning)
+
+do {
+    func makeCtx(
+        enabled: Bool = true,
+        chinese: Bool = true,
+        composing: Bool = true,
+        secure: Bool = false,
+        voice: Bool = false,
+        drawerOpen: Bool = false,
+        expanded: Bool = false,
+        trackpad: Bool = false,
+        atEnd: Bool = true,
+        raw: String = "jintianwanshangqunachifan",
+        topLocal: [String] = ["今天晚上去拿吃饭", "今天晚上去哪吃饭"],
+        contextBefore: String = "刚开完会，",
+        generation: Int = 7,
+        canTransport: Bool = true
+    ) -> AIPredictController.TriggerContext {
+        AIPredictController.TriggerContext(
+            aiCandidateEnabled: enabled,
+            effectiveChinese: chinese,
+            composing: composing,
+            secure: secure,
+            voice: voice,
+            drawerOpen: drawerOpen,
+            candidateExpanded: expanded,
+            isTrackpadActive: trackpad,
+            isCursorAtEnd: atEnd,
+            raw: raw,
+            selectedPrefix: "",
+            topLocal: topLocal,
+            contextBefore: contextBefore,
+            generation: generation,
+            canTransport: canTransport
+        )
+    }
+
+    // 43.1 Trigger guards
+    check(AIPredictController.shouldTrigger(makeCtx()))
+    check(!AIPredictController.shouldTrigger(makeCtx(enabled: false)))
+    check(!AIPredictController.shouldTrigger(makeCtx(chinese: false)))
+    check(!AIPredictController.shouldTrigger(makeCtx(composing: false)))
+    check(!AIPredictController.shouldTrigger(makeCtx(secure: true)))
+    check(!AIPredictController.shouldTrigger(makeCtx(voice: true)))
+    check(!AIPredictController.shouldTrigger(makeCtx(drawerOpen: true)))
+    check(!AIPredictController.shouldTrigger(makeCtx(expanded: true)))
+    check(!AIPredictController.shouldTrigger(makeCtx(trackpad: true)))
+    check(!AIPredictController.shouldTrigger(makeCtx(atEnd: false)))
+    check(!AIPredictController.shouldTrigger(makeCtx(canTransport: false)))
+    check(!AIPredictController.shouldTrigger(makeCtx(raw: "nihao")))     // < 6 letters
+    check(!AIPredictController.shouldTrigger(makeCtx(raw: "zhuang")))    // single 6-letter syllable!
+    check(AIPredictController.shouldTrigger(makeCtx(raw: "nihaoma")))    // 7 letters, 3 syllables
+
+    // 43.2 Debounce cancel on rapid keystrokes + LRU cache hit/TTL/eviction/clear
+    var fakeNow: TimeInterval = 100.0
+    let testQueue = DispatchQueue(label: "test.ai.predict")
+    let ctrl = AIPredictController(queue: testQueue, debounceSeconds: 0.04, nowProvider: { fakeNow })
+
+    var transportCalls = 0
+    var cancelledCount = 0
+    var delivered = [(String, Int, String)]()
+
+    // Rapid typing cancels first schedule before debounce fires -> only 1 transport call!
+    let doneSem1 = DispatchSemaphore(value: 0)
+    ctrl.schedule(
+        context: makeCtx(raw: "jintianwanshang", generation: 1),
+        transport: { _, _ in
+            transportCalls += 1
+            return { cancelledCount += 1 }
+        },
+        onSuggestion: { text, gen, raw in delivered.append((text, gen, raw)) }
+    )
+    ctrl.schedule(
+        context: makeCtx(raw: "jintianwanshangqunachifan", generation: 2),
+        transport: { _, done in
+            transportCalls += 1
+            done("今天晚上去哪儿吃饭")
+            return { cancelledCount += 1 }
+        },
+        onSuggestion: { text, gen, raw in
+            delivered.append((text, gen, raw))
+            doneSem1.signal()
+        }
+    )
+    check(doneSem1.wait(timeout: .now() + 1.0) == .success)
+    check(transportCalls == 1)
+    check(delivered.count == 1 && delivered[0] == ("今天晚上去哪儿吃饭", 2, "jintianwanshangqunachifan"))
+    check(ctrl.cacheCount == 1)
+
+    // Immediate LRU cache hit (no second transport call!)
+    var cacheHitText = ""
+    ctrl.schedule(
+        context: makeCtx(raw: "jintianwanshangqunachifan", generation: 3),
+        transport: { _, _ in
+            transportCalls += 1
+            return nil
+        },
+        onSuggestion: { text, _, _ in cacheHitText = text }
+    )
+    check(transportCalls == 1 && cacheHitText == "今天晚上去哪儿吃饭")
+
+    // In-flight cancel when keystroke arrives before transport replies
+    let inFlightStarted = DispatchSemaphore(value: 0)
+    var lateDone: ((String?) -> Void)?
+    fakeNow += 35.0 // Expire 30s TTL
+    ctrl.schedule(
+        context: makeCtx(raw: "jintianwanshangqunachifan", generation: 4),
+        transport: { _, done in
+            transportCalls += 1
+            lateDone = done
+            inFlightStarted.signal()
+            return { cancelledCount += 1 }
+        },
+        onSuggestion: { text, gen, raw in delivered.append((text, gen, raw)) }
+    )
+    check(inFlightStarted.wait(timeout: .now() + 1.0) == .success)
+    testQueue.sync { ctrl.cancel() }
+    check(cancelledCount == 1)
+    lateDone?("过期候选")
+    testQueue.sync {}
+    check(delivered.count == 1) // Stale late response dropped!
+
+    // Background / secure clears LRU cache
+    let doneSem2 = DispatchSemaphore(value: 0)
+    ctrl.schedule(
+        context: makeCtx(raw: "mingtiankaishigongzuo", generation: 5),
+        transport: { _, done in
+            done("明天开始工作")
+            return nil
+        },
+        onSuggestion: { _, _, _ in doneSem2.signal() }
+    )
+    check(doneSem2.wait(timeout: .now() + 1.0) == .success)
+    check(ctrl.cacheCount >= 1)
+    ctrl.handleBackgroundOrSecure()
+    check(ctrl.cacheCount == 0)
+
+    // 43.3 Slot #2 injection invariance, dedup, 120ms mis-tap guard & self-learning commit
+    let baseCands = [
+        PinyinCandidate(text: "今天晚上去拿吃饭", consumed: 25, last: "吃饭", generation: 7),
+        PinyinCandidate(text: "今天晚上去哪吃饭", consumed: 25, last: "吃饭", generation: 7),
+        PinyinCandidate(text: "今天晚上去哪儿吃饭", consumed: 25, last: "吃饭", generation: 7)
+    ]
+    // Identical to Slot #1 -> nil (never rewrite Slot #1)
+    check(AIPredictController.injectAICandidate("今天晚上去拿吃饭", raw: "jintianwanshangqunachifan", generation: 7, into: baseCands) == nil)
+    // Exists at index 2 -> deduped & promoted to Slot #2 (index 1) with isAI == true, Slot #1 untouched!
+    let injected = AIPredictController.injectAICandidate("今天晚上去哪儿吃饭", raw: "jintianwanshangqunachifan", generation: 7, into: baseCands)!
+    check(injected.count == 3)
+    check(injected[0].text == "今天晚上去拿吃饭" && !injected[0].isAI)
+    check(injected[1].text == "今天晚上去哪儿吃饭" && injected[1].isAI && injected[1].consumed == 25)
+    check(injected[2].text == "今天晚上去哪吃饭" && !injected[2].isAI)
+
+    // 120ms mis-tap guard boundaries
+    check(AIPredictController.isWithinMistapGuard(insertedAt: 10.0, now: 10.0))
+    check(AIPredictController.isWithinMistapGuard(insertedAt: 10.0, now: 10.119))
+    check(!AIPredictController.isWithinMistapGuard(insertedAt: 10.0, now: 10.121))
+    check(!AIPredictController.isWithinMistapGuard(insertedAt: 0.0, now: 0.12))
+    check(!AIPredictController.isWithinMistapGuard(insertedAt: nil, now: 10.05))
+
+    // End-to-end PinyinSession injection -> pickCandidate(1) -> UserLexiconStore self-learning
+    var aiSession = PinyinSession()
+    for ch in "jintianwanshangqunachifan" { _ = aiSession.send(.type(String(ch))) }
+    let gen = aiSession.generation
+    aiSession.receive([
+        PinyinCandidate(text: "今天晚上去拿吃饭", consumed: 25, last: "吃饭", generation: gen),
+        PinyinCandidate(text: "今天晚上去哪吃饭", consumed: 25, last: "吃饭", generation: gen)
+    ], generation: gen)
+    check(aiSession.injectAICandidate("今天晚上去哪儿吃饭", generation: gen, raw: aiSession.raw))
+    check(aiSession.candidates[0].text == "今天晚上去拿吃饭" && !aiSession.candidates[0].isAI)
+    check(aiSession.candidates[1].text == "今天晚上去哪儿吃饭" && aiSession.candidates[1].isAI)
+    // Stale generation or mismatched raw rejected
+    check(!aiSession.injectAICandidate("别的句子", generation: gen + 1, raw: aiSession.raw))
+    check(!aiSession.injectAICandidate("别的句子", generation: gen, raw: "wrongraw"))
+    let commitActions = aiSession.send(.pickCandidate(1))
+    check(commitActions == [.insert("今天晚上去哪儿吃饭")])
+    check(aiSession.lastCommit?.text == "今天晚上去哪儿吃饭")
+    check(aiSession.lastCommit?.keys == "jintianwanshangqunachifan")
+
+    let learnDir = FileManager.default.temporaryDirectory.appendingPathComponent("ai-learn-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: learnDir) }
+    let learnStore = UserLexiconStore(root: learnDir)
+    if let committed = aiSession.lastCommit {
+        learnStore.recordCommit(text: committed.text, pinyin: committed.keys, prevContext: nil, secure: false)
+    }
+    check(learnStore.learnedWords(forPinyin: "jintianwanshangqunachifan", limit: 4).contains("今天晚上去哪儿吃饭"))
+
+    // 43.4 Build registration & architecture redline guards
+    let iosRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let pluginJSON = try String(contentsOf: iosRoot.appendingPathComponent("../mygo-plugin.json"), encoding: .utf8)
+    check(pluginJSON.contains("ios/MypelessKeyboard/AIPredictController.swift"))
+    let buildScript = try String(contentsOf: iosRoot.appendingPathComponent("../../../cmd/mobile/build-ios-keyboard.sh"), encoding: .utf8)
+    check(buildScript.contains("\"$src/LanguageModelPack.swift\""))
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    check(!kvcSrc.contains("syncBasePacks("))
+    check(kvcSrc.contains("IMEPackStore.basePacksUpdatedNotification"))
+    let remoteSrc = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    check(remoteSrc.contains("case \"imeDictStatus\":"))
+    check(remoteSrc.contains("case \"imeDictSyncNow\":"))
+    check(remoteSrc.contains("case \"imeSyncUserDomains\":"))
+    check(remoteSrc.contains("aiCandidateEnabled"))
+}
+print("Private LAN ✦ AI candidate (debounce/cancel/LRU/Slot #2/120ms mis-tap/self-learning) tests passed")

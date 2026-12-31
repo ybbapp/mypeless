@@ -207,6 +207,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // IME state
     private let worker = PinyinWorker()
     private let packLoader = ExternalPackLoader()
+    private let aiPredict = AIPredictController()
+    private var aiProxyRequestID: String?
+    private var aiProxyCompletion: ((String?) -> Void)?
+    private var aiProxyTimer: Timer?
     private let storeQueue = DispatchQueue(label: "mypeless.ime.store", qos: .utility, target: .global(qos: .utility))
     private let lexiconQueue = DispatchQueue(label: "mypeless.ime.lexicon", qos: .utility, target: .global(qos: .utility))
     private let userLexicon = UserLexiconBox()
@@ -261,12 +265,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var oneHandedMode: OneHandedMode = .off
     private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
 
-    // Adjustable 4-tier keyboard height preset & clipboard preview (fast local mirror cache; synced async from Keychain)
+    // Adjustable 4-tier keyboard height preset, clipboard preview & AI candidate (fast local mirror cache; synced async from Keychain)
     private var heightPreset: KeyboardHeightPreset = .defaultPreset
     private var pendingHeightSync = false
     private var clipboardPreviewPref = false
+    private var aiCandidateEnabledPref = true
     private let cachedHeightPresetKey = "mypeless.ime.cached.keyboardHeight"
     private let cachedClipboardPreviewKey = "mypeless.ime.cached.clipboardPreview"
+    private let cachedAICandidateKey = "mypeless.ime.cached.aiCandidateEnabled"
 
     // Layout constraints
     private struct LayoutSignature: Equatable {
@@ -483,12 +489,16 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeProxyStateUpdated, object: nil) }
         }, HostVoiceBridgeSpec.proxyStateUpdatedNotification(bundleID: Bundle.main.bundleIdentifier) as CFString, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeBasePacksUpdated, object: nil) }
+        }, IMEPackStore.basePacksUpdatedNotification, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleSyncedClipboardUpdated), name: .imeSyncedClipboardUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleConfigUpdatedNotification), name: .imeConfigUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyResponseNotification), name: .imeProxyResponse, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleProxyStateUpdatedNotification), name: .imeProxyStateUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleBasePacksUpdatedNotification), name: .imeBasePacksUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostDidEnterBackground), name: .NSExtensionHostDidEnterBackground, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostWillResignActive), name: .NSExtensionHostWillResignActive, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostDidBecomeActive), name: .NSExtensionHostDidBecomeActive, object: nil)
@@ -538,6 +548,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         heightPreset = loadCachedHeightPreset()
         clipboardPreviewPref = loadCachedClipboardPreview()
+        aiCandidateEnabledPref = loadCachedAICandidateEnabled()
         oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
 
         grid.prepareHaptics()
@@ -650,6 +661,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         packRefreshTask?.cancel(); packRefreshTask = nil
         domainSyncTask?.cancel(); domainSyncTask = nil
         domainSyncHostKey = nil
+        aiPredict.cancel()
+        cancelAIProxyRequest()
         receivingResult = false
         receiveQueued = false
         initialClipboardProbeArmed = false
@@ -729,7 +742,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func handleHostDidEnterBackground() {
+        aiPredict.handleBackgroundOrSecure()
+        cancelAIProxyRequest()
         flushUserLexiconAsync()
+    }
+
+    @objc private func handleBasePacksUpdatedNotification() {
+        guard visible else { return }
+        let shared = hasFullAccess
+        packRefreshTask?.cancel()
+        packRefreshTask = Task.detached(priority: .utility) { [packLoader, worker] in
+            await packLoader.refreshPacks(shared: shared, into: worker)
+        }
     }
 
     @objc private func handleHostWillResignActive() {
@@ -893,6 +917,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return .defaultPreset
     }
 
+    private func loadCachedAICandidateEnabled() -> Bool {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           suite.object(forKey: "aiCandidateEnabled") != nil {
+            return suite.bool(forKey: "aiCandidateEnabled")
+        }
+        if UserDefaults.standard.object(forKey: cachedAICandidateKey) != nil {
+            return UserDefaults.standard.bool(forKey: cachedAICandidateKey)
+        }
+        return true
+    }
+
     private func loadCachedClipboardPreview() -> Bool {
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
            let suite = UserDefaults(suiteName: group),
@@ -969,6 +1005,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                             self.pendingHeightSync = true
                         }
                     }
+                }
+
+                if let aiVal = prefs?["aiCandidateEnabled"] as? Bool {
+                    UserDefaults.standard.set(aiVal, forKey: self.cachedAICandidateKey)
+                    self.aiCandidateEnabledPref = aiVal
+                    if !aiVal {
+                        self.aiPredict.cancel()
+                        self.cancelAIProxyRequest()
+                    }
+                } else {
+                    self.aiCandidateEnabledPref = self.loadCachedAICandidateEnabled()
                 }
 
                 if let previewVal = prefs?["clipboardPreview"] as? Bool {
@@ -1438,6 +1485,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func resetTyping(newField: Bool = false, clearProxyMarkedText: Bool = true) {
         cancelTyping()
+        if secure {
+            aiPredict.handleBackgroundOrSecure()
+        } else {
+            aiPredict.cancel()
+        }
+        cancelAIProxyRequest()
         cachedPolishHasContext = nil
         if clearProxyMarkedText && !newField {
             clearMarkedText(commit: false)
@@ -1571,6 +1624,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 self.syncTopStripMode()
                 if !isExpansion {
+                    self.scheduleAIPredictIfNeeded()
                     let pendingEvents = self.queued
                     self.queued = []
                     for event in pendingEvents { self.handle(event) }
@@ -1636,6 +1690,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         let token = session.generation
         let wasComposing = session.composing
+        aiPredict.cancel()
+        cancelAIProxyRequest()
         let actions = session.send(event)
         if let committed = session.lastCommit {
             dismissedAssocTail = nil
@@ -2902,13 +2958,183 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
+    private func cancelAIProxyRequest() {
+        aiProxyTimer?.invalidate()
+        aiProxyTimer = nil
+        let oldID = aiProxyRequestID
+        aiProxyRequestID = nil
+        aiProxyCompletion = nil
+        if let oldID {
+            let cancelNotif = HostVoiceBridgeSpec.proxyRequestNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
+            storeQueue.async {
+                try? IMEStore.save(["id": oldID, "op": "cancel", "time": Date().timeIntervalSince1970],
+                                   account: HostVoiceBridgeSpec.proxyRequestAccount)
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(cancelNotif),
+                    nil, nil, true
+                )
+            }
+        }
+    }
+
+    private func sendAIProxyPredict(request: AIPredictController.Request, completion: @escaping (String?) -> Void) -> AIPredictController.CancelHandle? {
+        guard proxyRequestID == nil, isHostProxyFresh() else {
+            completion(nil)
+            return nil
+        }
+        cancelAIProxyRequest()
+        let pid = "kb-aip-\(UUID().uuidString)"
+        var payload: [String: Any] = [
+            "id": pid,
+            "op": "ime_predict",
+            "rawPinyin": request.rawPinyin,
+            "topLocal": request.topLocal,
+            "time": Date().timeIntervalSince1970
+        ]
+        if !request.selectedPrefix.isEmpty { payload["selectedPrefix"] = request.selectedPrefix }
+        if !request.contextBefore.isEmpty { payload["contextBefore"] = request.contextBefore }
+        if let activeHostID, !activeHostID.isEmpty { payload["hostId"] = activeHostID }
+
+        aiProxyRequestID = pid
+        aiProxyCompletion = completion
+        let reqNotif = HostVoiceBridgeSpec.proxyRequestNotification(bundleID: Bundle.main.bundleIdentifier) as CFString
+        storeQueue.async {
+            try? IMEStore.save(payload, account: HostVoiceBridgeSpec.proxyRequestAccount)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(reqNotif),
+                nil, nil, true
+            )
+        }
+        aiProxyTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            guard let self, self.aiProxyRequestID == pid else { return }
+            let cb = self.aiProxyCompletion
+            self.cancelAIProxyRequest()
+            cb?(nil)
+        }
+        return { [weak self] in
+            guard let self, self.aiProxyRequestID == pid else { return }
+            self.cancelAIProxyRequest()
+        }
+    }
+
+    private func currentContextBeforeForAIPredict() -> String {
+        guard !secure, !session.secure else { return "" }
+        var before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        if markedTextActive && !lastMarkedText.isEmpty,
+           let split = PinyinSession.matchMarkedTextInternalCursor(before: before, after: after, markedText: lastMarkedText) {
+            before.removeLast(split)
+        }
+        return String(before.suffix(40))
+    }
+
+    private func scheduleAIPredictIfNeeded() {
+        guard visible, hasFullAccess, !showingVoice, !secure, !session.secure else {
+            if secure || session.secure {
+                aiPredict.handleBackgroundOrSecure()
+            } else {
+                aiPredict.cancel()
+            }
+            return
+        }
+        let directRoute = (route?.aiPredictSupported == true) ? route : nil
+        let proxyReady = directRoute == nil && proxyRequestID == nil && isHostProxyFresh()
+        let canTransport = (directRoute != nil) || proxyReady
+
+        let ctx = AIPredictController.TriggerContext(
+            aiCandidateEnabled: aiCandidateEnabledPref,
+            effectiveChinese: session.effectiveChinese,
+            composing: session.composing,
+            secure: secure || session.secure,
+            voice: showingVoice || session.voice,
+            drawerOpen: drawerOpen,
+            candidateExpanded: candidateExpanded,
+            isTrackpadActive: grid.isTrackpadActive,
+            isCursorAtEnd: session.isCursorAtEnd,
+            raw: session.raw,
+            selectedPrefix: session.selected,
+            topLocal: Array(session.candidates.prefix(3).map(\.text)),
+            contextBefore: currentContextBeforeForAIPredict(),
+            generation: session.generation,
+            canTransport: canTransport
+        )
+        let routeConfig = directRoute?.config
+        let routeHostID = directRoute?.tokenID ?? ""
+        aiPredict.schedule(
+            context: ctx,
+            transport: { [weak self] request, done in
+                guard let self else {
+                    done(nil)
+                    return nil
+                }
+                if let routeConfig {
+                    let task = IMECompute().predictIMECandidate(
+                        routeConfig,
+                        rawPinyin: request.rawPinyin,
+                        selectedPrefix: request.selectedPrefix,
+                        topLocal: request.topLocal,
+                        contextBefore: request.contextBefore,
+                        hostID: routeHostID
+                    ) { result in
+                        done(result?.candidates.first?.text)
+                    }
+                    return { task?.cancel() }
+                }
+                return self.sendAIProxyPredict(request: request, completion: done)
+            },
+            onSuggestion: { [weak self] text, gen, raw in
+                guard let self,
+                      self.visible, !self.secure, !self.session.secure,
+                      !self.showingVoice, !self.drawerOpen,
+                      !self.candidateExpanded, !self.grid.isTrackpadActive,
+                      self.session.composing,
+                      self.session.generation == gen,
+                      self.session.raw == raw,
+                      !self.topStrip.candidateBar.isUserInteractingOrScrolled else {
+                    return
+                }
+                if self.session.injectAICandidate(text, generation: gen, raw: raw) {
+                    self.topStrip.candidateBar.show(
+                        self.session,
+                        limit: self.lastLimitHit,
+                        expanded: self.candidateExpanded,
+                        showInlinePreedit: self.shouldShowInlinePreedit
+                    )
+                }
+            }
+        )
+    }
+
     @objc private func handleProxyResponseNotification() {
-        guard visible, let activeID = proxyRequestID else { return }
+        guard visible, (proxyRequestID != nil || aiProxyRequestID != nil) else { return }
         storeQueue.async { [weak self] in
             let state = IMEStore.load(HostVoiceBridgeSpec.proxyStateAccount)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.visible, self.proxyRequestID == activeID, let state else { return }
-                guard (state["id"] as? String) == activeID else { return }
+                guard let self, self.visible, let state else { return }
+                let respID = state["id"] as? String
+                if let aiID = self.aiProxyRequestID, respID == aiID {
+                    let kind = state["type"] as? String ?? ""
+                    guard kind == "result" else { return }
+                    let cb = self.aiProxyCompletion
+                    self.aiProxyTimer?.invalidate(); self.aiProxyTimer = nil
+                    self.aiProxyRequestID = nil
+                    self.aiProxyCompletion = nil
+                    self.storeQueue.async {
+                        try? IMEStore.save(nil, account: HostVoiceBridgeSpec.proxyStateAccount)
+                    }
+                    if state["ok"] as? Bool == true,
+                       let cands = state["candidates"] as? [[String: Any]],
+                       let first = (cands.first?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !first.isEmpty {
+                        cb?(first)
+                    } else {
+                        cb?(nil)
+                    }
+                    return
+                }
+                guard let activeID = self.proxyRequestID, respID == activeID else { return }
                 let seq = state["seq"] as? Int ?? 0
                 guard seq >= self.lastProxySeq else { return }
                 self.lastProxySeq = seq
@@ -5385,4 +5611,5 @@ private extension Notification.Name {
     static let imeConfigUpdated = Notification.Name("mypeless.ime.config.updated")
     static let imeProxyResponse = Notification.Name("mypeless.ime.proxy.response")
     static let imeProxyStateUpdated = Notification.Name("mypeless.ime.proxy.state.updated")
+    static let imeBasePacksUpdated = Notification.Name("mypeless.ime.basepacks.updated")
 }

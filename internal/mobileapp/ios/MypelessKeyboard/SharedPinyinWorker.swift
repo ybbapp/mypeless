@@ -25,9 +25,13 @@ actor PinyinWorker {
     private lazy var bundledAssoc: AssocPack? = packBundle.url(forResource: "assoc-zh", withExtension: "pack").flatMap {
         try? AssocPack(url: $0, bundled: true)
     }
+    private lazy var bundledLM: LanguageModelPack? = packBundle.url(forResource: "lm-zh", withExtension: "pack").flatMap {
+        try? LanguageModelPack(url: $0, verifyFull: false)
+    }
     private var overrideBase: MPYFile?
     private var overrideEnglish: MPYFile?
     private var overrideAssoc: AssocPack?
+    private var overrideLM: LanguageModelPack?
     private var personal: MPYFile?
     private var domains = [MPYFile]()
     private var lexicon = SupplementaryLexicon.empty
@@ -35,6 +39,7 @@ actor PinyinWorker {
     private var base: MPYFile? { overrideBase ?? bundledBase }
     private var english: MPYFile? { overrideEnglish ?? bundledEnglish }
     private var assoc: AssocPack? { overrideAssoc ?? bundledAssoc }
+    private var lm: LanguageModelPack? { overrideLM ?? bundledLM }
 
     init(packBundle: Bundle = .main) {
         self.packBundle = packBundle
@@ -57,22 +62,23 @@ actor PinyinWorker {
     }
 
     private var cachedDecoder: PinyinDecoder?
-    private var cachedDecoderKey: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier])?
+    private var cachedDecoderKey: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier])?
 
     private func decoder() -> PinyinDecoder {
-        let key: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier]) = (
+        let key: (ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, ObjectIdentifier?, [ObjectIdentifier]) = (
             base.map(ObjectIdentifier.init),
             personal.map(ObjectIdentifier.init),
             english.map(ObjectIdentifier.init),
             assoc.map(ObjectIdentifier.init),
+            lm.map(ObjectIdentifier.init),
             domains.map(ObjectIdentifier.init)
         )
         if let existing = cachedDecoder, let existingKey = cachedDecoderKey,
            existingKey.0 == key.0 && existingKey.1 == key.1 && existingKey.2 == key.2 &&
-           existingKey.3 == key.3 && existingKey.4 == key.4 {
+           existingKey.3 == key.3 && existingKey.4 == key.4 && existingKey.5 == key.5 {
             return existing
         }
-        let created = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains)
+        let created = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains, lm: lm)
         cachedDecoder = created
         cachedDecoderKey = key
         return created
@@ -85,7 +91,8 @@ actor PinyinWorker {
     func installExternalPacks(
         personal: MPYFile?? = nil,
         domains: [MPYFile]? = nil,
-        baseOverride: (base: MPYFile?, english: MPYFile?, assoc: AssocPack?)? = nil
+        baseOverride: (base: MPYFile?, english: MPYFile?, assoc: AssocPack?)? = nil,
+        lmOverride: LanguageModelPack?? = nil
     ) {
         if let personal {
             self.personal = personal
@@ -98,11 +105,18 @@ actor PinyinWorker {
             self.overrideEnglish = baseOverride.english
             self.overrideAssoc = baseOverride.assoc
         }
+        if let lmOverride {
+            self.overrideLM = lmOverride
+        }
         clearTransientCache()
     }
 
     func activeBaseOverrideFlags() -> (base: Bool, english: Bool, assoc: Bool) {
         (overrideBase != nil, overrideEnglish != nil, overrideAssoc != nil)
+    }
+
+    func hasActiveLMOverride() -> Bool {
+        overrideLM != nil
     }
 
     func query(_ session: PinyinSession, limit: Int, extraAssociations: [String] = []) throws -> [PinyinCandidate] {
@@ -338,6 +352,7 @@ actor ExternalPackLoader {
     private var failedDomainDownloads = Set<String>()
     private var inFlightDomains = Set<String>()
     private var baseSyncInFlight = false
+    private var userDomainsSyncInFlight = false
     private var baseSyncFailedAt = [String: TimeInterval]()
 
     #if os(iOS)
@@ -349,6 +364,10 @@ actor ExternalPackLoader {
         self.storeFactory = storeFactory
     }
     #endif
+
+    func isSyncing() -> Bool {
+        baseSyncInFlight || userDomainsSyncInFlight
+    }
 
     func refreshPacks(shared: Bool, into worker: PinyinWorker) async {
         guard !Task.isCancelled else { return }
@@ -367,40 +386,53 @@ actor ExternalPackLoader {
                 personalUpdate = .some(loaded)
             }
         }
-        let baseUpdate = loadChangedBaseOverride(store: store)
+        let baseAndLM = loadChangedBaseAndLMOverride(store: store)
         let domainsUpdate = loadChangedDomains(store: store, force: false)
-        if personalUpdate != nil || domainsUpdate != nil || baseUpdate != nil {
+        if personalUpdate != nil || domainsUpdate != nil || baseAndLM != nil {
+            let lmUpdate: LanguageModelPack?? = baseAndLM.map { $0.lm }
             await worker.installExternalPacks(
                 personal: personalUpdate,
                 domains: domainsUpdate,
-                baseOverride: baseUpdate
+                baseOverride: baseAndLM?.baseOverride,
+                lmOverride: lmUpdate
             )
         }
     }
 
-    // Background full base pack sync:
+    // Background full base pack + optional lm-zh sync:
     // 1. Prefer LAN PC HTTP endpoint when host config provides ip/lanIP + computePort + computeToken.
-    // 2. Fall back to GitHub Release only when allowCloudFallback == true, no full pack is installed,
-    //    and non-expensive network access (Wi-Fi) is available (allowsExpensiveNetworkAccess = false).
+    // 2. Fall back to GitHub Release (ime-packs-latest primary -> latest fallback) when allowCloudFallback == true,
+    //    no complete core pack or missing lm-zh, and non-expensive network access (Wi-Fi) is available.
     // 3. Stream directly to disk with Range resume, verify 64 KiB SHA-256 + magic, atomic rename,
-    //    and commit manifest.json last before hot-swapping PinyinWorker.
+    //    and commit manifest.json last (core 3 packs commit even if optional lm-zh fails).
+    // 4. Persist sync-meta.json and post Darwin notification so .appex hot-reloads immediately.
+    @discardableResult
     func syncBasePacks(
         hostConfig: [String: Any]?,
         allowCloudFallback: Bool,
         shared: Bool = true,
+        force: Bool = false,
         into worker: PinyinWorker?
-    ) async {
-        guard !Task.isCancelled, !baseSyncInFlight, let store = storeFactory() else { return }
+    ) async -> Bool {
+        guard !Task.isCancelled, !baseSyncInFlight, let store = storeFactory() else { return false }
         baseSyncInFlight = true
         defer { baseSyncInFlight = false }
+
+        if force {
+            baseSyncFailedAt.removeAll()
+        }
 
         let now = Date().timeIntervalSince1970
         let installed = store.installedBaseManifest()
         let installedComplete = installed.map { store.hasCompleteBasePacks(for: $0) } ?? false
+        let installedLM = store.installedOptionalPackURL(id: "lm-zh") != nil
+        var lastError = ""
+        var lanAttempted = false
 
         if let lan = Self.extractLANHost(from: hostConfig) {
             let sourceKey = "lan:\(lan.ip):\(lan.port)"
-            if !isInCooldown(sourceKey: sourceKey, now: now) {
+            if force || !isInCooldown(sourceKey: sourceKey, now: now) {
+                lanAttempted = true
                 let result = await syncBasePacksFromSource(
                     baseURL: nil,
                     lanHost: lan,
@@ -412,44 +444,198 @@ actor ExternalPackLoader {
                 case .synced:
                     baseSyncFailedAt.removeValue(forKey: sourceKey)
                     store.cleanupBasePackPartFiles()
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    store.writeSyncMeta(BaseSyncMeta(lastSyncAt: nowMs, lastSyncSource: "lan", lastError: ""))
+                    IMEPackStore.postBasePacksUpdatedNotification()
                     if let worker {
                         await refreshPacks(shared: shared, into: worker)
                     }
-                    return
+                    return true
                 case .upToDate:
                     baseSyncFailedAt.removeValue(forKey: sourceKey)
-                    return
+                    let prevMeta = store.readSyncMeta()
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let ts = prevMeta.lastSyncAt > 0 ? prevMeta.lastSyncAt : nowMs
+                    let src = prevMeta.lastSyncSource == "seed" ? "lan" : prevMeta.lastSyncSource
+                    store.writeSyncMeta(BaseSyncMeta(lastSyncAt: ts, lastSyncSource: src, lastError: ""))
+                    return true
                 case .cancelled:
-                    return
-                case .failed:
+                    return false
+                case .failed(let code):
+                    lastError = code
                     baseSyncFailedAt[sourceKey] = Date().timeIntervalSince1970
                 }
             }
         }
 
-        guard allowCloudFallback && !installedComplete && !Task.isCancelled else { return }
-        let cloudKey = "cloud:github"
-        guard !isInCooldown(sourceKey: cloudKey, now: Date().timeIntervalSince1970) else { return }
-        let cloudResult = await syncBasePacksFromSource(
-            baseURL: IMEPackStore.cloudBaseURL,
-            lanHost: nil,
-            allowExpensive: false,
-            installed: nil,
-            store: store
-        )
-        switch cloudResult {
-        case .synced:
-            baseSyncFailedAt.removeValue(forKey: cloudKey)
-            store.cleanupBasePackPartFiles()
-            if let worker {
-                await refreshPacks(shared: shared, into: worker)
+        let needsCloud = !installedComplete || !installedLM
+        if allowCloudFallback && needsCloud && !Task.isCancelled {
+            let cloudKey = "cloud:github"
+            if force || !isInCooldown(sourceKey: cloudKey, now: Date().timeIntervalSince1970) {
+                var cloudFinalOutcome: BaseSyncOutcome = .failed("offline")
+                for cloudBaseURL in IMEPackStore.cloudBaseURLs {
+                    if Task.isCancelled {
+                        cloudFinalOutcome = .cancelled
+                        break
+                    }
+                    let outcome = await syncBasePacksFromSource(
+                        baseURL: cloudBaseURL,
+                        lanHost: nil,
+                        allowExpensive: false,
+                        installed: installedComplete ? installed : nil,
+                        store: store
+                    )
+                    cloudFinalOutcome = outcome
+                    switch outcome {
+                    case .synced, .upToDate, .cancelled:
+                        break
+                    case .failed(let code):
+                        // Don't retry fallback URL on metered network.
+                        if code == "metered" {
+                            break
+                        }
+                        continue
+                    }
+                    break
+                }
+                switch cloudFinalOutcome {
+                case .synced:
+                    baseSyncFailedAt.removeValue(forKey: cloudKey)
+                    store.cleanupBasePackPartFiles()
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    store.writeSyncMeta(BaseSyncMeta(lastSyncAt: nowMs, lastSyncSource: "cloud", lastError: ""))
+                    IMEPackStore.postBasePacksUpdatedNotification()
+                    if let worker {
+                        await refreshPacks(shared: shared, into: worker)
+                    }
+                    return true
+                case .upToDate:
+                    baseSyncFailedAt.removeValue(forKey: cloudKey)
+                    let prevMeta = store.readSyncMeta()
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let ts = prevMeta.lastSyncAt > 0 ? prevMeta.lastSyncAt : nowMs
+                    let src = prevMeta.lastSyncSource == "seed" ? "cloud" : prevMeta.lastSyncSource
+                    store.writeSyncMeta(BaseSyncMeta(lastSyncAt: ts, lastSyncSource: src, lastError: ""))
+                    return true
+                case .cancelled:
+                    return false
+                case .failed(let code):
+                    lastError = code
+                    baseSyncFailedAt[cloudKey] = Date().timeIntervalSince1970
+                }
             }
-        case .upToDate:
-            baseSyncFailedAt.removeValue(forKey: cloudKey)
-        case .cancelled:
-            return
-        case .failed:
-            baseSyncFailedAt[cloudKey] = Date().timeIntervalSince1970
+        }
+
+        if force || !installedComplete {
+            var meta = store.readSyncMeta()
+            if installedComplete && !lanAttempted && lastError.isEmpty {
+                meta.lastError = ""
+            } else {
+                meta.lastError = lastError.isEmpty ? (installedComplete ? "" : "offline") : lastError
+            }
+            store.writeSyncMeta(meta)
+        }
+        return false
+    }
+
+    // Background LAN user-imported domain sync (`/api/compute/ime/domains/manifest` + `<id>.pack`).
+    // Prioritized ahead of hosted recommended packs, prunes obsolete `user-*.pack` cleanly, and
+    // fires Darwin notification `mypeless.ime.basepacks.updated` so .appex hot-reloads immediately.
+    @discardableResult
+    func syncUserDomains(hostConfig: [String: Any]?, into worker: PinyinWorker?) async -> Bool {
+        guard !Task.isCancelled, !userDomainsSyncInFlight,
+              let store = storeFactory(),
+              let lan = Self.extractLANHost(from: hostConfig) else {
+            return false
+        }
+        userDomainsSyncInFlight = true
+        defer { userDomainsSyncInFlight = false }
+
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = lan.ip.contains(":") ? "[\(lan.ip)]" : lan.ip
+        comps.port = lan.port
+        comps.path = "/api/compute/ime/domains/manifest"
+        guard let manifestURL = comps.url else { return false }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = Self.baseManifestTimeout
+        sessionConfig.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: sessionConfig)
+        defer { session.finishTasksAndInvalidate() }
+
+        var manifestReq = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.baseManifestTimeout)
+        manifestReq.setValue("Bearer " + lan.token, forHTTPHeaderField: "Authorization")
+        if let deviceID = lan.deviceID {
+            manifestReq.setValue(deviceID, forHTTPHeaderField: "X-Mypeless-Device-ID")
+        }
+
+        let remote: UserDomainsManifest
+        do {
+            let (data, response) = try await session.data(for: manifestReq)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                return false
+            }
+            remote = try IMEPackStore.parseUserDomainsManifest(from: data)
+        } catch {
+            return false
+        }
+
+        let installed = store.installedUserDomainsManifest()
+        let allPresent = remote.packs.allSatisfy { entry in
+            store.installedDomainSHA(for: entry.id) == entry.sha256
+        }
+        if let installed, installed.revision == remote.revision && allPresent {
+            return true
+        }
+
+        var downloadedPacks = [UserDomainPackEntry]()
+        for entry in remote.packs {
+            if Task.isCancelled { return false }
+            if store.installedDomainSHA(for: entry.id) == entry.sha256 {
+                downloadedPacks.append(entry)
+                continue
+            }
+            var packComps = URLComponents()
+            packComps.scheme = "http"
+            packComps.host = lan.ip.contains(":") ? "[\(lan.ip)]" : lan.ip
+            packComps.port = lan.port
+            packComps.path = entry.path ?? "/api/compute/ime/domains/\(entry.file)"
+            guard let packURL = packComps.url else { continue }
+            var req = URLRequest(url: packURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            req.setValue("Bearer " + lan.token, forHTTPHeaderField: "Authorization")
+            if let deviceID = lan.deviceID {
+                req.setValue(deviceID, forHTTPHeaderField: "X-Mypeless-Device-ID")
+            }
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      data.count == entry.bytes else {
+                    continue
+                }
+                try store.installDomainPack(id: entry.id, expectedSHA: entry.sha256, expectedBytes: entry.bytes, data: data)
+                downloadedPacks.append(entry)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    return false
+                }
+                continue
+            }
+        }
+
+        // Only persist manifest when all listed packs succeeded (or remote.packs is empty for delete-all).
+        guard downloadedPacks.count == remote.packs.count else {
+            return false
+        }
+        do {
+            try store.saveUserDomainsManifest(remote)
+            IMEPackStore.postBasePacksUpdatedNotification()
+            if let worker, let domains = loadChangedDomains(store: store, force: true) {
+                await worker.installExternalPacks(domains: domains)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -503,8 +689,30 @@ actor ExternalPackLoader {
     private enum BaseSyncOutcome {
         case synced
         case upToDate
-        case failed
+        case failed(String)
         case cancelled
+    }
+
+    private static func mapSyncError(_ error: Error, allowExpensive: Bool) -> String {
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut:
+                return "timeout"
+            case .dataNotAllowed:
+                return "metered"
+            case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                if !allowExpensive {
+                    return "metered"
+                }
+                return "offline"
+            default:
+                return "failed"
+            }
+        }
+        if let mpyErr = error as? MPYError, mpyErr == .invalid {
+            return "verify_failed"
+        }
+        return "failed"
     }
 
     private struct LANHostInfo {
@@ -590,7 +798,7 @@ actor ExternalPackLoader {
         store: IMEPackStore
     ) async -> BaseSyncOutcome {
         guard let manifestURL = makeManifestURL(baseURL: baseURL, lanHost: lanHost) else {
-            return .failed
+            return .failed("failed")
         }
         let manifestConfig = URLSessionConfiguration.ephemeral
         manifestConfig.timeoutIntervalForRequest = Self.baseManifestTimeout
@@ -611,18 +819,28 @@ actor ExternalPackLoader {
         let remote: BasePackManifest
         do {
             let (data, response) = try await manifestSession.data(for: manifestReq)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                return .failed
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if statusCode == 503 || statusCode == 404 {
+                return .failed(lanHost != nil ? "server_unavailable" : "failed")
+            }
+            guard statusCode == 200 else {
+                return .failed("failed")
             }
             remote = try IMEPackStore.parseBaseManifest(from: data)
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled {
                 return .cancelled
             }
-            return .failed
+            return .failed(Self.mapSyncError(error, allowExpensive: allowExpensive))
         }
 
-        if let installed, installed.version == remote.version {
+        let coreUpToDate = installed?.version == remote.version
+        let remoteOptionals = remote.optionalPacks ?? []
+        let optionalsUpToDate = remoteOptionals.allSatisfy { opt in
+            installed?.optionalEntry(id: opt.id)?.sha256 == opt.sha256 &&
+            store.installedOptionalPackURL(id: opt.id) != nil
+        }
+        if coreUpToDate && optionalsUpToDate {
             return .upToDate
         }
 
@@ -632,9 +850,8 @@ actor ExternalPackLoader {
         packConfig.allowsExpensiveNetworkAccess = allowExpensive
         packConfig.allowsConstrainedNetworkAccess = allowExpensive
 
-        for entry in remote.packs {
-            if Task.isCancelled { return .cancelled }
-            guard let dir = store.baseDirectory else { return .failed }
+        func downloadAndCommit(_ entry: BasePackEntry) async -> Result<Void, Error> {
+            guard let dir = store.baseDirectory else { return .failure(MPYError.unavailable) }
             let existingURL = dir.appendingPathComponent(entry.file)
             if (try? IMEPackStore.verifyPackFile(
                 at: existingURL,
@@ -642,21 +859,20 @@ actor ExternalPackLoader {
                 expectedSHA256: entry.sha256,
                 format: entry.format
             )) != nil {
-                continue
+                return .success(())
             }
             guard let partURL = store.basePackPartURL(for: entry),
                   let packURL = makePackURL(entry: entry, baseURL: baseURL, lanHost: lanHost) else {
-                return .failed
+                return .failure(MPYError.unavailable)
             }
 
-            // Resume support if a partial `.part` file exists from a prior interrupted attempt.
             var resumeOffset = 0
             var st = stat()
             if lstat(partURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
                 let currentSize = Int(st.st_size)
                 if currentSize == entry.bytes {
                     if (try? store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)) != nil {
-                        continue
+                        return .success(())
                     }
                     try? FileManager.default.removeItem(at: partURL)
                 } else if currentSize > 0 && currentSize < entry.bytes {
@@ -685,35 +901,98 @@ actor ExternalPackLoader {
             do {
                 try await downloader.download(request: req, configuration: packConfig)
             } catch {
+                return .failure(error)
+            }
+            do {
+                try store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)
+                return .success(())
+            } catch {
+                try? FileManager.default.removeItem(at: partURL)
+                return .failure(error)
+            }
+        }
+
+        // Step 1: Sync all 3 core packs strictly; failure aborts before committing manifest.
+        if !coreUpToDate {
+            for entry in remote.packs {
+                if Task.isCancelled { return .cancelled }
+                switch await downloadAndCommit(entry) {
+                case .success:
+                    continue
+                case .failure(let error):
+                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                        return .cancelled
+                    }
+                    return .failed(Self.mapSyncError(error, allowExpensive: allowExpensive))
+                }
+            }
+        }
+
+        // Step 2: Sync optional packs (e.g. lm-zh.pack) best-effort.
+        // If lm-zh fails, the 3 core packs STILL commit cleanly!
+        var committedOptionals = [BasePackEntry]()
+        var optionalChanged = false
+        var optionalErrorCode: String?
+        for entry in remoteOptionals {
+            if Task.isCancelled { return .cancelled }
+            switch await downloadAndCommit(entry) {
+            case .success:
+                committedOptionals.append(entry)
+                if installed?.optionalEntry(id: entry.id)?.sha256 != entry.sha256 {
+                    optionalChanged = true
+                }
+            case .failure(let error):
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled {
                     return .cancelled
                 }
-                return .failed
-            }
-
-            do {
-                try store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)
-            } catch {
-                try? FileManager.default.removeItem(at: partURL)
-                return .failed
+                optionalErrorCode = Self.mapSyncError(error, allowExpensive: allowExpensive)
+                // Preserve previously verified optional entry if still intact on disk.
+                if let prevOpt = installed?.optionalEntry(id: entry.id),
+                   store.installedOptionalPackURL(id: prevOpt.id) != nil {
+                    committedOptionals.append(prevOpt)
+                }
             }
         }
 
+        // If core was already up-to-date and no optional pack succeeded/changed, report optional failure.
+        if coreUpToDate && !optionalChanged {
+            return .failed(optionalErrorCode ?? "failed")
+        }
+
+        let manifestToCommit = BasePackManifest(
+            schema: remote.schema,
+            version: remote.version,
+            tier: remote.tier,
+            packs: remote.packs,
+            optionalPacks: committedOptionals.isEmpty ? nil : committedOptionals
+        )
         do {
-            try store.commitBaseManifest(remote)
+            try store.commitBaseManifest(manifestToCommit)
             return .synced
         } catch {
-            return .failed
+            return .failed(Self.mapSyncError(error, allowExpensive: allowExpensive))
         }
     }
 
-    private func loadChangedBaseOverride(store: IMEPackStore?) -> (base: MPYFile?, english: MPYFile?, assoc: AssocPack?)? {
+    private func loadChangedBaseAndLMOverride(store: IMEPackStore?) -> (
+        baseOverride: (base: MPYFile?, english: MPYFile?, assoc: AssocPack?),
+        lm: LanguageModelPack?
+    )? {
         guard let store else { return nil }
         let stamp = store.baseManifestStamp()
         guard stamp != baseManifestStamp else { return nil }
         baseManifestStamp = stamp
-        guard !stamp.isEmpty,
-              store.installedBaseManifest() != nil,
+        guard !stamp.isEmpty else {
+            return ((nil, nil, nil), nil)
+        }
+        let newLM: LanguageModelPack?
+        if let lmURL = store.installedOptionalPackURL(id: "lm-zh") {
+            // O(1) header + mmap open (`verifyFull: false`) inside .appex prevents Jetsam OOM.
+            newLM = try? LanguageModelPack(url: lmURL, verifyFull: false)
+        } else {
+            newLM = nil
+        }
+        guard store.installedBaseManifest() != nil,
               let baseURL = store.installedBasePackURL(id: "base-zh"),
               let englishURL = store.installedBasePackURL(id: "base-en"),
               let assocURL = store.installedBasePackURL(id: "assoc-zh"),
@@ -724,9 +1003,9 @@ actor ExternalPackLoader {
               let newBase = try? MPYFile(url: baseURL, personal: false, bundled: true),
               let newEnglish = try? MPYFile(url: englishURL, personal: false, bundled: true),
               let newAssoc = try? AssocPack(url: assocURL, bundled: true) else {
-            return (nil, nil, nil)
+            return ((nil, nil, nil), newLM)
         }
-        return (newBase, newEnglish, newAssoc)
+        return ((newBase, newEnglish, newAssoc), newLM)
     }
 
     private func loadChangedDomains(store: IMEPackStore?, force: Bool) -> [MPYFile]? {
