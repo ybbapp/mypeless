@@ -55,6 +55,7 @@ type Message struct {
 	Base             int              `json:"base,omitempty"`
 	Format           int              `json:"format,omitempty"`
 	Rev              string           `json:"rev,omitempty"`
+	DomainsRev       string           `json:"domainsRev,omitempty"`
 	SHA              string           `json:"sha,omitempty"`
 	Bytes            int              `json:"bytes,omitempty"`
 	Code             string           `json:"code,omitempty"`

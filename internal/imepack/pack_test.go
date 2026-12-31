@@ -341,3 +341,75 @@ func TestFuzzyAndAntiHijack(t *testing.T) {
 		}
 	}
 }
+
+func TestMessageDomainsRevJSON(t *testing.T) {
+	const (
+		source = "0123456789abcdef0123456789abcdef"
+		sha    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	withDomains := Message{
+		Type:       "ime-updated",
+		ID:         0,
+		Source:     source,
+		Rev:        "42",
+		DomainsRev: "u-8f3a9c12e4b0",
+	}
+	rawWith := withDomains.JSON()
+	wantWith := `{"type":"ime-updated","id":0,"source":"` + source + `","rev":"42","domainsRev":"u-8f3a9c12e4b0"}`
+	if rawWith != wantWith {
+		t.Fatalf("with DomainsRev JSON:\n got: %s\nwant: %s", rawWith, wantWith)
+	}
+	parsedWith, ok := Text([]byte(rawWith))
+	if !ok {
+		t.Fatalf("Text(%s) returned ok=false", rawWith)
+	}
+	if parsedWith.Type != withDomains.Type ||
+		parsedWith.ID != withDomains.ID ||
+		parsedWith.Source != withDomains.Source ||
+		parsedWith.Rev != withDomains.Rev ||
+		parsedWith.DomainsRev != withDomains.DomainsRev {
+		t.Fatalf("round-trip mismatch:\n got: %+v\nwant: %+v", parsedWith, withDomains)
+	}
+
+	withoutDomains := Message{
+		Type:   "ime-info",
+		ID:     1,
+		Source: source,
+		Format: 1,
+		Base:   1,
+		Rev:    "7",
+		SHA:    sha,
+		Bytes:  128,
+	}
+	rawWithout := withoutDomains.JSON()
+	if strings.Contains(rawWithout, "domainsRev") {
+		t.Fatalf("expected domainsRev to be omitted when empty, got: %s", rawWithout)
+	}
+	wantWithout := `{"type":"ime-info","id":1,"source":"` + source + `","base":1,"format":1,"rev":"7","sha":"` + sha + `","bytes":128}`
+	if rawWithout != wantWithout {
+		t.Fatalf("without DomainsRev JSON:\n got: %s\nwant: %s", rawWithout, wantWithout)
+	}
+	parsedWithout, ok := Text([]byte(rawWithout))
+	if !ok {
+		t.Fatalf("Text(%s) returned ok=false", rawWithout)
+	}
+	if parsedWithout.DomainsRev != "" || parsedWithout.Rev != "7" || parsedWithout.ID != 1 {
+		t.Fatalf("round-trip without DomainsRev mismatch: %+v", parsedWithout)
+	}
+
+	pushWithoutDomains := Message{
+		Type:   "ime-updated",
+		ID:     0,
+		Source: source,
+		Rev:    "43",
+	}
+	rawPushWithout := pushWithoutDomains.JSON()
+	if strings.Contains(rawPushWithout, "domainsRev") {
+		t.Fatalf("expected domainsRev omitted on push without domainsRev, got: %s", rawPushWithout)
+	}
+	parsedPush, ok := Text([]byte(rawPushWithout))
+	if !ok || parsedPush.Type != "ime-updated" || parsedPush.ID != 0 || parsedPush.Rev != "43" || parsedPush.DomainsRev != "" {
+		t.Fatalf("push round-trip mismatch: ok=%v msg=%+v", ok, parsedPush)
+	}
+}

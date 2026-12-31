@@ -170,7 +170,23 @@ func (v *Vocabulary) persist(next VocabularySnapshot, before string, writeMarkdo
 	}
 	v.state = next
 	v.dirty = false
+	v.notifyChangeLocked()
 	return nil
+}
+
+func (v *Vocabulary) notifyChangeLocked() {
+	fn := v.onChange
+	if fn == nil {
+		return
+	}
+	go func() {
+		// Wait for the mutating caller to release v.mu (including any
+		// post-persist locked work such as refreshGlossaryLocked) before
+		// invoking fn so callbacks never run while v.mu is held.
+		v.mu.Lock()
+		v.mu.Unlock()
+		fn()
+	}()
 }
 
 func (v *Vocabulary) feedbackChanged(next VocabularySnapshot, before string) bool {
@@ -479,9 +495,13 @@ func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
 
 func (v *Vocabulary) Merge(other VocabularySnapshot) bool {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	changed := v.state.Merge(other)
 	v.dirty = v.dirty || changed
+	fn := v.onChange
+	v.mu.Unlock()
+	if changed && fn != nil {
+		go fn()
+	}
 	return changed
 }
 
