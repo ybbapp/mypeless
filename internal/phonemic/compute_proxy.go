@@ -30,9 +30,10 @@ type computeProxyCommand struct {
 	Text       string
 	Scene      string
 	AppName    string
-	DeviceName string
-	SkipPolish bool
-	Format     string // "pcm16", "wav"
+	DeviceName  string
+	SkipPolish  bool
+	PolishStyle string
+	Format      string // "pcm16", "wav"
 	Audio      []byte
 	Seq        int
 	Done       bool
@@ -152,6 +153,15 @@ func parseComputeProxy(values fields) (computeProxyCommand, bool) {
 		}
 		if _, exists := values["deviceName"]; exists {
 			if !values.take("deviceName", &cmd.DeviceName) || len(cmd.DeviceName) > 128 {
+				return cmd, false
+			}
+		}
+		if _, exists := values["polishStyle"]; exists {
+			if !values.take("polishStyle", &cmd.PolishStyle) {
+				return cmd, false
+			}
+			cmd.PolishStyle = domain.NormalizePolishStyle(cmd.PolishStyle)
+			if !domain.ValidPolishStyle(cmd.PolishStyle) {
 				return cmd, false
 			}
 		}
@@ -300,6 +310,7 @@ func (s *Service) handleComputeProxyWithSender(room *pairing, sender *peer, send
 			Scene:          cmd.Scene,
 			AppName:        cmd.AppName,
 			DeviceName:     cmd.DeviceName,
+			PolishStyle:    cmd.PolishStyle,
 			ExplicitPolish: true,
 		}
 		s.launchComputeProxy(room, sender, send, key, cmd.ID, backend, req)

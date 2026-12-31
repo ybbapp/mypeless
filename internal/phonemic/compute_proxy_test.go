@@ -64,6 +64,9 @@ func makeTestPCM16(frames int) []byte {
 func TestParseComputeProxyValidation(t *testing.T) {
 	valid := []string{
 		`{"type":"compute-proxy","id":"p1","op":"polish","text":"hello","scene":"chat"}`,
+		`{"type":"compute-proxy","id":"p2","op":"polish","text":"hello","scene":"chat","polishStyle":"concise"}`,
+		`{"type":"compute-proxy","id":"p3","op":"polish","text":"hello","polishStyle":" STRUCTURED "}`,
+		`{"type":"compute-proxy","id":"p4","op":"polish","text":"hello","polishStyle":""}`,
 		`{"type":"compute-proxy","id":"c1","op":"cancel"}`,
 		`{"type":"compute-proxy","id":"d1","op":"dictate","format":"pcm16","seq":0,"done":true,"audio":"` + base64.StdEncoding.EncodeToString(makeTestPCM16(160)) + `"}`,
 		`{"type":"compute-proxy","id":"d2","op":"dictate","format":"wav","seq":0,"done":false,"totalBytes":1024,"audio":""}`,
@@ -81,6 +84,7 @@ func TestParseComputeProxyValidation(t *testing.T) {
 		`{"type":"compute-proxy","id":"","op":"cancel"}`,                                 // empty id
 		`{"type":"compute-proxy","id":"p1","op":"polish","text":"   "}`,                  // blank text
 		`{"type":"compute-proxy","id":"p1","op":"polish","text":"hi","scene":"bogus"}`,   // bad scene
+		`{"type":"compute-proxy","id":"p1","op":"polish","text":"hi","polishStyle":"bad"}`, // bad polishStyle
 		`{"type":"compute-proxy","id":"p1","op":"polish","text":"hi","extra":1}`,         // unknown field
 		`{"type":"compute-proxy","id":"d1","op":"dictate","format":"mp3","audio":""}`,    // unsupported format
 		`{"type":"compute-proxy","id":"d1","op":"dictate","seq":-1,"audio":""}`,          // negative seq
@@ -102,7 +106,7 @@ func TestComputeProxyPolishAndStreamingEvents(t *testing.T) {
 	p := &peer{ctx: ctx, deviceID: "phone1", clientID: "c1"}
 	backend := &proxyFakeBackend{
 		fn: func(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
-			if !req.ExplicitPolish || req.Text != "rough draft" || req.Scene != "chat" {
+			if !req.ExplicitPolish || req.Text != "rough draft" || req.Scene != "chat" || req.PolishStyle != domain.PolishStyleStructured {
 				return domain.ComputeResult{}, errors.New("unexpected req")
 			}
 			if req.OnDelta != nil {
@@ -119,7 +123,7 @@ func TestComputeProxyPolishAndStreamingEvents(t *testing.T) {
 	msgs := make(chan any, 8)
 	raw, _ := json.Marshal(map[string]any{
 		"type": "compute-proxy", "id": "pol-1", "op": "polish",
-		"text": "rough draft", "scene": "chat", "appName": "Mypeless Keyboard", "deviceName": "iPhone",
+		"text": "rough draft", "scene": "chat", "polishStyle": " STRUCTURED ", "appName": "Mypeless Keyboard", "deviceName": "iPhone",
 	})
 	msg, ok := parseControl(raw)
 	if !ok {

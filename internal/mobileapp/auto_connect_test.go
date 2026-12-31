@@ -186,7 +186,7 @@ func TestComputeProxyClientRoundTripAndTimeoutFallback(t *testing.T) {
 	go func() {
 		defer close(done)
 		remote.runComputeProxyRequest(context.Background(), computeProxyNativeRequest{
-			ID: "req-1", Op: "polish", Text: "raw text", Scene: "chat",
+			ID: "req-1", Op: "polish", Text: "raw text", Scene: "chat", PolishStyle: "concise",
 		}, func(payload map[string]any) {
 			if payload["type"] == "event" {
 				gotEvents = append(gotEvents, payload["delta"].(string))
@@ -202,7 +202,7 @@ func TestComputeProxyClientRoundTripAndTimeoutFallback(t *testing.T) {
 	if err := json.Unmarshal([]byte(frame), &outbound); err != nil {
 		t.Fatal(err)
 	}
-	if outbound["type"] != "compute-proxy" || outbound["op"] != "polish" || outbound["id"] != "req-1" {
+	if outbound["type"] != "compute-proxy" || outbound["op"] != "polish" || outbound["id"] != "req-1" || outbound["polishStyle"] != "concise" {
 		t.Fatalf("unexpected outbound proxy frame: %+v", outbound)
 	}
 	p.proxy.handleEvent(computeProxyEvent{Type: "compute-proxy-event", ID: "req-1", Delta: "Clean "})
@@ -242,6 +242,30 @@ func TestComputeProxyClientRoundTripAndTimeoutFallback(t *testing.T) {
 	})
 	if timeoutRes["ok"] != false || timeoutRes["error"] != "timeout" {
 		t.Fatalf("expected timeout, got %+v", timeoutRes)
+	}
+
+	// Default polish omits polishStyle for compatibility with older Mac hosts.
+	if err := sendComputeProxyFrames(p.sendRawControl, computeProxyNativeRequest{
+		ID: "req-default", Op: "polish", Text: "raw",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Drain any earlier cancel frame from the timeout test.
+	var defaultFrame string
+	for {
+		f := <-sent
+		var m map[string]any
+		if json.Unmarshal([]byte(f), &m) == nil && m["id"] == "req-default" {
+			defaultFrame = f
+			break
+		}
+	}
+	var defaultOut map[string]any
+	if err := json.Unmarshal([]byte(defaultFrame), &defaultOut); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := defaultOut["polishStyle"]; exists {
+		t.Fatalf("expected empty polishStyle to be omitted, got %+v", defaultOut)
 	}
 }
 

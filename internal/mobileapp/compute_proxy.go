@@ -49,8 +49,9 @@ type computeProxyNativeRequest struct {
 	Format     string `json:"format,omitempty"`
 	Scene      string `json:"scene,omitempty"`
 	AppName    string `json:"appName,omitempty"`
-	DeviceName string `json:"deviceName,omitempty"`
-	SkipPolish bool   `json:"skipPolish,omitempty"`
+	DeviceName  string `json:"deviceName,omitempty"`
+	SkipPolish  bool   `json:"skipPolish,omitempty"`
+	PolishStyle string `json:"polishStyle,omitempty"`
 }
 
 type computeProxyWaiter struct {
@@ -138,7 +139,7 @@ func sendComputeProxyFrames(send func(string) error, req computeProxyNativeReque
 		}
 		return send(string(data))
 	case "polish":
-		data, err := json.Marshal(map[string]any{
+		payload := map[string]any{
 			"type":       "compute-proxy",
 			"id":         req.ID,
 			"op":         "polish",
@@ -146,7 +147,11 @@ func sendComputeProxyFrames(send func(string) error, req computeProxyNativeReque
 			"scene":      req.Scene,
 			"appName":    req.AppName,
 			"deviceName": req.DeviceName,
-		})
+		}
+		if req.PolishStyle != "" {
+			payload["polishStyle"] = req.PolishStyle
+		}
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
