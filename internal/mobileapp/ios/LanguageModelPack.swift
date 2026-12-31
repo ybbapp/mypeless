@@ -46,6 +46,31 @@ final class LanguageModelPack {
     private var offTgW3: Int = 0
     private var offTgProb: Int = 0
 
+    // Cached 4-byte-aligned section base pointers populated once in `validate`.
+    private var uniPtr: UnsafeRawPointer
+    private var poolPtr: UnsafePointer<UInt8>
+    private var bgW2Ptr: UnsafePointer<UInt32>
+    private var bgProbPtr: UnsafePointer<Int16>
+    private var tpBgIdxPtr: UnsafePointer<UInt32>
+    private var tpTgStartPtr: UnsafePointer<UInt32>
+    private var tpBoPtr: UnsafePointer<Int16>
+    private var tgW3Ptr: UnsafePointer<UInt32>
+    private var tgProbPtr: UnsafePointer<Int16>
+
+    struct BigramRange {
+        let lo: UInt32
+        let hi: UInt32
+        let boQ: Int32
+        let valid: Bool
+    }
+
+    struct TrigramParent {
+        let tLo: UInt32
+        let tHi: UInt32
+        let boQ: Int32
+        let valid: Bool
+    }
+
     init(url: URL, verifyFull: Bool = false) throws {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
@@ -74,7 +99,17 @@ final class LanguageModelPack {
         close(fd)
         _ = Darwin.madvise(ptr, fileSize, MADV_RANDOM)
 
-        basePtr = UnsafeRawPointer(ptr)
+        let raw = UnsafeRawPointer(ptr)
+        basePtr = raw
+        uniPtr = raw
+        poolPtr = raw.assumingMemoryBound(to: UInt8.self)
+        bgW2Ptr = raw.assumingMemoryBound(to: UInt32.self)
+        bgProbPtr = raw.assumingMemoryBound(to: Int16.self)
+        tpBgIdxPtr = raw.assumingMemoryBound(to: UInt32.self)
+        tpTgStartPtr = raw.assumingMemoryBound(to: UInt32.self)
+        tpBoPtr = raw.assumingMemoryBound(to: Int16.self)
+        tgW3Ptr = raw.assumingMemoryBound(to: UInt32.self)
+        tgProbPtr = raw.assumingMemoryBound(to: Int16.self)
         mappedLength = fileSize
         ownsMmap = true
         byteSize = fileSize
@@ -94,7 +129,17 @@ final class LanguageModelPack {
                 alloc.copyMemory(from: src, byteCount: count)
             }
         }
-        basePtr = UnsafeRawPointer(alloc)
+        let raw = UnsafeRawPointer(alloc)
+        basePtr = raw
+        uniPtr = raw
+        poolPtr = raw.assumingMemoryBound(to: UInt8.self)
+        bgW2Ptr = raw.assumingMemoryBound(to: UInt32.self)
+        bgProbPtr = raw.assumingMemoryBound(to: Int16.self)
+        tpBgIdxPtr = raw.assumingMemoryBound(to: UInt32.self)
+        tpTgStartPtr = raw.assumingMemoryBound(to: UInt32.self)
+        tpBoPtr = raw.assumingMemoryBound(to: Int16.self)
+        tgW3Ptr = raw.assumingMemoryBound(to: UInt32.self)
+        tgProbPtr = raw.assumingMemoryBound(to: Int16.self)
         mappedLength = count
         ownsMmap = false
         byteSize = count
@@ -117,12 +162,29 @@ final class LanguageModelPack {
         (n + 3) & ~UInt64(3)
     }
 
+    @inline(__always)
     static func floorDiv(_ num: Int64, _ den: Int64) -> Int64 {
         var q = num / den
         if num < 0 && num % den != 0 {
             q -= 1
         }
         return q
+    }
+
+    @inline(__always)
+    static func transitionBoostForScore2Q(_ s2: Int32) -> Int {
+        let boost = floorDiv((Int64(s2) + 15000) * 560, 15000)
+        if boost < 0 { return 0 }
+        if boost > 560 { return 560 }
+        return Int(boost)
+    }
+
+    @inline(__always)
+    static func trigramDeltaForDiff(_ diff: Int32) -> Int {
+        let delta = floorDiv(Int64(diff) * 212, Int64(Self.probScale))
+        if delta < -256 { return -256 }
+        if delta > 384 { return 384 }
+        return Int(delta)
     }
 
     @inline(__always)
@@ -205,6 +267,16 @@ final class LanguageModelPack {
         offTpBo = Int(uOffTpBo)
         offTgW3 = Int(uOffTgW3)
         offTgProb = Int(uOffTgProb)
+
+        uniPtr = basePtr.advanced(by: offUni)
+        poolPtr = basePtr.advanced(by: offPool).bindMemory(to: UInt8.self, capacity: Int(poolLen))
+        bgW2Ptr = basePtr.advanced(by: offBgW2).bindMemory(to: UInt32.self, capacity: Int(b))
+        bgProbPtr = basePtr.advanced(by: offBgProb).bindMemory(to: Int16.self, capacity: Int(b))
+        tpBgIdxPtr = basePtr.advanced(by: offTpBgIdx).bindMemory(to: UInt32.self, capacity: Int(p))
+        tpTgStartPtr = basePtr.advanced(by: offTpTgStart).bindMemory(to: UInt32.self, capacity: Int(p + 1))
+        tpBoPtr = basePtr.advanced(by: offTpBo).bindMemory(to: Int16.self, capacity: Int(p))
+        tgW3Ptr = basePtr.advanced(by: offTgW3).bindMemory(to: UInt32.self, capacity: Int(t))
+        tgProbPtr = basePtr.advanced(by: offTgProb).bindMemory(to: Int16.self, capacity: Int(t))
 
         // O(1) sentinel & alignment padding checks (matching Go OpenLM).
         let sentinelRow = offUni + Int(v) * Self.unigramRowBytes
@@ -305,66 +377,133 @@ final class LanguageModelPack {
     @inline(__always)
     func unigramProbQ(_ w: UInt32) -> Int16 {
         guard w < unigramCount else { return unkProbQ }
-        return readI16(offUni + Int(w) * Self.unigramRowBytes + 8)
+        return Int16(littleEndian: uniPtr.load(fromByteOffset: (Int(w) &<< 4) &+ 8, as: Int16.self))
     }
 
     @inline(__always)
     func unigramBOQ(_ w: UInt32) -> Int16 {
         guard w < unigramCount else { return 0 }
-        return readI16(offUni + Int(w) * Self.unigramRowBytes + 10)
+        return Int16(littleEndian: uniPtr.load(fromByteOffset: (Int(w) &<< 4) &+ 10, as: Int16.self))
+    }
+
+    @inline(__always)
+    private func wordIDContiguous(_ targetBuf: UnsafeBufferPointer<UInt8>) -> UInt32? {
+        let targetCount = targetBuf.count
+        guard targetCount > 0, let tBase = targetBuf.baseAddress else { return nil }
+        let firstByte = tBase[0]
+        let pool = poolPtr
+        let poolLimit = Int(poolBytes)
+        let uni = uniPtr
+        var lo: UInt32 = 0
+        var hi: UInt32 = unigramCount
+        while lo < hi {
+            let mid = lo &+ ((hi &- lo) >> 1)
+            let rowOff = Int(mid) &<< 4
+            let textOff = Int(UInt32(littleEndian: uni.load(fromByteOffset: rowOff, as: UInt32.self)))
+            let textLen = Int(UInt16(littleEndian: uni.load(fromByteOffset: rowOff &+ 4, as: UInt16.self)))
+            guard textOff >= 0, textOff &+ textLen <= poolLimit else { return nil }
+            let entryPtr = pool.advanced(by: textOff)
+            if textLen > 0 {
+                let e0 = entryPtr[0]
+                if firstByte != e0 {
+                    if firstByte < e0 {
+                        hi = mid
+                    } else {
+                        lo = mid &+ 1
+                    }
+                    continue
+                }
+            }
+            let cmpLen = targetCount < textLen ? targetCount : textLen
+            var cmp = 0
+            var i = 1
+            while i < cmpLen {
+                let a = tBase[i]
+                let b = entryPtr[i]
+                if a != b {
+                    cmp = a < b ? -1 : 1
+                    break
+                }
+                i &+= 1
+            }
+            if cmp == 0 {
+                if targetCount == textLen {
+                    return mid
+                }
+                cmp = targetCount < textLen ? -1 : 1
+            }
+            if cmp < 0 {
+                hi = mid
+            } else {
+                lo = mid &+ 1
+            }
+        }
+        return nil
     }
 
     /// Binary search over the canonically UTF-8-sorted unigram table (zero heap allocations).
     func wordID(_ text: String) -> UInt32? {
         guard !text.isEmpty, unigramCount > 0 else { return nil }
+        if let found = text.utf8.withContiguousStorageIfAvailable({ wordIDContiguous($0) }) {
+            return found
+        }
         var target = text
-        return target.withUTF8 { targetBuf -> UInt32? in
-            let targetCount = targetBuf.count
-            var lo: UInt32 = 0
-            var hi: UInt32 = unigramCount
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                let row = offUni + Int(mid) * Self.unigramRowBytes
-                let textOff = Int(readU32(row))
-                let textLen = Int(readU16(row + 4))
-                guard textOff >= 0, textOff + textLen <= Int(poolBytes) else { return nil }
-                let entryPtr = basePtr.advanced(by: offPool + textOff).assumingMemoryBound(to: UInt8.self)
-                let cmpLen = min(targetCount, textLen)
-                var cmp: Int = 0
-                if cmpLen > 0, let tBase = targetBuf.baseAddress {
-                    cmp = Int(memcmp(tBase, entryPtr, cmpLen))
-                }
-                if cmp == 0 {
-                    if targetCount == textLen {
-                        return mid
-                    }
-                    cmp = targetCount < textLen ? -1 : 1
-                }
-                if cmp < 0 {
-                    hi = mid
+        return target.withUTF8 { wordIDContiguous($0) }
+    }
+
+    @inline(__always)
+    func bigramRange(_ w1: UInt32) -> BigramRange {
+        guard w1 < unigramCount else {
+            return BigramRange(lo: 0, hi: 0, boQ: 0, valid: false)
+        }
+        let rowOff = Int(w1) &<< 4
+        let boQ = Int32(Int16(littleEndian: uniPtr.load(fromByteOffset: rowOff &+ 10, as: Int16.self)))
+        let lo = UInt32(littleEndian: uniPtr.load(fromByteOffset: rowOff &+ 12, as: UInt32.self))
+        let hi = UInt32(littleEndian: uniPtr.load(fromByteOffset: rowOff &+ 28, as: UInt32.self))
+        let hasRange = lo < hi && hi <= bigramCount
+        return BigramRange(lo: hasRange ? lo : 0, hi: hasRange ? hi : 0, boQ: boQ, valid: true)
+    }
+
+    /// Fast quantized `log10 P(w2 | w1)` using a pre-resolved `BigramRange` and `unigramProbQ(w2)`.
+    @inline(__always)
+    func score2Q(range: BigramRange, w2: UInt32, uniProb2: Int32) -> Int32 {
+        var low = range.lo
+        var high = range.hi
+        if low < high {
+            let w2Ptr = bgW2Ptr
+            while low < high {
+                let mid = low &+ ((high &- low) >> 1)
+                let cur = UInt32(littleEndian: w2Ptr[Int(mid)])
+                if cur == w2 {
+                    return Int32(Int16(littleEndian: bgProbPtr[Int(mid)]))
+                } else if cur < w2 {
+                    low = mid &+ 1
                 } else {
-                    lo = mid + 1
+                    high = mid
                 }
             }
-            return nil
         }
+        return range.boQ &+ uniProb2
     }
 
     /// Returns the bigram row index for `(w1, w2)`, or `-1` if absent.
+    @inline(__always)
     func bigramIndex(_ w1: UInt32, _ w2: UInt32) -> Int32 {
         guard w1 < unigramCount, w2 < unigramCount else { return -1 }
-        let lo = readU32(offUni + Int(w1) * Self.unigramRowBytes + 12)
-        let hi = readU32(offUni + Int(w1 + 1) * Self.unigramRowBytes + 12)
+        let rowOff = Int(w1) &<< 4
+        let lo = UInt32(littleEndian: uniPtr.load(fromByteOffset: rowOff &+ 12, as: UInt32.self))
+        let hi = UInt32(littleEndian: uniPtr.load(fromByteOffset: rowOff &+ 28, as: UInt32.self))
         guard lo < hi, hi <= bigramCount else { return -1 }
         var low = lo
         var high = hi
+        let w2Ptr = bgW2Ptr
         while low < high {
-            let mid = low + (high - low) / 2
-            let cur = readU32(offBgW2 + Int(mid) * 4)
+            let mid = low &+ ((high &- low) >> 1)
+            let cur = UInt32(littleEndian: w2Ptr[Int(mid)])
             if cur == w2 {
                 return Int32(mid)
             } else if cur < w2 {
-                low = mid + 1
+                low = mid &+ 1
             } else {
                 high = mid
             }
@@ -373,72 +512,121 @@ final class LanguageModelPack {
     }
 
     /// Quantized `log10 P(w2 | w1)` (scale 3000) with Katz/KN backoff.
+    @inline(__always)
     func score2Q(_ w1: UInt32, _ w2: UInt32) -> Int32 {
         let bIdx = bigramIndex(w1, w2)
         if bIdx >= 0 {
-            return Int32(readI16(offBgProb + Int(bIdx) * 2))
+            return Int32(Int16(littleEndian: bgProbPtr[Int(bIdx)]))
         }
-        return Int32(unigramBOQ(w1)) + Int32(unigramProbQ(w2))
+        return Int32(unigramBOQ(w1)) &+ Int32(unigramProbQ(w2))
     }
 
-    /// Quantized `log10 P(w3 | w1, w2)` (scale 3000) with Katz/KN backoff.
-    func score3Q(_ w1: UInt32, _ w2: UInt32, _ w3: UInt32) -> Int32 {
-        if w1 < unigramCount && w2 < unigramCount && w3 < unigramCount {
-            let bIdx = bigramIndex(w1, w2)
-            if bIdx >= 0 {
-                let targetBg = UInt32(bIdx)
-                var pLo: UInt32 = 0
-                var pHi: UInt32 = tgParentCount
-                while pLo < pHi {
-                    let pMid = pLo + (pHi - pLo) / 2
-                    let curBg = readU32(offTpBgIdx + Int(pMid) * 4)
-                    if curBg == targetBg {
-                        let tLo = readU32(offTpTgStart + Int(pMid) * 4)
-                        let tHi = readU32(offTpTgStart + Int(pMid + 1) * 4)
-                        if tLo < tHi && tHi <= trigramCount {
-                            var lo = tLo
-                            var hi = tHi
-                            while lo < hi {
-                                let mid = lo + (hi - lo) / 2
-                                let curW3 = readU32(offTgW3 + Int(mid) * 4)
-                                if curW3 == w3 {
-                                    return Int32(readI16(offTgProb + Int(mid) * 2))
-                                } else if curW3 < w3 {
-                                    lo = mid + 1
-                                } else {
-                                    hi = mid
-                                }
-                            }
-                        }
-                        return Int32(readI16(offTpBo + Int(pMid) * 2)) + score2Q(w2, w3)
-                    } else if curBg < targetBg {
-                        pLo = pMid + 1
-                    } else {
-                        pHi = pMid
-                    }
+    /// Resolves the trigram parent metadata for `(w1, w2)` once per beam path.
+    @inline(__always)
+    func trigramParent(_ w1: UInt32, _ w2: UInt32) -> TrigramParent {
+        let bIdx = bigramIndex(w1, w2)
+        guard bIdx >= 0 else {
+            return TrigramParent(tLo: 0, tHi: 0, boQ: 0, valid: false)
+        }
+        let targetBg = UInt32(bIdx)
+        var pLo: UInt32 = 0
+        var pHi: UInt32 = tgParentCount
+        let tpBg = tpBgIdxPtr
+        while pLo < pHi {
+            let pMid = pLo &+ ((pHi &- pLo) >> 1)
+            let curBg = UInt32(littleEndian: tpBg[Int(pMid)])
+            if curBg == targetBg {
+                let tLo = UInt32(littleEndian: tpTgStartPtr[Int(pMid)])
+                let tHi = UInt32(littleEndian: tpTgStartPtr[Int(pMid &+ 1)])
+                let boQ = Int32(Int16(littleEndian: tpBoPtr[Int(pMid)]))
+                let hasRange = tLo < tHi && tHi <= trigramCount
+                return TrigramParent(
+                    tLo: hasRange ? tLo : 0,
+                    tHi: hasRange ? tHi : 0,
+                    boQ: boQ,
+                    valid: true
+                )
+            } else if curBg < targetBg {
+                pLo = pMid &+ 1
+            } else {
+                pHi = pMid
+            }
+        }
+        return TrigramParent(tLo: 0, tHi: 0, boQ: 0, valid: false)
+    }
+
+    /// Fast 3-gram delta over precomputed `s2 = score2Q(w2, w3)` using a pre-resolved `TrigramParent`.
+    @inline(__always)
+    func trigramDelta(parent: TrigramParent, w3: UInt32, s2: Int32) -> Int {
+        guard parent.valid else { return 0 }
+        var lo = parent.tLo
+        var hi = parent.tHi
+        if lo < hi {
+            let w3Ptr = tgW3Ptr
+            while lo < hi {
+                let mid = lo &+ ((hi &- lo) >> 1)
+                let curW3 = UInt32(littleEndian: w3Ptr[Int(mid)])
+                if curW3 == w3 {
+                    let s3 = Int32(Int16(littleEndian: tgProbPtr[Int(mid)]))
+                    return Self.trigramDeltaForDiff(s3 &- s2)
+                } else if curW3 < w3 {
+                    lo = mid &+ 1
+                } else {
+                    hi = mid
                 }
             }
         }
-        return score2Q(w2, w3)
+        return Self.trigramDeltaForDiff(parent.boQ)
+    }
+
+    /// Quantized `log10 P(w3 | w1, w2)` (scale 3000) using a precomputed `s2 = score2Q(w2, w3)`
+    /// to avoid duplicate bigram binary searches on backoff.
+    @inline(__always)
+    func score3Q(_ w1: UInt32, _ w2: UInt32, _ w3: UInt32, s2: Int32) -> Int32 {
+        if w1 < unigramCount && w2 < unigramCount && w3 < unigramCount {
+            let parent = trigramParent(w1, w2)
+            if parent.valid {
+                var lo = parent.tLo
+                var hi = parent.tHi
+                if lo < hi {
+                    let w3Ptr = tgW3Ptr
+                    while lo < hi {
+                        let mid = lo &+ ((hi &- lo) >> 1)
+                        let curW3 = UInt32(littleEndian: w3Ptr[Int(mid)])
+                        if curW3 == w3 {
+                            return Int32(Int16(littleEndian: tgProbPtr[Int(mid)]))
+                        } else if curW3 < w3 {
+                            lo = mid &+ 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                }
+                return parent.boQ &+ s2
+            }
+        }
+        return s2
+    }
+
+    /// Quantized `log10 P(w3 | w1, w2)` (scale 3000) with Katz/KN backoff.
+    @inline(__always)
+    func score3Q(_ w1: UInt32, _ w2: UInt32, _ w3: UInt32) -> Int32 {
+        score3Q(w1, w2, w3, s2: score2Q(w2, w3))
     }
 
     /// Viterbi 2-gram transition boost in `[0, 560]`, matching Go `LM.TransitionBoost` bit-for-bit.
+    @inline(__always)
     func transitionBoost(prev w1: UInt32, cur w2: UInt32) -> Int {
         guard w1 < unigramCount, w2 < unigramCount else { return 0 }
-        let s = Int64(score2Q(w1, w2))
-        let boost = Self.floorDiv((s + 15000) * 560, 15000)
-        if boost < 0 { return 0 }
-        if boost > 560 { return 560 }
-        return Int(boost)
+        return Self.transitionBoostForScore2Q(score2Q(w1, w2))
     }
 
     /// Viterbi 3-gram delta over 2-gram in `[-256, +384]`, matching Go `LM.TrigramDelta` bit-for-bit.
+    @inline(__always)
     func trigramDelta(prev2 w1: UInt32, prev1 w2: UInt32, cur w3: UInt32) -> Int {
         guard w1 < unigramCount, w2 < unigramCount, w3 < unigramCount else { return 0 }
-        let diff = Int64(score3Q(w1, w2, w3)) - Int64(score2Q(w2, w3))
-        let delta = Self.floorDiv(diff * 212, Int64(Self.probScale))
-        if delta < -256 { return -256 }
-        if delta > 384 { return 384 }
-        return Int(delta)
+        let s2 = score2Q(w2, w3)
+        let s3 = score3Q(w1, w2, w3, s2: s2)
+        return Self.trigramDeltaForDiff(s3 &- s2)
     }
 }
