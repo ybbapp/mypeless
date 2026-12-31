@@ -10,7 +10,8 @@ final class PhotoPickerManager: NSObject,
     UIAdaptivePresentationControllerDelegate
 {
     private var pendingReply: PluginReply?
-    private var cameraPresented = false
+    private var pickerPresented = false
+    private let onPickerDismissed: (() -> Void)?
     private let onCameraDismissed: (() -> Void)?
     private var keyboardFrameInScreen: CGRect = .zero
     private var keyboardObservers: [NSObjectProtocol] = []
@@ -19,7 +20,11 @@ final class PhotoPickerManager: NSObject,
     private static let jpegQuality: CGFloat = 0.85
     private static let keepOriginalMaxBytes: Int64 = 8 * 1024 * 1024
 
-    init(onCameraDismissed: (() -> Void)? = nil) {
+    init(
+        onPickerDismissed: (() -> Void)? = nil,
+        onCameraDismissed: (() -> Void)? = nil
+    ) {
+        self.onPickerDismissed = onPickerDismissed
         self.onCameraDismissed = onCameraDismissed
         super.init()
         let center = NotificationCenter.default
@@ -99,17 +104,26 @@ final class PhotoPickerManager: NSObject,
             self?.finishReply(.success(["paths": [String]()]))
         })
         Self.presentFromTop(alert) { [weak self] presenter in
-            if let popover = alert.popoverPresentationController, let view = presenter.view {
-                popover.sourceView = view
-                let keyboardHeight = self?.keyboardOverlapHeight(in: view) ?? 0
-                popover.sourceRect = Self.resolvePopoverSourceRect(
-                    bounds: view.bounds,
-                    safeAreaInsets: view.safeAreaInsets,
-                    keyboardHeight: keyboardHeight,
-                    anchorRect: anchorRect
-                )
-                popover.permittedArrowDirections = anchorRect != nil ? [.down, .up] : []
+            // On iPhone, only anchor the popover when an explicit button rect is supplied;
+            // otherwise let UIKit place the action sheet in the standard safe bottom position
+            // (avoiding iOS 26 Liquid Glass anchoring it down over the voice toolbar).
+            // On iPad, popoverPresentationController always requires sourceView/sourceRect.
+            let needsPopoverAnchor = UIDevice.current.userInterfaceIdiom == .pad || anchorRect != nil
+            guard needsPopoverAnchor,
+                  let popover = alert.popoverPresentationController,
+                  let view = presenter.view
+            else {
+                return
             }
+            popover.sourceView = view
+            let keyboardHeight = self?.keyboardOverlapHeight(in: view) ?? 0
+            popover.sourceRect = Self.resolvePopoverSourceRect(
+                bounds: view.bounds,
+                safeAreaInsets: view.safeAreaInsets,
+                keyboardHeight: keyboardHeight,
+                anchorRect: anchorRect
+            )
+            popover.permittedArrowDirections = anchorRect != nil ? [.down, .up] : []
         }
     }
 
@@ -156,7 +170,8 @@ final class PhotoPickerManager: NSObject,
         anchorRect: CGRect?
     ) -> CGRect {
         let edgePad: CGFloat = 16
-        let bottomClearance: CGFloat = 24
+        let hasAnchor = anchorRect.map { $0.width > 0 && $0.height > 0 } ?? false
+        let bottomClearance: CGFloat = hasAnchor ? 24 : 110
         let bottomObstruction = max(max(0, safeAreaInsets.bottom), max(0, keyboardHeight))
 
         let safeMinX = min(bounds.minX + max(0, safeAreaInsets.left) + edgePad, bounds.midX)
@@ -164,7 +179,7 @@ final class PhotoPickerManager: NSObject,
         let safeMinY = min(bounds.minY + max(0, safeAreaInsets.top) + edgePad, bounds.midY)
         let safeMaxY = max(bounds.maxY - bottomObstruction - bottomClearance, safeMinY)
 
-        if let anchor = anchorRect, anchor.width > 0, anchor.height > 0 {
+        if hasAnchor, let anchor = anchorRect {
             let maxW = max(1, safeMaxX - safeMinX)
             let maxH = max(1, safeMaxY - safeMinY)
             let w = min(anchor.width, maxW)
@@ -187,6 +202,7 @@ final class PhotoPickerManager: NSObject,
         let vc = PHPickerViewController(configuration: cfg)
         vc.delegate = self
         vc.presentationController?.delegate = self
+        pickerPresented = true
         Self.presentFromTop(vc)
     }
 
@@ -228,19 +244,17 @@ final class PhotoPickerManager: NSObject,
         picker.allowsEditing = false
         picker.delegate = self
         picker.presentationController?.delegate = self
-        cameraPresented = true
+        pickerPresented = true
         Self.presentFromTop(picker)
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        notifyCameraDismissedIfNeeded()
+        notifyPickerDismissedIfNeeded()
         finishReply(.success(["paths": [String]()]))
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true) { [weak self] in
-            self?.notifyCameraDismissedIfNeeded()
-        }
+        dismissPicker(picker)
         finishReply(.success(["paths": [String]()]))
     }
 
@@ -249,9 +263,7 @@ final class PhotoPickerManager: NSObject,
         didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
     ) {
         let image = info[.originalImage] as? UIImage
-        picker.dismiss(animated: true) { [weak self] in
-            self?.notifyCameraDismissedIfNeeded()
-        }
+        dismissPicker(picker)
         guard let reply = consumeReply() else { return }
         guard let image else {
             reply(.failure(PluginFailure("PhotoLoadFailed", "failed to load captured photo")))
@@ -296,7 +308,7 @@ final class PhotoPickerManager: NSObject,
     }
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: true)
+        dismissPicker(picker)
         guard let reply = consumeReply() else { return }
         if results.isEmpty {
             reply(.success(["paths": [String]()]))
@@ -334,9 +346,20 @@ final class PhotoPickerManager: NSObject,
         }
     }
 
-    private func notifyCameraDismissedIfNeeded() {
-        guard cameraPresented else { return }
-        cameraPresented = false
+    private func dismissPicker(_ vc: UIViewController) {
+        if vc.presentingViewController == nil {
+            notifyPickerDismissedIfNeeded()
+            return
+        }
+        vc.dismiss(animated: true) { [weak self] in
+            self?.notifyPickerDismissedIfNeeded()
+        }
+    }
+
+    private func notifyPickerDismissedIfNeeded() {
+        guard pickerPresented else { return }
+        pickerPresented = false
+        onPickerDismissed?()
         onCameraDismissed?()
     }
 
