@@ -58,6 +58,10 @@ internal class PinyinDecoder(
         val topLimit: Int,
         val beams: Array<List<Path>>,
         val bestPrefix: List<Candidate>,
+        val firstSyllableLen: Int,
+        val firstSyllableChars: List<Candidate>,
+        val fallbackFirstSyllableLen: Int,
+        val fallbackFirstSyllableChars: List<Candidate>,
         val zhAliveAt: BooleanArray,
         val enAliveAt: BooleanArray,
         val lastResult: List<Candidate>
@@ -559,7 +563,11 @@ internal class PinyinDecoder(
         val savedBeams = Array<List<Path>>(raw.length) { emptyList() }
         val zhAliveAt = BooleanArray(raw.length) { true }
         val enAliveAt = BooleanArray(raw.length) { english != null }
+        val targetFirstLen = firstSyllableLength(raw)
         var partial = emptyList<Candidate>()
+        var firstSyllableChars = emptyList<Candidate>()
+        var fallbackFirstSyllableLen = 0
+        var fallbackFirstSyllableChars = emptyList<Candidate>()
         if (reusableSnap != null) {
             for (i in 0 until reusableEnd) {
                 savedBeams[i] = reusableSnap.beams[i]
@@ -568,6 +576,11 @@ internal class PinyinDecoder(
                 }
             }
             partial = reusableSnap.bestPrefix.map { it.copy(generation = generation) }
+            if (targetFirstLen > 0 && reusableSnap.firstSyllableLen == targetFirstLen) {
+                firstSyllableChars = reusableSnap.firstSyllableChars.map { it.copy(generation = generation) }
+            }
+            fallbackFirstSyllableLen = reusableSnap.fallbackFirstSyllableLen
+            fallbackFirstSyllableChars = reusableSnap.fallbackFirstSyllableChars.map { it.copy(generation = generation) }
         } else {
             paths[0][previous] = Path(null, previous, 0)
         }
@@ -669,6 +682,29 @@ internal class PinyinDecoder(
                             whole.addAll(items)
                         } else {
                             partial = items
+                            val captureTarget = end == targetFirstLen
+                            val captureFallback = end in 1..6 &&
+                                segment in VALID_PINYIN_SYLLABLES &&
+                                end >= fallbackFirstSyllableLen
+                            if (captureTarget || captureFallback) {
+                                val exactSingles = extractSingleCharCandidates(
+                                    entries = groups[0].orEmpty(),
+                                    consumed = consumed,
+                                    generation = generation,
+                                    previous = previous,
+                                    limit = extractLimit,
+                                    weight = ::weight
+                                )
+                                if (exactSingles.isNotEmpty()) {
+                                    if (captureTarget) {
+                                        firstSyllableChars = exactSingles
+                                    }
+                                    if (captureFallback) {
+                                        fallbackFirstSyllableLen = end
+                                        fallbackFirstSyllableChars = exactSingles
+                                    }
+                                }
+                            }
                         }
                     }
                     // Keep Viterbi beam search strictly capped at 16 for consistent low latency.
@@ -699,6 +735,24 @@ internal class PinyinDecoder(
             }
         }
         val best = paths.last().values.filter { it.count > 0 }.minWithOrNull(order)
+        if (targetFirstLen > 0 && firstSyllableChars.isEmpty()) {
+            val firstSeg = raw.substring(0, targetFirstLen)
+            if (firstSeg in VALID_PINYIN_SYLLABLES) {
+                val firstEntries = matches(firstSeg, complete = false, limit = extractLimit)
+                if (firstEntries != null) {
+                    val consumed = if (raw.getOrNull(targetFirstLen) == '\'') targetFirstLen + 1 else targetFirstLen
+                    firstSyllableChars = extractSingleCharCandidates(
+                        entries = firstEntries.filter { it.rank == 0 },
+                        consumed = consumed,
+                        generation = generation,
+                        previous = previous,
+                        limit = extractLimit,
+                        weight = ::weight
+                    )
+                }
+            }
+        }
+        val effectiveFirstSyllableChars = firstSyllableChars.ifEmpty { fallbackFirstSyllableChars }
         val sentence = best?.let {
             Candidate(
                 it.text, raw.length, it.last, generation,
@@ -839,6 +893,7 @@ internal class PinyinDecoder(
                 addAll(enSuggested)
             }
             addAll(partial)
+            addAll(effectiveFirstSyllableChars)
         }
         val finalResult = ordered.distinctBy { it.text to it.consumed }.ifEmpty { listOf(fallback) }
         storeSessionCache(
@@ -848,6 +903,10 @@ internal class PinyinDecoder(
                 topLimit = extractLimit,
                 beams = savedBeams,
                 bestPrefix = partial,
+                firstSyllableLen = if (firstSyllableChars.isNotEmpty()) targetFirstLen else 0,
+                firstSyllableChars = firstSyllableChars,
+                fallbackFirstSyllableLen = fallbackFirstSyllableLen,
+                fallbackFirstSyllableChars = fallbackFirstSyllableChars,
                 zhAliveAt = zhAliveAt,
                 enAliveAt = enAliveAt,
                 lastResult = finalResult
@@ -975,6 +1034,40 @@ internal class PinyinDecoder(
         private fun hasUpperAscii(text: String): Boolean = text.any { it in 'A'..'Z' }
 
         private fun hasAsciiLetter(text: String): Boolean = text.any { it in 'A'..'Z' || it in 'a'..'z' }
+
+        private fun isSingleHanChar(text: String): Boolean =
+            text.codePointCount(0, text.length) == 1 && containsHan(text)
+
+        private fun firstSyllableLength(raw: String): Int {
+            val apostrophe = raw.indexOf('\'')
+            if (apostrophe > 0) {
+                val head = raw.substring(0, apostrophe)
+                val fmt = formatPreedit(head)
+                val sp = fmt.indexOf(' ')
+                val len = if (sp > 0) sp else head.length
+                return if (len in 1 until raw.length) len else 0
+            }
+            val fmt = formatPreedit(raw)
+            val sp = fmt.indexOf(' ')
+            return if (sp in 1 until raw.length) sp else 0
+        }
+
+        private fun extractSingleCharCandidates(
+            entries: List<Entry>,
+            consumed: Int,
+            generation: Long,
+            previous: String,
+            limit: Int,
+            weight: (String, String) -> Int
+        ): List<Candidate> = entries
+            .filter { isSingleHanChar(it.text) }
+            .sortedWith(
+                compareByDescending<Entry> { it.score + weight(previous, it.text) }
+                    .thenByDescending { it.freq }
+                    .thenComparator { a, b -> compareUTF8(a.text, b.text) }
+            )
+            .take(limit)
+            .map { Candidate(it.text, consumed, it.text, generation, it.baseID, it.personalID) }
 
         private fun containsHan(text: String): Boolean {
             var i = 0
