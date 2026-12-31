@@ -1890,6 +1890,7 @@ fun main(args: Array<String>) {
     ByteBuffer.wrap(high).order(ByteOrder.LITTLE_ENDIAN).putLong(16, -1)
     check(PinyinPack(ByteBuffer.wrap(high.rehash()), true).revision == ULong.MAX_VALUE)
     events(decoder)
+    testPreeditCursorEditing(decoder)
     testV2Engine(base, personalPack)
     val temp = Files.createTempDirectory("ime-test").toFile()
     try {
@@ -2695,4 +2696,209 @@ fun main(args: Array<String>) {
         println("Android multi-IP route merge regression tests passed")
     }
     println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")
+}
+
+private fun testPreeditCursorEditing(decoder: PinyinDecoder) {
+    val writes = mutableListOf<String>()
+    var deleteCalls = 0
+    val s = PinyinSession(
+        commit = { writes.add(it); true },
+        delete = { deleteCalls++ },
+        enter = { writes.add("ENTER") },
+        overflow = {}
+    )
+    fun query() {
+        val choices = if (s.composing) decoder.decode(s.raw, s.generation, s.previous) else decoder.next(s.previous, s.generation)
+        s.accept(s.generation, choices)
+    }
+
+    // 1. Bidirectional displayCursorOffset / rawOffsetForDisplay mapping
+    check(PinyinSession.displayCursorOffset(0, "") == 0)
+    check(PinyinSession.rawOffsetForDisplay(0, "", 0) == 0)
+    check(PinyinSession.rawOffsetForDisplay(5, "ni hao", 5) == 4)
+    check(PinyinSession.rawOffsetForDisplay(99, "ni hao", 5) == 5)
+    check(PinyinSession.rawOffsetForDisplay(-3, "ni hao", 5) == 0)
+    check(PinyinSession.displayCursorOffset(-1, "ni hao") == 0)
+    check(PinyinSession.displayCursorOffset(99, "ni hao") == 6)
+
+    val mappingSamples = listOf(
+        "ni",
+        "nihao",
+        "beijingdaxue",
+        "xi'an",
+        "woxiangxi'an",
+        "shenme",
+        "womengjintian"
+    )
+    for (raw in mappingSamples) {
+        val formatted = PinyinDecoder.formatPreedit(raw)
+        check(PinyinSession.displayCursorOffset(0, formatted) == 0) { "raw=$raw fmt=$formatted" }
+        check(PinyinSession.displayCursorOffset(raw.length, formatted) == formatted.length) { "raw=$raw fmt=$formatted" }
+        for (r in 0..raw.length) {
+            val d = PinyinSession.displayCursorOffset(r, formatted)
+            check(d in 0..formatted.length) { "Out of range d=$d for raw=$raw r=$r" }
+            val back = PinyinSession.rawOffsetForDisplay(d, formatted, raw.length)
+            check(back == r) { "Round-trip failed for raw=$raw fmt=$formatted: r=$r -> d=$d -> back=$back" }
+        }
+    }
+
+    // Explicit space-skipping checks on "ni hao" and apostrophe "xi'an"
+    check(PinyinDecoder.formatPreedit("nihao") == "ni hao")
+    check(PinyinSession.displayCursorOffset(2, "ni hao") == 2) // "ni| hao"
+    check(PinyinSession.displayCursorOffset(3, "ni hao") == 4) // "ni h|ao"
+    check(PinyinSession.rawOffsetForDisplay(2, "ni hao", 5) == 2)
+    check(PinyinSession.rawOffsetForDisplay(3, "ni hao", 5) == 2)
+    check(PinyinSession.rawOffsetForDisplay(4, "ni hao", 5) == 3)
+    check(PinyinDecoder.formatPreedit("xi'an") == "xi'an")
+    check(PinyinSession.displayCursorOffset(2, "xi'an") == 2)
+    check(PinyinSession.displayCursorOffset(3, "xi'an") == 3)
+    check(PinyinSession.rawOffsetForDisplay(3, "xi'an", 5) == 3)
+
+    // 2. Middle insertion: sh|nme + 'e' -> shenme
+    "shnme".forEach { s.type(it.toString()) }
+    check(s.raw == "shnme" && s.cursorOffset == 5 && s.isCursorAtEnd)
+    val genBeforeMove = s.generation
+    check(s.setCursor(2))
+    check(s.cursorOffset == 2 && !s.isCursorAtEnd)
+    check(s.generation == genBeforeMove && s.raw == "shnme") // move must not re-decode
+    check(!s.setCursor(2)) // already at 2
+    check(s.moveCursor(-5) && s.cursorOffset == 0)
+    check(s.setCursor(2))
+    s.type("e")
+    check(s.raw == "shenme" && s.cursorOffset == 3 && !s.isCursorAtEnd) { "Got raw=${s.raw} cursor=${s.cursorOffset}" }
+    check(s.generation == genBeforeMove + 1)
+
+    // 3. Middle backspace: womeng|jintian -> womenjintian
+    s.reset()
+    check(s.cursorOffset == 0 && s.isCursorAtEnd)
+    "womengjintian".forEach { s.type(it.toString()) }
+    check(s.cursorOffset == 13 && s.isCursorAtEnd)
+    check(s.setCursor(6))
+    s.backspace()
+    check(s.raw == "womenjintian" && s.cursorOffset == 5 && !s.isCursorAtEnd) { "Got raw=${s.raw} cursor=${s.cursorOffset}" }
+
+    // 4. Backspace at cursorOffset == 0 is a strict no-op (no session clear, no host delete)
+    s.reset()
+    "nihao".forEach { s.type(it.toString()) }
+    val genAtZero = s.generation
+    check(s.setCursor(0))
+    check(s.cursorOffset == 0)
+    check(!s.moveCursor(-1)) // already at start
+    s.backspace()
+    check(s.raw == "nihao" && s.cursorOffset == 0 && s.composing && s.generation == genAtZero && deleteCalls == 0)
+
+    // 5. moveCursor boundaries and apostrophe insertion in middle
+    check(s.setCursor(999))
+    check(s.cursorOffset == 5 && s.isCursorAtEnd)
+    check(!s.moveCursor(1))
+    check(s.moveCursor(-2) && s.cursorOffset == 3)
+    s.reset()
+    "xian".forEach { s.type(it.toString()) }
+    check(s.setCursor(2))
+    s.type("'")
+    check(s.raw == "xi'an" && s.cursorOffset == 3)
+    // Reject leading or adjacent apostrophe into raw (falls through to settle + commit)
+    s.setCursor(0)
+    writes.clear()
+    s.type("'")
+    check(!s.composing && writes.last() == "'")
+    s.reset()
+    "xi'an".forEach { s.type(it.toString()) }
+    s.setCursor(2)
+    writes.clear()
+    s.type("'")
+    check(!s.composing && writes.last() == "'")
+
+    // 6. choose() cursor behavior + fullDisplayCursorOffset / rawOffsetForFullDisplay with selected prefix
+    s.reset()
+    "bei'jing".forEach { s.type(it.toString()) }
+    query()
+    val bei = s.visible.last() // "北" consuming "bei'" (or "bei")
+    // Case A: cursor at end -> placed at end of remaining raw
+    check(s.choose(bei))
+    check(s.selectedText == bei.text && s.raw.isNotEmpty() && s.cursorOffset == s.raw.length && s.isCursorAtEnd)
+    val prefixLen = s.selectedText.length + 1
+    val fullFmt = s.preview
+    check(fullFmt.startsWith("${s.selectedText} "))
+    check(s.fullDisplayCursorOffset() == fullFmt.length)
+    check(s.rawOffsetForFullDisplay(0) == 0) // inside selected prefix -> clamp to 0
+    check(s.rawOffsetForFullDisplay(s.selectedText.length) == 0)
+    check(s.rawOffsetForFullDisplay(prefixLen) == 0)
+    check(s.rawOffsetForFullDisplay(fullFmt.length) == s.raw.length)
+
+    // After moving cursor into raw after choose(), backspace deletes raw char instead of popping selected
+    check(s.setCursor(1))
+    val rawBeforeDel = s.raw
+    val selBeforeDel = s.selectedText
+    s.backspace()
+    check(s.selectedText == selBeforeDel && s.raw == rawBeforeDel.drop(1) && s.cursorOffset == 0)
+    // Backspace again at cursorOffset == 0 with non-empty selected -> strict no-op
+    val rawAtZero = s.raw
+    s.backspace()
+    check(s.selectedText == selBeforeDel && s.raw == rawAtZero && s.cursorOffset == 0 && deleteCalls == 0)
+
+    // Case B: cursor <= consumed -> placed at end of remaining raw
+    s.reset()
+    "bei'jing".forEach { s.type(it.toString()) }
+    query()
+    val beiB = s.visible.last()
+    check(s.setCursor(1)) // <= consumed
+    check(s.choose(beiB))
+    check(s.cursorOffset == s.raw.length && s.isCursorAtEnd)
+
+    // Case C: cursor > consumed (inside remaining raw) -> oldCursor - consumed
+    s.reset()
+    "bei'jing".forEach { s.type(it.toString()) }
+    query()
+    val beiC = s.visible.last()
+    val oldCursor = beiC.consumed + 2
+    check(oldCursor < s.raw.length)
+    check(s.setCursor(oldCursor))
+    check(s.choose(beiC))
+    check(s.cursorOffset == 2) { "Expected 2 after consuming ${beiC.consumed} from cursor $oldCursor, got ${s.cursorOffset}" }
+
+    // Case D: undo pop when raw is empty or undo is freshly true
+    s.reset()
+    "bei'jing".forEach { s.type(it.toString()) }
+    query()
+    check(s.choose(s.visible.last()))
+    s.backspace() // undo is true immediately after choose
+    check(s.selectedText.isEmpty() && s.raw == "bei'jing" && s.cursorOffset == s.raw.length)
+
+    // Case E: full consume resets cursorOffset to 0
+    s.reset()
+    "nihao".forEach { s.type(it.toString()) }
+    query()
+    check(s.choose(s.visible.first { it.consumed == s.raw.length }))
+    check(!s.composing && s.cursorOffset == 0)
+
+    // 7. onUpdateSelection composing-span classification (head / mid / end / outside / selection)
+    val start = 10
+    val len = 6 // e.g. "ni hao"
+    val end = start + len
+    // Head (cursor expected at end)
+    check(ComposingSelectionPolicy.classify(true, start, start, start, end, len, expectedCursorOffset = len) == ComposingSelectionStatus.IN_SPAN_MOVED)
+    check(ComposingSelectionPolicy.classify(true, start, start, start, end, len, expectedCursorOffset = 0) == ComposingSelectionStatus.IN_SPAN_AT_CURSOR)
+    check(ComposingSelectionPolicy.isInsideComposingSpan(true, start, start, start, end, len))
+    // Middle
+    check(ComposingSelectionPolicy.classify(true, start + 3, start + 3, start, end, len, expectedCursorOffset = len) == ComposingSelectionStatus.IN_SPAN_MOVED)
+    check(ComposingSelectionPolicy.classify(true, start + 3, start + 3, start, end, len, expectedCursorOffset = 3) == ComposingSelectionStatus.IN_SPAN_AT_CURSOR)
+    check(ComposingSelectionPolicy.isInsideComposingSpan(true, start + 3, start + 3, start, end, len))
+    // End
+    check(ComposingSelectionPolicy.classify(true, end, end, start, end, len, expectedCursorOffset = len) == ComposingSelectionStatus.IN_SPAN_AT_CURSOR)
+    check(ComposingSelectionPolicy.classify(true, end, end, start, end, len, expectedCursorOffset = 2) == ComposingSelectionStatus.IN_SPAN_MOVED)
+    check(ComposingSelectionPolicy.isInsideComposingSpan(true, end, end, start, end, len))
+    // Outside (before, after, no candidates, length mismatch, inactive)
+    check(ComposingSelectionPolicy.classify(true, start - 1, start - 1, start, end, len) == ComposingSelectionStatus.OUTSIDE)
+    check(ComposingSelectionPolicy.classify(true, end + 1, end + 1, start, end, len) == ComposingSelectionStatus.OUTSIDE)
+    check(ComposingSelectionPolicy.classify(true, start, start, -1, -1, len) == ComposingSelectionStatus.OUTSIDE)
+    check(ComposingSelectionPolicy.classify(true, start + 2, start + 2, start, end - 1, len) == ComposingSelectionStatus.OUTSIDE)
+    check(ComposingSelectionPolicy.classify(false, start + 2, start + 2, start, end, len) == ComposingSelectionStatus.OUTSIDE)
+    check(!ComposingSelectionPolicy.isInsideComposingSpan(true, start - 1, start - 1, start, end, len))
+    check(!ComposingSelectionPolicy.isInsideComposingSpan(true, end + 1, end + 1, start, end, len))
+    // Non-empty selection inside span -> OUTSIDE
+    check(ComposingSelectionPolicy.classify(true, start + 1, start + 4, start, end, len) == ComposingSelectionStatus.OUTSIDE)
+    check(!ComposingSelectionPolicy.isInsideComposingSpan(true, start + 1, start + 4, start, end, len))
+
+    println("In-preedit cursor editing & composing selection policy tests passed")
 }

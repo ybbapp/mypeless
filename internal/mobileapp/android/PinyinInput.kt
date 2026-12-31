@@ -60,6 +60,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     private var cursor = -1
     private var anchor = -1
     private var span = ""
+    private var spanCursorOffset = -1
     private var barOnly = false
     private var trackpadActive = false
     private var expandedFetched = false
@@ -72,9 +73,11 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
 
     val isBarOnly: Boolean get() = barOnly
     val activeSpan: String get() = span
+    val activeAnchor: Int get() = anchor
+    val activeCursorOffset: Int get() = spanCursorOffset
     val activeConnection: InputConnection? get() = editor
 
-    private data class Selection(val cursor: Int, val start: Int, val composing: Boolean)
+    private data class Selection(val cursor: Int, val start: Int, val composing: Boolean, val spanLength: Int = -1)
     private val expected = ArrayDeque<Selection>()
 
     val session = PinyinSession(
@@ -114,11 +117,28 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         }
     }
 
-    private fun expect(start: Int, length: Int, composing: Boolean) {
-        cursor = if (start < 0) -1 else start + length
+    private fun expect(start: Int, length: Int, composing: Boolean, cursorInSpan: Int = length) {
+        val clampedCursorInSpan = if (composing) cursorInSpan.coerceIn(0, length) else length
+        cursor = if (start < 0) -1 else start + clampedCursorInSpan
         anchor = if (composing) start else -1
+        spanCursorOffset = if (composing) clampedCursorInSpan else -1
         if (expected.size == 64) expected.removeFirst()
-        expected.add(Selection(cursor, anchor, composing))
+        expected.add(Selection(cursor, anchor, composing, if (composing) length else -1))
+    }
+
+    internal fun recordHostComposingAnchor(start: Int) {
+        if (start >= 0 && span.isNotEmpty()) {
+            anchor = start
+        }
+    }
+
+    internal fun recordHostComposingSelection(start: Int, selectionPos: Int, spanLen: Int) {
+        if (start >= 0 && span.length == spanLen) {
+            anchor = start
+            cursor = selectionPos
+            spanCursorOffset = (selectionPos - start).coerceIn(0, span.length)
+            expected.clear()
+        }
     }
 
     private fun commit(text: String): Boolean {
@@ -138,6 +158,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         if (removed) expect(anchor, 0, false)
         connection.finishComposingText()
         span = ""
+        spanCursorOffset = -1
         return removed
     }
 
@@ -149,9 +170,26 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         val connection = editor ?: return
         if (barOnly || connection !== ime.currentInputConnection) return
         val value = session.preview
+        val displayCursor = session.fullDisplayCursorOffset().coerceIn(0, value.length)
         val start = if (span.isEmpty()) cursor else anchor
-        if (connection.setComposingText(value, 1)) {
-            expect(start, value.length, true)
+        val needsInnerCursor = !session.isCursorAtEnd && start >= 0
+        ime.markSelfComposingGuard()
+        val applied: Boolean
+        var actualCursor = value.length
+        connection.beginBatchEdit()
+        try {
+            applied = connection.setComposingText(value, 1)
+            if (applied && needsInnerCursor) {
+                val selPos = start + displayCursor
+                if (connection.setSelection(selPos, selPos)) {
+                    actualCursor = displayCursor
+                }
+            }
+        } finally {
+            connection.endBatchEdit()
+        }
+        if (applied) {
+            expect(start, value.length, true, actualCursor)
             span = value
         } else if (span.isEmpty()) {
             barOnly = true
@@ -161,8 +199,38 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
                 expect(anchor, 0, false)
                 connection.finishComposingText()
                 span = ""
+                spanCursorOffset = -1
                 barOnly = true
             } else cancel(false)
+        }
+    }
+
+    fun syncComposingCursor() {
+        if (!session.composing) {
+            clearSpan()
+            return
+        }
+        val connection = editor ?: return
+        if (barOnly || connection !== ime.currentInputConnection) return
+        val value = session.preview
+        if (value.isEmpty()) return
+        val displayCursor = session.fullDisplayCursorOffset().coerceIn(0, value.length)
+        if (span == value && anchor >= 0) {
+            val selPos = anchor + displayCursor
+            ime.markSelfComposingGuard()
+            val ok = runCatching {
+                connection.beginBatchEdit()
+                try {
+                    connection.setSelection(selPos, selPos)
+                } finally {
+                    connection.endBatchEdit()
+                }
+            }.getOrDefault(false)
+            if (ok) {
+                expect(anchor, value.length, true, displayCursor)
+            }
+        } else {
+            preview()
         }
     }
 
@@ -174,7 +242,9 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         }
         val match = expected.indexOfLast {
             val rangeMatches = if (it.composing) {
-                composingStart >= 0 && composingEnd == end && (it.start < 0 || it.start == composingStart)
+                composingStart >= 0 &&
+                    (it.start < 0 || it.start == composingStart) &&
+                    (if (it.spanLength >= 0) composingEnd == composingStart + it.spanLength else composingEnd == end)
             } else composingStart < 0 && composingEnd < 0
             start == end && (it.cursor == end || it.cursor < 0) && rangeMatches
         }
@@ -182,18 +252,38 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
             repeat(match + 1) { expected.removeFirst() }
             if (expected.isEmpty()) {
                 cursor = end
-                if (span.isNotEmpty()) anchor = composingStart
+                if (span.isNotEmpty()) {
+                    anchor = composingStart
+                    spanCursorOffset = (end - composingStart).coerceIn(0, span.length)
+                }
             }
             return
         }
         if (start == end && end == cursor && composingStart == anchor &&
-            (span.isEmpty() || composingEnd == end)) return
+            (span.isEmpty() || composingEnd == anchor + span.length)) return
         if (span.isNotEmpty() && composingStart < 0 && start == end && end == anchor && expected.isNotEmpty()) {
             span = ""
+            spanCursorOffset = -1
             barOnly = true
             expected.clear()
             cursor = end
             anchor = -1
+            return
+        }
+        if (ComposingSelectionPolicy.isInsideComposingSpan(
+                composingActive = span.isNotEmpty() && session.composing,
+                newSelStart = start,
+                newSelEnd = end,
+                candidatesStart = composingStart,
+                candidatesEnd = composingEnd,
+                lastComposingLength = span.length
+            )
+        ) {
+            anchor = composingStart
+            cursor = end
+            spanCursorOffset = (end - composingStart).coerceIn(0, span.length)
+            expected.clear()
+            session.setCursor(session.rawOffsetForFullDisplay(spanCursorOffset))
             return
         }
         val stillOwned = span.isNotEmpty() && anchor >= 0 && composingStart == anchor && composingEnd == anchor + span.length
@@ -225,6 +315,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
             editor?.finishComposingText()
         }
         span = ""
+        spanCursorOffset = -1
         anchor = -1
         expected.clear()
         session.reset()

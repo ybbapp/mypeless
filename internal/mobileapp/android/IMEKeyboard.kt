@@ -624,7 +624,7 @@ internal class KeyboardSurface(
     private val activateTrackpadRunnable = Runnable {
         val track = activePointers[trackpadPointerId] ?: return@Runnable
         if (track.committed || track.movedTooFarForHold || track.startKey.kind != KeyKind.SPACE) return@Runnable
-        if (ime.imeSession.composing || keyboard.bodyMode != BodyMode.TYPING) return@Runnable
+        if (keyboard.bodyMode != BodyMode.TYPING) return@Runnable
         lastSingleSpaceMs = 0L
         enterTrackpadMode()
     }
@@ -1395,11 +1395,9 @@ internal class KeyboardSurface(
                         postDelayed(repeatDeleteRunnable, 380L)
                     }
                     KeyKind.SPACE -> {
-                        if (!ime.imeSession.composing) {
-                            trackpadPointerId = pointerId
-                            removeCallbacks(activateTrackpadRunnable)
-                            postDelayed(activateTrackpadRunnable, 340L)
-                        }
+                        trackpadPointerId = pointerId
+                        removeCallbacks(activateTrackpadRunnable)
+                        postDelayed(activateTrackpadRunnable, 340L)
                     }
                     KeyKind.LANG_TOGGLE -> {
                         langLongPressPointerId = pointerId
@@ -1653,9 +1651,13 @@ internal class KeyboardSurface(
         val instVelDp = abs(dx) / density / (dtMs / 1000f)
         trackpadVelocityDpPerSec = trackpadVelocityDpPerSec * 0.65f + instVelDp * 0.35f
 
-        val baseStepDp = if (keyboard.landscape) 11f else 9f
-        val adaptiveStepDp = (baseStepDp - maxOf(0f, trackpadVelocityDpPerSec - 350f) / 140f)
-            .coerceIn(5f, baseStepDp)
+        val adaptiveStepDp = if (ime.imeSession.composing) {
+            14f
+        } else {
+            val baseStepDp = if (keyboard.landscape) 11f else 9f
+            (baseStepDp - maxOf(0f, trackpadVelocityDpPerSec - 350f) / 140f)
+                .coerceIn(5f, baseStepDp)
+        }
         val stepPx = adaptiveStepDp * density
 
         if (dx > 0.5f) trackpadLastDir = 1

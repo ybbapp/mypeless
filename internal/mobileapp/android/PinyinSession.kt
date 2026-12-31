@@ -27,6 +27,9 @@ internal class PinyinSession(
         private set
     var raw = ""
         private set
+    var cursorOffset = 0
+        private set
+    val isCursorAtEnd get() = cursorOffset == raw.length
     var generation = 0L
         private set
     var page = 0
@@ -51,6 +54,58 @@ internal class PinyinSession(
     val visible get() = choices.drop(page * 5).take(5)
     val more get() = (page + 1) * 5 < choices.size
 
+    companion object {
+        internal fun displayCursorOffset(rawOffset: Int, formattedRaw: String): Int {
+            if (rawOffset <= 0) return 0
+            var seen = 0
+            for (i in formattedRaw.indices) {
+                if (formattedRaw[i] != ' ') {
+                    seen++
+                    if (seen == rawOffset) return i + 1
+                }
+            }
+            return formattedRaw.length
+        }
+
+        internal fun rawOffsetForDisplay(displayOffset: Int, formattedRaw: String, rawLength: Int): Int {
+            if (rawLength <= 0 || displayOffset <= 0) return 0
+            val limit = displayOffset.coerceAtMost(formattedRaw.length)
+            var rawCount = 0
+            for (i in 0 until limit) {
+                if (formattedRaw[i] != ' ') {
+                    rawCount++
+                }
+            }
+            return rawCount.coerceIn(0, rawLength)
+        }
+    }
+
+    fun fullDisplayCursorOffset(): Int {
+        val sel = selectedText
+        if (raw.isEmpty()) return sel.length
+        val prefixLen = if (sel.isEmpty()) 0 else sel.length + 1
+        return prefixLen + displayCursorOffset(cursorOffset, PinyinDecoder.formatPreedit(raw))
+    }
+
+    fun rawOffsetForFullDisplay(displayOffset: Int): Int {
+        if (raw.isEmpty()) return 0
+        val sel = selectedText
+        val prefixLen = if (sel.isEmpty()) 0 else sel.length + 1
+        if (displayOffset <= prefixLen) return 0
+        return rawOffsetForDisplay(displayOffset - prefixLen, PinyinDecoder.formatPreedit(raw), raw.length)
+    }
+
+    fun moveCursor(delta: Int): Boolean = setCursor(cursorOffset + delta)
+
+    fun setCursor(index: Int): Boolean {
+        if (voice || !composing) return false
+        val target = index.coerceIn(0, raw.length)
+        if (target == cursorOffset) return false
+        cursorOffset = target
+        undo = false
+        return true
+    }
+
     private fun edited(clearImmediately: Boolean = false) {
         generation++
         page = 0
@@ -67,6 +122,7 @@ internal class PinyinSession(
     fun reset(password: Boolean = secure, zh: Boolean = chinese) {
         edited(clearImmediately = true)
         raw = ""
+        cursorOffset = 0
         selected.clear()
         recent = ""
         lastCommit = null
@@ -134,8 +190,14 @@ internal class PinyinSession(
             onCommit?.invoke(committed)
             return true
         }
+        val oldCursor = cursorOffset
         selected.add(Segment(item.text, raw.take(item.consumed), item.last))
         raw = raw.drop(item.consumed)
+        cursorOffset = when {
+            raw.isEmpty() -> 0
+            oldCursor >= item.consumed + raw.length || oldCursor <= item.consumed -> raw.length
+            else -> maxOf(0, oldCursor - item.consumed)
+        }
         edited(clearImmediately = false)
         undo = true
         return true
@@ -179,15 +241,25 @@ internal class PinyinSession(
     fun type(value: String) {
         if (voice) return
         val letter = value.lowercase().singleOrNull()
+        val pos = cursorOffset.coerceIn(0, raw.length)
+        val canInsertApostrophe = letter == '\'' &&
+            pos > 0 &&
+            raw[pos - 1] != '\'' &&
+            (pos >= raw.length || raw[pos] != '\'')
         when {
             !chinese -> commit(value)
             value == " " && composing -> {
                 val first = if (stale) null else visible.firstOrNull()?.takeIf { it.generation == generation }
                 if (first == null) finish(rawPreview) else choose(first)
             }
-            letter != null && (letter in 'a'..'z' || letter == '\'' && raw.isNotEmpty() && !raw.endsWith("'")) -> {
+            letter != null && (letter in 'a'..'z' || canInsertApostrophe) -> {
                 if (raw.length + selected.sumOf { it.keys.length } >= 64) return overflow()
-                raw += letter
+                raw = if (pos == raw.length) {
+                    raw + letter
+                } else {
+                    raw.substring(0, pos) + letter + raw.substring(pos)
+                }
+                cursorOffset = pos + 1
                 edited(clearImmediately = false)
             }
             settle() -> commit(value)
@@ -202,8 +274,16 @@ internal class PinyinSession(
                 delete()
                 return
             }
-            undo || raw.isEmpty() -> raw = selected.removeAt(selected.lastIndex).keys + raw
-            else -> raw = raw.dropLast(1)
+            undo || raw.isEmpty() -> {
+                raw = selected.removeAt(selected.lastIndex).keys + raw
+                cursorOffset = raw.length
+            }
+            cursorOffset == 0 -> return
+            else -> {
+                val pos = cursorOffset.coerceIn(1, raw.length)
+                raw = raw.removeRange(pos - 1, pos)
+                cursorOffset = pos - 1
+            }
         }
         edited(clearImmediately = !composing)
         if (!composing) recent = ""
@@ -216,6 +296,55 @@ internal class PinyinSession(
             enter()
         }
     }
+}
+
+internal enum class ComposingSelectionStatus {
+    OUTSIDE,
+    IN_SPAN_AT_CURSOR,
+    IN_SPAN_MOVED
+}
+
+internal object ComposingSelectionPolicy {
+    fun classify(
+        composingActive: Boolean,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+        lastComposingLength: Int,
+        expectedCursorOffset: Int = lastComposingLength
+    ): ComposingSelectionStatus {
+        if (!composingActive ||
+            newSelStart != newSelEnd ||
+            candidatesStart < 0 ||
+            candidatesEnd < candidatesStart ||
+            (candidatesEnd - candidatesStart) != lastComposingLength ||
+            newSelStart !in candidatesStart..candidatesEnd
+        ) {
+            return ComposingSelectionStatus.OUTSIDE
+        }
+        return if (newSelStart - candidatesStart == expectedCursorOffset) {
+            ComposingSelectionStatus.IN_SPAN_AT_CURSOR
+        } else {
+            ComposingSelectionStatus.IN_SPAN_MOVED
+        }
+    }
+
+    fun isInsideComposingSpan(
+        composingActive: Boolean,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+        lastComposingLength: Int
+    ): Boolean = classify(
+        composingActive = composingActive,
+        newSelStart = newSelStart,
+        newSelEnd = newSelEnd,
+        candidatesStart = candidatesStart,
+        candidatesEnd = candidatesEnd,
+        lastComposingLength = lastComposingLength
+    ) != ComposingSelectionStatus.OUTSIDE
 }
 
 internal object UserLexiconBridge {
