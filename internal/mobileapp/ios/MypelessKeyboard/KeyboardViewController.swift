@@ -216,6 +216,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var packRefreshTask: Task<Void, Never>?
     private var domainSyncTask: Task<Void, Never>?
     private var domainSyncHostKey: String?
+    private var baseSyncTask: Task<Void, Never>?
+    private var baseSyncHostKey: String?
     private var activeDecodeID = 0
     private var decodeWatchdog: DispatchWorkItem?
     private var appearGeneration = 0
@@ -614,6 +616,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         } else {
             grid.syncGlobe()
         }
+        if hasFullAccess {
+            triggerBasePackSync(hostConfig: host)
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -627,6 +632,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         packRefreshTask?.cancel(); packRefreshTask = nil
         domainSyncTask?.cancel(); domainSyncTask = nil
         domainSyncHostKey = nil
+        baseSyncTask?.cancel(); baseSyncTask = nil
+        baseSyncHostKey = nil
         receivingResult = false
         receiveQueued = false
         initialClipboardProbeArmed = false
@@ -843,6 +850,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         self.refreshRoutes()
                     }
                     self.triggerDomainSync(hostConfig: self.host)
+                    self.triggerBasePackSync(hostConfig: self.host)
                     if self.phase == .idle && !self.showingVoice {
                         self.updateStatusDot()
                         self.updatePolish()
@@ -3113,6 +3121,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
+                    self.triggerBasePackSync(hostConfig: hostConfig)
                 }
                 if self.phase == .opening, self.hostBridgeSessionID == nil, self.sharedID == nil, self.web == nil, !self.awaitingHostPing {
                     if self.drawerOpen {
@@ -3173,6 +3182,44 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             await MainActor.run { [weak self] in
                 guard let self, self.appearGeneration == currentAppear, self.domainSyncHostKey == key else { return }
                 self.domainSyncTask = nil
+            }
+        }
+    }
+
+    private func triggerBasePackSync(hostConfig: [String: Any]?) {
+        guard hasFullAccess else { return }
+        let key: String
+        if let ip = (hostConfig?["ip"] as? String) ?? (hostConfig?["lanIP"] as? String),
+           let port = (hostConfig?["computePort"] as? Int) ?? (hostConfig?["computePort"] as? NSNumber)?.intValue {
+            key = "\(ip):\(port)"
+        } else {
+            key = "none"
+        }
+        if baseSyncTask != nil && baseSyncHostKey == key {
+            return
+        }
+        baseSyncTask?.cancel()
+        baseSyncHostKey = key
+        let currentAppear = appearGeneration
+        baseSyncTask = Task.detached(priority: .utility) { [weak self, packLoader, worker] in
+            if let store = try? IMEPackStore(),
+               let installed = store.installedBaseManifest(),
+               store.hasCompleteBasePacks(for: installed) {
+                await MainActor.run { [weak self] in
+                    guard let self, self.appearGeneration == currentAppear, self.baseSyncHostKey == key else { return }
+                    self.baseSyncTask = nil
+                }
+                return
+            }
+            await packLoader.syncBasePacks(
+                hostConfig: hostConfig,
+                allowCloudFallback: true,
+                shared: true,
+                into: worker
+            )
+            await MainActor.run { [weak self] in
+                guard let self, self.appearGeneration == currentAppear, self.baseSyncHostKey == key else { return }
+                self.baseSyncTask = nil
             }
         }
     }

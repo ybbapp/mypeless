@@ -216,6 +216,19 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             await worker.prewarmBundledPacks()
             await packLoader.refreshPacks(shared: true, into: worker)
         }
+        triggerBasePackSync(allowCloudFallback: true)
+    }
+
+    func triggerBasePackSync(hostConfig: [String: Any]? = nil, allowCloudFallback: Bool = true) {
+        Task.detached(priority: .utility) { [worker, packLoader] in
+            let resolved = hostConfig ?? IMEStore.load()
+            await packLoader.syncBasePacks(
+                hostConfig: resolved,
+                allowCloudFallback: allowCloudFallback,
+                shared: true,
+                into: worker
+            )
+        }
     }
 
     deinit {
@@ -812,6 +825,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 }
 
 final class EmbeddedKeyboardManager {
+    private let basePackLoader = ExternalPackLoader()
     private var container: EmbeddedKeyboardHostView?
     private weak var hostWindow: UIWindow?
     private var heightConstraint: NSLayoutConstraint?
@@ -866,6 +880,26 @@ final class EmbeddedKeyboardManager {
     func hide() {
         DispatchQueue.main.async { [weak self] in
             self?.hideOnMain()
+        }
+    }
+
+    func syncBasePacks(hostConfig: [String: Any]? = nil, allowCloudFallback: Bool = true) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let view = self.container {
+                view.triggerBasePackSync(hostConfig: hostConfig, allowCloudFallback: allowCloudFallback)
+                return
+            }
+            let loader = self.basePackLoader
+            Task.detached(priority: .utility) {
+                let resolved = hostConfig ?? IMEStore.load()
+                await loader.syncBasePacks(
+                    hostConfig: resolved,
+                    allowCloudFallback: allowCloudFallback,
+                    shared: true,
+                    into: nil
+                )
+            }
         }
     }
 
@@ -946,6 +980,7 @@ final class EmbeddedKeyboardManager {
         )
         if !wasVisible {
             view.resetForShow()
+            view.triggerBasePackSync(allowCloudFallback: true)
         } else {
             view.prepareHapticsForShow()
         }
