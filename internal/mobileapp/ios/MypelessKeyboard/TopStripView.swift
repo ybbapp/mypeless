@@ -375,6 +375,12 @@ final class TopStripView: UIView {
 
     private var stateMachine = TopStripStateMachine()
     var mode: Mode { stateMachine.mode }
+    var embeddedMode: Bool = false {
+        didSet {
+            guard oldValue != embeddedMode else { return }
+            applyEmbeddedMode()
+        }
+    }
     var contentTopInset: CGFloat = 0 {
         didSet {
             if oldValue != contentTopInset { setNeedsLayout() }
@@ -419,6 +425,7 @@ final class TopStripView: UIView {
     private let drawerHostChevron = UIImageView()
     private let drawerSettingsButton = ElevatedPillButton(type: .custom)
     private let drawerSettingsIcon = UIImageView()
+    private let drawerTitleLabel = UILabel()
     private var drawerHostsActive = false
 
     // Center capsules (sit centered inside idleContainer, mutually exclusive)
@@ -575,6 +582,14 @@ final class TopStripView: UIView {
         drawerSettingsIcon.contentMode = .center
         drawerSettingsIcon.isUserInteractionEnabled = false
         drawerSettingsButton.addSubview(drawerSettingsIcon)
+
+        drawerTitleLabel.text = "键盘工具"
+        drawerTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        drawerTitleLabel.textColor = Palette.secondary
+        drawerTitleLabel.textAlignment = .center
+        drawerTitleLabel.isUserInteractionEnabled = false
+        drawerTitleLabel.isHidden = true
+        drawerContainer.addSubview(drawerTitleLabel)
     }
 
     private func setupEnglishContainer() {
@@ -736,10 +751,28 @@ final class TopStripView: UIView {
         }
     }
 
+    private func applyEmbeddedMode() {
+        statusDot.isHidden = embeddedMode
+        drawerHostPill.isHidden = embeddedMode
+        drawerSettingsButton.isHidden = embeddedMode
+        drawerTitleLabel.isHidden = !embeddedMode
+        let defaultDrawerLabel = embeddedMode ? "快捷功能" : "快捷功能与主机切换"
+        drawerButton.accessibilityLabel = (mode == .association || mode == .englishSuggestions)
+            ? "返回工具栏"
+            : defaultDrawerLabel
+        lastGlyphKey = nil
+        setNeedsLayout()
+    }
+
     func setStatusDot(_ tone: DotTone) {
         let changed = currentDotTone != tone
         currentDotTone = tone
         let targetColor = tone.color
+        if embeddedMode {
+            statusDot.backgroundColor = targetColor
+            statusDot.isHidden = true
+            return
+        }
         let canAnimate = changed && window != nil && !UIAccessibility.isReduceMotionEnabled
         if canAnimate {
             UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
@@ -1158,9 +1191,10 @@ final class TopStripView: UIView {
     ) {
         let targetMode = mode
         let targetAnchor = anchorState(for: targetMode)
+        let defaultDrawerLabel = embeddedMode ? "快捷功能" : "快捷功能与主机切换"
         drawerButton.accessibilityLabel = (targetMode == .association || targetMode == .englishSuggestions)
             ? "返回工具栏"
-            : "快捷功能与主机切换"
+            : defaultDrawerLabel
 
         morphAnimator?.stopAnimation(true)
         morphAnimator = nil
@@ -1464,6 +1498,7 @@ final class TopStripView: UIView {
         drawerIconView.bounds = CGRect(x: 0, y: 0, width: btnSize, height: btnSize)
         drawerIconView.center = CGPoint(x: btnSize / 2, y: btnSize / 2)
         let dotSize: CGFloat = 6.5
+        statusDot.isHidden = embeddedMode
         statusDot.layer.cornerRadius = dotSize / 2
         statusDot.bounds = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
         statusDot.center = CGPoint(x: btnSize - dotSize / 2 + 1.0, y: dotSize / 2 - 1.0)
@@ -1539,45 +1574,57 @@ final class TopStripView: UIView {
         }
 
         // 2. Drawer header strip: [⌃]  [💻 Host · 在线 ● ▾]  [⚙]
+        //    In embeddedMode:     [⌃]       键盘工具
         drawerCollapseButton.squircleRadius = iconSquircleRadius
         drawerCollapseButton.frame = CGRect(x: padX, y: btnY, width: btnSize, height: btnSize)
         drawerCollapseIcon.frame = drawerCollapseButton.bounds
 
-        drawerSettingsButton.squircleRadius = iconSquircleRadius
-        drawerSettingsButton.frame = CGRect(x: w - padX - btnSize, y: btnY, width: btnSize, height: btnSize)
-        drawerSettingsIcon.frame = drawerSettingsButton.bounds
-
-        let hostLeftBound = drawerCollapseButton.frame.maxX + 10
-        let hostRightBound = drawerSettingsButton.frame.minX - 10
-        let hostMaxW = max(0, hostRightBound - hostLeftBound)
-        if hostMaxW >= 96 {
-            let hLead: CGFloat = compact ? 10 : 12
-            let hIcon: CGFloat = compact ? 14 : 16
-            let hGap: CGFloat = 6
-            let hDot: CGFloat = 6.5
-            let hDotGap: CGFloat = 7
-            let hChevGap: CGFloat = 5
-            let hChev: CGFloat = compact ? 10 : 11
-            let hTrail: CGFloat = compact ? 9 : 11
-            let hChrome = hLead + hIcon + hGap + hDotGap + hDot + hChevGap + hChev + hTrail
-            let hostText = drawerHostLabel.text ?? ""
-            let hostTextW = ceil((hostText as NSString).size(withAttributes: [.font: drawerHostLabel.font as Any]).width)
-            let pillW = min(hostMaxW, max(min(hostMaxW, 130), hChrome + hostTextW))
-            let pillX = hostLeftBound + max(0, (hostMaxW - pillW) / 2)
-            drawerHostPill.isHidden = false
-            drawerHostPill.squircleRadius = pillSquircleRadius
-            drawerHostPill.frame = CGRect(x: pillX, y: btnY, width: pillW, height: btnSize)
-            drawerHostIcon.frame = CGRect(x: hLead, y: (btnSize - hIcon) / 2, width: hIcon, height: hIcon)
-            drawerHostChevron.bounds = CGRect(x: 0, y: 0, width: hChev, height: hChev)
-            drawerHostChevron.center = CGPoint(x: pillW - hTrail - hChev / 2, y: btnSize / 2)
-            let dotX = pillW - hTrail - hChev - hChevGap - hDot
-            drawerHostDot.frame = CGRect(x: dotX, y: (btnSize - hDot) / 2, width: hDot, height: hDot)
-            drawerHostDot.layer.cornerRadius = hDot / 2
-            let lblX = hLead + hIcon + hGap
-            let lblW = max(0, dotX - hDotGap - lblX)
-            drawerHostLabel.frame = CGRect(x: lblX, y: 0, width: lblW, height: btnSize)
-        } else {
+        if embeddedMode {
             drawerHostPill.isHidden = true
+            drawerSettingsButton.isHidden = true
+            drawerTitleLabel.isHidden = false
+            drawerTitleLabel.font = .systemFont(ofSize: compact ? 12.5 : 13.5, weight: .semibold)
+            let sidePad = padX + btnSize + 8
+            drawerTitleLabel.frame = CGRect(x: sidePad, y: 0, width: max(0, w - sidePad * 2), height: h)
+        } else {
+            drawerTitleLabel.isHidden = true
+            drawerSettingsButton.isHidden = false
+            drawerSettingsButton.squircleRadius = iconSquircleRadius
+            drawerSettingsButton.frame = CGRect(x: w - padX - btnSize, y: btnY, width: btnSize, height: btnSize)
+            drawerSettingsIcon.frame = drawerSettingsButton.bounds
+
+            let hostLeftBound = drawerCollapseButton.frame.maxX + 10
+            let hostRightBound = drawerSettingsButton.frame.minX - 10
+            let hostMaxW = max(0, hostRightBound - hostLeftBound)
+            if hostMaxW >= 96 {
+                let hLead: CGFloat = compact ? 10 : 12
+                let hIcon: CGFloat = compact ? 14 : 16
+                let hGap: CGFloat = 6
+                let hDot: CGFloat = 6.5
+                let hDotGap: CGFloat = 7
+                let hChevGap: CGFloat = 5
+                let hChev: CGFloat = compact ? 10 : 11
+                let hTrail: CGFloat = compact ? 9 : 11
+                let hChrome = hLead + hIcon + hGap + hDotGap + hDot + hChevGap + hChev + hTrail
+                let hostText = drawerHostLabel.text ?? ""
+                let hostTextW = ceil((hostText as NSString).size(withAttributes: [.font: drawerHostLabel.font as Any]).width)
+                let pillW = min(hostMaxW, max(min(hostMaxW, 130), hChrome + hostTextW))
+                let pillX = hostLeftBound + max(0, (hostMaxW - pillW) / 2)
+                drawerHostPill.isHidden = false
+                drawerHostPill.squircleRadius = pillSquircleRadius
+                drawerHostPill.frame = CGRect(x: pillX, y: btnY, width: pillW, height: btnSize)
+                drawerHostIcon.frame = CGRect(x: hLead, y: (btnSize - hIcon) / 2, width: hIcon, height: hIcon)
+                drawerHostChevron.bounds = CGRect(x: 0, y: 0, width: hChev, height: hChev)
+                drawerHostChevron.center = CGPoint(x: pillW - hTrail - hChev / 2, y: btnSize / 2)
+                let dotX = pillW - hTrail - hChev - hChevGap - hDot
+                drawerHostDot.frame = CGRect(x: dotX, y: (btnSize - hDot) / 2, width: hDot, height: hDot)
+                drawerHostDot.layer.cornerRadius = hDot / 2
+                let lblX = hLead + hIcon + hGap
+                let lblW = max(0, dotX - hDotGap - lblX)
+                drawerHostLabel.frame = CGRect(x: lblX, y: 0, width: lblW, height: btnSize)
+            } else {
+                drawerHostPill.isHidden = true
+            }
         }
 
         // 3. English suggestions container layout (shares persistent left/right anchors)

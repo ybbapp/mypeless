@@ -171,6 +171,13 @@ final class DrawerPanelView: UIView {
     var onOpenSettings: (() -> Void)?
     var onPageChanged: ((Page) -> Void)?
 
+    var embeddedMode: Bool = false {
+        didSet {
+            guard oldValue != embeddedMode else { return }
+            applyEmbeddedMode()
+        }
+    }
+
     private(set) var page: Page = .grid
 
     // Page 1: 2x3 Wide Workbench Cards (zero duplicate voice/host buttons)
@@ -398,6 +405,12 @@ final class DrawerPanelView: UIView {
         }
     }
 
+    private func applyEmbeddedMode() {
+        polishCard.isHidden = embeddedMode
+        lastIconSignature = nil
+        setNeedsLayout()
+    }
+
     func updateCardState(
         oneHandedMode: OneHandedMode,
         numpadActive: Bool,
@@ -407,12 +420,13 @@ final class DrawerPanelView: UIView {
     ) {
         currentOneHandedMode = oneHandedMode
         currentNumpadActive = numpadActive
-        currentHasFullAccess = hasFullAccess
+        let effectiveFullAccess = embeddedMode ? true : hasFullAccess
+        currentHasFullAccess = effectiveFullAccess
         currentHasClipboardLink = hasClipboardLink
 
-        let clipSub = DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: hasFullAccess, hasLink: hasClipboardLink)
+        let clipSub = DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: effectiveFullAccess, hasLink: hasClipboardLink)
         clipboardCard.subtitleLbl.text = clipSub
-        clipboardCard.badgeTone = !hasFullAccess ? .muted : (hasClipboardLink ? .indigo : .slate)
+        clipboardCard.badgeTone = !effectiveFullAccess ? .muted : (hasClipboardLink ? .indigo : .slate)
         clipboardCard.accessibilityLabel = "剪贴板，\(clipSub)"
 
         let phraseSub = DrawerWorkbenchSpec.phrasesSubtitle(count: phraseCount)
@@ -608,23 +622,46 @@ final class DrawerPanelView: UIView {
         gridContainer.frame = bounds
         subContainer.frame = bounds
 
-        // 1. 2x3 Wide Workbench Card Grid layout
-        let cols = DrawerWorkbenchSpec.columns
+        // 1. Wide Workbench Card Grid layout
         let rows = DrawerWorkbenchSpec.rows
         let padX: CGFloat = 10
         let padTop: CGFloat = compact ? 4 : 6
         let padBottom: CGFloat = compact ? 6 : 8
         let gapX: CGFloat = compact ? 8 : 9
         let gapY: CGFloat = compact ? 6 : 8
-        let cardW = max(24, (w - padX * 2 - gapX * CGFloat(cols - 1)) / CGFloat(cols))
         let cardH = max(28, (h - padTop - padBottom - gapY * CGFloat(rows - 1)) / CGFloat(rows))
 
-        for (i, card) in orderedCards.enumerated() {
-            let row = i / cols
-            let col = i % cols
-            let x = padX + CGFloat(col) * (cardW + gapX)
-            let y = padTop + CGFloat(row) * (cardH + gapY)
-            card.frame = CGRect(x: x, y: y, width: cardW, height: cardH)
+        if embeddedMode {
+            // Symmetric 2 + 3 workbench (hides AI polish which has no standalone backend in embedded mode):
+            // Row 0: [剪贴板] [常用语]
+            // Row 1: [单手模式] [数字键盘] [收起键盘]
+            polishCard.isHidden = true
+            let topCards = [clipboardCard, phrasesCard]
+            let topW = max(24, (w - padX * 2 - gapX) / 2)
+            for (col, card) in topCards.enumerated() {
+                card.isHidden = false
+                let x = padX + CGFloat(col) * (topW + gapX)
+                card.frame = CGRect(x: x, y: padTop, width: topW, height: cardH)
+            }
+            let bottomCards = [oneHandedCard, numpadCard, hideCard]
+            let bottomW = max(24, (w - padX * 2 - gapX * 2) / 3)
+            let row1Y = padTop + cardH + gapY
+            for (col, card) in bottomCards.enumerated() {
+                card.isHidden = false
+                let x = padX + CGFloat(col) * (bottomW + gapX)
+                card.frame = CGRect(x: x, y: row1Y, width: bottomW, height: cardH)
+            }
+        } else {
+            polishCard.isHidden = false
+            let cols = DrawerWorkbenchSpec.columns
+            let cardW = max(24, (w - padX * 2 - gapX * CGFloat(cols - 1)) / CGFloat(cols))
+            for (i, card) in orderedCards.enumerated() {
+                let row = i / cols
+                let col = i % cols
+                let x = padX + CGFloat(col) * (cardW + gapX)
+                let y = padTop + CGFloat(row) * (cardH + gapY)
+                card.frame = CGRect(x: x, y: y, width: cardW, height: cardH)
+            }
         }
 
         // 2. Sub-page layout (Hosts & Common Phrases)
