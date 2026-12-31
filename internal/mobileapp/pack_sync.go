@@ -54,6 +54,47 @@ type packSync struct {
 	explicit, retried bool
 	uploadID          uint32
 	pending           []domain.IMELearnEntry
+	lastDomainsRev    string
+	pendingRefresh    bool
+}
+
+func (h *packSync) Refresh(explicit bool) {
+	h.start(h.peer, explicit)
+}
+
+func (h *packSync) syncUserDomains(domainsRev string) {
+	if h.call == nil {
+		return
+	}
+	call := h.call
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), imepack.Idle)
+		defer cancel()
+		_ = call(ctx, "imeSyncUserDomains", map[string]any{"domainsRev": domainsRev}, nil)
+	}()
+}
+
+func (h *packSync) handleUpdated(peer *packLink, m imepack.Message) {
+	if peer == nil || m.Source == "" {
+		return
+	}
+	if h.binding.Source != "" && (m.Source != h.binding.Source || peer.link != h.binding.Link) {
+		return
+	}
+	if h.binding.Link != "" && peer.link != h.binding.Link {
+		return
+	}
+	if m.Rev != "" && m.Rev != h.installed.Rev {
+		if h.id == 0 {
+			h.Refresh(false)
+		} else if h.suppressed != peer {
+			h.pendingRefresh = true
+		}
+	}
+	if m.DomainsRev != "" && m.DomainsRev != h.lastDomainsRev {
+		h.lastDomainsRev = m.DomainsRev
+		h.syncUserDomains(m.DomainsRev)
+	}
 }
 
 func decimal(n uint64) string { return strconv.FormatUint(n, 10) }
@@ -255,6 +296,11 @@ func (h *packSync) finish(m imepack.Message) {
 // leave the batch pending for the next refresh.
 func (h *packSync) synced(info imepack.Message) {
 	h.stop("synced")
+	if h.pendingRefresh {
+		h.pendingRefresh = false
+		h.Refresh(false)
+		return
+	}
 	if info.Code != domain.IMELearnCapability || h.peer.next == ^uint32(0) {
 		return
 	}
@@ -291,6 +337,8 @@ func (h *packSync) handle(j packJob) {
 	case "disconnect":
 		if j.peer == h.peer {
 			h.peer = nil
+			h.lastDomainsRev = ""
+			h.pendingRefresh = false
 			h.stop("")
 		}
 		if j.peer == h.suppressed {
@@ -304,6 +352,10 @@ func (h *packSync) handle(j packJob) {
 	m := j.msg
 	if m.Type == "ime-revoke" && m.ID == 0 && m.Source != "" && m.Source == h.binding.Source && j.peer.link == h.binding.Link {
 		h.remove()
+		return
+	}
+	if m.Type == "ime-updated" && m.ID == 0 {
+		h.handleUpdated(j.peer, m)
 		return
 	}
 	if h.uploadID != 0 && m.ID == h.uploadID {
@@ -400,7 +452,16 @@ func (remote *app) runPacks() {
 			}
 			return mygo.Secrets.Set(key, data)
 		},
-		status: func(s string) { remote.window.Update(func() { remote.packStatus = s; remote.refresh() }) },
+		status: func(s string) {
+			remote.window.Update(func() {
+				prev := remote.packStatus
+				remote.packStatus = s
+				if (s == "synced" && prev != "synced") || (s == "" && prev != "") {
+					remote.refreshDictStatus()
+				}
+				remote.refresh()
+			})
+		},
 	}
 	raw, err := mygo.Secrets.Get(key)
 	if err == nil {

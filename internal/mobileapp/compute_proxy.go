@@ -10,14 +10,21 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 const (
 	// Match Mac phonemic limit safely below WebRTC DataChannel SCTP max message size.
-	computeProxyRawChunkBytes = 24 << 10
-	computeProxyMaxAudioBytes = 15 << 20
-	computeProxyTimeout       = 85 * time.Second
+	computeProxyRawChunkBytes    = 24 << 10
+	computeProxyMaxAudioBytes    = 15 << 20
+	computeProxyTimeout          = 85 * time.Second
+	imePredictProxyTimeout       = 1500 * time.Millisecond
+	imePredictProxyMaxConcurrent = 2
 )
+
+func shouldNoteVoiceActivityForProxyOp(op string) bool {
+	return op != "cancel" && op != "ime_predict"
+}
 
 type computeProxyEvent struct {
 	Type    string `json:"type"`
@@ -29,29 +36,36 @@ type computeProxyEvent struct {
 }
 
 type computeProxyResult struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	OK        bool   `json:"ok"`
-	Text      string `json:"text,omitempty"`
-	RawText   string `json:"rawText,omitempty"`
-	AIModel   string `json:"aiModel,omitempty"`
-	Polished  bool   `json:"polished,omitempty"`
-	Error     string `json:"error,omitempty"`
-	ElapsedMS int64  `json:"elapsedMs,omitempty"`
+	Type       string                       `json:"type"`
+	ID         string                       `json:"id"`
+	OK         bool                         `json:"ok"`
+	Text       string                       `json:"text,omitempty"`
+	RawText    string                       `json:"rawText,omitempty"`
+	AIModel    string                       `json:"aiModel,omitempty"`
+	Polished   bool                         `json:"polished,omitempty"`
+	Candidates []domain.IMEPredictCandidate `json:"candidates,omitempty"`
+	LatencyMS  int64                        `json:"latencyMs,omitempty"`
+	Error      string                       `json:"error,omitempty"`
+	ElapsedMS  int64                        `json:"elapsedMs,omitempty"`
 }
 
 type computeProxyNativeRequest struct {
-	ID         string `json:"id"`
-	Op         string `json:"op"` // "polish", "dictate", "cancel"
-	Text       string `json:"text,omitempty"`
-	AudioPath  string `json:"audioPath,omitempty"`
-	AudioB64   string `json:"audio,omitempty"`
-	Format     string `json:"format,omitempty"`
-	Scene      string `json:"scene,omitempty"`
-	AppName    string `json:"appName,omitempty"`
-	DeviceName  string `json:"deviceName,omitempty"`
-	SkipPolish  bool   `json:"skipPolish,omitempty"`
-	PolishStyle string `json:"polishStyle,omitempty"`
+	ID             string   `json:"id"`
+	Op             string   `json:"op"` // "polish", "dictate", "ime_predict", "cancel"
+	Text           string   `json:"text,omitempty"`
+	AudioPath      string   `json:"audioPath,omitempty"`
+	AudioB64       string   `json:"audio,omitempty"`
+	Format         string   `json:"format,omitempty"`
+	Scene          string   `json:"scene,omitempty"`
+	AppName        string   `json:"appName,omitempty"`
+	DeviceName     string   `json:"deviceName,omitempty"`
+	SkipPolish     bool     `json:"skipPolish,omitempty"`
+	PolishStyle    string   `json:"polishStyle,omitempty"`
+	RawPinyin      string   `json:"rawPinyin,omitempty"`
+	SelectedPrefix string   `json:"selectedPrefix,omitempty"`
+	TopLocal       []string `json:"topLocal,omitempty"`
+	ContextBefore  string   `json:"contextBefore,omitempty"`
+	HostID         string   `json:"hostId,omitempty"`
 }
 
 type computeProxyWaiter struct {
@@ -60,8 +74,27 @@ type computeProxyWaiter struct {
 }
 
 type computeProxyClient struct {
-	mu      sync.Mutex
-	waiters map[string]*computeProxyWaiter
+	mu              sync.Mutex
+	waiters         map[string]*computeProxyWaiter
+	predictInFlight int
+}
+
+func (c *computeProxyClient) tryAcquirePredict() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.predictInFlight >= imePredictProxyMaxConcurrent {
+		return false
+	}
+	c.predictInFlight++
+	return true
+}
+
+func (c *computeProxyClient) releasePredict() {
+	c.mu.Lock()
+	if c.predictInFlight > 0 {
+		c.predictInFlight--
+	}
+	c.mu.Unlock()
 }
 
 func (c *computeProxyClient) register(id string, onEvent func(computeProxyEvent)) chan computeProxyResult {
@@ -156,6 +189,40 @@ func sendComputeProxyFrames(send func(string) error, req computeProxyNativeReque
 			return err
 		}
 		return send(string(data))
+	case "ime_predict":
+		predictReq := domain.IMEPredictRequest{
+			RawPinyin:      req.RawPinyin,
+			SelectedPrefix: req.SelectedPrefix,
+			TopLocal:       req.TopLocal,
+			ContextBefore:  req.ContextBefore,
+			HostID:         req.HostID,
+		}
+		if err := domain.ValidateAndNormalizeIMEPredictRequest(&predictReq); err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"type":      "compute-proxy",
+			"id":        req.ID,
+			"op":        "ime_predict",
+			"rawPinyin": predictReq.RawPinyin,
+		}
+		if predictReq.SelectedPrefix != "" {
+			payload["selectedPrefix"] = predictReq.SelectedPrefix
+		}
+		if len(predictReq.TopLocal) > 0 {
+			payload["topLocal"] = predictReq.TopLocal
+		}
+		if predictReq.ContextBefore != "" {
+			payload["contextBefore"] = predictReq.ContextBefore
+		}
+		if predictReq.HostID != "" {
+			payload["hostId"] = predictReq.HostID
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		return send(string(data))
 	case "dictate":
 		if len(audio) == 0 {
 			return errors.New("empty audio")
@@ -228,6 +295,14 @@ func (remote *app) runComputeProxyRequest(
 		return
 	}
 
+	if req.Op == "ime_predict" {
+		if !peer.proxy.tryAcquirePredict() {
+			sendErr("too_many_requests")
+			return
+		}
+		defer peer.proxy.releasePredict()
+	}
+
 	var audio []byte
 	if req.Op == "dictate" {
 		switch {
@@ -282,18 +357,26 @@ func (remote *app) runComputeProxyRequest(
 	defer peer.proxy.unregister(req.ID)
 
 	if err := sendComputeProxyFrames(peer.sendRawControl, req, audio); err != nil {
+		if errors.Is(err, domain.ErrInvalidConfig) {
+			sendErr("invalid_request")
+			return
+		}
 		sendErr("send_failed")
 		return
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, computeProxyTimeout)
+	timeout := computeProxyTimeout
+	if req.Op == "ime_predict" {
+		timeout = imePredictProxyTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	select {
 	case res := <-resCh:
 		if emit == nil {
 			return
 		}
-		emit(map[string]any{
+		payload := map[string]any{
 			"type":      "result",
 			"id":        req.ID,
 			"ok":        res.OK,
@@ -303,7 +386,14 @@ func (remote *app) runComputeProxyRequest(
 			"polished":  res.Polished,
 			"error":     res.Error,
 			"elapsedMs": res.ElapsedMS,
-		})
+		}
+		if len(res.Candidates) > 0 {
+			payload["candidates"] = res.Candidates
+		}
+		if res.LatencyMS > 0 {
+			payload["latencyMs"] = res.LatencyMS
+		}
+		emit(payload)
 	case <-waitCtx.Done():
 		_ = sendComputeProxyFrames(peer.sendRawControl, computeProxyNativeRequest{ID: req.ID, Op: "cancel"}, nil)
 		sendErr("timeout")

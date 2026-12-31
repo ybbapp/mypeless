@@ -223,7 +223,10 @@ func (config *imeConfig) identify() error {
 func (remote *app) syncIMEPrefs() {
 	height := normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
 	remote.prefs.KeyboardHeight = height
-	payload := map[string]any{"keyboardHeight": height}
+	payload := map[string]any{
+		"keyboardHeight":     height,
+		"aiCandidateEnabled": remote.prefs.AICandidateEnabled,
+	}
 	if remote.ime.savePrefs != nil {
 		remote.ime.savePrefs(payload)
 		return
@@ -472,6 +475,7 @@ func (remote *app) testIME(config imeConfig) {
 }
 
 func (remote *app) refreshNativeStatus() {
+	remote.refreshDictStatus()
 	if remote.window == nil {
 		return
 	}
@@ -688,43 +692,8 @@ func (remote *app) imeSettings() {
 		remote.keyboardHeightPicker(th)
 	})
 
-	// Card 2: 个人拼音词库
-	settingsCard(th, func() {
-		ui.Text("个人拼音词库").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
-		ui.Text("连接电脑后自动同步个人常用词到系统键盘，仅保存在本机。").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
-		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-			if remote.peer != nil && remote.peer.pack != nil && remote.hasControl() {
-				button("立即同步", func() { remote.packRefresh(true) }).Style(
-					s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
-					s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText),
-				)
-			}
-			button("清除个人词库", func() { remote.packJob(packJob{op: "remove"}) }).Style(
-				s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
-				s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.DangerText),
-			)
-		})
-		if remote.packStatus != "" {
-			msg, tone := imePackStatusMessage(remote.packStatus)
-			fg, bg, border := th.TextMuted, ctrlBg, th.BorderSubtle
-			switch tone {
-			case "success":
-				fg, bg, border = th.SuccessText, th.SuccessSoft, th.Success.Alpha(0.28)
-			case "pending":
-				fg, bg, border = th.AccentText, th.AccentSoft, th.Accent.Alpha(0.28)
-			case "warning":
-				fg, bg, border = th.WarningText, th.WarningSoft, th.Warning.Alpha(0.28)
-			case "danger":
-				fg, bg, border = th.DangerText, th.DangerSoft, th.Danger.Alpha(0.30)
-			}
-			ui.Box().Style(
-				s.Width(s.Fill), s.Padding(9, 12), s.Radius(radiusControl),
-				s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.NoShrink(true),
-			).Children(func() {
-				ui.Text(msg).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(fg), s.LineHeight(1.35))
-			})
-		}
-	})
+	// Card 2: 拼音词库 (Unified Pinyin Dictionary + AI Sentence Candidate)
+	remote.pinyinDictionaryCard(th, ctrlBg)
 
 	// Card 3: 输入法算力主机
 	settingsCard(th, func() {

@@ -342,3 +342,141 @@ func TestIMELearnAck(t *testing.T) {
 		t.Fatal(marks)
 	}
 }
+
+func TestIMEUpdatedLivePushAndIdempotency(t *testing.T) {
+	data1, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack1, err := imepack.Parse(data1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data2, err := imepack.Encode(true, 2, pack1.Words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	sha1 := hex.EncodeToString(data1[64:96])
+	sha2 := hex.EncodeToString(data2[64:96])
+
+	state := packState{Source: source, Epoch: "1", Rev: "1", SHA: sha1, Base: 1}
+	domainSyncs := make(chan string, 8)
+	var sentMsgs []imepack.Message
+	var status string
+
+	h := packSync{
+		binding:   packBinding{Link: "A", Source: source, Epoch: 1},
+		installed: state,
+		save:      func(packBinding) error { return nil },
+		status:    func(s string) { status = s },
+		call: func(_ context.Context, method string, in, out any) error {
+			args := in.(map[string]any)
+			switch method {
+			case "imePackState":
+				*out.(*packState) = state
+			case "applyIMEPack":
+				if args["op"] == "install" {
+					state.Rev = args["rev"].(string)
+					state.SHA = args["sha"].(string)
+					state.Base = 1
+				}
+			case "imeSyncUserDomains":
+				domainSyncs <- args["domainsRev"].(string)
+			default:
+				t.Errorf("unexpected native call: %s", method)
+			}
+			return nil
+		},
+	}
+
+	peerA := &packLink{link: "A", send: func(raw string) error {
+		var m imepack.Message
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return err
+		}
+		sentMsgs = append(sentMsgs, m)
+		return nil
+	}}
+	peerB := &packLink{link: "B", send: func(string) error { return nil }}
+	h.peer = peerA
+
+	// 1. Wire parsing via packMessage recognizes ime-updated (id: 0) with domainsRev.
+	job, ok := packMessage([]byte(`{"type":"ime-updated","id":0,"source":"`+source+`","rev":"2","domainsRev":"u-rev-1"}`), true)
+	if !ok || job.msg.Type != "ime-updated" || job.msg.ID != 0 || job.msg.Rev != "2" || job.msg.DomainsRev != "u-rev-1" {
+		t.Fatalf("packMessage failed for ime-updated: ok=%v msg=%+v", ok, job.msg)
+	}
+	job.peer = peerA
+	h.handle(job)
+
+	// Should immediately trigger personal pack refresh (ime-meta) AND non-blocking imeSyncUserDomains.
+	if len(sentMsgs) != 1 || sentMsgs[0].Type != "ime-meta" || status != "syncing" {
+		t.Fatalf("expected immediate ime-meta on rev change: sent=%+v status=%q", sentMsgs, status)
+	}
+	select {
+	case rev := <-domainSyncs:
+		if rev != "u-rev-1" {
+			t.Fatalf("expected domainsRev u-rev-1, got %q", rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected non-blocking imeSyncUserDomains native call")
+	}
+
+	// Complete rev 2 installation.
+	info2 := imepack.Message{Type: "ime-info", ID: h.id, Source: source, Rev: "2", Base: 1, Format: 1, SHA: sha2, Bytes: len(data2)}
+	h.handle(packJob{peer: peerA, msg: info2})
+	frameJob, ok := packMessage(imepack.Frame(h.id, 0, data2), false)
+	if !ok {
+		t.Fatal("frame")
+	}
+	frameJob.peer = peerA
+	h.handle(frameJob)
+	h.handle(packJob{peer: peerA, msg: imepack.Message{Type: "ime-end", ID: h.id, Bytes: len(data2), SHA: sha2}})
+	if status != "synced" || h.installed.Rev != "2" {
+		t.Fatalf("expected rev 2 synced: status=%q installed=%+v", status, h.installed)
+	}
+
+	// 2. Idempotency: duplicate ime-updated with unchanged rev & domainsRev is a complete no-op.
+	sentBefore := len(sentMsgs)
+	h.handle(packJob{peer: peerA, msg: imepack.Message{Type: "ime-updated", ID: 0, Source: source, Rev: "2", DomainsRev: "u-rev-1"}})
+	if len(sentMsgs) != sentBefore || h.id != 0 {
+		t.Fatalf("unchanged rev should not trigger refresh: sentBefore=%d sentNow=%d id=%d", sentBefore, len(sentMsgs), h.id)
+	}
+	select {
+	case rev := <-domainSyncs:
+		t.Fatalf("unchanged domainsRev should not trigger imeSyncUserDomains, got %q", rev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 3. Domain-only update (rev unchanged, domainsRev changed) calls imeSyncUserDomains without ime-meta.
+	h.handle(packJob{peer: peerA, msg: imepack.Message{Type: "ime-updated", ID: 0, Source: source, Rev: "2", DomainsRev: "u-rev-2"}})
+	if len(sentMsgs) != sentBefore || h.id != 0 {
+		t.Fatalf("domain-only push should not trigger ime-meta: sent=%d id=%d", len(sentMsgs), h.id)
+	}
+	select {
+	case rev := <-domainSyncs:
+		if rev != "u-rev-2" {
+			t.Fatalf("expected domainsRev u-rev-2, got %q", rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected imeSyncUserDomains for u-rev-2")
+	}
+
+	// 4. Foreign source or wrong peer is strictly ignored.
+	h.handle(packJob{peer: peerA, msg: imepack.Message{Type: "ime-updated", ID: 0, Source: strings.Repeat("cd", 16), Rev: "3", DomainsRev: "u-rev-3"}})
+	h.handle(packJob{peer: peerB, msg: imepack.Message{Type: "ime-updated", ID: 0, Source: source, Rev: "3", DomainsRev: "u-rev-3"}})
+	if len(sentMsgs) != sentBefore || h.id != 0 {
+		t.Fatalf("foreign ime-updated should be ignored: sent=%d id=%d", len(sentMsgs), h.id)
+	}
+	select {
+	case rev := <-domainSyncs:
+		t.Fatalf("foreign ime-updated should not call imeSyncUserDomains, got %q", rev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 5. Disconnect resets lastDomainsRev so reconnecting can sync fresh domain state.
+	h.handle(packJob{op: "disconnect", peer: peerA})
+	if h.lastDomainsRev != "" {
+		t.Fatalf("expected lastDomainsRev cleared on disconnect, got %q", h.lastDomainsRev)
+	}
+}

@@ -247,12 +247,12 @@ func TestMobileSettingsAndroidCopyLayoutAndSemantics(t *testing.T) {
 		t.Fatalf("expected openKeyboardSettings(true) on 切换输入法")
 	}
 
-	// 3. Personal pinyin dictionary Chinese copy & anti-overlap bounds regression check.
-	dictTitle := view.bounds("个人拼音词库")
-	removeBtn := view.bounds("清除个人词库")
+	// 3. Pinyin dictionary Chinese copy & anti-overlap bounds regression check.
+	dictTitle := view.bounds("拼音词库")
+	syncBtn := view.bounds("立即同步")
 	hostTitle := view.bounds("输入法算力主机")
-	if removeBtn.H < 36 || removeBtn.Y < dictTitle.Y+dictTitle.H || removeBtn.Y+removeBtn.H > hostTitle.Y {
-		t.Fatalf("personal dictionary button overlapped adjacent section: dict=%+v remove=%+v host=%+v", dictTitle, removeBtn, hostTitle)
+	if syncBtn.H < 36 || syncBtn.Y < dictTitle.Y+dictTitle.H || syncBtn.Y+syncBtn.H > hostTitle.Y {
+		t.Fatalf("pinyin dictionary button overlapped adjacent section: dict=%+v sync=%+v host=%+v", dictTitle, syncBtn, hostTitle)
 	}
 
 	// 4. Platform formatting (macOS / Windows / Linux) & empty IP copy without dangling separator.
@@ -312,8 +312,7 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 	if view.HasText("词库校验码") || view.HasText("8429-1735") || view.HasText("核对并同步电脑词库") {
 		t.Fatalf("obsolete verification code UI still visible: %v", view.Texts())
 	}
-	view.bounds("个人拼音词库")
-	view.bounds("连接电脑后自动同步个人常用词到系统键盘，仅保存在本机。")
+	view.bounds("拼音词库")
 	view.bounds("已同步电脑个人词库")
 
 	syncBtn := view.bounds("立即同步")
@@ -332,6 +331,9 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 		t.Fatal("clicking 立即同步 did not enqueue select job")
 	}
 
+	view.remote.dictStatus.Syncing = false
+	view.remote.refresh()
+	view.Frame()
 	view.click("清除个人词库")
 	select {
 	case job := <-jobs:
@@ -343,7 +345,7 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 	}
 
 	for status, want := range map[string]string{
-		"syncing": "正在同步个人词库…",
+		"syncing": "同步中…",
 		"failed":  "同步失败，请稍后重试",
 		"denied":  "请升级电脑端后重试",
 	} {
@@ -356,14 +358,16 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 		}
 	}
 
-	// Without control, 立即同步 is hidden while 清除个人词库 stays available.
+	// Without control, 立即同步 stays available (for base pack sync), while 清除个人词库 hides when personal count & pack status are empty.
 	view.remote.control = event{Type: "control-state", IsController: false}
+	view.remote.packStatus = ""
+	view.remote.dictStatus.PersonalCount = 0
 	view.remote.refresh()
 	view.Frame()
-	if view.HasText("立即同步") {
-		t.Fatalf("立即同步 should be hidden without control: %v", view.Texts())
+	view.bounds("立即同步")
+	if view.HasText("清除个人词库") {
+		t.Fatalf("清除个人词库 should be hidden when personalCount == 0 && packStatus == \"\": %v", view.Texts())
 	}
-	view.bounds("清除个人词库")
 }
 
 func TestKeyboardHeightPreferenceAndPicker(t *testing.T) {
@@ -413,7 +417,7 @@ func TestKeyboardHeightPreferenceAndPicker(t *testing.T) {
 	view.Frame()
 	titleRect := view.bounds("键盘高度")
 	view.bounds("标准 · 默认")
-	dictTitle := view.bounds("个人拼音词库")
+	dictTitle := view.bounds("拼音词库")
 	if titleRect.Y+titleRect.H >= dictTitle.Y {
 		t.Fatalf("keyboard height picker overlapped next card: title=%+v dict=%+v", titleRect, dictTitle)
 	}
