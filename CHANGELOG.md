@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.3.217] - 2026-12-31
+
+- **移除 App 内置输入多余语音按钮**：移除 App 内置输入栏及 iPad 全屏内置键盘态的多余语音按钮，精简输入区域操作路径。
+- **双端内置键盘对齐独立系统键盘**：iOS 与 Android 内置键盘全面复用 `TopStripView`/`TopStrip`（`embeddedMode` 隐藏重复主机状态点，保留左工具抽屉按钮、右薄荷绿「语音输入」胶囊与触控板提示条）及工作台抽屉（剪贴板/常用语/单手模式/数字键盘/收起键盘），点击语音胶囊通过 `voiceStart` 一键进入原生语音输入。
+
 ## [0.3.216] - 2026-12-31
 
 - **Mac 远控 ASCII 直注绕过中文输入法**：`typeRemoteText` 对普通可打印 ASCII 切为 `virtualKey=0 + CGEventKeyboardSetUnicodeString`，避免被 Mac 中文/搜狗/微信输入法拦截，同时严格保留锁屏、安全密码输入框与修饰键组合的硬件虚拟键码路径。
