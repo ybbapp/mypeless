@@ -8,20 +8,28 @@ import android.system.Os
 import android.util.Patterns
 import java.io.File
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Background silent syncer for full IME base dictionary packs (`base-zh`, `base-en`, `assoc-zh`).
+ * Background silent syncer for full IME base dictionary packs (`base-zh`, `base-en`, `assoc-zh`),
+ * optional `lm-zh.pack` (`MLM1`), and LAN user-imported domain packs (`user-*.pack`).
  *
  * Priority:
- * 1. Paired PC over LAN HTTP (`/api/compute/ime/packs/manifest`, Bearer auth).
- * 2. Cloud release fallback ONLY when no full pack is installed yet and active network is unmetered.
+ * 1. Paired PC over LAN HTTP (`/api/compute/ime/packs/manifest` + `/api/compute/ime/domains/manifest`, Bearer auth).
+ * 2. Cloud release fallback ONLY when no full pack is installed yet OR `lm-zh.pack` is missing,
+ *    and active network is unmetered:
+ *    - Primary: `https://github.com/ybbapp/mypeless/releases/download/ime-packs-latest/`
+ *    - Fallback: `https://github.com/ybbapp/mypeless/releases/latest/download/`
  */
 internal object IMEBasePackSyncer {
-    const val CLOUD_BASE_URL = "https://github.com/ybbapp/mypeless/releases/latest/download/"
-    const val CLOUD_MANIFEST_URL = "${CLOUD_BASE_URL}ime-base-manifest.json"
+    const val CLOUD_PRIMARY_BASE_URL = "https://github.com/ybbapp/mypeless/releases/download/ime-packs-latest/"
+    const val CLOUD_FALLBACK_BASE_URL = "https://github.com/ybbapp/mypeless/releases/latest/download/"
+    const val CLOUD_BASE_URL = CLOUD_PRIMARY_BASE_URL
+    const val CLOUD_MANIFEST_URL = "${CLOUD_PRIMARY_BASE_URL}ime-base-manifest.json"
+    const val CLOUD_FALLBACK_MANIFEST_URL = "${CLOUD_FALLBACK_BASE_URL}ime-base-manifest.json"
 
     private const val FAILURE_COOLDOWN_MS = 5L * 60L * 1000L
     private const val LAN_CONNECT_TIMEOUT_MS = 3000
@@ -50,43 +58,52 @@ internal object IMEBasePackSyncer {
         val sameSubnet: Boolean
     )
 
+    fun isRunning(): Boolean = running.get()
+
     fun triggerSync(
         context: Context,
         allowCloudFallback: Boolean = true,
         force: Boolean = false,
-        onUpdated: (() -> Unit)? = null
+        onUpdated: (() -> Unit)? = null,
+        onComplete: ((BasePackSyncResult) -> Unit)? = null
     ) {
         val appContext = context.applicationContext ?: context
         val now = SystemClock.elapsedRealtime()
-        if (!force && lastFailureElapsedMs > 0L && (now - lastFailureElapsedMs) < FAILURE_COOLDOWN_MS) {
+        if (force) {
+            lastFailureElapsedMs = 0L
+        } else if (lastFailureElapsedMs > 0L && (now - lastFailureElapsedMs) < FAILURE_COOLDOWN_MS) {
+            onComplete?.invoke(BasePackSyncResult.FAILED)
             return
         }
-        if (!running.compareAndSet(false, true)) return
+        if (!running.compareAndSet(false, true)) {
+            onComplete?.invoke(BasePackSyncResult.UP_TO_DATE)
+            return
+        }
         runCatching {
             executor.execute {
-                var succeeded = false
-                var updated = false
+                var result = BasePackSyncResult.FAILED
                 try {
-                    val result = runSync(appContext, allowCloudFallback)
-                    succeeded = result != BasePackSyncResult.FAILED
-                    updated = result == BasePackSyncResult.UPDATED
-                    if (succeeded) {
+                    result = runSync(appContext, allowCloudFallback)
+                    if (result != BasePackSyncResult.FAILED) {
                         lastFailureElapsedMs = 0L
                     } else {
                         lastFailureElapsedMs = SystemClock.elapsedRealtime()
                     }
                 } catch (_: Throwable) {
                     lastFailureElapsedMs = SystemClock.elapsedRealtime()
+                    result = BasePackSyncResult.FAILED
                 } finally {
                     running.set(false)
                 }
-                if (updated) {
+                if (result == BasePackSyncResult.UPDATED) {
                     SharedPinyinEngine.notifyBasePacksUpdated()
                     onUpdated?.invoke()
                 }
+                onComplete?.invoke(result)
             }
         }.onFailure {
             running.set(false)
+            onComplete?.invoke(BasePackSyncResult.FAILED)
         }
     }
 
@@ -102,15 +119,14 @@ internal object IMEBasePackSyncer {
         if (!running.compareAndSet(false, true)) return
         runCatching {
             executor.execute {
-                var updated = false
+                var result = BasePackSyncResult.UP_TO_DATE
                 try {
                     val store = IMEPackStore(File(appContext.noBackupFilesDir, "ime"), Os::rename)
-                    if (store.installedBaseManifest() != null) {
+                    if (store.installedBaseManifest() != null && store.isLmInstalled()) {
                         lastFailureElapsedMs = 0L
                         return@execute
                     }
-                    val result = runSync(appContext, allowCloudFallback = true)
-                    updated = result == BasePackSyncResult.UPDATED
+                    result = runSync(appContext, allowCloudFallback = true)
                     if (result != BasePackSyncResult.FAILED) {
                         lastFailureElapsedMs = 0L
                     } else {
@@ -118,10 +134,11 @@ internal object IMEBasePackSyncer {
                     }
                 } catch (_: Throwable) {
                     lastFailureElapsedMs = SystemClock.elapsedRealtime()
+                    result = BasePackSyncResult.FAILED
                 } finally {
                     running.set(false)
                 }
-                if (updated) {
+                if (result == BasePackSyncResult.UPDATED) {
                     SharedPinyinEngine.notifyBasePacksUpdated()
                     onUpdated?.invoke()
                 }
@@ -131,13 +148,48 @@ internal object IMEBasePackSyncer {
         }
     }
 
-    private fun runSync(appContext: Context, allowCloudFallback: Boolean): BasePackSyncResult {
+    /**
+     * Synchronously syncs LAN user-imported domain packs (`user-*.pack`) from the best reachable
+     * paired desktop host. Returns [BasePackSyncResult.UPDATED] if packs changed (and invalidates
+     * [SharedPinyinEngine] immediately).
+     */
+    fun syncUserDomainsNow(context: Context): BasePackSyncResult {
+        val appContext = context.applicationContext ?: context
         val store = IMEPackStore(File(appContext.noBackupFilesDir, "ime"), Os::rename)
         val lanCandidates = readLanCandidates(appContext)
         for (candidate in lanCandidates) {
             val host = formatHost(candidate.ip)
+            val manifestUrl = "http://$host:${candidate.port}${IMEPackStore.USER_DOMAIN_API_PREFIX}manifest"
+            val res = BasePackHttpClient.syncUserDomains(
+                manifestUrl = manifestUrl,
+                packUrlFor = { entry -> "http://$host:${candidate.port}${entry.path}" },
+                store = store,
+                bearerToken = candidate.token,
+                connectTimeoutMs = LAN_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = LAN_READ_TIMEOUT_MS,
+                packReadTimeoutMs = LAN_PACK_READ_TIMEOUT_MS
+            )
+            if (res != BasePackSyncResult.FAILED) {
+                if (res == BasePackSyncResult.UPDATED) {
+                    SharedPinyinEngine.notifyBasePacksUpdated()
+                }
+                return res
+            }
+        }
+        return BasePackSyncResult.FAILED
+    }
+
+    private fun runSync(appContext: Context, allowCloudFallback: Boolean): BasePackSyncResult {
+        val store = IMEPackStore(File(appContext.noBackupFilesDir, "ime"), Os::rename)
+        val prevMeta = store.readSyncMeta()
+        val lanCandidates = readLanCandidates(appContext)
+        var lanErrorCode = "offline"
+        var domainsUpdated = false
+
+        for (candidate in lanCandidates) {
+            val host = formatHost(candidate.ip)
             val manifestUrl = "http://$host:${candidate.port}${IMEPackStore.BASE_PACK_API_PREFIX}manifest"
-            val manifestResp = runCatching {
+            val manifestAttempt = runCatching {
                 BasePackHttpClient.fetchManifest(
                     url = manifestUrl,
                     bearerToken = candidate.token,
@@ -145,8 +197,18 @@ internal object IMEBasePackSyncer {
                     readTimeoutMs = LAN_READ_TIMEOUT_MS,
                     followRedirects = false
                 )
-            }.getOrNull() ?: continue
-            val result = BasePackHttpClient.syncPacks(
+            }
+            val manifestResp = manifestAttempt.getOrNull()
+            if (manifestResp == null) {
+                val err = manifestAttempt.exceptionOrNull()
+                if (err is SocketTimeoutException) {
+                    lanErrorCode = "timeout"
+                } else if (err?.message?.contains("HTTP 503") == true) {
+                    lanErrorCode = "server_unavailable"
+                }
+                continue
+            }
+            val outcome = BasePackHttpClient.syncPacksDetailed(
                 manifestResponse = manifestResp,
                 store = store,
                 packUrlFor = { entry -> "http://$host:${candidate.port}${entry.path}" },
@@ -155,33 +217,116 @@ internal object IMEBasePackSyncer {
                 readTimeoutMs = LAN_PACK_READ_TIMEOUT_MS,
                 followRedirects = false
             )
-            if (result != BasePackSyncResult.FAILED) return result
+            // Also sync LAN user-imported domain packs from this reachable host.
+            val domainRes = BasePackHttpClient.syncUserDomains(
+                manifestUrl = "http://$host:${candidate.port}${IMEPackStore.USER_DOMAIN_API_PREFIX}manifest",
+                packUrlFor = { entry -> "http://$host:${candidate.port}${entry.path}" },
+                store = store,
+                bearerToken = candidate.token,
+                connectTimeoutMs = LAN_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = LAN_READ_TIMEOUT_MS,
+                packReadTimeoutMs = LAN_PACK_READ_TIMEOUT_MS
+            )
+            if (domainRes == BasePackSyncResult.UPDATED) {
+                domainsUpdated = true
+            }
+            if (outcome.result != BasePackSyncResult.FAILED) {
+                runCatching {
+                    store.writeSyncMeta(
+                        DictSyncMeta(
+                            lastSyncAt = System.currentTimeMillis(),
+                            lastSyncSource = "lan",
+                            lastError = ""
+                        )
+                    )
+                }
+                return if (outcome.result == BasePackSyncResult.UPDATED || domainsUpdated) {
+                    BasePackSyncResult.UPDATED
+                } else {
+                    BasePackSyncResult.UP_TO_DATE
+                }
+            }
+            lanErrorCode = "verify_failed"
         }
 
-        if (!allowCloudFallback) return BasePackSyncResult.FAILED
-        if (store.installedBaseManifest() != null) return BasePackSyncResult.UP_TO_DATE
-        if (!isUnmeteredNetwork(appContext)) return BasePackSyncResult.FAILED
+        val hasFullCore = store.installedBaseManifest() != null
+        val hasLm = store.isLmInstalled()
 
-        val cloudManifest = runCatching {
-            BasePackHttpClient.fetchManifest(
-                url = CLOUD_MANIFEST_URL,
+        if (!allowCloudFallback) {
+            recordFailureMeta(store, prevMeta, if (hasFullCore) "" else lanErrorCode)
+            return if (domainsUpdated) BasePackSyncResult.UPDATED else BasePackSyncResult.FAILED
+        }
+        if (hasFullCore && hasLm) {
+            // Already have full base + lm-zh locally; LAN offline is silent UP_TO_DATE.
+            if (prevMeta.lastError.isNotEmpty()) {
+                runCatching { store.writeSyncMeta(prevMeta.copy(lastError = "")) }
+            }
+            return if (domainsUpdated) BasePackSyncResult.UPDATED else BasePackSyncResult.UP_TO_DATE
+        }
+        if (!isUnmeteredNetwork(appContext)) {
+            recordFailureMeta(store, prevMeta, "metered")
+            return if (domainsUpdated) BasePackSyncResult.UPDATED else BasePackSyncResult.FAILED
+        }
+
+        val cloudEndpoints = listOf(
+            CLOUD_PRIMARY_BASE_URL to CLOUD_MANIFEST_URL,
+            CLOUD_FALLBACK_BASE_URL to CLOUD_FALLBACK_MANIFEST_URL
+        )
+        var cloudErrorCode = "offline"
+        for ((baseUrl, manifestUrl) in cloudEndpoints) {
+            val manifestAttempt = runCatching {
+                BasePackHttpClient.fetchManifest(
+                    url = manifestUrl,
+                    bearerToken = null,
+                    connectTimeoutMs = CLOUD_CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = CLOUD_READ_TIMEOUT_MS,
+                    followRedirects = true
+                )
+            }
+            val cloudManifest = manifestAttempt.getOrNull()
+            if (cloudManifest == null) {
+                if (manifestAttempt.exceptionOrNull() is SocketTimeoutException) {
+                    cloudErrorCode = "timeout"
+                }
+                continue
+            }
+            val outcome = BasePackHttpClient.syncPacksDetailed(
+                manifestResponse = cloudManifest,
+                store = store,
+                packUrlFor = { entry -> "$baseUrl${entry.file}" },
                 bearerToken = null,
                 connectTimeoutMs = CLOUD_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = CLOUD_READ_TIMEOUT_MS,
-                followRedirects = true
+                readTimeoutMs = CLOUD_PACK_READ_TIMEOUT_MS,
+                followRedirects = true,
+                shouldContinue = { isUnmeteredNetwork(appContext) }
             )
-        }.getOrNull() ?: return BasePackSyncResult.FAILED
+            if (outcome.result != BasePackSyncResult.FAILED) {
+                runCatching {
+                    store.writeSyncMeta(
+                        DictSyncMeta(
+                            lastSyncAt = System.currentTimeMillis(),
+                            lastSyncSource = "cloud",
+                            lastError = ""
+                        )
+                    )
+                }
+                return if (outcome.result == BasePackSyncResult.UPDATED || domainsUpdated) {
+                    BasePackSyncResult.UPDATED
+                } else {
+                    BasePackSyncResult.UP_TO_DATE
+                }
+            }
+            cloudErrorCode = if (!isUnmeteredNetwork(appContext)) "metered" else "failed"
+        }
 
-        return BasePackHttpClient.syncPacks(
-            manifestResponse = cloudManifest,
-            store = store,
-            packUrlFor = { entry -> "$CLOUD_BASE_URL${entry.file}" },
-            bearerToken = null,
-            connectTimeoutMs = CLOUD_CONNECT_TIMEOUT_MS,
-            readTimeoutMs = CLOUD_PACK_READ_TIMEOUT_MS,
-            followRedirects = true,
-            shouldContinue = { isUnmeteredNetwork(appContext) }
-        )
+        recordFailureMeta(store, prevMeta, if (hasFullCore) "" else cloudErrorCode)
+        return if (domainsUpdated) BasePackSyncResult.UPDATED else BasePackSyncResult.FAILED
+    }
+
+    private fun recordFailureMeta(store: IMEPackStore, prev: DictSyncMeta, errorCode: String) {
+        runCatching {
+            store.writeSyncMeta(prev.copy(lastError = errorCode))
+        }
     }
 
     private fun readLanCandidates(context: Context): List<LanCandidate> {

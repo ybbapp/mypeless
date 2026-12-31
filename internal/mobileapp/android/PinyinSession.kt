@@ -139,6 +139,27 @@ internal class PinyinSession(
         }
     }
 
+    /**
+     * Injects a private LAN `✦` AI sentence candidate at Slot #2 (index 1) without shifting
+     * Slot #1 (index 0). Validates generation, raw pinyin, composing state, and deduplication.
+     */
+    fun injectAICandidate(ticket: Long, expectedRaw: String, aiText: String): Boolean {
+        if (
+            ticket != generation ||
+            !chinese ||
+            voice ||
+            secure ||
+            !composing ||
+            stale ||
+            raw != expectedRaw
+        ) {
+            return false
+        }
+        val updated = AIPredictPolicy.injectIntoSlot2(choices, aiText, raw.length, ticket) ?: return false
+        choices = updated
+        return true
+    }
+
     fun accept(ticket: Long, values: List<Candidate>) {
         if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) {
             val transformed = when {

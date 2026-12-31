@@ -1833,6 +1833,9 @@ private fun testVoiceInlineEngine() {
 }
 
 fun main(args: Array<String>) {
+    testLanguageModelPackAndViterbi()
+    testOptionalPacksAndUserDomainsAndStatus()
+    testAIPredictControllerAndSlot2AntiFlicker()
     testOovFirstSyllableRecall()
     testPolishStyleContract()
     testVoiceInlineEngine()
@@ -3476,4 +3479,749 @@ private fun testPolishStyleContract() {
     )
 
     println("PolishStyle contract tests passed")
+}
+
+private data class BuildLMUnigram(val text: String, val prob: Double, val bo: Double = 0.0)
+private data class BuildLMBigram(val w1: Int, val w2: Int, val prob: Double, val bo: Double = 0.0)
+private data class BuildLMTrigram(val w1: Int, val w2: Int, val w3: Int, val prob: Double)
+
+private fun quantizeLMProb(v: Double): Short {
+    val scaled = kotlin.math.round(v * 3000.0)
+    return when {
+        scaled < -32767.0 -> (-32767).toShort()
+        scaled > 0.0 -> 0.toShort()
+        else -> scaled.toInt().toShort()
+    }
+}
+
+private fun align4(n: Int): Int = (n + 3) and 3.inv()
+
+private fun ByteArray.rehashMlm1(): ByteArray {
+    fill(0, 64, 96)
+    MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
+    return this
+}
+
+private fun buildMlm1(
+    unigrams: List<BuildLMUnigram>,
+    bigrams: List<BuildLMBigram> = emptyList(),
+    trigrams: List<BuildLMTrigram> = emptyList(),
+    unkProb: Double = 0.0
+): ByteArray {
+    data class UniRec(val orig: Int, val text: String, val probQ: Short, val boQ: Short)
+    val sortedUni = unigrams.mapIndexed { idx, u ->
+        UniRec(idx, u.text, quantizeLMProb(u.prob), quantizeLMProb(u.bo))
+    }.sortedWith { a, b -> compareUTF8(a.text, b.text) }
+    val remap = IntArray(unigrams.size)
+    val pool = ByteArrayOutputStream()
+    val textMeta = ArrayList<Pair<Int, Int>>(sortedUni.size)
+    var minProbQ = Short.MAX_VALUE
+    sortedUni.forEachIndexed { newIdx, u ->
+        remap[u.orig] = newIdx
+        if (u.probQ < minProbQ) minProbQ = u.probQ
+        val b = u.text.encodeToByteArray()
+        textMeta.add(pool.size() to b.size)
+        pool.write(b)
+    }
+    while (pool.size() % 4 != 0) pool.write(0)
+    val unkProbQ = if (unkProb < 0.0) quantizeLMProb(unkProb) else minProbQ
+
+    data class BgRec(val w1: Int, val w2: Int, val probQ: Short, val boQ: Short)
+    val sortedBg = bigrams.map { bg ->
+        BgRec(remap[bg.w1], remap[bg.w2], quantizeLMProb(bg.prob), quantizeLMProb(bg.bo))
+    }.sortedWith(compareBy<BgRec> { it.w1 }.thenBy { it.w2 })
+    val bgStarts = IntArray(sortedUni.size + 1)
+    var bgCur = 0
+    for (w1 in sortedUni.indices) {
+        bgStarts[w1] = bgCur
+        while (bgCur < sortedBg.size && sortedBg[bgCur].w1 == w1) bgCur++
+    }
+    bgStarts[sortedUni.size] = sortedBg.size
+
+    fun findBg(w1: Int, w2: Int): Int {
+        val lo = bgStarts[w1]
+        val hi = bgStarts[w1 + 1]
+        for (i in lo until hi) {
+            if (sortedBg[i].w2 == w2) return i
+        }
+        error("orphan trigram ($w1, $w2)")
+    }
+
+    data class TgRec(val bgIdx: Int, val w3: Int, val probQ: Short)
+    val sortedTg = trigrams.map { tg ->
+        TgRec(findBg(remap[tg.w1], remap[tg.w2]), remap[tg.w3], quantizeLMProb(tg.prob))
+    }.sortedWith(compareBy<TgRec> { it.bgIdx }.thenBy { it.w3 })
+
+    val tpBgIdx = ArrayList<Int>()
+    val tpTgStart = ArrayList<Int>()
+    val tpBoQ = ArrayList<Short>()
+    var tgCur = 0
+    for (bIdx in sortedBg.indices) {
+        val hasTg = tgCur < sortedTg.size && sortedTg[tgCur].bgIdx == bIdx
+        if (sortedBg[bIdx].boQ == 0.toShort() && !hasTg) continue
+        tpBgIdx.add(bIdx)
+        tpTgStart.add(tgCur)
+        tpBoQ.add(sortedBg[bIdx].boQ)
+        while (tgCur < sortedTg.size && sortedTg[tgCur].bgIdx == bIdx) tgCur++
+    }
+    tpTgStart.add(sortedTg.size)
+
+    val vCount = sortedUni.size
+    val bCount = sortedBg.size
+    val pCount = tpBgIdx.size
+    val tCount = sortedTg.size
+    val poolBytes = pool.size()
+    val totalSize = 96 +
+        (vCount + 1) * 16 +
+        poolBytes +
+        bCount * 4 +
+        align4(bCount * 2) +
+        pCount * 4 +
+        (pCount + 1) * 4 +
+        align4(pCount * 2) +
+        tCount * 4 +
+        align4(tCount * 2)
+
+    val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+    buf.put("MLM1".encodeToByteArray())
+    buf.putShort(1)
+    buf.putShort(0)
+    buf.putInt(totalSize)
+    buf.putInt(vCount)
+    buf.putInt(bCount)
+    buf.putInt(pCount)
+    buf.putInt(tCount)
+    buf.putInt(poolBytes)
+    buf.putShort(3000)
+    buf.putShort(unkProbQ)
+    buf.position(96)
+
+    for (i in 0 until vCount) {
+        val (off, len) = textMeta[i]
+        buf.putInt(off).putShort(len.toShort()).putShort(0)
+            .putShort(sortedUni[i].probQ).putShort(sortedUni[i].boQ).putInt(bgStarts[i])
+    }
+    buf.putInt(0).putShort(0).putShort(0).putShort(0).putShort(0).putInt(bCount)
+    buf.put(pool.toByteArray())
+    for (bg in sortedBg) buf.putInt(bg.w2)
+    for (bg in sortedBg) buf.putShort(bg.probQ)
+    if (bCount and 1 == 1) buf.putShort(0)
+    for (idx in tpBgIdx) buf.putInt(idx)
+    for (st in tpTgStart) buf.putInt(st)
+    for (bo in tpBoQ) buf.putShort(bo)
+    if (pCount and 1 == 1) buf.putShort(0)
+    for (tg in sortedTg) buf.putInt(tg.w3)
+    for (tg in sortedTg) buf.putShort(tg.probQ)
+    if (tCount and 1 == 1) buf.putShort(0)
+    check(buf.position() == totalSize)
+    return buf.array().rehashMlm1()
+}
+
+private fun testLanguageModelPackAndViterbi() {
+    // 1. Exact golden vectors matching Go internal/imepack/lm_test.go TestMLM1GoldenRoundTripAndFormulas
+    val raw = buildMlm1(
+        unkProb = -6.272,
+        unigrams = listOf(
+            BuildLMUnigram("真好", -3.2, -0.1), // orig 0
+            BuildLMUnigram("今天", -2.0, -0.4), // orig 1
+            BuildLMUnigram("天气", -2.5, -0.3), // orig 2
+            BuildLMUnigram("真号", -4.0, 0.0),  // orig 3
+            BuildLMUnigram("下雨", -3.5, -0.2)  // orig 4
+        ),
+        bigrams = listOf(
+            BuildLMBigram(1, 2, -1.0, -0.5),
+            BuildLMBigram(2, 0, -1.5, 0.0),
+            BuildLMBigram(2, 3, -3.8, -0.1),
+            BuildLMBigram(1, 4, -2.5, -0.25)
+        ),
+        trigrams = listOf(
+            BuildLMTrigram(1, 2, 0, -0.3)
+        )
+    )
+
+    val tmpFile = Files.createTempFile("lm-golden", ".pack").toFile()
+    try {
+        tmpFile.writeBytes(raw)
+        val lm = LanguageModelPack.open(tmpFile)
+        check(lm.unigramCount == 5 && lm.bigramCount == 4 && lm.tgParentCount == 3 && lm.trigramCount == 1)
+        check(lm.probScale == 3000.toShort() && lm.unkProbQ == (-18816).toShort())
+
+        val wToday = lm.wordID("今天")
+        val wWeather = lm.wordID("天气")
+        val wGood = lm.wordID("真好")
+        val wBad = lm.wordID("真号")
+        val wRain = lm.wordID("下雨")
+        check(wToday >= 0 && lm.wordText(wToday) == "今天")
+        check(wWeather >= 0 && wGood >= 0 && wBad >= 0 && wRain >= 0)
+        check(lm.wordID("不存在") == -1 && lm.wordID("") == -1)
+
+        // Direct bigram hit & transition boost
+        check(lm.score2Q(wToday, wWeather) == -3000)
+        check(lm.transitionBoost(wToday, wWeather) == 448)
+        // Exact midpoint
+        check(lm.score2Q(wToday, wRain) == -7500)
+        check(lm.transitionBoost(wToday, wRain) == 280)
+        // Katz/KN bigram backoff
+        check(lm.score2Q(wToday, wGood) == -10800)
+        check(lm.transitionBoost(wToday, wGood) == 156)
+        // Trigram direct hit
+        check(lm.score3Q(wToday, wWeather, wGood) == -900)
+        check(lm.trigramDelta(wToday, wWeather, wGood) == 254)
+        // Trigram backoff with non-zero tpBoQ
+        check(lm.score3Q(wToday, wWeather, wBad) == -12900)
+        check(lm.trigramDelta(wToday, wWeather, wBad) == -106)
+        // Mathematical floor division for negative non-exact diff (-300 * 212 / 3000 = -21.2 -> -22)
+        check(lm.trigramDelta(wWeather, wBad, wToday) == -22)
+        // Zero-bo parent (not in tpBgIdx)
+        check(lm.score3Q(wWeather, wGood, wToday) == lm.score2Q(wGood, wToday))
+        check(lm.trigramDelta(wWeather, wGood, wToday) == 0)
+        // Missing bigram backoff
+        check(lm.score3Q(wGood, wWeather, wRain) == lm.score2Q(wWeather, wRain))
+        check(lm.trigramDelta(wGood, wWeather, wRain) == 0)
+        // OOV safety
+        check(lm.transitionBoost(-1, wToday) == 0)
+        check(lm.transitionBoost(99999, wToday) == 0)
+        check(lm.trigramDelta(-1, wToday, wWeather) == 0)
+
+        // O(1) open skips SHA-256 while verifySha=true rejects bit flip in SHA header
+        val badSha = raw.clone()
+        badSha[64] = (badSha[64].toInt() xor 1).toByte()
+        LanguageModelPack(ByteBuffer.wrap(badSha), verifySha = false)
+        rejected { LanguageModelPack(ByteBuffer.wrap(badSha), verifySha = true) }
+
+        // Header & alignment corruption rejection
+        rejected { LanguageModelPack(ByteBuffer.wrap(raw.copyOf(64))) }
+        val badMagic = raw.clone().also { it[0] = 'X'.code.toByte() }.rehashMlm1()
+        rejected { LanguageModelPack(ByteBuffer.wrap(badMagic)) }
+        val badPad = buildMlm1(
+            unigrams = listOf(BuildLMUnigram("a", -1.0), BuildLMUnigram("bb", -1.5)),
+            bigrams = listOf(BuildLMBigram(0, 1, -0.5, -0.2)),
+            trigrams = listOf(BuildLMTrigram(0, 1, 0, -0.1))
+        )
+        LanguageModelPack(ByteBuffer.wrap(badPad), verifySha = true)
+        val corruptedPad = badPad.clone()
+        // bgProbQ pad byte for V=2, poolBytes=4, B=1 is at 96 + 3*16 + 4 + 4 + 2 = 154
+        corruptedPad[154] = 0x55
+        rejected { LanguageModelPack(ByteBuffer.wrap(corruptedPad.rehashMlm1())) }
+
+        // Clamping bounds ([0, 560] and [-256, 384])
+        val clampLm = LanguageModelPack(
+            ByteBuffer.wrap(
+                buildMlm1(
+                    unigrams = listOf(
+                        BuildLMUnigram("a", -6.0, -2.0),
+                        BuildLMUnigram("b", -6.0, -2.0),
+                        BuildLMUnigram("c", -6.0, -2.0)
+                    ),
+                    bigrams = listOf(
+                        BuildLMBigram(0, 1, 0.0, -4.0),
+                        BuildLMBigram(1, 2, -6.0, -0.01)
+                    ),
+                    trigrams = listOf(BuildLMTrigram(0, 1, 2, 0.0))
+                )
+            ),
+            verifySha = true
+        )
+        check(clampLm.transitionBoost(0, 1) == 560)
+        check(clampLm.transitionBoost(1, 2) == 0)
+        check(clampLm.trigramDelta(0, 1, 2) == 384)
+        check(clampLm.trigramDelta(0, 1, 0) == -256)
+
+        // 2. Viterbi 2-gram + inline 3-gram disambiguation
+        val basePack = PinyinPack(
+            ByteBuffer.wrap(
+                buildMpy1(
+                    personal = false,
+                    revision = 1,
+                    inputWords = listOf(
+                        BuildWord("今天", 50_000, listOf("jintian" to "jt")),
+                        BuildWord("天气", 50_000, listOf("tianqi" to "tq")),
+                        BuildWord("真好", 40_000, listOf("zhenhao" to "zh")),
+                        BuildWord("真号", 80_000, listOf("zhenhao" to "zh"))
+                    )
+                )
+            ),
+            personal = false
+        )
+        val withoutLm = PinyinDecoder(basePack, null).decode("jintiantianqizhenhao", 1L).first().text
+        check(withoutLm == "今天天气真号") { "Without LM expected higher-unigram 真号, got $withoutLm" }
+        val withLm = PinyinDecoder(basePack, null, lm = lm).decode("jintiantianqizhenhao", 1L).first().text
+        check(withLm == "今天天气真好") { "With LM expected trigram winner 今天天气真好, got $withLm" }
+
+        // 3. Beam top-2 history preservation per `last` (prev2 context survives convergence on middle word)
+        val beamBase = PinyinPack(
+            ByteBuffer.wrap(
+                buildMpy1(
+                    personal = false,
+                    revision = 1,
+                    inputWords = listOf(
+                        BuildWord("甲", 200_000, listOf("jia" to "j")),
+                        BuildWord("假", 70_000, listOf("jia" to "j")),
+                        BuildWord("中", 50_000, listOf("zhong" to "z")),
+                        BuildWord("尾", 50_000, listOf("wei" to "w"))
+                    )
+                )
+            ),
+            personal = false
+        )
+        val beamLm = LanguageModelPack(
+            ByteBuffer.wrap(
+                buildMlm1(
+                    unigrams = listOf(
+                        BuildLMUnigram("甲", -2.0, -0.2),
+                        BuildLMUnigram("假", -2.0, -0.2),
+                        BuildLMUnigram("中", -2.0, -0.2),
+                        BuildLMUnigram("尾", -5.5, 0.0)
+                    ),
+                    bigrams = listOf(
+                        BuildLMBigram(0, 2, -1.0, -3.5), // 甲 -> 中 (strong negative trigram backoff)
+                        BuildLMBigram(1, 2, -1.0, -0.1), // 假 -> 中 (has strong trigram to 尾)
+                        BuildLMBigram(2, 3, -5.0, 0.0)   // 中 -> 尾 (weak 2-gram)
+                    ),
+                    trigrams = listOf(
+                        BuildLMTrigram(1, 2, 3, -0.1)    // 假 中 尾 (+384 delta!)
+                    )
+                )
+            ),
+            verifySha = true
+        )
+        val beamNoLm = PinyinDecoder(beamBase, null).decode("jiazhongwei", 1L).first().text
+        check(beamNoLm == "甲中尾") { "Without LM expected 甲中尾, got $beamNoLm" }
+        val beamWithLm = PinyinDecoder(beamBase, null, lm = beamLm).decode("jiazhongwei", 1L).first().text
+        check(beamWithLm == "假中尾") { "Top-2 history per last should allow trigram 假中尾 to win, got $beamWithLm" }
+    } finally {
+        tmpFile.delete()
+    }
+
+    println("LanguageModelPack MLM1 & Viterbi 2/3-gram tests passed")
+}
+
+private fun testOptionalPacksAndUserDomainsAndStatus() {
+    val tempRoot = Files.createTempDirectory("ime-opt-domains-test").toFile()
+    try {
+        val store = IMEPackStore(tempRoot) { src, dst ->
+            Files.move(File(src).toPath(), File(dst).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
+        val zhBytes = buildMpy1(false, 1, listOf(BuildWord("你好", 1000, listOf("nihao" to "nh")), BuildWord("世界", 900, listOf("shijie" to "sj"))))
+        val enBytes = buildMpy1(false, 1, listOf(BuildWord("hello", 1000, listOf("hello" to "hello"))))
+        val assocBytes = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("MPA1".encodeToByteArray()).putShort(1).putShort(0).putInt(64).putInt(0).putInt(0).putInt(0)
+        }.array().rehashMpa1()
+        val lmBytes = buildMlm1(
+            unigrams = listOf(BuildLMUnigram("你好", -2.0, -0.2), BuildLMUnigram("世界", -2.2, 0.0)),
+            bigrams = listOf(BuildLMBigram(0, 1, -0.5, 0.0))
+        )
+
+        // 1. O(1) MPY1 word count header reader
+        check(IMEPackStore.readMpy1WordCount(zhBytes.copyOf(32)) == 2)
+        val tmpMpy = File(tempRoot, "wordcount.pack").apply { writeBytes(zhBytes) }
+        check(IMEPackStore.readMpy1WordCount(tmpMpy) == 2)
+        check(IMEPackStore.readMpy1WordCount(ByteArray(16)) == null)
+        check(IMEPackStore.readMpy1WordCount(lmBytes.copyOf(32)) == null)
+        tmpMpy.delete()
+
+        // 2. SyncMeta persistence round-trip
+        check(store.readSyncMeta() == DictSyncMeta(0L, "seed", ""))
+        val meta = DictSyncMeta(lastSyncAt = 1735689600000L, lastSyncSource = "lan", lastError = "")
+        store.writeSyncMeta(meta)
+        check(store.readSyncMeta() == meta)
+        check(IMEPackStore.parseSyncMeta("{\"lastSyncAt\":10,\"lastSyncSource\":\"bogus\",\"lastError\":\"bad\"}") == DictSyncMeta(10L, "seed", ""))
+
+        // 3. Backward-compat optional_packs parsing & strict packs.size == 3
+        val coreEntries = listOf(
+            BasePackEntry("base-zh", "base-zh.pack", "mpy1", zhBytes.size.toLong(), IMEPackStore.sha256Hex(zhBytes), "/api/compute/ime/packs/base-zh.pack"),
+            BasePackEntry("base-en", "base-en.pack", "mpy1", enBytes.size.toLong(), IMEPackStore.sha256Hex(enBytes), "/api/compute/ime/packs/base-en.pack"),
+            BasePackEntry("assoc-zh", "assoc-zh.pack", "mpa1", assocBytes.size.toLong(), IMEPackStore.sha256Hex(assocBytes), "/api/compute/ime/packs/assoc-zh.pack")
+        )
+        val lmEntry = BasePackEntry("lm-zh", "lm-zh.pack", "mlm1", lmBytes.size.toLong(), IMEPackStore.sha256Hex(lmBytes), "/api/compute/ime/packs/lm-zh.pack")
+        val legacyManifest = BasePackManifest(1, "v2-legacy", "full", coreEntries)
+        val legacyParsed = IMEPackStore.parseBasePackManifest(IMEPackStore.serializeBasePackManifest(legacyManifest))
+        check(legacyParsed.optionalPacks.isEmpty())
+
+        val fullManifest = BasePackManifest(1, "v2-withlm", "full", coreEntries, listOf(lmEntry))
+        val fullJson = IMEPackStore.serializeBasePackManifest(fullManifest)
+        val fullParsed = IMEPackStore.parseBasePackManifest(fullJson)
+        check(fullParsed.packs.size == 3 && fullParsed.optionalPacks == listOf(lmEntry))
+        // Adding lm-zh inside packs[] MUST still be rejected!
+        rejected { IMEPackStore.validateBasePackManifest(BasePackManifest(1, "v2-bad", "full", coreEntries + lmEntry)) }
+
+        // 4. Core 3 packs STILL commit when lm-zh returns 404; subsequent sync installs lm-zh without re-fetching core 3
+        val coreHits = AtomicInteger(0)
+        val lmServeEnabled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val userDomainA = buildMpy1(false, 1, listOf(BuildWord("心肌梗死", 5000, listOf("xinjigengsi" to "xjgs"))))
+        val userDomainB = buildMpy1(false, 1, listOf(BuildWord("不可抗力", 5000, listOf("bukekangli" to "bkkl"))))
+        val userDomainManifestRef = AtomicReference(
+            IMEPackStore.serializeUserDomainManifest(
+                UserDomainManifest(
+                    schema = 1,
+                    revision = "u-rev1",
+                    packs = listOf(
+                        UserDomainEntry("user-med", "user-med.pack", userDomainA.size.toLong(), IMEPackStore.sha256Hex(userDomainA), "/api/compute/ime/domains/user-med.pack"),
+                        UserDomainEntry("user-legal", "user-legal.pack", userDomainB.size.toLong(), IMEPackStore.sha256Hex(userDomainB), "/api/compute/ime/domains/user-legal.pack")
+                    )
+                )
+            )
+        )
+        try {
+            server.createContext("/api/compute/ime/packs/manifest") { ex ->
+                val body = fullJson.encodeToByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            fun registerPack(path: String, bytes: ByteArray, isCore: Boolean) {
+                server.createContext(path) { ex ->
+                    if (isCore) coreHits.incrementAndGet()
+                    if (!isCore && !lmServeEnabled.get()) {
+                        ex.sendResponseHeaders(404, -1)
+                        ex.close()
+                        return@createContext
+                    }
+                    ex.sendResponseHeaders(200, bytes.size.toLong())
+                    ex.responseBody.use { it.write(bytes) }
+                }
+            }
+            registerPack("/api/compute/ime/packs/base-zh.pack", zhBytes, true)
+            registerPack("/api/compute/ime/packs/base-en.pack", enBytes, true)
+            registerPack("/api/compute/ime/packs/assoc-zh.pack", assocBytes, true)
+            registerPack("/api/compute/ime/packs/lm-zh.pack", lmBytes, false)
+            server.createContext("/api/compute/ime/domains/manifest") { ex ->
+                check(ex.requestHeaders.getFirst("Authorization") == "Bearer test-token")
+                val body = userDomainManifestRef.get().encodeToByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            server.createContext("/api/compute/ime/domains/user-med.pack") { ex ->
+                check(ex.requestHeaders.getFirst("Authorization") == "Bearer test-token")
+                ex.sendResponseHeaders(200, userDomainA.size.toLong())
+                ex.responseBody.use { it.write(userDomainA) }
+            }
+            server.createContext("/api/compute/ime/domains/user-legal.pack") { ex ->
+                check(ex.requestHeaders.getFirst("Authorization") == "Bearer test-token")
+                ex.sendResponseHeaders(200, userDomainB.size.toLong())
+                ex.responseBody.use { it.write(userDomainB) }
+            }
+            server.start()
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+            // First sync: lm-zh is 404, core 3 packs MUST still commit!
+            val resp1 = BasePackHttpClient.fetchManifest("$baseUrl/api/compute/ime/packs/manifest")
+            val outcome1 = BasePackHttpClient.syncPacksDetailed(resp1, store, { "$baseUrl${it.path}" })
+            check(outcome1.result == BasePackSyncResult.UPDATED && outcome1.coreUpdated && !outcome1.optionalUpdated && outcome1.optionalFailed)
+            check(store.installedBaseManifest()?.version == "v2-withlm")
+            check(!store.isLmInstalled())
+            check(coreHits.get() == 3)
+
+            // Second sync: lm-zh now available -> core 3 NOT re-downloaded, lm-zh installs!
+            lmServeEnabled.set(true)
+            val outcome2 = BasePackHttpClient.syncPacksDetailed(resp1, store, { "$baseUrl${it.path}" })
+            check(outcome2.result == BasePackSyncResult.UPDATED && !outcome2.coreUpdated && outcome2.optionalUpdated && !outcome2.optionalFailed)
+            check(coreHits.get() == 3) { "Core packs should not re-download, got ${coreHits.get()}" }
+            check(store.isLmInstalled())
+            check(store.installedLmVersion().startsWith("lm-"))
+
+            // Third sync: everything up-to-date!
+            val outcome3 = BasePackHttpClient.syncPacksDetailed(resp1, store, { "$baseUrl${it.path}" })
+            check(outcome3.result == BasePackSyncResult.UP_TO_DATE)
+
+            // 5. User domains priority (user-* FIRST + recommended up to 4) & pruning
+            val source = "0123456789abcdef0123456789abcdef"
+            store.apply("select", source, 1uL)
+            val rec1Bytes = buildMpy1(false, 1, listOf(BuildWord("光刻胶", 4000, listOf("guangkejiao" to "gkj"))))
+            val rec2Bytes = buildMpy1(false, 1, listOf(BuildWord("大模型", 4000, listOf("damoxing" to "dmx"))))
+            val rec3Bytes = buildMpy1(false, 1, listOf(BuildWord("向量库", 4000, listOf("xiangliangku" to "xlk"))))
+            val recs = listOf(
+                IMEPackStore.DomainRecommendation("tech-semi", "1", rec1Bytes.size.toLong(), IMEPackStore.sha256Hex(rec1Bytes), "https://example.com/a.pack"),
+                IMEPackStore.DomainRecommendation("tech-ai", "1", rec2Bytes.size.toLong(), IMEPackStore.sha256Hex(rec2Bytes), "https://example.com/b.pack"),
+                IMEPackStore.DomainRecommendation("tech-db", "1", rec3Bytes.size.toLong(), IMEPackStore.sha256Hex(rec3Bytes), "https://example.com/c.pack")
+            )
+            store.saveRecommendations(source, 1uL, recs)
+            store.installDomain(recs[0], rec1Bytes)
+            store.installDomain(recs[1], rec2Bytes)
+            store.installDomain(recs[2], rec3Bytes)
+
+            val domSync1 = BasePackHttpClient.syncUserDomains(
+                manifestUrl = "$baseUrl/api/compute/ime/domains/manifest",
+                packUrlFor = { "$baseUrl${it.path}" },
+                store = store,
+                bearerToken = "test-token"
+            )
+            check(domSync1 == BasePackSyncResult.UPDATED)
+            // 2 user domains FIRST + 2 recommended domains filling up to MAX_DOMAINS=4
+            check(store.installedDomainIds() == listOf("user-med", "user-legal", "tech-semi", "tech-ai")) {
+                "Unexpected domain priority order: ${store.installedDomainIds()}"
+            }
+
+            // Updating recommendations MUST NOT prune user-*.pack!
+            store.saveRecommendations(source, 1uL, listOf(recs[0]))
+            check(store.domainFile("user-med").isFile && store.domainFile("user-legal").isFile)
+            check(store.installedDomainIds() == listOf("user-med", "user-legal", "tech-semi"))
+
+            // Deleting user-med on desktop prunes user-med.pack while keeping user-legal & recommended!
+            userDomainManifestRef.set(
+                IMEPackStore.serializeUserDomainManifest(
+                    UserDomainManifest(
+                        schema = 1,
+                        revision = "u-rev2",
+                        packs = listOf(
+                            UserDomainEntry("user-legal", "user-legal.pack", userDomainB.size.toLong(), IMEPackStore.sha256Hex(userDomainB), "/api/compute/ime/domains/user-legal.pack")
+                        )
+                    )
+                )
+            )
+            val domSync2 = BasePackHttpClient.syncUserDomains(
+                manifestUrl = "$baseUrl/api/compute/ime/domains/manifest",
+                packUrlFor = { "$baseUrl${it.path}" },
+                store = store,
+                bearerToken = "test-token"
+            )
+            check(domSync2 == BasePackSyncResult.UPDATED)
+            check(!store.domainFile("user-med").exists())
+            check(store.domainFile("user-legal").isFile && store.domainFile("tech-semi").isFile)
+            check(store.installedDomainIds() == listOf("user-legal", "tech-semi"))
+
+            // Reject invalid user domain IDs (non user-* prefix or traversal)
+            rejected {
+                IMEPackStore.parseUserDomainManifest(
+                    "{\"schema\":1,\"revision\":\"u-bad\",\"packs\":[{\"id\":\"tech-ai\",\"file\":\"tech-ai.pack\",\"bytes\":100,\"sha256\":\"${"a".repeat(64)}\",\"path\":\"/api/compute/ime/domains/tech-ai.pack\"}]}"
+                )
+            }
+        } finally {
+            server.stop(0)
+        }
+
+        // 6. UserLexiconStore O(1) wordCount & unsyncedWordCount
+        val lexDir = Files.createTempDirectory("ime-lex-count").toFile()
+        try {
+            val lex = UserLexiconStore(lexDir)
+            check(lex.wordCount() == 0 && lex.unsyncedWordCount() == 0)
+            lex.recordCommit("测试词", "ceshici", null, false)
+            lex.recordCommit("测试词", "ceshici", null, false)
+            lex.recordCommit("新词条", "xincitiao", null, false)
+            check(lex.wordCount() == 2 && lex.unsyncedWordCount() == 2)
+            val pending = lex.pendingSyncEntries(16)
+            check(pending.size == 1 && pending[0].text == "测试词")
+            lex.markSynced(pending)
+            check(lex.wordCount() == 2 && lex.unsyncedWordCount() == 1)
+        } finally {
+            lexDir.deleteRecursively()
+        }
+    } finally {
+        tempRoot.deleteRecursively()
+    }
+
+    println("Optional packs, LAN user domains & O(1) dict status tests passed")
+}
+
+private fun testAIPredictControllerAndSlot2AntiFlicker() {
+    // 1. Trigger guards
+    fun triggers(
+        raw: String = "jintianwanshang",
+        enabled: Boolean = true,
+        chinese: Boolean = true,
+        composing: Boolean = true,
+        secure: Boolean = false,
+        voice: Boolean = false,
+        drawer: Boolean = false,
+        expanded: Boolean = false,
+        trackpad: Boolean = false,
+        atEnd: Boolean = true,
+        backend: Boolean = true
+    ) = AIPredictPolicy.shouldTrigger(
+        enabled = enabled,
+        effectiveChinese = chinese,
+        composing = composing,
+        secure = secure,
+        voice = voice,
+        drawerOpen = drawer,
+        candidateExpanded = expanded,
+        trackpadActive = trackpad,
+        isCursorAtEnd = atEnd,
+        rawPinyin = raw,
+        backendAvailable = backend
+    )
+    check(triggers("jintian"))
+    check(triggers("ni'hao'a"))
+    check(!triggers("nihao"))        // < 6 clean chars
+    check(!triggers("zhuang"))       // single 6-letter syllable
+    check(!triggers("shuang"))       // single 6-letter syllable
+    check(!triggers("jintian", enabled = false))
+    check(!triggers("jintian", chinese = false))
+    check(!triggers("jintian", composing = false))
+    check(!triggers("jintian", secure = true))
+    check(!triggers("jintian", voice = true))
+    check(!triggers("jintian", drawer = true))
+    check(!triggers("jintian", expanded = true))
+    check(!triggers("jintian", trackpad = true))
+    check(!triggers("jintian", atEnd = false))
+    check(!triggers("jintian", backend = false))
+
+    // 2. Deterministic 250ms debounce, cancel on keystroke, generation/raw guard, 32-entry 30s LRU cache
+    var virtualNow = 10_000L
+    data class ScheduledTask(val runAt: Long, val task: Runnable, var cancelled: Boolean = false)
+    val scheduled = ArrayList<ScheduledTask>()
+    val scheduler = AIPredictScheduler { delayMs, task ->
+        val item = ScheduledTask(virtualNow + delayMs, task)
+        scheduled.add(item)
+        val cancel: () -> Unit = { item.cancelled = true }
+        cancel
+    }
+    fun advanceTime(deltaMs: Long) {
+        virtualNow += deltaMs
+        val due = scheduled.filter { !it.cancelled && it.runAt <= virtualNow }
+        scheduled.removeAll(due.toSet())
+        for (item in due) {
+            if (!item.cancelled) item.task.run()
+        }
+    }
+
+    var fetchCalls = 0
+    var cancelledFetches = 0
+    var pendingResponder: ((String?) -> Unit)? = null
+    val fetcher = AIPredictFetcher { req, onResult ->
+        fetchCalls++
+        var cancelled = false
+        pendingResponder = { text ->
+            if (!cancelled) onResult(text)
+        }
+        {
+            cancelled = true
+            cancelledFetches++
+        }
+    }
+    val controller = AIPredictController(scheduler, fetcher, nowMs = { virtualNow })
+    val delivered = ArrayList<Triple<Long, String, String>>()
+    fun fireState(gen: Long, raw: String, ctx: String = "刚开完会，", secure: Boolean = false) {
+        controller.onStateChanged(
+            enabled = true,
+            effectiveChinese = true,
+            composing = true,
+            secure = secure,
+            voice = false,
+            drawerOpen = false,
+            candidateExpanded = false,
+            trackpadActive = false,
+            isCursorAtEnd = true,
+            generation = gen,
+            rawPinyin = raw,
+            selectedPrefix = "",
+            topLocal = listOf("本地候选"),
+            contextBefore = ctx,
+            backendAvailable = true
+        ) { g, r, text ->
+            delivered.add(Triple(g, r, text))
+        }
+    }
+
+    // Rapid typing < 250ms apart: ZERO network calls sent!
+    fireState(1L, "jintian")
+    advanceTime(100L)
+    fireState(2L, "jintianw")
+    advanceTime(100L)
+    fireState(3L, "jintianwan")
+    advanceTime(249L)
+    check(fetchCalls == 0)
+    advanceTime(1L) // 250ms pause reached!
+    check(fetchCalls == 1)
+
+    // Keystroke while in-flight cancels request & drops late response
+    val staleResponder = pendingResponder!!
+    fireState(4L, "jintianwans")
+    check(cancelledFetches == 1)
+    staleResponder("过期结果")
+    check(delivered.isEmpty())
+
+    // Let gen=4 complete -> delivers & populates LRU cache
+    advanceTime(250L)
+    check(fetchCalls == 2)
+    pendingResponder!!("今天晚上去哪儿吃饭")
+    check(delivered == listOf(Triple(4L, "jintianwans", "今天晚上去哪儿吃饭")))
+
+    // Re-trigger same key within 30s -> instant LRU cache hit, zero network call!
+    delivered.clear()
+    fireState(5L, "jintianwans")
+    check(fetchCalls == 2 && delivered == listOf(Triple(5L, "jintianwans", "今天晚上去哪儿吃饭")))
+
+    // After 30s TTL expires -> refetches!
+    delivered.clear()
+    advanceTime(30_001L)
+    fireState(6L, "jintianwans")
+    advanceTime(250L)
+    check(fetchCalls == 3)
+    pendingResponder!!("今天晚上去哪吃饭")
+    check(delivered == listOf(Triple(6L, "jintianwans", "今天晚上去哪吃饭")))
+
+    // 32-entry LRU eviction
+    for (i in 0 until 35) {
+        val raw = "ni'hao'a" + ('a' + (i % 26)) + ('a' + (i / 26))
+        fireState(100L + i, raw)
+        advanceTime(250L)
+        pendingResponder!!("候选$i")
+    }
+    check(controller.cacheSize() == 32) { "Expected LRU cache capped at 32, got ${controller.cacheSize()}" }
+
+    // Secure field clears cache immediately
+    fireState(200L, "jintianwans", secure = true)
+    check(controller.cacheSize() == 0)
+
+    // 3. Slot #2 anti-flicker injection, dedup, 120ms mis-tap guard & self-learning commit
+    val committedTexts = ArrayList<String>()
+    val session = PinyinSession(
+        commit = { committedTexts.add(it); true },
+        delete = {},
+        enter = {},
+        overflow = {}
+    )
+    val lexDir = Files.createTempDirectory("ime-ai-learn").toFile()
+    try {
+        val lex = UserLexiconStore(lexDir)
+        session.onCommit = { committed ->
+            lex.recordCommit(committed.text, committed.keys, committed.previous, secure = false)
+        }
+        "jintianwan".forEach { session.type(it.toString()) }
+        val gen = session.generation
+        val local = listOf(
+            Candidate("今天晚", 10, "晚", gen),
+            Candidate("今天玩", 10, "玩", gen),
+            Candidate("今天晚上", 10, "晚上", gen)
+        )
+        session.acceptPrepared(gen, local)
+
+        // Same as Slot #1 -> rejected, Slot #1 untouched!
+        check(!session.injectAICandidate(gen, "jintianwan", "今天晚"))
+        check(session.allChoices.map { it.text } == listOf("今天晚", "今天玩", "今天晚上"))
+
+        // Wrong generation or wrong raw -> rejected!
+        check(!session.injectAICandidate(gen - 1, "jintianwan", "今天完"))
+        check(!session.injectAICandidate(gen, "jintianwa", "今天完"))
+
+        // Duplicate of index 2 -> deduplicated & placed at Slot #2 (index 1) with isAI = true; Slot #1 untouched!
+        check(session.injectAICandidate(gen, "jintianwan", "今天晚上"))
+        check(session.allChoices.map { it.text } == listOf("今天晚", "今天晚上", "今天玩"))
+        check(!session.allChoices[0].isAI && session.allChoices[1].isAI && !session.allChoices[2].isAI)
+        check(session.allChoices[1].consumed == 10)
+
+        // CandidateBar interaction & scrollX <= 4dp guard
+        check(AIPredictPolicy.canInjectInBar(isUserInteracting = false, scrollXPx = 0, maxScrollPx = 12))
+        check(AIPredictPolicy.canInjectInBar(isUserInteracting = false, scrollXPx = 12, maxScrollPx = 12))
+        check(!AIPredictPolicy.canInjectInBar(isUserInteracting = true, scrollXPx = 0, maxScrollPx = 12))
+        check(!AIPredictPolicy.canInjectInBar(isUserInteracting = false, scrollXPx = 13, maxScrollPx = 12))
+
+        // 120ms mis-tap guard
+        val aiItem = session.allChoices[1]
+        val localItem = session.allChoices[0]
+        check(AIPredictPolicy.isTapBlockedByMistapGuard(aiItem, aiInsertedAtMs = 5000L, nowMs = 5000L))
+        check(AIPredictPolicy.isTapBlockedByMistapGuard(aiItem, aiInsertedAtMs = 5000L, nowMs = 5119L))
+        check(!AIPredictPolicy.isTapBlockedByMistapGuard(aiItem, aiInsertedAtMs = 5000L, nowMs = 5120L))
+        check(!AIPredictPolicy.isTapBlockedByMistapGuard(localItem, aiInsertedAtMs = 5000L, nowMs = 5010L))
+
+        // Selecting AI candidate commits & records in UserLexiconStore for 0ms local recall!
+        check(session.choose(aiItem))
+        check(committedTexts == listOf("今天晚上"))
+        check("今天晚上" in lex.learnedExactWords("jintianwan", 4))
+    } finally {
+        lexDir.deleteRecursively()
+    }
+
+    println("AIPredictController, Slot #2 anti-flicker & 120ms mis-tap guard tests passed")
 }

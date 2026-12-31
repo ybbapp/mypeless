@@ -23,7 +23,30 @@ internal data class BasePackManifest(
     val schema: Int,
     val version: String,
     val tier: String,
-    val packs: List<BasePackEntry>
+    val packs: List<BasePackEntry>,
+    val optionalPacks: List<BasePackEntry> = emptyList()
+) {
+    fun optionalEntry(id: String): BasePackEntry? = optionalPacks.firstOrNull { it.id == id }
+}
+
+internal data class UserDomainEntry(
+    val id: String,
+    val file: String,
+    val bytes: Long,
+    val sha256: String,
+    val path: String
+)
+
+internal data class UserDomainManifest(
+    val schema: Int,
+    val revision: String,
+    val packs: List<UserDomainEntry>
+)
+
+internal data class DictSyncMeta(
+    val lastSyncAt: Long = 0L,
+    val lastSyncSource: String = "seed",
+    val lastError: String = ""
 )
 
 internal enum class BasePackSyncResult {
@@ -40,31 +63,80 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
         const val BASE_ID_ZH = "base-zh"
         const val BASE_ID_EN = "base-en"
         const val BASE_ID_ASSOC = "assoc-zh"
+        const val OPTIONAL_ID_LM_ZH = "lm-zh"
         const val BASE_ZH_MAX_BYTES = 48L * 1024L * 1024L
         const val BASE_EN_MAX_BYTES = 16L * 1024L * 1024L
         const val BASE_ASSOC_MAX_BYTES = 16L * 1024L * 1024L
+        const val LM_ZH_MAX_BYTES = 68L * 1024L * 1024L
         const val BASE_MANIFEST_MAX_BYTES = 64 * 1024
         const val BASE_STREAM_BUFFER_BYTES = 64 * 1024
         const val BASE_PACK_API_PREFIX = "/api/compute/ime/packs/"
+        const val USER_DOMAIN_SCHEMA = 1
+        const val USER_DOMAIN_API_PREFIX = "/api/compute/ime/domains/"
         private const val JSON_MAX_DEPTH = 16
         val BASE_PACK_IDS: List<String> = listOf(BASE_ID_ZH, BASE_ID_EN, BASE_ID_ASSOC)
         private val BASE_PACK_ID_SET: Set<String> = BASE_PACK_IDS.toSet()
+        val OPTIONAL_PACK_IDS: List<String> = listOf(OPTIONAL_ID_LM_ZH)
+        private val OPTIONAL_PACK_ID_SET: Set<String> = OPTIONAL_PACK_IDS.toSet()
+        private val ALL_BASE_PACK_ID_SET: Set<String> = BASE_PACK_ID_SET + OPTIONAL_PACK_ID_SET
         private val MAGIC_MPY1 = "MPY1".toByteArray(Charsets.US_ASCII)
         private val MAGIC_MPA1 = "MPA1".toByteArray(Charsets.US_ASCII)
+        private val MAGIC_MLM1 = "MLM1".toByteArray(Charsets.US_ASCII)
         private val SOURCE_PATTERN = Regex("[0-9a-f]{32}")
         private val DOMAIN_ID_PATTERN = Regex("[a-z0-9-]{1,64}")
+        val USER_DOMAIN_ID_PATTERN = Regex("^user-[a-z0-9-]{1,48}$")
         private val SHA_PATTERN = Regex("[0-9a-f]{64}")
+        private val VALID_SYNC_SOURCES = setOf("lan", "cloud", "seed")
+        private val VALID_SYNC_ERRORS = setOf("", "offline", "metered", "server_unavailable", "timeout", "verify_failed", "failed")
 
         fun sha256Hex(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
 
-        fun basePackExpectedFormat(id: String): String =
-            if (id == BASE_ID_ASSOC) "mpa1" else "mpy1"
+        /**
+         * O(1) reader of the MPY1 header's exact `words` count (little-endian uint32 at bytes 24..27)
+         * from the first 32 bytes — zero mmap and zero full-file scan.
+         */
+        fun readMpy1WordCount(headerBytes: ByteArray, length: Int = headerBytes.size): Int? {
+            if (length < 32 || headerBytes.size < 32) return null
+            if (
+                headerBytes[0] != MAGIC_MPY1[0] ||
+                headerBytes[1] != MAGIC_MPY1[1] ||
+                headerBytes[2] != MAGIC_MPY1[2] ||
+                headerBytes[3] != MAGIC_MPY1[3]
+            ) return null
+            val raw = (headerBytes[24].toInt() and 0xFF) or
+                ((headerBytes[25].toInt() and 0xFF) shl 8) or
+                ((headerBytes[26].toInt() and 0xFF) shl 16) or
+                ((headerBytes[27].toInt() and 0xFF) shl 24)
+            return if (raw >= 0) raw else null
+        }
+
+        /** O(1) MPY1 `words` count reader from disk (reads only 32 bytes). */
+        fun readMpy1WordCount(file: File): Int? = runCatching {
+            if (!file.isFile || file.length() < 96L) return@runCatching null
+            val head = ByteArray(32)
+            file.inputStream().use { input ->
+                var read = 0
+                while (read < head.size) {
+                    val n = input.read(head, read, head.size - read)
+                    if (n <= 0) return@runCatching null
+                    read += n
+                }
+            }
+            readMpy1WordCount(head)
+        }.getOrNull()
+
+        fun basePackExpectedFormat(id: String): String = when (id) {
+            BASE_ID_ASSOC -> "mpa1"
+            OPTIONAL_ID_LM_ZH -> "mlm1"
+            else -> "mpy1"
+        }
 
         private fun basePackExpectedMagic(format: String): ByteArray = when (format) {
             "mpy1" -> MAGIC_MPY1
             "mpa1" -> MAGIC_MPA1
+            "mlm1" -> MAGIC_MLM1
             else -> throw IllegalArgumentException("Unsupported base pack format: $format")
         }
 
@@ -75,11 +147,11 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             BASE_ID_ZH -> BASE_ZH_MAX_BYTES
             BASE_ID_EN -> BASE_EN_MAX_BYTES
             BASE_ID_ASSOC -> BASE_ASSOC_MAX_BYTES
+            OPTIONAL_ID_LM_ZH -> LM_ZH_MAX_BYTES
             else -> throw IllegalArgumentException("Invalid base pack id: $id")
         }
 
-        fun validateBasePackEntry(entry: BasePackEntry) {
-            require(entry.id in BASE_PACK_ID_SET) { "Invalid base pack id: ${entry.id}" }
+        private fun validatePackEntryCommon(entry: BasePackEntry) {
             val expectedFile = "${entry.id}.pack"
             require(entry.file == expectedFile) { "Invalid base pack file: ${entry.file}" }
             val expectedFormat = basePackExpectedFormat(entry.id)
@@ -92,6 +164,21 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             require(entry.sha256.matches(SHA_PATTERN)) { "Invalid sha256 for ${entry.id}" }
             val expectedPath = "$BASE_PACK_API_PREFIX$expectedFile"
             require(entry.path == expectedPath) { "Invalid path for ${entry.id}: ${entry.path}" }
+        }
+
+        fun validateBasePackEntry(entry: BasePackEntry) {
+            require(entry.id in BASE_PACK_ID_SET) { "Invalid base pack id: ${entry.id}" }
+            validatePackEntryCommon(entry)
+        }
+
+        fun validateOptionalPackEntry(entry: BasePackEntry) {
+            require(entry.id in OPTIONAL_PACK_ID_SET) { "Invalid optional pack id: ${entry.id}" }
+            validatePackEntryCommon(entry)
+        }
+
+        fun validateAnyPackEntry(entry: BasePackEntry) {
+            require(entry.id in ALL_BASE_PACK_ID_SET) { "Invalid pack id: ${entry.id}" }
+            validatePackEntryCommon(entry)
         }
 
         fun validateBasePackManifest(manifest: BasePackManifest) {
@@ -115,6 +202,29 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
                 require(seen.add(entry.id)) { "Duplicate base pack id: ${entry.id}" }
             }
             require(seen == BASE_PACK_ID_SET) { "Missing required base packs" }
+            val seenOpt = HashSet<String>(manifest.optionalPacks.size)
+            for (entry in manifest.optionalPacks) {
+                validateOptionalPackEntry(entry)
+                require(seenOpt.add(entry.id)) { "Duplicate optional pack id: ${entry.id}" }
+            }
+        }
+
+        private fun parsePackEntryObject(item: Any?): BasePackEntry {
+            val obj = item as? Map<*, *>
+                ?: throw IllegalArgumentException("Pack entry must be a JSON object")
+            val id = obj["id"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid pack id")
+            val file = obj["file"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid pack file")
+            val format = obj["format"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid pack format")
+            val bytes = obj["bytes"] as? Long
+                ?: throw IllegalArgumentException("Missing or non-integer pack bytes")
+            val sha256 = obj["sha256"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid pack sha256")
+            val path = obj["path"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid pack path")
+            return BasePackEntry(id = id, file = file, format = format, bytes = bytes, sha256 = sha256, path = path)
         }
 
         fun parseBasePackManifest(rawJson: String): BasePackManifest {
@@ -129,34 +239,36 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
                 ?: throw IllegalArgumentException("Missing or invalid tier")
             val packsRaw = root["packs"] as? List<*>
                 ?: throw IllegalArgumentException("Missing or invalid packs array")
-            val entries = packsRaw.map { item ->
-                val obj = item as? Map<*, *>
-                    ?: throw IllegalArgumentException("Pack entry must be a JSON object")
-                val id = obj["id"] as? String
-                    ?: throw IllegalArgumentException("Missing or invalid pack id")
-                val file = obj["file"] as? String
-                    ?: throw IllegalArgumentException("Missing or invalid pack file")
-                val format = obj["format"] as? String
-                    ?: throw IllegalArgumentException("Missing or invalid pack format")
-                val bytes = obj["bytes"] as? Long
-                    ?: throw IllegalArgumentException("Missing or non-integer pack bytes")
-                val sha256 = obj["sha256"] as? String
-                    ?: throw IllegalArgumentException("Missing or invalid pack sha256")
-                val path = obj["path"] as? String
-                    ?: throw IllegalArgumentException("Missing or invalid pack path")
-                BasePackEntry(id = id, file = file, format = format, bytes = bytes, sha256 = sha256, path = path)
+            val entries = packsRaw.map(::parsePackEntryObject)
+            val optionalRaw = root["optional_packs"]
+            val optionalEntries = when (optionalRaw) {
+                null -> emptyList()
+                is List<*> -> optionalRaw.map(::parsePackEntryObject)
+                else -> throw IllegalArgumentException("Invalid optional_packs field")
             }
             return BasePackManifest(
                 schema = schemaLong.toInt(),
                 version = version,
                 tier = tier,
-                packs = entries
+                packs = entries,
+                optionalPacks = optionalEntries
             ).also(::validateBasePackManifest)
+        }
+
+        private fun appendPackEntryJson(sb: StringBuilder, entry: BasePackEntry) {
+            sb.append('{')
+            sb.append("\"id\":\"").append(escapeJsonString(entry.id)).append("\",")
+            sb.append("\"file\":\"").append(escapeJsonString(entry.file)).append("\",")
+            sb.append("\"format\":\"").append(escapeJsonString(entry.format)).append("\",")
+            sb.append("\"bytes\":").append(entry.bytes).append(',')
+            sb.append("\"sha256\":\"").append(escapeJsonString(entry.sha256)).append("\",")
+            sb.append("\"path\":\"").append(escapeJsonString(entry.path)).append("\"")
+            sb.append('}')
         }
 
         fun serializeBasePackManifest(manifest: BasePackManifest): String {
             validateBasePackManifest(manifest)
-            val sb = StringBuilder(512)
+            val sb = StringBuilder(640)
             sb.append('{')
             sb.append("\"schema\":").append(manifest.schema).append(',')
             sb.append("\"version\":\"").append(escapeJsonString(manifest.version)).append("\",")
@@ -164,10 +276,96 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             sb.append("\"packs\":[")
             manifest.packs.forEachIndexed { idx, entry ->
                 if (idx > 0) sb.append(',')
+                appendPackEntryJson(sb, entry)
+            }
+            sb.append(']')
+            if (manifest.optionalPacks.isNotEmpty()) {
+                sb.append(",\"optional_packs\":[")
+                manifest.optionalPacks.forEachIndexed { idx, entry ->
+                    if (idx > 0) sb.append(',')
+                    appendPackEntryJson(sb, entry)
+                }
+                sb.append(']')
+            }
+            sb.append('}')
+            return sb.toString()
+        }
+
+        fun validateUserDomainEntry(entry: UserDomainEntry) {
+            require(entry.id.matches(USER_DOMAIN_ID_PATTERN)) { "Invalid user domain id: ${entry.id}" }
+            val expectedFile = "${entry.id}.pack"
+            require(entry.file == expectedFile) { "Invalid user domain file: ${entry.file}" }
+            require(entry.bytes in 96L..PinyinPack.DOMAIN_LIMIT.toLong()) {
+                "User domain size out of range for ${entry.id}: ${entry.bytes}"
+            }
+            require(entry.sha256.matches(SHA_PATTERN)) { "Invalid sha256 for ${entry.id}" }
+            val expectedPath = "$USER_DOMAIN_API_PREFIX$expectedFile"
+            require(entry.path == expectedPath) { "Invalid path for ${entry.id}: ${entry.path}" }
+        }
+
+        fun validateUserDomainManifest(manifest: UserDomainManifest) {
+            require(manifest.schema == USER_DOMAIN_SCHEMA) {
+                "Unsupported user domain manifest schema: ${manifest.schema}"
+            }
+            require(
+                manifest.revision.isNotEmpty() &&
+                    manifest.revision.length <= 128 &&
+                    manifest.revision.none { it.isWhitespace() || it.code < 0x20 }
+            ) { "Invalid user domain manifest revision" }
+            require(manifest.packs.size <= MAX_DOMAINS) {
+                "Too many user domain packs: ${manifest.packs.size}"
+            }
+            val seen = HashSet<String>(manifest.packs.size)
+            for (entry in manifest.packs) {
+                validateUserDomainEntry(entry)
+                require(seen.add(entry.id)) { "Duplicate user domain id: ${entry.id}" }
+            }
+        }
+
+        fun parseUserDomainManifest(rawJson: String): UserDomainManifest {
+            require(rawJson.length <= BASE_MANIFEST_MAX_BYTES) { "User domain manifest too large" }
+            val root = MinimalJsonParser(rawJson).parseRootObject()
+            val schemaLong = root["schema"] as? Long
+                ?: throw IllegalArgumentException("Missing or non-integer schema")
+            require(schemaLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) { "Schema out of range" }
+            val revision = root["revision"] as? String
+                ?: throw IllegalArgumentException("Missing or invalid revision")
+            val packsRaw = root["packs"] as? List<*>
+                ?: throw IllegalArgumentException("Missing or invalid packs array")
+            val entries = packsRaw.map { item ->
+                val obj = item as? Map<*, *>
+                    ?: throw IllegalArgumentException("User domain entry must be a JSON object")
+                val id = obj["id"] as? String
+                    ?: throw IllegalArgumentException("Missing or invalid user domain id")
+                val file = obj["file"] as? String
+                    ?: throw IllegalArgumentException("Missing or invalid user domain file")
+                val bytes = obj["bytes"] as? Long
+                    ?: throw IllegalArgumentException("Missing or non-integer user domain bytes")
+                val sha256 = obj["sha256"] as? String
+                    ?: throw IllegalArgumentException("Missing or invalid user domain sha256")
+                val path = obj["path"] as? String
+                    ?: throw IllegalArgumentException("Missing or invalid user domain path")
+                UserDomainEntry(id = id, file = file, bytes = bytes, sha256 = sha256, path = path)
+            }
+            return UserDomainManifest(
+                schema = schemaLong.toInt(),
+                revision = revision,
+                packs = entries
+            ).also(::validateUserDomainManifest)
+        }
+
+        fun serializeUserDomainManifest(manifest: UserDomainManifest): String {
+            validateUserDomainManifest(manifest)
+            val sb = StringBuilder(384)
+            sb.append('{')
+            sb.append("\"schema\":").append(manifest.schema).append(',')
+            sb.append("\"revision\":\"").append(escapeJsonString(manifest.revision)).append("\",")
+            sb.append("\"packs\":[")
+            manifest.packs.forEachIndexed { idx, entry ->
+                if (idx > 0) sb.append(',')
                 sb.append('{')
                 sb.append("\"id\":\"").append(escapeJsonString(entry.id)).append("\",")
                 sb.append("\"file\":\"").append(escapeJsonString(entry.file)).append("\",")
-                sb.append("\"format\":\"").append(escapeJsonString(entry.format)).append("\",")
                 sb.append("\"bytes\":").append(entry.bytes).append(',')
                 sb.append("\"sha256\":\"").append(escapeJsonString(entry.sha256)).append("\",")
                 sb.append("\"path\":\"").append(escapeJsonString(entry.path)).append("\"")
@@ -175,6 +373,23 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             }
             sb.append("]}")
             return sb.toString()
+        }
+
+        fun parseSyncMeta(rawJson: String): DictSyncMeta {
+            require(rawJson.length <= 4096) { "sync-meta.json too large" }
+            val root = MinimalJsonParser(rawJson).parseRootObject()
+            val lastSyncAt = (root["lastSyncAt"] as? Long)?.coerceAtLeast(0L) ?: 0L
+            val source = (root["lastSyncSource"] as? String)?.takeIf { it in VALID_SYNC_SOURCES } ?: "seed"
+            val error = (root["lastError"] as? String)?.takeIf { it in VALID_SYNC_ERRORS } ?: ""
+            return DictSyncMeta(lastSyncAt = lastSyncAt, lastSyncSource = source, lastError = error)
+        }
+
+        fun serializeSyncMeta(meta: DictSyncMeta): String {
+            val source = if (meta.lastSyncSource in VALID_SYNC_SOURCES) meta.lastSyncSource else "seed"
+            val error = if (meta.lastError in VALID_SYNC_ERRORS) meta.lastError else "failed"
+            return "{\"lastSyncAt\":${meta.lastSyncAt.coerceAtLeast(0L)}," +
+                "\"lastSyncSource\":\"${escapeJsonString(source)}\"," +
+                "\"lastError\":\"${escapeJsonString(error)}\"}"
         }
 
         private fun escapeJsonString(value: String): String {
@@ -373,22 +588,24 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
     private val activeFile = File(root, "active")
     private val domainsDir = File(root, "domains")
     private val recommendationsFile = File(domainsDir, "recommended.tsv")
+    val userDomainsManifestFile = File(domainsDir, "user-domains.json")
     val baseDir = File(root, "base")
     val baseManifestFile = File(baseDir, "manifest.json")
+    val syncMetaFile = File(baseDir, "sync-meta.json")
 
     fun basePackFile(id: String): File {
-        require(id in BASE_PACK_ID_SET) { "Invalid base pack id: $id" }
+        require(id in ALL_BASE_PACK_ID_SET) { "Invalid base pack id: $id" }
         return File(baseDir, "$id.pack")
     }
 
     fun basePackPartFile(id: String): File {
-        require(id in BASE_PACK_ID_SET) { "Invalid base pack id: $id" }
+        require(id in ALL_BASE_PACK_ID_SET) { "Invalid base pack id: $id" }
         return File(baseDir, "$id.pack.part")
     }
 
     fun verifyBasePackFile(file: File, entry: BasePackEntry): Boolean {
         return runCatching {
-            validateBasePackEntry(entry)
+            validateAnyPackEntry(entry)
             if (!file.isFile || file.length() != entry.bytes) return@runCatching false
             val expectedMagic = basePackExpectedMagic(entry.format)
             val magicBuf = ByteArray(4)
@@ -423,7 +640,7 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
 
     @Synchronized
     fun commitBasePackFile(partFile: File, entry: BasePackEntry) {
-        validateBasePackEntry(entry)
+        validateAnyPackEntry(entry)
         require(verifyBasePackFile(partFile, entry)) {
             "Base pack verification failed for ${entry.id}"
         }
@@ -440,7 +657,8 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             parsed.schema == manifest.schema &&
                 parsed.version == manifest.version &&
                 parsed.tier == manifest.tier &&
-                parsed.packs.associateBy { it.id } == manifest.packs.associateBy { it.id }
+                parsed.packs.associateBy { it.id } == manifest.packs.associateBy { it.id } &&
+                parsed.optionalPacks.associateBy { it.id } == manifest.optionalPacks.associateBy { it.id }
         ) { "Manifest JSON does not match validated manifest" }
         for (entry in manifest.packs) {
             val packFile = basePackFile(entry.id)
@@ -465,11 +683,49 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
         }.getOrNull()
     }
 
+    fun isLmInstalled(): Boolean {
+        val f = basePackFile(OPTIONAL_ID_LM_ZH)
+        if (!f.isFile || f.length() < LanguageModelPack.HEADER_BYTES.toLong()) return false
+        val opt = installedBaseManifest()?.optionalEntry(OPTIONAL_ID_LM_ZH)
+        if (opt != null && f.length() != opt.bytes) return false
+        return runCatching {
+            val magic = ByteArray(4)
+            f.inputStream().use { it.read(magic) == 4 && magic.contentEquals(MAGIC_MLM1) }
+        }.getOrDefault(false)
+    }
+
+    fun installedLmVersion(): String {
+        if (!isLmInstalled()) return ""
+        val manifest = installedBaseManifest()
+        val opt = manifest?.optionalEntry(OPTIONAL_ID_LM_ZH)
+        return when {
+            opt != null -> "lm-${opt.sha256.take(12)}"
+            manifest != null -> manifest.version
+            else -> "mlm1-v1"
+        }
+    }
+
+    fun readSyncMeta(): DictSyncMeta {
+        if (!syncMetaFile.isFile) return DictSyncMeta()
+        return runCatching {
+            parseSyncMeta(syncMetaFile.readText(Charsets.UTF_8))
+        }.getOrDefault(DictSyncMeta())
+    }
+
+    @Synchronized
+    fun writeSyncMeta(meta: DictSyncMeta) {
+        publish(syncMetaFile, serializeSyncMeta(meta).encodeToByteArray())
+    }
+
     fun baseFingerprint(): String {
         if (!baseManifestFile.isFile) return ""
-        val parts = ArrayList<String>(BASE_PACK_IDS.size + 1)
+        val parts = ArrayList<String>(BASE_PACK_IDS.size + OPTIONAL_PACK_IDS.size + 1)
         parts.add("m:${baseManifestFile.length()}:${baseManifestFile.lastModified()}")
         for (id in BASE_PACK_IDS) {
+            val f = basePackFile(id)
+            parts.add("$id:${if (f.isFile) f.length() else -1L}:${if (f.isFile) f.lastModified() else -1L}")
+        }
+        for (id in OPTIONAL_PACK_IDS) {
             val f = basePackFile(id)
             parts.add("$id:${if (f.isFile) f.length() else -1L}:${if (f.isFile) f.lastModified() else -1L}")
         }
@@ -537,12 +793,73 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
         return true
     }
 
-    private fun pruneObsoleteDomains(keep: Set<String>) {
+    private fun pruneObsoleteDomains(keepRecommended: Set<String>) {
+        if (!domainsDir.isDirectory) return
+        val keepUser = installedUserDomainIds().toSet()
+        domainsDir.listFiles { f -> f.isFile && f.name.endsWith(".pack") }?.forEach { file ->
+            val id = file.name.removeSuffix(".pack")
+            if (id !in keepRecommended && id !in keepUser && !id.matches(USER_DOMAIN_ID_PATTERN)) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun pruneObsoleteUserDomains(keepUserIds: Set<String>) {
         if (!domainsDir.isDirectory) return
         domainsDir.listFiles { f -> f.isFile && f.name.endsWith(".pack") }?.forEach { file ->
             val id = file.name.removeSuffix(".pack")
-            if (id !in keep) file.delete()
+            if (id.matches(USER_DOMAIN_ID_PATTERN) && id !in keepUserIds) {
+                file.delete()
+            }
         }
+    }
+
+    fun userDomainsManifest(): UserDomainManifest? {
+        if (!userDomainsManifestFile.isFile) return null
+        return runCatching {
+            val len = userDomainsManifestFile.length()
+            if (len !in 1L..BASE_MANIFEST_MAX_BYTES.toLong()) return@runCatching null
+            parseUserDomainManifest(userDomainsManifestFile.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    fun installedUserDomainIds(): List<String> {
+        if (!domainsDir.isDirectory) return emptyList()
+        val manifest = userDomainsManifest() ?: return emptyList()
+        return manifest.packs
+            .map { it.id }
+            .filter { id ->
+                val f = domainFile(id)
+                f.isFile && f.length() >= 96L
+            }
+            .take(MAX_DOMAINS)
+    }
+
+    @Synchronized
+    fun installUserDomain(entry: UserDomainEntry, bytes: ByteArray) {
+        validateUserDomainEntry(entry)
+        require(bytes.size.toLong() == entry.bytes) { "User domain byte length mismatch for ${entry.id}" }
+        require(sha256Hex(bytes) == entry.sha256) { "User domain sha256 mismatch for ${entry.id}" }
+        PinyinPack(
+            ByteBuffer.wrap(bytes),
+            personal = false,
+            maxBytes = PinyinPack.DOMAIN_LIMIT,
+            allowAnyRevision = true
+        )
+        publish(domainFile(entry.id), bytes)
+    }
+
+    @Synchronized
+    fun commitUserDomainManifest(manifest: UserDomainManifest) {
+        validateUserDomainManifest(manifest)
+        for (entry in manifest.packs) {
+            val f = domainFile(entry.id)
+            require(f.isFile && f.length() == entry.bytes) {
+                "User domain pack missing or size mismatch for ${entry.id}"
+            }
+        }
+        publish(userDomainsManifestFile, serializeUserDomainManifest(manifest).encodeToByteArray())
+        pruneObsoleteUserDomains(manifest.packs.map { it.id }.toSet())
     }
 
     @Synchronized
@@ -581,11 +898,30 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
             ?.filter { it.matches(DOMAIN_ID_PATTERN) }
             ?.toSet()
             .orEmpty()
-        if (recommendationsFile.exists()) {
-            val recOrder = recommendations().map { it.id }
-            return recOrder.filter { it in existing }.take(MAX_DOMAINS)
+        val ordered = LinkedHashSet<String>(MAX_DOMAINS)
+        // User-imported LAN domain packs ALWAYS take priority first.
+        val userManifest = userDomainsManifest()
+        if (userManifest != null) {
+            for (entry in userManifest.packs) {
+                if (entry.id in existing) ordered.add(entry.id)
+                if (ordered.size >= MAX_DOMAINS) return ordered.toList()
+            }
         }
-        return existing.sorted().take(MAX_DOMAINS)
+        // Fill remaining slots up to MAX_DOMAINS with recommended hosted domain packs.
+        if (recommendationsFile.exists()) {
+            for (rec in recommendations()) {
+                if (rec.id in existing) ordered.add(rec.id)
+                if (ordered.size >= MAX_DOMAINS) return ordered.toList()
+            }
+        } else if (userManifest == null) {
+            val users = existing.filter { it.matches(USER_DOMAIN_ID_PATTERN) }.sorted()
+            val others = existing.filterNot { it.matches(USER_DOMAIN_ID_PATTERN) }.sorted()
+            for (id in users + others) {
+                ordered.add(id)
+                if (ordered.size >= MAX_DOMAINS) return ordered.toList()
+            }
+        }
+        return ordered.toList()
     }
 
     fun readDomains(): List<PinyinPack> {
@@ -755,7 +1091,7 @@ internal object BasePackHttpClient {
         maxAttempts: Int = 2,
         shouldContinue: () -> Boolean = { true }
     ): Boolean {
-        IMEPackStore.validateBasePackEntry(entry)
+        IMEPackStore.validateAnyPackEntry(entry)
         val finalFile = store.basePackFile(entry.id)
         if (store.verifyBasePackFile(finalFile, entry)) return true
 
@@ -860,6 +1196,107 @@ internal object BasePackHttpClient {
         return false
     }
 
+    data class SyncOutcome(
+        val result: BasePackSyncResult,
+        val coreUpdated: Boolean,
+        val optionalUpdated: Boolean,
+        val optionalFailed: Boolean
+    )
+
+    fun syncPacksDetailed(
+        manifestResponse: ManifestResponse,
+        store: IMEPackStore,
+        packUrlFor: (BasePackEntry) -> String,
+        bearerToken: String? = null,
+        connectTimeoutMs: Int = 3000,
+        readTimeoutMs: Int = 30000,
+        followRedirects: Boolean = false,
+        shouldContinue: () -> Boolean = { true }
+    ): SyncOutcome {
+        val remote = manifestResponse.manifest
+        val installed = store.installedBaseManifest()
+        val coreAlreadyMatches = installed != null &&
+            installed.version == remote.version &&
+            remote.packs.all { entry ->
+                val f = store.basePackFile(entry.id)
+                f.isFile && f.length() == entry.bytes
+            }
+
+        var coreUpdated = false
+        if (!coreAlreadyMatches) {
+            for (entry in remote.packs) {
+                if (!shouldContinue()) {
+                    return SyncOutcome(BasePackSyncResult.FAILED, coreUpdated = false, optionalUpdated = false, optionalFailed = false)
+                }
+                val ok = downloadPackWithResume(
+                    url = packUrlFor(entry),
+                    entry = entry,
+                    store = store,
+                    bearerToken = bearerToken,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs,
+                    followRedirects = followRedirects,
+                    shouldContinue = shouldContinue
+                )
+                if (!ok) {
+                    return SyncOutcome(BasePackSyncResult.FAILED, coreUpdated = false, optionalUpdated = false, optionalFailed = false)
+                }
+            }
+            // Commit core 3 packs immediately so even if optional lm-zh.pack fails,
+            // full base packs are persisted and active!
+            val committedCore = runCatching {
+                store.commitBaseManifest(manifestResponse.rawJson, remote)
+                true
+            }.getOrDefault(false)
+            if (!committedCore) {
+                return SyncOutcome(BasePackSyncResult.FAILED, coreUpdated = false, optionalUpdated = false, optionalFailed = false)
+            }
+            coreUpdated = true
+        }
+
+        var optionalUpdated = false
+        var optionalFailed = false
+        for (opt in remote.optionalPacks) {
+            val optFile = store.basePackFile(opt.id)
+            val installedOpt = installed?.optionalEntry(opt.id)
+            val alreadyCurrent = installedOpt != null &&
+                installedOpt.sha256 == opt.sha256 &&
+                optFile.isFile &&
+                optFile.length() == opt.bytes
+            if (alreadyCurrent) continue
+            if (!shouldContinue()) {
+                optionalFailed = true
+                break
+            }
+            val ok = downloadPackWithResume(
+                url = packUrlFor(opt),
+                entry = opt,
+                store = store,
+                bearerToken = bearerToken,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+                followRedirects = followRedirects,
+                shouldContinue = shouldContinue
+            )
+            if (ok) {
+                optionalUpdated = true
+            } else {
+                optionalFailed = true
+            }
+        }
+
+        if (optionalUpdated && !coreUpdated) {
+            // Persist updated manifest metadata (containing optional_packs entry) after lm-zh succeeds.
+            runCatching { store.commitBaseManifest(manifestResponse.rawJson, remote) }
+        }
+
+        val result = when {
+            coreUpdated || optionalUpdated -> BasePackSyncResult.UPDATED
+            else -> BasePackSyncResult.UP_TO_DATE
+        }
+        return SyncOutcome(result, coreUpdated = coreUpdated, optionalUpdated = optionalUpdated, optionalFailed = optionalFailed)
+    }
+
     fun syncPacks(
         manifestResponse: ManifestResponse,
         store: IMEPackStore,
@@ -869,34 +1306,124 @@ internal object BasePackHttpClient {
         readTimeoutMs: Int = 30000,
         followRedirects: Boolean = false,
         shouldContinue: () -> Boolean = { true }
+    ): BasePackSyncResult = syncPacksDetailed(
+        manifestResponse = manifestResponse,
+        store = store,
+        packUrlFor = packUrlFor,
+        bearerToken = bearerToken,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        followRedirects = followRedirects,
+        shouldContinue = shouldContinue
+    ).result
+
+    fun fetchUserDomainManifest(
+        url: String,
+        bearerToken: String? = null,
+        connectTimeoutMs: Int = 3000,
+        readTimeoutMs: Int = 8000
+    ): UserDomainManifest {
+        val conn = openConnection(url, bearerToken, connectTimeoutMs, readTimeoutMs, followRedirects = false)
+        try {
+            val code = conn.responseCode
+            check(code == HttpURLConnection.HTTP_OK) { "User domain manifest HTTP $code" }
+            val out = ByteArrayOutputStream(1024)
+            conn.inputStream.use { input ->
+                val buf = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    require(total <= IMEPackStore.BASE_MANIFEST_MAX_BYTES) { "User domain manifest too large" }
+                    out.write(buf, 0, n)
+                }
+            }
+            return IMEPackStore.parseUserDomainManifest(out.toByteArray().decodeToString(throwOnInvalidSequence = true))
+        } finally {
+            runCatching { conn.errorStream?.close() }
+            conn.disconnect()
+        }
+    }
+
+    private fun fileMatchesSha256(file: File, expectedBytes: Long, expectedSha: String): Boolean {
+        if (!file.isFile || file.length() != expectedBytes) return false
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(IMEPackStore.BASE_STREAM_BUFFER_BYTES)
+            file.inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) md.update(buf, 0, n)
+                }
+            }
+            md.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') } == expectedSha
+        }.getOrDefault(false)
+    }
+
+    fun syncUserDomains(
+        manifestUrl: String,
+        packUrlFor: (UserDomainEntry) -> String,
+        store: IMEPackStore,
+        bearerToken: String? = null,
+        connectTimeoutMs: Int = 3000,
+        readTimeoutMs: Int = 8000,
+        packReadTimeoutMs: Int = 30000
     ): BasePackSyncResult {
-        val remote = manifestResponse.manifest
-        val installed = store.installedBaseManifest()
-        if (installed != null && installed.version == remote.version) {
-            val allMatch = remote.packs.all { entry ->
-                val f = store.basePackFile(entry.id)
+        val remote = runCatching {
+            fetchUserDomainManifest(manifestUrl, bearerToken, connectTimeoutMs, readTimeoutMs)
+        }.getOrNull() ?: return BasePackSyncResult.FAILED
+
+        val installed = store.userDomainsManifest()
+        val alreadyUpToDate = installed != null &&
+            installed.revision == remote.revision &&
+            remote.packs.all { entry ->
+                val f = store.domainFile(entry.id)
                 f.isFile && f.length() == entry.bytes
             }
-            if (allMatch) return BasePackSyncResult.UP_TO_DATE
-        }
+        if (alreadyUpToDate) return BasePackSyncResult.UP_TO_DATE
 
         for (entry in remote.packs) {
-            if (!shouldContinue()) return BasePackSyncResult.FAILED
-            val ok = downloadPackWithResume(
-                url = packUrlFor(entry),
-                entry = entry,
-                store = store,
-                bearerToken = bearerToken,
-                connectTimeoutMs = connectTimeoutMs,
-                readTimeoutMs = readTimeoutMs,
-                followRedirects = followRedirects,
-                shouldContinue = shouldContinue
-            )
-            if (!ok) return BasePackSyncResult.FAILED
+            val existing = store.domainFile(entry.id)
+            if (fileMatchesSha256(existing, entry.bytes, entry.sha256)) continue
+            val downloaded = runCatching {
+                val conn = openConnection(
+                    url = packUrlFor(entry),
+                    bearerToken = bearerToken,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = packReadTimeoutMs,
+                    followRedirects = false
+                )
+                try {
+                    check(conn.responseCode == HttpURLConnection.HTTP_OK) { "User domain HTTP ${conn.responseCode}" }
+                    val out = ByteArrayOutputStream(entry.bytes.toInt().coerceIn(1024, PinyinPack.DOMAIN_LIMIT))
+                    conn.inputStream.use { input ->
+                        val buf = ByteArray(16384)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n
+                            require(total <= entry.bytes && total <= PinyinPack.DOMAIN_LIMIT.toLong())
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    val bytes = out.toByteArray()
+                    store.installUserDomain(entry, bytes)
+                    true
+                } finally {
+                    runCatching { conn.errorStream?.close() }
+                    conn.disconnect()
+                }
+            }.getOrDefault(false)
+            if (!downloaded) return BasePackSyncResult.FAILED
         }
 
         return runCatching {
-            store.commitBaseManifest(manifestResponse.rawJson, remote)
+            store.commitUserDomainManifest(remote)
             BasePackSyncResult.UPDATED
         }.getOrDefault(BasePackSyncResult.FAILED)
     }
