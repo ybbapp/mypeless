@@ -45,10 +45,14 @@ internal class TopStrip(
     private val keyboard: IMEKeyboard,
     private val ime: IMEKeyboardHost
 ) : FrameLayout(ime.hostContext) {
+    var onPolishWithStyle: ((style: String) -> Unit)? = null
+    var onRepolishWithStyle: ((style: String) -> Unit)? = null
+
     var embeddedMode: Boolean = false
         set(value) {
             if (field == value) return
             field = value
+            if (value) polishPickerOpen = false
             drawerDotBound = false
             inlineDrawerDotBound = false
             drawerTitleLabel.visibility = if (value) VISIBLE else GONE
@@ -64,6 +68,7 @@ internal class TopStrip(
 
     private enum class Slot {
         IDLE,
+        POLISH_PICKER,
         DRAWER,
         CANDIDATES,
         EXPANDED_HEADER,
@@ -583,23 +588,114 @@ internal class TopStrip(
         addView(clipDismissBtn, LinearLayout.LayoutParams(keyboard.dp(30), LayoutParams.MATCH_PARENT))
     }
 
-    // 6-second post-polish lightweight revert capsule (`✦ 已润色 · 用原稿`)
-    private val revertCapsule = keyboard.label("✦ 已润色 · 用原稿").apply {
+    // 6-second post-polish multi-action bar (`[用原稿] [精简] [结构化] [丰富]`)
+    private var currentRevertStyle: String = ""
+    private var polishPickerOpen: Boolean = false
+
+    private fun makeRevertSegment(
+        label: String,
+        desc: String,
+        radiiDp: FloatArray,
+        insetLeftDp: Float = 0f,
+        insetRightDp: Float = 0f,
+        onClick: () -> Unit
+    ): TextView = keyboard.label(label).apply {
         gravity = Gravity.CENTER
-        textSize = if (keyboard.landscape) 12f else 12.5f
+        textSize = if (keyboard.landscape) 11.5f else 12f
         typeface = keyboard.mediumTypeface
-        setTextColor(keyboard.indigoInk)
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
-        contentDescription = "换用原稿"
-        background = capsuleBg(fill = keyboard.indigoBg, border = keyboard.indigoBorder, borderWidthDp = 0.75f)
-        setPadding(keyboard.dp(12), 0, keyboard.dp(12), 0)
-        visibility = GONE
+        contentDescription = desc
+        background = clipSegmentRipple(
+            fill = Color.TRANSPARENT,
+            radiiDp = radiiDp,
+            insetLeftDp = insetLeftDp,
+            insetRightDp = insetRightDp
+        )
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
-            ime.revertPolishedToRaw()
+            onClick()
         }
+    }
+
+    private val revertRawBtn = makeRevertSegment(
+        label = "用原稿",
+        desc = "换用原稿",
+        radiiDp = floatArrayOf(10f, 10f, 0f, 0f, 0f, 0f, 10f, 10f),
+        insetLeftDp = 1f
+    ) { ime.revertPolishedToRaw() }.apply {
+        setTextColor(keyboard.indigoInk)
+    }
+
+    private val revertConciseBtn = makeRevertSegment(
+        label = "精简",
+        desc = "精简润色",
+        radiiDp = FloatArray(8)
+    ) { triggerRepolish(PolishStyle.CONCISE) }
+
+    private val revertStructuredBtn = makeRevertSegment(
+        label = "结构化",
+        desc = "结构化润色",
+        radiiDp = FloatArray(8)
+    ) { triggerRepolish(PolishStyle.STRUCTURED) }
+
+    private val revertRichBtn = makeRevertSegment(
+        label = "丰富",
+        desc = "丰富润色",
+        radiiDp = floatArrayOf(0f, 0f, 10f, 10f, 10f, 10f, 0f, 0f),
+        insetRightDp = 1f
+    ) { triggerRepolish(PolishStyle.RICH) }
+
+    private val revertStyleButtons = listOf(
+        PolishStyle.CONCISE to revertConciseBtn,
+        PolishStyle.STRUCTURED to revertStructuredBtn,
+        PolishStyle.RICH to revertRichBtn
+    )
+
+    private fun triggerRepolish(style: String) {
+        if (embeddedMode || style == currentRevertStyle) return
+        onRepolishWithStyle?.invoke(style)
+    }
+
+    private fun applyRevertStyleHighlight(style: String) {
+        currentRevertStyle = style
+        for ((key, btn) in revertStyleButtons) {
+            val active = key == style
+            btn.setTextColor(if (active) keyboard.indigoInk else keyboard.secondaryInk)
+            val radii = if (key == PolishStyle.RICH) {
+                floatArrayOf(0f, 0f, 10f, 10f, 10f, 10f, 0f, 0f)
+            } else {
+                FloatArray(8)
+            }
+            btn.background = clipSegmentRipple(
+                fill = if (active) keyboard.indigoBg else Color.TRANSPARENT,
+                radiiDp = radii,
+                insetRightDp = if (key == PolishStyle.RICH) 1f else 0f
+            )
+            btn.isSelected = active
+        }
+    }
+
+    private val revertActionBar = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = keyboard.cardDrawable(
+            fill = keyboard.cardBg,
+            border = keyboard.indigoBorder,
+            radiusDp = capsuleRadiusDp,
+            borderWidthDp = 0.75f
+        )
+        clipToOutline = true
+        visibility = GONE
+        addView(revertRawBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(16)))
+        addView(revertConciseBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(16)))
+        addView(revertStructuredBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1.25f))
+        addView(View(context).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(16)))
+        addView(revertRichBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
     }
 
     private val centerSlot = FrameLayout(context).apply {
@@ -611,8 +707,8 @@ internal class TopStrip(
             }
         )
         addView(
-            revertCapsule,
-            LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
+            revertActionBar,
+            LayoutParams(LayoutParams.MATCH_PARENT, squircleSizePx, Gravity.CENTER).apply {
                 marginStart = keyboard.dp(6)
                 marginEnd = keyboard.dp(6)
             }
@@ -657,8 +753,63 @@ internal class TopStrip(
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
-            ime.triggerPolish()
+            polishPickerOpen = false
+            val cb = onPolishWithStyle
+            if (cb != null) cb(PolishStyle.NATURAL) else ime.triggerPolish()
         }
+        setOnLongClickListener {
+            if (embeddedMode) return@setOnLongClickListener false
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            polishPickerOpen = true
+            switchSlot(Slot.POLISH_PICKER)
+            true
+        }
+    }
+
+    private fun makePolishPickerChip(label: String, style: String, desc: String): TextView =
+        keyboard.label(label).apply {
+            gravity = Gravity.CENTER
+            textSize = if (keyboard.landscape) 12f else 12.5f
+            typeface = keyboard.mediumTypeface
+            setTextColor(keyboard.indigoInk)
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            contentDescription = desc
+            background = capsuleBg(fill = keyboard.indigoBg, border = keyboard.indigoBorder, borderWidthDp = 0.5f)
+            setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                keyboard.playKeySound()
+                polishPickerOpen = false
+                val cb = onPolishWithStyle
+                if (cb != null) cb(style) else ime.triggerPolish()
+            }
+        }
+
+    private val polishPickerCloseBtn = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "关闭润色方向选择"
+        setImageDrawable(CloseXDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
+        background = squircleBg()
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            polishPickerOpen = false
+            ime.refreshTopStrip()
+        }
+    }
+
+    private val polishPickerBar = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
+        visibility = GONE
+        val gap = keyboard.dp(6)
+        addView(makePolishPickerChip("自然", PolishStyle.NATURAL, "自然润色"), LinearLayout.LayoutParams(0, squircleSizePx, 1f))
+        addView(makePolishPickerChip("精简", PolishStyle.CONCISE, "精简润色"), LinearLayout.LayoutParams(0, squircleSizePx, 1f).apply { marginStart = gap })
+        addView(makePolishPickerChip("结构化", PolishStyle.STRUCTURED, "结构化润色"), LinearLayout.LayoutParams(0, squircleSizePx, 1.25f).apply { marginStart = gap })
+        addView(makePolishPickerChip("丰富", PolishStyle.RICH, "丰富润色"), LinearLayout.LayoutParams(0, squircleSizePx, 1f).apply { marginStart = gap })
+        addView(polishPickerCloseBtn, LinearLayout.LayoutParams(squircleSizePx, squircleSizePx).apply { marginStart = gap })
     }
 
     private val idleBar = LinearLayout(context).apply {
@@ -688,6 +839,7 @@ internal class TopStrip(
         setBackgroundColor(Color.TRANSPARENT)
         setPadding(0, keyboard.topStripTopPad, 0, 0)
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(polishPickerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(drawerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(candidateSlotRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(expandedHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -711,6 +863,7 @@ internal class TopStrip(
 
     private fun slotView(slot: Slot): View = when (slot) {
         Slot.IDLE -> idleBar
+        Slot.POLISH_PICKER -> polishPickerBar
         Slot.DRAWER -> drawerBar
         Slot.CANDIDATES -> candidateSlotRow
         Slot.EXPANDED_HEADER -> expandedHeader
@@ -720,6 +873,9 @@ internal class TopStrip(
     }
 
     private fun switchSlot(next: Slot) {
+        if (next != Slot.POLISH_PICKER) {
+            polishPickerOpen = false
+        }
         if (activeSlot == next) {
             val target = slotView(next)
             if (target.visibility != VISIBLE || target.alpha < 0.99f) {
@@ -731,6 +887,7 @@ internal class TopStrip(
         }
         activeSlot = next
         idleBar.visibility = if (next == Slot.IDLE) VISIBLE else GONE
+        polishPickerBar.visibility = if (next == Slot.POLISH_PICKER) VISIBLE else GONE
         drawerBar.visibility = if (next == Slot.DRAWER) VISIBLE else GONE
         candidateSlotRow.visibility = if (next == Slot.CANDIDATES) VISIBLE else GONE
         expandedHeader.visibility = if (next == Slot.EXPANDED_HEADER) VISIBLE else GONE
@@ -1000,8 +1157,15 @@ internal class TopStrip(
         clipExtractedUrl: String? = null,
         syncedClipLabel: String? = null,
         canPolish: Boolean,
-        revertLabel: String? = null
+        revertLabel: String? = null,
+        revertStyle: String = ""
     ) {
+        if (polishPickerOpen && !embeddedMode && canPolish && revertLabel == null &&
+            syncedClipLabel == null && clipLabel == null
+        ) {
+            switchSlot(Slot.POLISH_PICKER)
+            return
+        }
         switchSlot(Slot.IDLE)
         val dotColor = if (embeddedMode) null else statusDotColor
         if (!drawerDotBound || dotColor != lastDrawerDotColor) {
@@ -1013,18 +1177,19 @@ internal class TopStrip(
         if (revertLabel != null) {
             clipModeSynced = false
             clipCapsule.visibility = GONE
-            revertCapsule.text = revertLabel
-            if (revertCapsule.visibility != VISIBLE) {
-                revertCapsule.visibility = VISIBLE
-                revertCapsule.animate().cancel()
-                revertCapsule.alpha = 0f
-                revertCapsule.animate().alpha(1f).setDuration(140L).start()
+            applyRevertStyleHighlight(PolishStyle.normalize(revertStyle))
+            revertRawBtn.contentDescription = revertLabel
+            if (revertActionBar.visibility != VISIBLE) {
+                revertActionBar.visibility = VISIBLE
+                revertActionBar.animate().cancel()
+                revertActionBar.alpha = 0f
+                revertActionBar.animate().alpha(1f).setDuration(140L).start()
             }
             setVoiceCompact(true)
             polishBtn.visibility = GONE
         } else if (syncedClipLabel != null) {
             clipModeSynced = true
-            revertCapsule.visibility = GONE
+            revertActionBar.visibility = GONE
             clipTextView.visibility = VISIBLE
             clipLinkBtn.visibility = GONE
             clipDivider1.visibility = GONE
@@ -1038,7 +1203,7 @@ internal class TopStrip(
             polishBtn.visibility = GONE
         } else if (clipLabel != null) {
             clipModeSynced = false
-            revertCapsule.visibility = GONE
+            revertActionBar.visibility = GONE
             val isDualLink = !clipExtractedUrl.isNullOrEmpty()
             clipTextView.visibility = if (isDualLink) GONE else VISIBLE
             clipLinkBtn.visibility = if (isDualLink) VISIBLE else GONE
@@ -1055,7 +1220,7 @@ internal class TopStrip(
             polishBtn.visibility = GONE
         } else {
             clipModeSynced = false
-            revertCapsule.visibility = GONE
+            revertActionBar.visibility = GONE
             clipCapsule.visibility = GONE
             setVoiceCompact(narrowScreen)
             val targetPolishVis = if (canPolish) VISIBLE else GONE

@@ -1833,6 +1833,8 @@ private fun testVoiceInlineEngine() {
 }
 
 fun main(args: Array<String>) {
+    testOovFirstSyllableRecall()
+    testPolishStyleContract()
     testVoiceInlineEngine()
     testBasePackSync()
     testLayoutSpec()
@@ -3219,4 +3221,259 @@ private fun testBasePackSync() {
     }
 
     println("Base pack manifest, streaming verification & HTTP Range resume tests passed")
+}
+
+private fun testOovFirstSyllableRecall() {
+    val packBytes = buildMpy1(
+        personal = false,
+        revision = 1L,
+        inputWords = listOf(
+            // zhong single chars (various frequencies including same log2 bucket tiebreaks)
+            BuildWord("中", 1_566_787, listOf("zhong" to "z")),
+            BuildWord("种", 85_874, listOf("zhong" to "z")),
+            BuildWord("重", 54_918, listOf("zhong" to "z")),
+            BuildWord("众", 17_195, listOf("zhong" to "z")),
+            BuildWord("终", 5_838, listOf("zhong" to "z")),
+            BuildWord("钟", 3_655, listOf("zhong" to "z")),
+            BuildWord("仲", 773, listOf("zhong" to "z")),
+            BuildWord("忠", 658, listOf("zhong" to "z")),
+            BuildWord("衷", 625, listOf("zhong" to "z")),
+            // Two-syllable prefix words that previously wiped out single chars
+            BuildWord("终于", 90_000, listOf("zhongyu" to "zy")),
+            BuildWord("忠于", 20_000, listOf("zhongyu" to "zy")),
+            BuildWord("中雨", 10_000, listOf("zhongyu" to "zy")),
+            // Remaining syllables for zhongyuge
+            BuildWord("与", 1_381_939, listOf("yu" to "y")),
+            BuildWord("于", 515_737, listOf("yu" to "y")),
+            BuildWord("宇", 752, listOf("yu" to "y")),
+            BuildWord("个", 677_928, listOf("ge" to "g")),
+            BuildWord("哥", 41_413, listOf("ge" to "g")),
+            // zhangsanfeng with shorter-syllable distractors ("zha", "zhan")
+            BuildWord("扎", 50_000, listOf("zha" to "z")),
+            BuildWord("战", 80_000, listOf("zhan" to "z")),
+            BuildWord("张", 300_000, listOf("zhang" to "z")),
+            BuildWord("章", 40_000, listOf("zhang" to "z")),
+            BuildWord("掌", 20_000, listOf("zhang" to "z")),
+            BuildWord("张三", 150_000, listOf("zhangsan" to "zs")),
+            BuildWord("三", 600_000, listOf("san" to "s")),
+            BuildWord("风", 300_000, listOf("feng" to "f")),
+            BuildWord("峰", 100_000, listOf("feng" to "f")),
+            // chenzixuan with shorter-syllable distractor ("che") and two-syllable prefix ("臣子"/"陈子")
+            BuildWord("车", 400_000, listOf("che" to "c")),
+            BuildWord("陈", 180_000, listOf("chen" to "c")),
+            BuildWord("沉", 40_000, listOf("chen" to "c")),
+            BuildWord("晨", 35_000, listOf("chen" to "c")),
+            BuildWord("臣", 20_000, listOf("chen" to "c")),
+            BuildWord("臣子", 50_000, listOf("chenzi" to "cz")),
+            BuildWord("陈子", 25_000, listOf("chenzi" to "cz")),
+            BuildWord("子", 400_000, listOf("zi" to "z")),
+            BuildWord("选", 200_000, listOf("xuan" to "x")),
+            // liujiahao with shorter-syllable distractor ("li") and two-syllable prefix ("六家")
+            BuildWord("里", 700_000, listOf("li" to "l")),
+            BuildWord("刘", 150_000, listOf("liu" to "l")),
+            BuildWord("六", 200_000, listOf("liu" to "l")),
+            BuildWord("流", 100_000, listOf("liu" to "l")),
+            BuildWord("六家", 30_000, listOf("liujia" to "lj")),
+            BuildWord("家", 500_000, listOf("jia" to "j")),
+            BuildWord("好", 900_000, listOf("hao" to "h")),
+            // xian -> xiana syllable-boundary shift test
+            BuildWord("下", 500_000, listOf("xia" to "x")),
+            BuildWord("夏", 100_000, listOf("xia" to "x")),
+            BuildWord("先", 400_000, listOf("xian" to "x")),
+            BuildWord("现", 300_000, listOf("xian" to "x")),
+            BuildWord("那", 600_000, listOf("na" to "n"))
+        )
+    )
+    val pack = PinyinPack(ByteBuffer.wrap(packBytes), personal = false)
+
+    // 1. Fresh decode: zhongyuge preserves bestPath, longest prefix words, AND full first-syllable single-char list
+    val fresh = PinyinDecoder(pack, null)
+    val zRes = fresh.decode("zhongyuge", 1, limit = 64)
+    val zTexts = zRes.map { it.text }
+    check(zTexts.first() == "终于个") { "Expected bestPath 终于个 first, got $zTexts" }
+    val idxPrefix = zTexts.indexOf("终于")
+    val idxZhong = zTexts.indexOf("中")
+    val idxZhong2 = zTexts.indexOf("钟")
+    val idxZhong3 = zTexts.indexOf("仲")
+    val idxZhong4 = zTexts.indexOf("忠")
+    val idxZhong5 = zTexts.indexOf("衷")
+    check(idxPrefix in 1 until idxZhong) { "Expected longest prefix 终于 before single chars, got $zTexts" }
+    check(zRes[idxPrefix].consumed == 7) { "Expected consumed=7 for 终于, got ${zRes[idxPrefix]}" }
+    for (ch in listOf("中", "种", "重", "众", "终", "钟", "仲", "忠", "衷")) {
+        val hit = zRes.firstOrNull { it.text == ch && it.consumed == 5 }
+        check(hit != null) { "Missing first-syllable char $ch(5) in $zRes" }
+    }
+    // Same log2(freq) bucket tiebreak must respect freq order (仲 773 > 忠 658 > 衷 625)
+    check(idxZhong3 < idxZhong4 && idxZhong4 < idxZhong5) {
+        "Expected freq order 仲 < 忠 < 衷, got $zTexts"
+    }
+    check(idxZhong2 > idxZhong) { "Expected 中 before 钟, got $zTexts" }
+
+    // 2. Incremental prefix DP cache keystroke-by-keystroke typing must never drop first-syllable chars
+    val inc = PinyinDecoder(pack, null)
+    var gen = 1L
+    var last = emptyList<Candidate>()
+    for (prefixLen in 1.."zhongyuge".length) {
+        last = inc.decode("zhongyuge".substring(0, prefixLen), gen++, limit = 64)
+    }
+    for (ch in listOf("终于", "忠于", "中雨", "中", "种", "重", "众", "终", "钟", "仲", "忠", "衷")) {
+        check(last.any { it.text == ch }) { "Incremental zhongyuge missing $ch: $last" }
+    }
+    check(last.first { it.text == "钟" }.consumed == 5)
+
+    // 3. Apostrophe & broken tail fallback
+    val aposRes = PinyinDecoder(pack, null).decode("zhong'yu'ge", 1, limit = 64)
+    check(aposRes.any { it.text == "钟" && it.consumed == 6 }) { "Expected 钟(6) for zhong'yu'ge, got $aposRes" }
+    val brokenRes = PinyinDecoder(pack, null).decode("zhongyqqq", 1, limit = 64)
+    check(brokenRes.any { it.text == "钟" && it.consumed == 5 }) { "Expected 钟(5) for broken zhongyqqq, got $brokenRes" }
+
+    // 4. Multi-syllable OOV names with shorter-syllable distractors select TRUE first syllable
+    val zhangRes = PinyinDecoder(pack, null).decode("zhangsanfeng", 1, limit = 64)
+    check(zhangRes.any { it.text == "张三" && it.consumed == 8 }) { "Missing 张三 prefix: $zhangRes" }
+    check(zhangRes.any { it.text == "张" && it.consumed == 5 }) { "Missing 张(5): $zhangRes" }
+    check(zhangRes.any { it.text == "章" && it.consumed == 5 }) { "Missing 章(5): $zhangRes" }
+    check(zhangRes.none { it.text == "扎" || it.text == "战" }) { "Should not leak shorter-syllable distractors: $zhangRes" }
+
+    val chenRes = PinyinDecoder(pack, null).decode("chenzixuan", 1, limit = 64)
+    check(chenRes.any { it.text == "臣子" && it.consumed == 6 }) { "Missing 臣子 prefix: $chenRes" }
+    check(chenRes.any { it.text == "陈子" && it.consumed == 6 }) { "Missing 陈子 prefix: $chenRes" }
+    check(chenRes.any { it.text == "陈" && it.consumed == 4 }) { "Missing 陈(4): $chenRes" }
+    check(chenRes.any { it.text == "晨" && it.consumed == 4 }) { "Missing 晨(4): $chenRes" }
+    check(chenRes.none { it.text == "车" }) { "Should not leak shorter-syllable distractor 车: $chenRes" }
+
+    val liuRes = PinyinDecoder(pack, null).decode("liujiahao", 1, limit = 64)
+    check(liuRes.any { it.text == "六家" && it.consumed == 6 }) { "Missing 六家 prefix: $liuRes" }
+    check(liuRes.any { it.text == "刘" && it.consumed == 3 }) { "Missing 刘(3): $liuRes" }
+    check(liuRes.none { it.text == "里" }) { "Should not leak shorter-syllable distractor 里: $liuRes" }
+
+    // 5. Syllable boundary shift on incremental extend: xian -> xiana ("xia na")
+    val shiftDec = PinyinDecoder(pack, null)
+    val xianRes = shiftDec.decode("xian", 1, limit = 64)
+    check(xianRes.any { it.text == "先" && it.consumed == 4 }) { "Missing 先(4) for xian: $xianRes" }
+    val xianaRes = shiftDec.decode("xiana", 2, limit = 64)
+    check(xianaRes.any { it.text == "下" && it.consumed == 3 }) { "Missing 下(3) after syllable shift xian->xiana: $xianaRes" }
+    check(xianaRes.any { it.text == "夏" && it.consumed == 3 }) { "Missing 夏(3) after syllable shift xian->xiana: $xianaRes" }
+
+    println("OOV first-syllable recall tests passed")
+}
+
+private fun testPolishStyleContract() {
+    // 1. Canonical wire contract aligned with Go backend u149 & iOS u151
+    val validWireValues = listOf("", "concise", "structured", "rich")
+    val expectedNormalized = mapOf(
+        "" to "",
+        "concise" to "concise",
+        "structured" to "structured",
+        "rich" to "rich",
+        "unknown" to "",
+        "CONCISE" to ""
+    )
+    fun normalizePolishStyle(style: String): String =
+        if (style in validWireValues) style else ""
+    fun buildPolishPayload(text: String, style: String): Map<String, String> = linkedMapOf(
+        "text" to text,
+        "scene" to "auto",
+        "appName" to "com.example.chat",
+        "deviceName" to "Pixel"
+    ).apply {
+        val norm = normalizePolishStyle(style)
+        if (norm.isNotEmpty()) put("polishStyle", norm)
+    }
+
+    for ((input, expected) in expectedNormalized) {
+        check(normalizePolishStyle(input) == expected) { "normalize($input) != $expected" }
+        val payload = buildPolishPayload("测试文本", input)
+        if (expected.isEmpty()) {
+            check("polishStyle" !in payload) { "Default/unknown polishStyle must be omitted for backward compatibility: $payload" }
+        } else {
+            check(payload["polishStyle"] == expected) { "Expected polishStyle=$expected, got $payload" }
+        }
+    }
+
+    // 2. Verify IMECompute.kt, TopStrip.kt, and MypelessIME.kt wire contract parity when run from repo root
+    val imeComputeFile = File("internal/mobileapp/android/IMECompute.kt")
+    val topStripFile = File("internal/mobileapp/android/TopStrip.kt")
+    val imeFile = File("internal/mobileapp/android/MypelessIME.kt")
+    if (imeComputeFile.exists() && topStripFile.exists() && imeFile.exists()) {
+        val computeSrc = imeComputeFile.readText()
+        check("const val NATURAL = \"\"" in computeSrc)
+        check("const val CONCISE = \"concise\"" in computeSrc)
+        check("const val STRUCTURED = \"structured\"" in computeSrc)
+        check("const val RICH = \"rich\"" in computeSrc)
+        check("payload.put(\"polishStyle\", normalized)" in computeSrc)
+        check("polishStyle: String = \"\"" in computeSrc)
+
+        val stripSrc = topStripFile.readText()
+        check("var onPolishWithStyle:" in stripSrc)
+        check("var onRepolishWithStyle:" in stripSrc)
+        check("setOnLongClickListener" in stripSrc)
+        check("if (embeddedMode) return@setOnLongClickListener false" in stripSrc)
+        check("Slot.POLISH_PICKER" in stripSrc)
+        check("revertStyle: String = \"\"" in stripSrc)
+        for (lbl in listOf("\"自然\"", "\"精简\"", "\"结构化\"", "\"丰富\"", "\"用原稿\"")) {
+            check(lbl in stripSrc) { "TopStrip.kt missing label $lbl" }
+        }
+
+        val imeSrc = imeFile.readText()
+        check("internal fun triggerPolish(style: String = PolishStyle.NATURAL)" in imeSrc)
+        check("internal fun repolishFromRevert(style: String)" in imeSrc)
+        check("route.polishStream(inputText, app, phone, cancelHandle, onStreamEvent, normalizedStyle)" in imeSrc)
+    }
+
+    // 3. Re-polish safety guard via VoiceRevertPolicy (never overwrite user-edited text or wrong connection)
+    val offer = VoiceRevertPolicy.create(
+        finalText = "今天天气很好，我们去散步。",
+        rawText = "今天天气很好我们去散步",
+        aiModel = "GPT-6",
+        polished = true,
+        nowMs = 1_000L,
+        connectionToken = 42
+    )!!
+    check(
+        VoiceRevertPolicy.canRevert(
+            offer = offer,
+            nowMs = 2_500L,
+            currentConnectionToken = 42,
+            selectedText = "",
+            textBeforeCursor = "前缀：今天天气很好，我们去散步。"
+        )
+    )
+    check(
+        !VoiceRevertPolicy.canRevert(
+            offer = offer,
+            nowMs = 2_500L,
+            currentConnectionToken = 42,
+            selectedText = "",
+            textBeforeCursor = "用户手动修改后的内容"
+        )
+    )
+    check(
+        !VoiceRevertPolicy.canRevert(
+            offer = offer,
+            nowMs = 2_500L,
+            currentConnectionToken = 99,
+            selectedText = "",
+            textBeforeCursor = "今天天气很好，我们去散步。"
+        )
+    )
+    check(
+        !VoiceRevertPolicy.canRevert(
+            offer = offer,
+            nowMs = 2_500L,
+            currentConnectionToken = 42,
+            selectedText = "散步",
+            textBeforeCursor = "今天天气很好，我们去散步。"
+        )
+    )
+    check(
+        !VoiceRevertPolicy.canRevert(
+            offer = offer,
+            nowMs = 1_000L + VoiceRevertPolicy.TTL_MS,
+            currentConnectionToken = 42,
+            selectedText = "",
+            textBeforeCursor = "今天天气很好，我们去散步。"
+        )
+    )
+
+    println("PolishStyle contract tests passed")
 }

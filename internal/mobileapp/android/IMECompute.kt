@@ -17,6 +17,26 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
+internal object PolishStyle {
+    const val NATURAL = ""
+    const val CONCISE = "concise"
+    const val STRUCTURED = "structured"
+    const val RICH = "rich"
+
+    val VALID_STYLES = setOf(NATURAL, CONCISE, STRUCTURED, RICH)
+
+    fun normalize(style: String): String =
+        if (style in VALID_STYLES) style else NATURAL
+
+    fun applyToPayload(payload: JSONObject, polishStyle: String): JSONObject {
+        val normalized = normalize(polishStyle)
+        if (normalized.isNotEmpty()) {
+            payload.put("polishStyle", normalized)
+        }
+        return payload
+    }
+}
+
 internal class ComputeCancelHandle {
     @Volatile
     var cancelled: Boolean = false
@@ -252,10 +272,16 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
         app: String,
         phone: String,
         cancelHandle: ComputeCancelHandle? = null,
-        onEvent: (VoiceStreamEvent) -> Unit
+        onEvent: (VoiceStreamEvent) -> Unit,
+        polishStyle: String = ""
     ): VoiceFinalResult {
-        val body = JSONObject().put("text", text).put("scene", "auto").put("appName", app)
-            .put("deviceName", phone).toString().toByteArray()
+        val payload = JSONObject()
+            .put("text", text)
+            .put("scene", "auto")
+            .put("appName", app)
+            .put("deviceName", phone)
+        PolishStyle.applyToPayload(payload, polishStyle)
+        val body = payload.toString().toByteArray()
         return requestStream("polish", body, 90000, cancelHandle, onEvent)
     }
 
