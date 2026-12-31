@@ -96,7 +96,7 @@ web-deploy-beta: web-version-sync ## Deploy the Beta Worker
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
 	BUILD_MODE=release ./scripts/release-macos-github.sh
 
-.PHONY: ime-fetch ime-build ime-check ime-build-seed ime-check-seed ime-build-all
+.PHONY: ime-fetch ime-build ime-check ime-build-seed ime-check-seed ime-build-all ime-publish-packs
 IME_DIST_DEFAULT := $(HOME)/Library/Caches/mypeless/ime/v2
 IME_SEED_DIST_DEFAULT := $(if $(IME_DIST),$(IME_DIST),$(IME_DIST_DEFAULT))/seed
 IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
@@ -105,6 +105,11 @@ IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
 IME_SEED_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
 	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
 	$(if $(IME_INPUT),--input "$(IME_INPUT)") --profile=seed --out "$(or $(IME_SEED_DIST),$(IME_SEED_DIST_DEFAULT))"
+IME_PUBLISH_FLAGS = $(if $(IME_FULL_DIST),--dist "$(IME_FULL_DIST)",$(if $(IME_DIST),--dist "$(IME_DIST)")) \
+	$(if $(IME_RELEASE_REPO),--repo "$(IME_RELEASE_REPO)") \
+	$(if $(IME_PACKS_TAG),--tag "$(IME_PACKS_TAG)") \
+	$(if $(filter 1 true,$(DRY_RUN)),--dry-run) \
+	$(if $(filter 1 true,$(SKIP_LATEST_BRIDGE)),--skip-latest-bridge)
 ime-fetch: ## Cache and verify the locked IME sources
 	$(GO_ENV) go run ./cmd/ime-dict-build --fetch $(IME_FLAGS)
 
@@ -121,3 +126,6 @@ ime-check-seed: ## Build seed packs twice, compare bytes and check coverage and 
 	$(GO_ENV) go run ./cmd/ime-dict-build --check $(IME_SEED_FLAGS)
 
 ime-build-all: ime-build ime-build-seed ## Generate both full and seed IME packs with manifests
+
+ime-publish-packs: ## Publish IME lexicon packs without releasing app binaries (optional IME_DIST, DRY_RUN=1)
+	./scripts/publish-ime-packs.sh $(IME_PUBLISH_FLAGS)
