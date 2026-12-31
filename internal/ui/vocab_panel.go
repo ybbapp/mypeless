@@ -1,16 +1,75 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
+
+// openUserDictDialog opens the native file picker for external dictionary imports.
+// Replaced in headless tests to avoid invoking native OS dialogs.
+var openUserDictDialog = func(title string) ([]string, error) {
+	return mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Title: title,
+		Filters: []mygo.FileFilter{
+			{
+				Name:       "Dictionaries",
+				Extensions: []string{"scel", "yaml", "txt"},
+			},
+		},
+	})
+}
+
+func (s *appState) userDictionaryManager() domain.UserDictionaryManager {
+	if s == nil || s.ctrl == nil {
+		return nil
+	}
+	if p, ok := s.ctrl.(interface {
+		UserDictionaries() domain.UserDictionaryManager
+	}); ok {
+		return p.UserDictionaries()
+	}
+	if mgr, ok := s.ctrl.(domain.UserDictionaryManager); ok {
+		return mgr
+	}
+	return nil
+}
+
+func formatUserDictSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", max(int64(0), n))
+	}
+}
+
+func formatUserDictFormatBadge(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "scel":
+		return "SCEL"
+	case "rime":
+		return "RIME"
+	case "txt":
+		return "TXT"
+	default:
+		if s := strings.ToUpper(strings.TrimSpace(format)); s != "" {
+			return s
+		}
+		return "DICT"
+	}
+}
 
 const (
 	vocabInitialPageSize       = 120
@@ -623,6 +682,140 @@ func renderVocabularyPanel(s *appState, lang domain.Language, editor domain.Voca
 				})
 			}
 		}
+	})
+
+	renderExternalDictionariesSection(s, lang)
+}
+
+func renderExternalDictionariesSection(s *appState, lang domain.Language) {
+	mgr := s.userDictionaryManager()
+	if mgr == nil {
+		return
+	}
+
+	extDictRev := mygoui.NewSignal(0)
+	importing := mygoui.NewSignal(false)
+
+	startImport := func() {
+		if importing.Peek() {
+			return
+		}
+		if len(mgr.ListUserDictionaries()) >= domain.MaxUserDictionaries {
+			s.toastError(i18n.T(lang, "vocab.extDict.limit"))
+			return
+		}
+		importing.Set(true)
+		dialogTitle := i18n.T(lang, "vocab.extDict.import")
+		go func() {
+			defer s.post(func() { importing.Set(false) })
+			paths, err := openUserDictDialog(dialogTitle)
+			if err != nil || len(paths) == 0 {
+				return
+			}
+			chosen := strings.TrimSpace(paths[0])
+			if chosen == "" {
+				return
+			}
+			info, importErr := mgr.ImportUserDictionary(chosen)
+			if importErr != nil {
+				s.post(func() {
+					if errors.Is(importErr, domain.ErrUserDictionaryLimitReached) {
+						s.toastError(i18n.T(lang, "vocab.extDict.limit"))
+					} else {
+						s.toastError(i18n.T(lang, "vocab.extDict.importFailed"))
+					}
+				})
+				return
+			}
+			s.post(func() {
+				extDictRev.Set(extDictRev.Peek() + 1)
+				s.toast(i18n.T(lang, "vocab.extDict.imported", info.Name, formatIntWithCommas(info.Words)))
+			})
+		}()
+	}
+
+	type extRev struct {
+		local int
+		vocab int
+		busy  bool
+	}
+	mygoui.DynamicOn(func() extRev {
+		return extRev{
+			local: extDictRev.Get(),
+			vocab: s.vocabRevision.Get(),
+			busy:  importing.Get(),
+		}
+	}, func(rev extRev) {
+		dicts := mgr.ListUserDictionaries()
+		mygoui.Column().Style(
+			style.Width(style.Fill),
+			style.Margin(8, 0, 0, 0),
+			style.Padding(12, 14),
+			style.Radius(9),
+			style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+			style.BorderWidth(1),
+			style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+			style.Gap(8),
+		).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.MinWidth(200)).Children(func() {
+					mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+						mygoui.Text(i18n.T(lang, "vocab.extDict.title")).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.TextColor(style.Palette.Text))
+						statusBadge(fmt.Sprintf("%d/%d", len(dicts), domain.MaxUserDictionaries), toneNeutral)
+					})
+					mygoui.Text(i18n.T(lang, "vocab.extDict.hint")).Style(mutedTextStyle)
+				})
+				importLabel := i18n.T(lang, "vocab.extDict.import")
+				mygoui.Button(importLabel).
+					Label(importLabel).
+					Disabled(rev.busy).
+					OnClick(startImport)
+			})
+
+			if len(dicts) == 0 {
+				mygoui.Text(i18n.T(lang, "vocab.extDict.empty")).Style(mutedTextStyle)
+				return
+			}
+
+			mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+				for _, item := range dicts {
+					d := item
+					badge := formatUserDictFormatBadge(d.SourceFormat)
+					metaText := i18n.T(lang, "vocab.extDict.meta", formatIntWithCommas(d.Words), formatUserDictSize(d.Bytes), badge)
+					delText := i18n.T(lang, "vocab.extDict.delete")
+
+					mygoui.Row().Style(
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(10),
+						style.Padding(7, 10),
+						style.Radius(7),
+						style.Background(style.LightDark(lightTokens.CardBg, darkTokens.CardBg)),
+						style.BorderWidth(1),
+						style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+					).Children(func() {
+						mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Grow(1), style.Width(0), style.Wrap(true)).Children(func() {
+							mygoui.Text(d.Name).Style(style.FontSize(13), style.FontWeight(style.Medium), style.TextColor(style.Palette.Text))
+							statusBadge(badge, toneNeutral)
+							mygoui.Text(metaText).Style(mutedTextStyle, style.FontFeatures("tnum"))
+						})
+						mygoui.Button(delText).
+							Label(fmt.Sprintf("%s %s", delText, d.Name)).
+							Style(quietDangerButtonStyle, style.FontSize(12), style.Padding(3, 9), style.NoShrink(true)).
+							OnClick(func() {
+								dictID := d.ID
+								go func() {
+									if err := mgr.DeleteUserDictionary(dictID); err != nil {
+										s.post(func() { s.toastError(s.TPeek("vocab.failed")) })
+										return
+									}
+									s.post(func() { extDictRev.Set(extDictRev.Peek() + 1) })
+								}()
+							})
+					})
+				}
+			})
+		})
 	})
 }
 

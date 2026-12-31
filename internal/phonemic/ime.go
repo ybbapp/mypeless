@@ -4,14 +4,205 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"runtime"
 	"strconv"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/imepack/personal"
 )
+
+const defaultIMEPushDebounce = 300 * time.Millisecond
+
+type imePushDebouncer struct {
+	mu       sync.Mutex
+	debounce time.Duration
+	timer    *time.Timer
+	running  bool
+	pending  bool
+	stopped  bool
+}
+
+var (
+	imePushMu       sync.Mutex
+	imePushBySvc    = make(map[weak.Pointer[Service]]*imePushDebouncer)
+)
+
+func (s *Service) imePushDebouncer() *imePushDebouncer {
+	if s == nil {
+		return nil
+	}
+	wp := weak.Make(s)
+	imePushMu.Lock()
+	if d, ok := imePushBySvc[wp]; ok {
+		imePushMu.Unlock()
+		return d
+	}
+	d := &imePushDebouncer{debounce: defaultIMEPushDebounce}
+	imePushBySvc[wp] = d
+	closing := s.closing
+	runtime.AddCleanup(s, func(key weak.Pointer[Service]) {
+		imePushMu.Lock()
+		if cur, ok := imePushBySvc[key]; ok {
+			cur.stop()
+			delete(imePushBySvc, key)
+		}
+		imePushMu.Unlock()
+	}, wp)
+	imePushMu.Unlock()
+
+	if closing != nil {
+		go func() {
+			<-closing
+			d.stop()
+			imePushMu.Lock()
+			if imePushBySvc[wp] == d {
+				delete(imePushBySvc, wp)
+			}
+			imePushMu.Unlock()
+		}()
+	}
+	return d
+}
+
+func (d *imePushDebouncer) stop() {
+	d.mu.Lock()
+	d.stopped = true
+	d.pending = false
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.mu.Unlock()
+}
+
+func (d *imePushDebouncer) trigger(s *Service) {
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return
+	}
+	delay := d.debounce
+	if delay <= 0 {
+		delay = defaultIMEPushDebounce
+	}
+	if d.running {
+		d.pending = true
+		d.mu.Unlock()
+		return
+	}
+	if d.timer == nil {
+		d.timer = time.AfterFunc(delay, func() { d.fire(s) })
+	} else {
+		d.timer.Reset(delay)
+	}
+	d.mu.Unlock()
+}
+
+func (d *imePushDebouncer) fire(s *Service) {
+	d.mu.Lock()
+	if d.stopped || d.running {
+		d.mu.Unlock()
+		return
+	}
+	d.running = true
+	d.pending = false
+	d.mu.Unlock()
+
+	s.flushIMEUpdated()
+
+	d.mu.Lock()
+	d.running = false
+	rearm := d.pending && !d.stopped
+	d.pending = false
+	if rearm {
+		delay := d.debounce
+		if delay <= 0 {
+			delay = defaultIMEPushDebounce
+		}
+		if d.timer == nil {
+			d.timer = time.AfterFunc(delay, func() { d.fire(s) })
+		} else {
+			d.timer.Reset(delay)
+		}
+	}
+	d.mu.Unlock()
+}
+
+// NotifyIMEUpdated schedules a debounced (300ms) refresh of the personal IME
+// pack snapshot and pushes a zero-ID ime-updated notification to the active
+// authorized mobile controller DataChannel if open.
+func (s *Service) NotifyIMEUpdated() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	s.imePushDebouncer().trigger(s)
+}
+
+func (s *Service) flushIMEUpdated() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	provider := s.ime
+	s.mu.Unlock()
+
+	var source, rev string
+	if provider != nil && provider.snapshot != nil {
+		src, data, _, err := provider.snapshot()
+		if err == nil {
+			if pack, parseErr := imepack.Parse(data); parseErr == nil && pack.Personal && imepack.Hex(src, 16) {
+				source = src
+				rev = strconv.FormatUint(pack.Revision, 10)
+			}
+		}
+	}
+	domainsRev := s.IMEUserDomainsRevision()
+
+	s.mu.Lock()
+	if s.closed || s.room == nil || s.room.ctx.Err() != nil || s.room.controller == nil {
+		s.mu.Unlock()
+		return
+	}
+	p := s.room.controller
+	dc := p.control
+	device := s.access.find(p.deviceID)
+	active := p.ctx.Err() == nil && channelOpen(dc) && s.healthyPeerLocked(s.room, p) &&
+		(device == nil || device.Status != Blocked) && p.ime.source != ""
+	peerSource := p.ime.source
+	s.mu.Unlock()
+
+	if !active {
+		return
+	}
+	if source == "" {
+		source = peerSource
+	}
+	if source != peerSource {
+		return
+	}
+	_ = dc.SendText(imepack.Message{
+		Type:       "ime-updated",
+		ID:         0,
+		Source:     source,
+		Rev:        rev,
+		DomainsRev: domainsRev,
+	}.JSON())
+}
 
 type imeProvider struct {
 	snapshot func() (string, []byte, personal.Report, error)
@@ -251,7 +442,7 @@ func (r *imeRequest) run() {
 		if r.learner() != nil {
 			capability = domain.IMELearnCapability
 		}
-		_ = r.dc.SendText(imepack.Message{Type: "ime-info", Code: capability, RecommendedPacks: report.RecommendedPacks, ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, Bytes: len(data), SHA: sha}.JSON())
+		_ = r.dc.SendText(imepack.Message{Type: "ime-info", Code: capability, RecommendedPacks: report.RecommendedPacks, ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, DomainsRev: r.s.IMEUserDomainsRevision(), Bytes: len(data), SHA: sha}.JSON())
 		return
 	}
 	if msg.Source != source || msg.Base != 1 || msg.Rev != rev || msg.SHA != sha {

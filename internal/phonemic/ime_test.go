@@ -14,6 +14,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
+	"github.com/ybbapp/mypeless/internal/imepack/importer"
 	"github.com/ybbapp/mypeless/internal/imepack/personal"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -313,5 +314,80 @@ func TestIMELearnControl(t *testing.T) {
 	loop.svc.mu.Unlock()
 	if got := send(5, "爬山"); got.Code != "denied" || backend.calls.Load() != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestIMENotifyUpdatedDebouncedPush(t *testing.T) {
+	loop := newLoopbackWithKeepalive(t, 25*time.Second)
+	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	var snapCalls atomic.Int32
+	loop.svc.mu.Lock()
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
+		snapCalls.Add(1)
+		return source, data, personal.Report{}, nil
+	}}
+	loop.svc.mu.Unlock()
+
+	rawDomains, err := importer.NewUserDomainStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDomains.SetOnChange(loop.svc.NotifyIMEUpdated)
+	loop.svc.SetIMEUserDomainsStore(rawDomains)
+
+	phone := loop.joinPhone(t, "one", "a")
+	phone.wait(t, 1, "a", "")
+	messages, _ := attachIMEClient(phone)
+
+	// Before ime-meta authorization, NotifyIMEUpdated must NOT send a push frame.
+	loop.svc.NotifyIMEUpdated()
+	select {
+	case msg := <-messages:
+		t.Fatalf("unexpected push before ime-meta auth: %+v", msg)
+	case <-time.After(450 * time.Millisecond):
+	}
+
+	// Authorize IME via ime-meta.
+	info := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-meta", ID: 1, Format: 1, Base: 1})
+	if info.Type != "ime-info" || info.DomainsRev != "empty" {
+		t.Fatalf("unexpected ime-info: %+v", info)
+	}
+	callsBefore := snapCalls.Load()
+
+	// Burst 5 rapid NotifyIMEUpdated calls -> debounced (300ms) into a single snapshot + push.
+	for range 5 {
+		loop.svc.NotifyIMEUpdated()
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pushed := receive(t, loop.ctx, messages)
+	if pushed.Type != "ime-updated" || pushed.ID != 0 || pushed.Source != source || pushed.Rev != info.Rev || pushed.DomainsRev != "empty" {
+		t.Fatalf("unexpected ime-updated push: %+v", pushed)
+	}
+	// Ensure no duplicate second push fires.
+	select {
+	case extra := <-messages:
+		t.Fatalf("expected coalesced single push, got extra: %+v", extra)
+	case <-time.After(450 * time.Millisecond):
+	}
+	if gotCalls := snapCalls.Load() - callsBefore; gotCalls != 1 {
+		t.Fatalf("expected 1 coalesced snapshot call, got %d", gotCalls)
+	}
+
+	// Importing a user domain triggers SetOnChange -> NotifyIMEUpdated with updated domainsRev.
+	txtPath := filepath.Join(t.TempDir(), "bio.txt")
+	if err := os.WriteFile(txtPath, []byte("线粒体\txian li ti\t5000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDomains.Import(txtPath); err != nil {
+		t.Fatal(err)
+	}
+	pushed2 := receive(t, loop.ctx, messages)
+	if pushed2.Type != "ime-updated" || pushed2.ID != 0 || pushed2.Source != source || !strings.HasPrefix(pushed2.DomainsRev, "u-") {
+		t.Fatalf("unexpected domain update push: %+v", pushed2)
 	}
 }

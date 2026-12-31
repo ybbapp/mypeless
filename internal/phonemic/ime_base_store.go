@@ -20,13 +20,16 @@ import (
 )
 
 const (
-	DefaultIMEBaseRemoteURL   = "https://github.com/ybbapp/mypeless/releases/latest/download"
-	defaultIMEBaseBackoff     = 2 * time.Second
-	defaultIMEBaseMaxRetries  = 4
-	defaultIMEBaseCooldown    = 30 * time.Second
-	imeBaseMinFullZhBytes     = 5 << 20
-	imeBaseCopyBufSize        = 64 << 10
-	imeBaseManifestFetchLimit = 64 << 10
+	DefaultIMEBasePrimaryRemoteURL = "https://github.com/ybbapp/mypeless/releases/download/ime-packs-latest"
+	DefaultIMEBaseRemoteURL        = "https://github.com/ybbapp/mypeless/releases/latest/download"
+	defaultIMEBaseBackoff          = 2 * time.Second
+	defaultIMEBaseMaxRetries       = 4
+	defaultIMEBaseCooldown         = 30 * time.Second
+	defaultIMEBaseRefreshInterval  = 24 * time.Hour
+	imeBaseLastCheckFile           = "ime-last-check.json"
+	imeBaseMinFullZhBytes          = 5 << 20
+	imeBaseCopyBufSize             = 64 << 10
+	imeBaseManifestFetchLimit      = 64 << 10
 )
 
 // IMEBasePackStoreOption configures an IMEBasePackStore.
@@ -38,8 +41,30 @@ func WithIMEBaseStoreDir(dir string) IMEBasePackStoreOption {
 }
 
 // WithIMEBaseRemoteURL overrides the remote release base URL (used for testing).
+// Passing an empty string disables remote downloads completely.
 func WithIMEBaseRemoteURL(base string) IMEBasePackStoreOption {
-	return func(s *IMEBasePackStore) { s.remoteBase = strings.TrimRight(strings.TrimSpace(base), "/") }
+	return func(s *IMEBasePackStore) {
+		s.remoteBase = strings.TrimRight(strings.TrimSpace(base), "/")
+		s.remoteBaseSet = true
+	}
+}
+
+// WithIMEBaseFallbackRemoteURL overrides the fallback remote release base URL.
+func WithIMEBaseFallbackRemoteURL(base string) IMEBasePackStoreOption {
+	return func(s *IMEBasePackStore) {
+		s.fallbackRemoteBase = strings.TrimRight(strings.TrimSpace(base), "/")
+		s.fallbackRemoteSet = true
+	}
+}
+
+// WithIMEBaseRefreshInterval overrides the periodic cloud refresh interval (default 24h).
+func WithIMEBaseRefreshInterval(d time.Duration) IMEBasePackStoreOption {
+	return func(s *IMEBasePackStore) { s.refreshInterval = d }
+}
+
+// WithIMEBaseNow overrides the clock source (used for testing).
+func WithIMEBaseNow(fn func() time.Time) IMEBasePackStoreOption {
+	return func(s *IMEBasePackStore) { s.now = fn }
 }
 
 // WithIMEBaseLocalDirs overrides the candidate local seed directories checked in tier 2.
@@ -74,25 +99,32 @@ func WithIMEBaseContext(ctx context.Context) IMEBasePackStoreOption {
 // non-blocking readiness flow: existing store cache -> local full pack seed ->
 // resumable remote download with SHA-256 verification.
 type IMEBasePackStore struct {
-	storeDir      string
-	remoteBase    string
-	localDirs     []string
-	hasLocalDirs  bool
-	client        *http.Client
-	backoff       time.Duration
-	cooldown      time.Duration
-	maxRetries    int
-	disableRemote bool
-	baseCtx       context.Context
+	storeDir           string
+	remoteBase         string
+	remoteBaseSet      bool
+	fallbackRemoteBase string
+	fallbackRemoteSet  bool
+	localDirs          []string
+	hasLocalDirs       bool
+	client             *http.Client
+	backoff            time.Duration
+	cooldown           time.Duration
+	refreshInterval    time.Duration
+	maxRetries         int
+	disableRemote      bool
+	baseCtx            context.Context
+	now                func() time.Time
 
-	mu           sync.RWMutex
-	ready        bool
-	manifest     *imepack.BaseManifest
-	manifestJSON []byte
-	entries      map[string]imepack.BasePackEntry
-	syncing      bool
-	syncDone     chan struct{}
-	retryAfter   time.Time
+	updateMu       sync.Mutex
+	mu             sync.RWMutex
+	ready          bool
+	manifest       *imepack.BaseManifest
+	manifestJSON   []byte
+	entries        map[string]imepack.BasePackEntry
+	syncing        bool
+	syncDone       chan struct{}
+	retryAfter     time.Time
+	refreshStarted bool
 }
 
 // DefaultIMEBaseStoreDir returns the default persistent directory for full IME base packs.
@@ -130,11 +162,14 @@ func defaultIMEBaseLocalDirs() []string {
 // NewIMEBasePackStore constructs a store without performing any disk or network I/O.
 func NewIMEBasePackStore(opts ...IMEBasePackStoreOption) *IMEBasePackStore {
 	s := &IMEBasePackStore{
-		storeDir:   DefaultIMEBaseStoreDir(),
-		remoteBase: DefaultIMEBaseRemoteURL,
-		backoff:    defaultIMEBaseBackoff,
-		cooldown:   defaultIMEBaseCooldown,
-		maxRetries: defaultIMEBaseMaxRetries,
+		storeDir:           DefaultIMEBaseStoreDir(),
+		remoteBase:         DefaultIMEBasePrimaryRemoteURL,
+		fallbackRemoteBase: DefaultIMEBaseRemoteURL,
+		backoff:            defaultIMEBaseBackoff,
+		cooldown:           defaultIMEBaseCooldown,
+		refreshInterval:    defaultIMEBaseRefreshInterval,
+		maxRetries:         defaultIMEBaseMaxRetries,
+		now:                time.Now,
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -154,7 +189,35 @@ func NewIMEBasePackStore(opts ...IMEBasePackStoreOption) *IMEBasePackStore {
 	if s.baseCtx == nil {
 		s.baseCtx = context.Background()
 	}
+	if s.now == nil {
+		s.now = time.Now
+	}
 	return s
+}
+
+func (s *IMEBasePackStore) remoteURLs() []string {
+	if s.disableRemote {
+		return nil
+	}
+	if s.remoteBaseSet {
+		if s.remoteBase == "" {
+			return nil
+		}
+		out := []string{s.remoteBase}
+		if s.fallbackRemoteSet && s.fallbackRemoteBase != "" && s.fallbackRemoteBase != s.remoteBase {
+			out = append(out, s.fallbackRemoteBase)
+		}
+		return out
+	}
+	out := []string{DefaultIMEBasePrimaryRemoteURL}
+	fallback := DefaultIMEBaseRemoteURL
+	if s.fallbackRemoteSet {
+		fallback = s.fallbackRemoteBase
+	}
+	if fallback != "" && fallback != DefaultIMEBasePrimaryRemoteURL {
+		out = append(out, fallback)
+	}
+	return out
 }
 
 func (s *IMEBasePackStore) setReady(m *imepack.BaseManifest) error {
@@ -166,8 +229,11 @@ func (s *IMEBasePackStore) setReady(m *imepack.BaseManifest) error {
 	if err != nil {
 		return err
 	}
-	entries := make(map[string]imepack.BasePackEntry, len(norm.Packs))
+	entries := make(map[string]imepack.BasePackEntry, len(norm.Packs)+len(norm.OptionalPacks))
 	for _, e := range norm.Packs {
+		entries[e.ID] = e
+	}
+	for _, e := range norm.OptionalPacks {
 		entries[e.ID] = e
 	}
 	s.mu.Lock()
@@ -204,21 +270,24 @@ func (s *IMEBasePackStore) PackFile(id string) (path string, entry imepack.BaseP
 	return filepath.Join(s.storeDir, e.File), e, true
 }
 
-// Start remembers ctx as the lifecycle context and kicks off non-blocking readiness checks.
+// Start remembers ctx as the lifecycle context and kicks off non-blocking
+// readiness checks and periodic 24h cloud update checks.
 func (s *IMEBasePackStore) Start(ctx context.Context) {
-	if ctx != nil {
-		s.mu.Lock()
-		s.baseCtx = ctx
-		s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.baseCtx = ctx
+	s.mu.Unlock()
 	s.EnsureAsync()
+	s.startPeriodicRefresh(ctx)
 }
 
 // EnsureAsync triggers a non-blocking background sync if the store is not ready
 // and no sync is currently running.
 func (s *IMEBasePackStore) EnsureAsync() {
 	s.mu.Lock()
-	if s.ready || s.syncing || (!s.retryAfter.IsZero() && time.Now().Before(s.retryAfter)) {
+	if s.ready || s.syncing || (!s.retryAfter.IsZero() && s.now().Before(s.retryAfter)) {
 		s.mu.Unlock()
 		return
 	}
@@ -245,17 +314,153 @@ func (s *IMEBasePackStore) EnsureAsync() {
 		if s.TryLocalSeed() {
 			return
 		}
-		if s.disableRemote || s.remoteBase == "" {
+		if len(s.remoteURLs()) == 0 {
 			return
 		}
 		if err := s.syncRemoteWithRetry(ctx); err != nil {
 			s.mu.Lock()
 			if !s.ready && s.cooldown > 0 {
-				s.retryAfter = time.Now().Add(s.cooldown)
+				s.retryAfter = s.now().Add(s.cooldown)
 			}
 			s.mu.Unlock()
 		}
 	}()
+}
+
+// CheckForUpdatesNow synchronously checks remote lexicon releases (primary
+// ime-packs-latest URL with automatic fallback to releases/latest/download) and
+// downloads any updated core or optional packs (such as lm-zh.pack).
+func (s *IMEBasePackStore) CheckForUpdatesNow(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(s.remoteURLs()) == 0 {
+		return errors.New("remote IME base URL disabled")
+	}
+	return s.syncRemoteOnce(ctx)
+}
+
+func (s *IMEBasePackStore) startPeriodicRefresh(ctx context.Context) {
+	if len(s.remoteURLs()) == 0 || s.refreshInterval <= 0 || ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.refreshStarted {
+		s.mu.Unlock()
+		return
+	}
+	s.refreshStarted = true
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.refreshStarted = false
+			s.mu.Unlock()
+		}()
+
+		// Wait for any in-flight startup EnsureAsync to settle first so we don't
+		// duplicate the initial download.
+		s.mu.RLock()
+		done := s.syncDone
+		syncing := s.syncing
+		s.mu.RUnlock()
+		if syncing && done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
+		}
+
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			lastCheck := s.readLastCheck()
+			var wait time.Duration
+			if !lastCheck.IsZero() {
+				elapsed := s.now().Sub(lastCheck)
+				if elapsed < s.refreshInterval {
+					wait = s.refreshInterval - elapsed
+				}
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.CheckForUpdatesNow(ctx); err != nil {
+				retryWait := s.cooldown
+				if retryWait <= 0 {
+					retryWait = s.refreshInterval
+				}
+				if retryWait > s.refreshInterval {
+					retryWait = s.refreshInterval
+				}
+				if retryWait < 50*time.Millisecond {
+					retryWait = 50 * time.Millisecond
+				}
+				timer := time.NewTimer(retryWait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
+	}()
+}
+
+type imeBaseLastCheckRecord struct {
+	LastCheck int64 `json:"lastCheck"`
+}
+
+func (s *IMEBasePackStore) readLastCheck() time.Time {
+	data, err := os.ReadFile(filepath.Join(s.storeDir, imeBaseLastCheckFile))
+	if err != nil {
+		return time.Time{}
+	}
+	var rec imeBaseLastCheckRecord
+	if json.Unmarshal(data, &rec) != nil || rec.LastCheck <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(rec.LastCheck, 0).UTC()
+}
+
+func (s *IMEBasePackStore) writeLastCheck(at time.Time) {
+	if err := os.MkdirAll(s.storeDir, 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(imeBaseLastCheckRecord{LastCheck: at.UTC().Unix()})
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	tmp := filepath.Join(s.storeDir, imeBaseLastCheckFile+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = os.Rename(tmp, filepath.Join(s.storeDir, imeBaseLastCheckFile))
 }
 
 // Wait blocks until the current background sync finishes (if any) or ctx is done.
@@ -302,6 +507,16 @@ func (s *IMEBasePackStore) tryLoadExistingCache() bool {
 			return false
 		}
 	}
+	// Optional packs (e.g. lm-zh) never block core pack readiness if missing or corrupt.
+	if len(m.OptionalPacks) > 0 {
+		verifiedOpt := make([]imepack.BasePackEntry, 0, len(m.OptionalPacks))
+		for _, entry := range m.OptionalPacks {
+			if imepack.VerifyBasePackFile(filepath.Join(s.storeDir, entry.File), entry) == nil {
+				verifiedOpt = append(verifiedOpt, entry)
+			}
+		}
+		m.OptionalPacks = verifiedOpt
+	}
 	return s.setReady(m) == nil
 }
 
@@ -333,8 +548,9 @@ func (s *IMEBasePackStore) trySeedFromLocalDirs() bool {
 		if !ok {
 			continue
 		}
-		if err := s.installFromLocalDir(dir, m); err == nil {
-			if s.setReady(m) == nil {
+		installed, err := s.installFromLocalDir(dir, m)
+		if err == nil {
+			if s.setReady(installed) == nil {
 				return true
 			}
 		}
@@ -367,16 +583,16 @@ func inspectFullLocalDir(dir string) (*imepack.BaseManifest, bool) {
 	return m, true
 }
 
-func (s *IMEBasePackStore) installFromLocalDir(srcDir string, m *imepack.BaseManifest) error {
+func (s *IMEBasePackStore) installFromLocalDir(srcDir string, m *imepack.BaseManifest) (*imepack.BaseManifest, error) {
 	if err := os.MkdirAll(s.storeDir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
-	for _, entry := range m.Packs {
+	installEntry := func(entry imepack.BasePackEntry) error {
 		src := filepath.Join(srcDir, entry.File)
 		dst := filepath.Join(s.storeDir, entry.File)
 		if sameFile(src, dst) {
 			if imepack.VerifyBasePackFile(dst, entry) == nil {
-				continue
+				return nil
 			}
 		}
 		tmp := filepath.Join(s.storeDir, entry.File+".seed.tmp")
@@ -395,8 +611,25 @@ func (s *IMEBasePackStore) installFromLocalDir(srcDir string, m *imepack.BaseMan
 			_ = os.Remove(tmp)
 			return err
 		}
+		return nil
 	}
-	return writeBaseManifestAtomic(s.storeDir, m)
+	for _, entry := range m.Packs {
+		if err := installEntry(entry); err != nil {
+			return nil, err
+		}
+	}
+	installed := imepack.NormalizeBaseManifest(m)
+	var installedOpt []imepack.BasePackEntry
+	for _, entry := range installed.OptionalPacks {
+		if err := installEntry(entry); err == nil {
+			installedOpt = append(installedOpt, entry)
+		}
+	}
+	installed.OptionalPacks = installedOpt
+	if err := writeBaseManifestAtomic(s.storeDir, installed); err != nil {
+		return nil, err
+	}
+	return installed, nil
 }
 
 func sameFile(a, b string) bool {
@@ -490,19 +723,69 @@ func (s *IMEBasePackStore) syncRemoteWithRetry(ctx context.Context) error {
 	return lastErr
 }
 
-func (s *IMEBasePackStore) remoteURL(name string) (string, error) {
-	u, err := url.Parse(s.remoteBase)
+func joinRemoteURL(base, name string) (string, error) {
+	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", errors.New("invalid IME base remote URL")
 	}
 	return u.JoinPath(name).String(), nil
 }
 
+func (s *IMEBasePackStore) isAlreadyUpToDate(remote *imepack.BaseManifest) bool {
+	s.mu.RLock()
+	cur := s.manifest
+	ready := s.ready
+	s.mu.RUnlock()
+	if !ready || cur == nil || cur.Version != remote.Version {
+		return false
+	}
+	for _, entry := range remote.Packs {
+		if imepack.VerifyBasePackFile(filepath.Join(s.storeDir, entry.File), entry) != nil {
+			return false
+		}
+	}
+	if len(cur.OptionalPacks) != len(remote.OptionalPacks) {
+		return false
+	}
+	for _, entry := range remote.OptionalPacks {
+		existing, ok := cur.OptionalEntry(entry.ID)
+		if !ok || existing.SHA256 != entry.SHA256 || existing.Bytes != entry.Bytes {
+			return false
+		}
+		if imepack.VerifyBasePackFile(filepath.Join(s.storeDir, entry.File), entry) != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *IMEBasePackStore) syncRemoteOnce(ctx context.Context) error {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	bases := s.remoteURLs()
+	if len(bases) == 0 {
+		return errors.New("remote IME base URL disabled")
+	}
 	if err := os.MkdirAll(s.storeDir, 0o755); err != nil {
 		return err
 	}
-	manifestURL, err := s.remoteURL(imepack.BaseManifestFileName)
+	var lastErr error
+	for _, base := range bases {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := s.syncRemoteFromBase(ctx, base)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (s *IMEBasePackStore) syncRemoteFromBase(ctx context.Context, base string) error {
+	manifestURL, err := joinRemoteURL(base, imepack.BaseManifestFileName)
 	if err != nil {
 		return err
 	}
@@ -536,18 +819,35 @@ func (s *IMEBasePackStore) syncRemoteOnce(ctx context.Context) error {
 		return fmt.Errorf("unexpected remote base manifest tier %q", m.Tier)
 	}
 	norm := imepack.NormalizeBaseManifest(&m)
+	if s.isAlreadyUpToDate(norm) {
+		s.writeLastCheck(s.now())
+		return nil
+	}
 	for _, entry := range norm.Packs {
-		if err := s.downloadPack(ctx, entry); err != nil {
+		if err := s.downloadPack(ctx, base, entry); err != nil {
 			return err
 		}
 	}
+	// Download optional packs (e.g. lm-zh.pack) best-effort so failures never
+	// block or regress core 3-pack readiness.
+	var installedOpt []imepack.BasePackEntry
+	for _, entry := range norm.OptionalPacks {
+		if err := s.downloadPack(ctx, base, entry); err == nil {
+			installedOpt = append(installedOpt, entry)
+		}
+	}
+	norm.OptionalPacks = installedOpt
 	if err := writeBaseManifestAtomic(s.storeDir, norm); err != nil {
 		return err
 	}
-	return s.setReady(norm)
+	if err := s.setReady(norm); err != nil {
+		return err
+	}
+	s.writeLastCheck(s.now())
+	return nil
 }
 
-func (s *IMEBasePackStore) downloadPack(ctx context.Context, entry imepack.BasePackEntry) error {
+func (s *IMEBasePackStore) downloadPack(ctx context.Context, base string, entry imepack.BasePackEntry) error {
 	dst := filepath.Join(s.storeDir, entry.File)
 	if imepack.VerifyBasePackFile(dst, entry) == nil {
 		return nil
@@ -573,7 +873,7 @@ func (s *IMEBasePackStore) downloadPack(ctx context.Context, entry imepack.BaseP
 		offset = 0
 	}
 
-	packURL, err := s.remoteURL(entry.File)
+	packURL, err := joinRemoteURL(base, entry.File)
 	if err != nil {
 		return err
 	}

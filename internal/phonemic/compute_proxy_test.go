@@ -310,3 +310,118 @@ func TestComputeProxyCancelAndLimits(t *testing.T) {
 		t.Fatalf("expected session_closed, got %+v", m)
 	}
 }
+
+func TestComputeProxyIMEPredictForwardSkipTimeoutAndCancel(t *testing.T) {
+	// Parse validation.
+	validRaw := `{"type":"compute-proxy","id":"ip-1","op":"ime_predict","rawPinyin":"jintianwanshang","selectedPrefix":"嗯","topLocal":["今天晚上","今天往赏"],"contextBefore":"刚开完会，"}`
+	msg, ok := parseControl([]byte(validRaw))
+	if !ok || msg.Type != "compute-proxy" || msg.ComputeProxy.Op != "ime_predict" || msg.ComputeProxy.RawPinyin != "jintianwanshang" || len(msg.ComputeProxy.TopLocal) != 2 {
+		t.Fatalf("expected valid ime_predict parse, got ok=%v msg=%+v", ok, msg)
+	}
+	for _, bad := range []string{
+		`{"type":"compute-proxy","id":"ip-bad1","op":"ime_predict"}`,
+		`{"type":"compute-proxy","id":"ip-bad2","op":"ime_predict","rawPinyin":"short"}`,
+		`{"type":"compute-proxy","id":"ip-bad3","op":"ime_predict","rawPinyin":"jintianwanshang","extra":1}`,
+	} {
+		if _, ok := parseControl([]byte(bad)); ok {
+			t.Fatalf("expected invalid ime_predict %s to fail parse", bad)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	room := &pairing{ctx: ctx}
+	p := &peer{ctx: ctx, deviceID: "phone1", clientID: "c1"}
+
+	var gotReq domain.IMEPredictRequest
+	var reqMu sync.Mutex
+	backend := &fakeIMEPredictBackend{
+		canPredict: true,
+		fn: func(reqCtx context.Context, req domain.IMEPredictRequest) (domain.IMEPredictResponse, error) {
+			reqMu.Lock()
+			gotReq = req
+			reqMu.Unlock()
+			return domain.IMEPredictResponse{
+				OK:         true,
+				Candidates: []domain.IMEPredictCandidate{{Text: "今天晚上去哪儿", Reason: "natural"}},
+				LatencyMs:  55,
+			}, nil
+		},
+	}
+
+	svc := NewService()
+	svc.room = room
+	svc.SetCompute(backend)
+
+	msgs := make(chan any, 8)
+	send := func(v any) { msgs <- v }
+
+	// 1. Happy path forwarding.
+	svc.handleComputeProxyWithSender(room, p, send, msg.ComputeProxy)
+	select {
+	case v := <-msgs:
+		res := v.(computeProxyResultMessage)
+		if !res.OK || res.ID != "ip-1" || len(res.Candidates) != 1 || res.Candidates[0].Text != "今天晚上去哪儿" || res.LatencyMS != 55 {
+			t.Fatalf("unexpected ime_predict proxy result: %+v", res)
+		}
+		reqMu.Lock()
+		if gotReq.RawPinyin != "jintianwanshang" || gotReq.SelectedPrefix != "嗯" || len(gotReq.TopLocal) != 2 || gotReq.ContextBefore != "刚开完会，" {
+			reqMu.Unlock()
+			t.Fatalf("forwarded req mismatch: %+v", gotReq)
+		}
+		reqMu.Unlock()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for ime_predict result")
+	}
+
+	// 2. ErrIMEPredictSkipped -> {ok: true, candidates: []}.
+	backend.fn = func(context.Context, domain.IMEPredictRequest) (domain.IMEPredictResponse, error) {
+		return domain.IMEPredictResponse{}, domain.ErrIMEPredictSkipped
+	}
+	cmdSkip := msg.ComputeProxy
+	cmdSkip.ID = "ip-skip"
+	svc.handleComputeProxyWithSender(room, p, send, cmdSkip)
+	resSkip := (<-msgs).(computeProxyResultMessage)
+	rawSkip, _ := json.Marshal(resSkip)
+	if !resSkip.OK || resSkip.Candidates == nil || len(resSkip.Candidates) != 0 || !strings.Contains(string(rawSkip), `"candidates":[]`) {
+		t.Fatalf("expected {ok:true, candidates:[]} on skip, got %+v json=%s", resSkip, string(rawSkip))
+	}
+
+	// 3. DeadlineExceeded -> {ok: true, candidates: []}.
+	backend.fn = func(context.Context, domain.IMEPredictRequest) (domain.IMEPredictResponse, error) {
+		return domain.IMEPredictResponse{}, context.DeadlineExceeded
+	}
+	cmdTO := msg.ComputeProxy
+	cmdTO.ID = "ip-timeout"
+	svc.handleComputeProxyWithSender(room, p, send, cmdTO)
+	resTO := (<-msgs).(computeProxyResultMessage)
+	rawTO, _ := json.Marshal(resTO)
+	if !resTO.OK || resTO.Candidates == nil || len(resTO.Candidates) != 0 || !strings.Contains(string(rawTO), `"candidates":[]`) {
+		t.Fatalf("expected {ok:true, candidates:[]} on timeout, got %+v json=%s", resTO, string(rawTO))
+	}
+
+	// 4. Cancel in-flight ime_predict.
+	started := make(chan struct{})
+	backend.fn = func(reqCtx context.Context, _ domain.IMEPredictRequest) (domain.IMEPredictResponse, error) {
+		close(started)
+		<-reqCtx.Done()
+		return domain.IMEPredictResponse{}, reqCtx.Err()
+	}
+	cmdCancel := msg.ComputeProxy
+	cmdCancel.ID = "ip-cancel"
+	svc.handleComputeProxyWithSender(room, p, send, cmdCancel)
+	<-started
+	svc.handleComputeProxyWithSender(room, p, send, computeProxyCommand{ID: "ip-cancel", Op: "cancel"})
+	sawCancel := false
+	deadline := time.After(2 * time.Second)
+	for !sawCancel {
+		select {
+		case v := <-msgs:
+			if m, ok := v.(computeProxyResultMessage); ok && m.ID == "ip-cancel" && !m.OK && m.Error == "cancelled" {
+				sawCancel = true
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for ime_predict cancel")
+		}
+	}
+}
