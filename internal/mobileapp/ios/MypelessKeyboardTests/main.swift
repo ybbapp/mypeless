@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift SyncedClipboardStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift SyncedClipboardStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/SharedPinyinWorker.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -3795,3 +3795,282 @@ do {
     check(embSrc.contains("session.raw.count >= 3"))
 }
 print("In-preedit cursor editing, bidirectional mapping and markedText internal cursor tests passed")
+
+// MARK: - 38. Base Pack Sync Storage, Streaming SHA-256 Verification & PinyinWorker Hot-Swap
+
+do {
+    func sha256Hex(_ bytes: Data) -> String {
+        Data(SHA256.hash(data: bytes)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func makeManifestJSON(version: String, tier: String = "full", schema: Int = 1, packs: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "schema": schema,
+            "version": version,
+            "tier": tier,
+            "packs": packs
+        ])
+    }
+
+    func runAsync<T>(_ op: @escaping () async throws -> T) throws -> T {
+        let sem = DispatchSemaphore(value: 0)
+        var outcome: Result<T, Error>!
+        Task.detached {
+            do {
+                outcome = .success(try await op())
+            } catch {
+                outcome = .failure(error)
+            }
+            sem.signal()
+        }
+        sem.wait()
+        return try outcome.get()
+    }
+
+    // Build > 128 KiB base-zh pack so streaming verification exercises multiple 64 KiB chunks.
+    let longSuffix = String(repeating: "词", count: 24)
+    let fullZhRows: [Row] = [
+        ("种子词", "nihao", "nh", 100),
+        ("完整词", "ceshi", "cs", 50000)
+    ] + (0..<1200).map { i in
+        (String(format: "%04d%@", i, longSuffix), "kuozhan", "kz", i + 1)
+    }
+    let seedZhBytes = pack([("种子你好", "nihao", "nh", 1000)], personal: false)
+    let fullZhBytes = pack(fullZhRows, personal: false)
+    check(fullZhBytes.count > 128 * 1024)
+
+    let seedEnBytes = pack([("SeedWord", "seedword", "seedword", 1000)], personal: false)
+    let fullEnBytes = pack([("FullWord", "fullword", "fullword", 5000)], personal: false)
+
+    let seedAssocBytes = try AssocPack.encode(entries: [("今天", [("种子联想", 20000)])])
+    let fullAssocBytes = try AssocPack.encode(entries: [("今天", [("完整联想", 30000)])])
+
+    let fullZhSHA = sha256Hex(fullZhBytes)
+    let fullEnSHA = sha256Hex(fullEnBytes)
+    let fullAssocSHA = sha256Hex(fullAssocBytes)
+
+    // 38.1 BasePackManifest JSON parsing & validation (valid + invalid id/sha256/bytes/path/schema/tier)
+    let validPacksJSON: [[String: Any]] = [
+        ["id": "base-zh", "file": "base-zh.pack", "format": "mpy1", "bytes": fullZhBytes.count, "sha256": fullZhSHA, "path": "/api/compute/ime/packs/base-zh.pack"],
+        ["id": "base-en", "file": "base-en.pack", "format": "mpy1", "bytes": fullEnBytes.count, "sha256": fullEnSHA, "path": "/api/compute/ime/packs/base-en.pack"],
+        ["id": "assoc-zh", "file": "assoc-zh.pack", "format": "mpa1", "bytes": fullAssocBytes.count, "sha256": fullAssocSHA, "path": "/api/compute/ime/packs/assoc-zh.pack"]
+    ]
+    let validManifestData = try makeManifestJSON(version: "v2-20261231", packs: validPacksJSON)
+    let parsedManifest = try IMEPackStore.parseBaseManifest(from: validManifestData)
+    check(parsedManifest.schema == 1 && parsedManifest.version == "v2-20261231" && parsedManifest.tier == "full")
+    check(parsedManifest.packs.count == 3)
+    check(parsedManifest.entry(id: "base-zh")?.bytes == fullZhBytes.count)
+
+    // Path omitted (valid for cloud manifest)
+    let noPathPacks = validPacksJSON.map { item -> [String: Any] in
+        var copy = item
+        copy.removeValue(forKey: "path")
+        return copy
+    }
+    _ = try IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2-cloud", packs: noPathPacks))
+
+    // Reject schema != 1, tier != full, version traversal, bad id, path traversal, bad format, bad sha256, oversize bytes, missing pack
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", schema: 2, packs: validPacksJSON))) == nil)
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", tier: "seed", packs: validPacksJSON))) == nil)
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "../evil", packs: validPacksJSON))) == nil)
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: Array(validPacksJSON.prefix(2))))) == nil)
+
+    var badID = validPacksJSON
+    badID[0]["id"] = "evil-pack"
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: badID))) == nil)
+
+    var badFile = validPacksJSON
+    badFile[0]["file"] = "../base-zh.pack"
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: badFile))) == nil)
+
+    var badPath = validPacksJSON
+    badPath[0]["path"] = "/api/compute/ime/packs/../secret"
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: badPath))) == nil)
+
+    var badFormat = validPacksJSON
+    badFormat[2]["format"] = "mpy1"
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: badFormat))) == nil)
+
+    var badSHA = validPacksJSON
+    badSHA[1]["sha256"] = fullEnSHA.uppercased()
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: badSHA))) == nil)
+
+    var shortSHA = validPacksJSON
+    shortSHA[1]["sha256"] = "abcd"
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: shortSHA))) == nil)
+
+    var hugeZh = validPacksJSON
+    hugeZh[0]["bytes"] = IMEPackStore.maxBaseZhBytes + 1
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: hugeZh))) == nil)
+
+    var hugeEn = validPacksJSON
+    hugeEn[1]["bytes"] = IMEPackStore.maxBaseSidecarBytes + 1
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: hugeEn))) == nil)
+
+    var hugeAssoc = validPacksJSON
+    hugeAssoc[2]["bytes"] = IMEPackStore.maxBaseSidecarBytes + 1
+    check((try? IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2", packs: hugeAssoc))) == nil)
+
+    // 38.2 Streaming 64 KiB verifyPackFile (MPY1/MPA1 pass, corrupt tail past 64 KiB, bad sha, bad magic, bad size, symlink rejected)
+    let baseTmp = FileManager.default.temporaryDirectory.appendingPathComponent("base-sync-test-\(UUID().uuidString)")
+    let extDir = baseTmp.appendingPathComponent("external", isDirectory: true)
+    let baseDir = baseTmp.appendingPathComponent("store-base", isDirectory: true)
+    let seedBundleDir = baseTmp.appendingPathComponent("SeedPacks.bundle", isDirectory: true)
+    try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: seedBundleDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: baseTmp) }
+
+    let zhTemp = extDir.appendingPathComponent("base-zh.download")
+    let enTemp = extDir.appendingPathComponent("base-en.download")
+    let assocTemp = extDir.appendingPathComponent("assoc-zh.download")
+    try fullZhBytes.write(to: zhTemp)
+    try fullEnBytes.write(to: enTemp)
+    try fullAssocBytes.write(to: assocTemp)
+
+    try IMEPackStore.verifyPackFile(at: zhTemp, expectedBytes: fullZhBytes.count, expectedSHA256: fullZhSHA, format: "mpy1")
+    try IMEPackStore.verifyPackFile(at: enTemp, expectedBytes: fullEnBytes.count, expectedSHA256: fullEnSHA, format: "mpy1")
+    try IMEPackStore.verifyPackFile(at: assocTemp, expectedBytes: fullAssocBytes.count, expectedSHA256: fullAssocSHA, format: "mpa1")
+
+    // Wrong magic
+    check((try? IMEPackStore.verifyPackFile(at: zhTemp, expectedBytes: fullZhBytes.count, expectedSHA256: fullZhSHA, format: "mpa1")) == nil)
+    check((try? IMEPackStore.verifyPackFile(at: assocTemp, expectedBytes: fullAssocBytes.count, expectedSHA256: fullAssocSHA, format: "mpy1")) == nil)
+    // Wrong expected bytes
+    check((try? IMEPackStore.verifyPackFile(at: zhTemp, expectedBytes: fullZhBytes.count - 1, expectedSHA256: fullZhSHA, format: "mpy1")) == nil)
+    // Wrong SHA-256
+    check((try? IMEPackStore.verifyPackFile(at: zhTemp, expectedBytes: fullZhBytes.count, expectedSHA256: String(repeating: "0", count: 64), format: "mpy1")) == nil)
+    // Corrupt byte strictly beyond the first 64 KiB chunk
+    var corruptZh = fullZhBytes
+    corruptZh[70_000] ^= 0xFF
+    let corruptZhURL = extDir.appendingPathComponent("corrupt-zh.pack")
+    try corruptZh.write(to: corruptZhURL)
+    check((try? IMEPackStore.verifyPackFile(at: corruptZhURL, expectedBytes: fullZhBytes.count, expectedSHA256: fullZhSHA, format: "mpy1")) == nil)
+    // Symlink rejection
+    let symURL = extDir.appendingPathComponent("sym-zh.pack")
+    try FileManager.default.createSymbolicLink(at: symURL, withDestinationURL: zhTemp)
+    check((try? IMEPackStore.verifyPackFile(at: symURL, expectedBytes: fullZhBytes.count, expectedSHA256: fullZhSHA, format: "mpy1")) == nil)
+
+    // 38.3 Atomic commit (cross-dir copy + same-dir rename), commitBaseManifest last & baseManifestStamp()
+    let testStore = IMEPackStore(root: nil, keychain: MemoryEnvelope(), manifestKeychain: MemoryEnvelope(), baseRoot: baseDir)
+    check(testStore.baseManifestStamp().isEmpty)
+    check(testStore.installedBaseManifest() == nil)
+    check(testStore.installedBasePackURL(id: "base-zh") == nil)
+
+    // Cannot commit manifest before all 3 files exist
+    check((try? testStore.commitBaseManifest(parsedManifest)) == nil)
+
+    // Cross-directory copy + verify + fsync + atomic rename
+    try testStore.commitBasePackFile(id: "base-zh", tempFileURL: zhTemp, entry: parsedManifest.entry(id: "base-zh")!)
+    try testStore.commitBasePackFile(id: "base-en", tempFileURL: enTemp, entry: parsedManifest.entry(id: "base-en")!)
+    // Same-directory atomic rename path (simulating `.part` download inside baseDir)
+    let assocPart = testStore.basePackPartURL(for: parsedManifest.entry(id: "assoc-zh")!)!
+    try fullAssocBytes.write(to: assocPart)
+    try testStore.commitBasePackFile(id: "assoc-zh", tempFileURL: assocPart, entry: parsedManifest.entry(id: "assoc-zh")!)
+    check(!FileManager.default.fileExists(atPath: assocPart.path))
+
+    // Before manifest.json is written, installedBaseManifest/URL must still be nil
+    check(testStore.installedBaseManifest() == nil)
+    check(testStore.installedBasePackURL(id: "base-zh") == nil)
+    check(testStore.baseManifestStamp().isEmpty)
+
+    try testStore.commitBaseManifest(parsedManifest)
+    let stamp1 = testStore.baseManifestStamp()
+    check(!stamp1.isEmpty)
+    check(testStore.installedBaseManifest() == parsedManifest)
+    check(testStore.hasCompleteBasePacks(for: parsedManifest))
+    check(testStore.installedBasePackURL(id: "base-zh") != nil)
+    check(testStore.installedBasePackURL(id: "base-en") != nil)
+    check(testStore.installedBasePackURL(id: "assoc-zh") != nil)
+    check(testStore.installedBasePackURL(id: "unknown") == nil)
+
+    // 38.4 PinyinWorker hot-swap from bundled seed pack -> full override pack -> corrupt override fallback to seed
+    let seedPlist: [String: Any] = [
+        "CFBundleIdentifier": "com.ybbapp.mypeless.test.seed",
+        "CFBundleName": "SeedPacks",
+        "CFBundlePackageType": "BNDL"
+    ]
+    let plistData = try PropertyListSerialization.data(fromPropertyList: seedPlist, format: .xml, options: 0)
+    try plistData.write(to: seedBundleDir.appendingPathComponent("Info.plist"))
+    try seedZhBytes.write(to: seedBundleDir.appendingPathComponent("base-zh.pack"))
+    try seedEnBytes.write(to: seedBundleDir.appendingPathComponent("base-en.pack"))
+    try seedAssocBytes.write(to: seedBundleDir.appendingPathComponent("assoc-zh.pack"))
+    guard let seedBundle = Bundle(url: seedBundleDir) else { fatalError("failed to open seed bundle") }
+
+    let emptyStoreDir = baseTmp.appendingPathComponent("empty-base", isDirectory: true)
+    let worker = PinyinWorker(packBundle: seedBundle)
+    let loader = ExternalPackLoader(storeFactory: {
+        IMEPackStore(root: nil, keychain: MemoryEnvelope(), manifestKeychain: MemoryEnvelope(), baseRoot: emptyStoreDir)
+    })
+
+    // Seed pack active before override
+    var s1 = PinyinSession()
+    for ch in "nihao" { _ = s1.send(.type(String(ch))) }
+    let seedHits = try runAsync { try await worker.query(s1, limit: 8) }
+    check(seedHits.contains { $0.text == "种子你好" })
+    let seedEn = try runAsync { await worker.suggestEnglish("seedw") }
+    check(seedEn.contains("SeedWord"))
+    var ctxSession = PinyinSession()
+    _ = ctxSession.setContextPrevious("今天")
+    let seedCtx = try runAsync { try await worker.query(ctxSession, limit: 8) }
+    check(seedCtx.contains { $0.text == "种子联想" })
+
+    // Swap loader to testStore containing committed full packs
+    let hotLoader = ExternalPackLoader(storeFactory: { testStore })
+    _ = try runAsync {
+        await hotLoader.refreshPacks(shared: true, into: worker)
+    }
+    let flagsAfterSwap = try runAsync { await worker.activeBaseOverrideFlags() }
+    check(flagsAfterSwap.base && flagsAfterSwap.english && flagsAfterSwap.assoc)
+
+    var s2 = PinyinSession()
+    for ch in "ceshi" { _ = s2.send(.type(String(ch))) }
+    let fullHits = try runAsync { try await worker.query(s2, limit: 8) }
+    check(fullHits.contains { $0.text == "完整词" })
+    let fullEn = try runAsync { await worker.suggestEnglish("fullw") }
+    check(fullEn.contains("FullWord"))
+    let fullCtx = try runAsync { try await worker.query(ctxSession, limit: 8) }
+    check(fullCtx.contains { $0.text == "完整联想" })
+
+    // Corrupt base-zh.pack on disk and atomically bump manifest.json -> stamp changes -> safe fallback to seed packs!
+    var tamperedZh = fullZhBytes
+    tamperedZh[fullZhBytes.count - 5] ^= 0x01
+    try tamperedZh.write(to: testStore.baseDirectory!.appendingPathComponent("base-zh.pack"))
+    let manifestV2 = try IMEPackStore.parseBaseManifest(from: try makeManifestJSON(version: "v2-corrupt-test", packs: validPacksJSON))
+    try testStore.commitBaseManifest(manifestV2)
+    let stamp2 = testStore.baseManifestStamp()
+    check(stamp2 != stamp1)
+
+    _ = try runAsync {
+        await hotLoader.refreshPacks(shared: true, into: worker)
+    }
+    let flagsAfterFallback = try runAsync { await worker.activeBaseOverrideFlags() }
+    check(!flagsAfterFallback.base && !flagsAfterFallback.english && !flagsAfterFallback.assoc)
+    let fallbackHits = try runAsync { try await worker.query(s1, limit: 8) }
+    check(fallbackHits.contains { $0.text == "种子你好" })
+    let fallbackEn = try runAsync { await worker.suggestEnglish("seedw") }
+    check(fallbackEn.contains("SeedWord"))
+    let fallbackCtx = try runAsync { try await worker.query(ctxSession, limit: 8) }
+    check(fallbackCtx.contains { $0.text == "种子联想" })
+
+    // Keep unused variable warning clean
+    _ = loader
+
+    // 38.5 Structural wiring checks for LAN/cloud sync contract
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let workerSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/SharedPinyinWorker.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: iosRoot.appendingPathComponent("IMEPackStore.swift"), encoding: .utf8)
+    let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+    let remoteSrc = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    check(storeSrc.contains("isExcludedFromBackup = true"))
+    check(storeSrc.contains("https://github.com/ybbapp/mypeless/releases/latest/download/"))
+    check(workerSrc.contains("/api/compute/ime/packs/manifest"))
+    check(workerSrc.contains("allowsExpensiveNetworkAccess = allowExpensive"))
+    check(workerSrc.contains("Range"))
+    check(workerSrc.contains("StreamingFileDownloader"))
+    check(embSrc.contains("triggerBasePackSync"))
+    check(remoteSrc.contains("embeddedKeyboard.syncBasePacks"))
+    check(kvcSrc.contains("triggerBasePackSync"))
+}
+print("Base pack manifest validation, streaming SHA-256 verification, atomic commit and PinyinWorker hot-swap tests passed")

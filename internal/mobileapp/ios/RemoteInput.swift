@@ -434,6 +434,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         checkBridge()
         hostVoiceBridge.handleDidBecomeActive()
         persistHostProxyState(notify: true)
+        embeddedKeyboard.syncBasePacks(hostConfig: nil, allowCloudFallback: true)
     }
 
     @objc private func enteredBackground() {
@@ -1036,8 +1037,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private func updateLiveHostState(_ args: [String: Any]) {
         let aiExplicit = (args["aiConfigured"] as? Bool) ?? (args["ai"] as? Bool)
         let sttExplicit = ((args["sttLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var becameConnected = false
         hostStateLock.withLock {
-            liveHostConnected = args["connected"] as? Bool == true
+            let nowConnected = args["connected"] as? Bool == true
+            becameConnected = nowConnected && !liveHostConnected
+            liveHostConnected = nowConnected
             liveHostCanProxy = args["canProxy"] as? Bool == true
             liveActiveHostID = (args["activeHostID"] as? String ?? "").lowercased()
             liveHostName = args["hostName"] as? String ?? ""
@@ -1046,6 +1050,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             liveHostSTTLabel = sttExplicit
         }
         persistHostProxyState(notify: true)
+        if becameConnected {
+            embeddedKeyboard.syncBasePacks(hostConfig: nil, allowCloudFallback: true)
+        }
     }
 
     private func saveIMEConfig(_ config: [String: Any]) throws {
@@ -1063,6 +1070,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         IMEStore.notifyConfigUpdated()
         if canProxyCompute {
             persistHostProxyState(notify: true)
+        }
+        if !(config["ip"] as? String ?? "").isEmpty || !(config["hosts"] as? [[String: Any]] ?? []).isEmpty {
+            embeddedKeyboard.syncBasePacks(hostConfig: config, allowCloudFallback: true)
         }
     }
 

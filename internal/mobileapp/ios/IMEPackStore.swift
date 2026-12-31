@@ -19,6 +19,69 @@ struct RecommendedPack: Codable, Equatable {
     let url: String
 }
 
+// Matches cross-platform ime-base-manifest.json (schema = 1):
+// { "schema": 1, "version": "v2-...", "tier": "full", "packs": [ ... ] }
+struct BasePackEntry: Codable, Equatable {
+    let id: String
+    let file: String
+    let format: String
+    let bytes: Int
+    let sha256: String
+    let path: String?
+
+    init(id: String, file: String, format: String, bytes: Int, sha256: String, path: String? = nil) {
+        self.id = id
+        self.file = file
+        self.format = format
+        self.bytes = bytes
+        self.sha256 = sha256
+        self.path = path
+    }
+
+    var isValid: Bool {
+        guard let spec = IMEPackStore.basePackSpecs[id],
+              file == spec.file,
+              format == spec.format,
+              (spec.minBytes...spec.maxBytes).contains(bytes),
+              IMEPackStore.validSHA256(sha256) else {
+            return false
+        }
+        if let path {
+            guard path == "/api/compute/ime/packs/\(spec.file)" else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+struct BasePackManifest: Codable, Equatable {
+    let schema: Int
+    let version: String
+    let tier: String
+    let packs: [BasePackEntry]
+
+    var isValid: Bool {
+        guard schema == IMEPackStore.baseManifestSchema,
+              tier == "full",
+              IMEPackStore.validManifestVersion(version),
+              packs.count == IMEPackStore.requiredBasePackIDs.count else {
+            return false
+        }
+        var seen = Set<String>()
+        for entry in packs {
+            guard entry.isValid, seen.insert(entry.id).inserted else {
+                return false
+            }
+        }
+        return seen == Set(IMEPackStore.requiredBasePackIDs)
+    }
+
+    func entry(id: String) -> BasePackEntry? {
+        packs.first { $0.id == id }
+    }
+}
+
 #if os(iOS)
 private struct IMEKeychain: IMEEnvelopeStorage {
     let account: String
@@ -65,20 +128,39 @@ private struct IMEKeychain: IMEEnvelopeStorage {
 struct IMEPackStore {
     static let writer = DispatchQueue(label: "mypeless.ime.pack.writer", qos: .utility)
     static let maxDomainPacks = 4
+    static let baseManifestSchema = 1
+    static let maxBaseManifestBytes = 32 * 1024
+    static let maxBaseZhBytes = 48 * 1024 * 1024
+    static let maxBaseSidecarBytes = 16 * 1024 * 1024
+    static let requiredBasePackIDs = ["base-zh", "base-en", "assoc-zh"]
+    static let cloudBaseURL = "https://github.com/ybbapp/mypeless/releases/latest/download/"
+    static let basePackSpecs: [String: (file: String, format: String, minBytes: Int, maxBytes: Int)] = [
+        "base-zh": (file: "base-zh.pack", format: "mpy1", minBytes: 96, maxBytes: maxBaseZhBytes),
+        "base-en": (file: "base-en.pack", format: "mpy1", minBytes: 96, maxBytes: maxBaseSidecarBytes),
+        "assoc-zh": (file: "assoc-zh.pack", format: "mpa1", minBytes: 64, maxBytes: maxBaseSidecarBytes)
+    ]
 
     private let root: URL?
     private let domainsRootOverride: URL?
+    private let baseRootOverride: URL?
     private let keychain: IMEEnvelopeStorage
     private let manifestKeychain: IMEEnvelopeStorage?
     private let files = FileManager.default
     private let limit = 48 * 1024
     private let manifestLimit = 8 * 1024
 
-    init(root: URL?, keychain: IMEEnvelopeStorage, manifestKeychain: IMEEnvelopeStorage? = nil, domainsRoot: URL? = nil) {
+    init(
+        root: URL?,
+        keychain: IMEEnvelopeStorage,
+        manifestKeychain: IMEEnvelopeStorage? = nil,
+        domainsRoot: URL? = nil,
+        baseRoot: URL? = nil
+    ) {
         self.root = root
         self.keychain = keychain
         self.manifestKeychain = manifestKeychain
         self.domainsRootOverride = domainsRoot
+        self.baseRootOverride = baseRoot
     }
 
     #if os(iOS)
@@ -88,6 +170,7 @@ struct IMEPackStore {
         keychain = IMEKeychain(account: "personal-ime.v1")
         manifestKeychain = IMEKeychain(account: "recommended-packs.v1")
         domainsRootOverride = nil
+        baseRootOverride = nil
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String {
             guard let container = files.containerURL(forSecurityApplicationGroupIdentifier: group) else {
                 throw MPYError.unavailable
@@ -102,6 +185,27 @@ struct IMEPackStore {
         if let root { return root.appendingPathComponent("domains", isDirectory: true) }
         guard let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
         return support.appendingPathComponent("IME/domains", isDirectory: true)
+    }
+
+    private var baseDirectoryURL: URL? {
+        if let baseRootOverride { return baseRootOverride }
+        if let root { return root.appendingPathComponent("base", isDirectory: true) }
+        guard let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return support.appendingPathComponent("IME/base", isDirectory: true)
+    }
+
+    var baseDirectory: URL? {
+        try? ensureBaseDirectory()
+    }
+
+    @discardableResult
+    func ensureBaseDirectory() throws -> URL {
+        guard var dir = baseDirectoryURL else { throw MPYError.unavailable }
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try dir.setResourceValues(values)
+        return dir
     }
 
     private struct Active: Codable, Equatable {
@@ -128,6 +232,255 @@ struct IMEPackStore {
 
     static func validSHA256(_ sha: String) -> Bool {
         sha.utf8.count == 64 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func validManifestVersion(_ version: String) -> Bool {
+        guard (1...128).contains(version.utf8.count),
+              !version.contains(".."),
+              !version.contains("/"),
+              !version.contains("\\") else {
+            return false
+        }
+        return version.utf8.allSatisfy { b in
+            (b >= 0x21 && b <= 0x7E)
+        }
+    }
+
+    static func parseBaseManifest(from data: Data) throws -> BasePackManifest {
+        guard !data.isEmpty, data.count <= maxBaseManifestBytes else {
+            throw MPYError.invalid
+        }
+        let manifest: BasePackManifest
+        do {
+            manifest = try JSONDecoder().decode(BasePackManifest.self, from: data)
+        } catch {
+            throw MPYError.invalid
+        }
+        guard manifest.isValid else {
+            throw MPYError.invalid
+        }
+        return manifest
+    }
+
+    // Zero-OOM streaming verification using 64 KiB chunks.
+    // Validates regular file status (rejecting symlinks), exact byte count,
+    // 4-byte format magic ("MPY1" / "MPA1"), and whole-file lowercase SHA-256.
+    static func verifyPackFile(at url: URL, expectedBytes: Int, expectedSHA256: String, format: String) throws {
+        guard expectedBytes > 0, validSHA256(expectedSHA256) else {
+            throw MPYError.invalid
+        }
+        let expectedMagic: [UInt8]
+        switch format {
+        case "mpy1": expectedMagic = [0x4D, 0x50, 0x59, 0x31] // "MPY1"
+        case "mpa1": expectedMagic = [0x4D, 0x50, 0x41, 0x31] // "MPA1"
+        default: throw MPYError.invalid
+        }
+        guard expectedBytes >= expectedMagic.count else {
+            throw MPYError.invalid
+        }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw MPYError.invalid }
+            throw MPYError.unavailable
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw MPYError.unavailable
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size == off_t(expectedBytes) else {
+            throw MPYError.invalid
+        }
+        let chunkSize = 64 * 1024
+        var hasher = SHA256()
+        var totalRead = 0
+        var headerBytes = [UInt8]()
+        headerBytes.reserveCapacity(expectedMagic.count)
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try autoreleasepool {
+                    try handle.read(upToCount: chunkSize)
+                }
+            } catch {
+                throw MPYError.unavailable
+            }
+            guard let data = chunk, !data.isEmpty else { break }
+            if headerBytes.count < expectedMagic.count {
+                let need = expectedMagic.count - headerBytes.count
+                headerBytes.append(contentsOf: data.prefix(need))
+            }
+            totalRead += data.count
+            guard totalRead <= expectedBytes else {
+                throw MPYError.invalid
+            }
+            hasher.update(data: data)
+        }
+        guard totalRead == expectedBytes, headerBytes == expectedMagic else {
+            throw MPYError.invalid
+        }
+        let digest = Data(hasher.finalize()).map { String(format: "%02x", $0) }.joined()
+        guard digest == expectedSHA256 else {
+            throw MPYError.invalid
+        }
+    }
+
+    // MARK: - Synced Base Packs (App Group or container Application Support)
+
+    func baseManifestStamp() -> String {
+        guard let dir = baseDirectoryURL else { return "" }
+        var st = stat()
+        let path = dir.appendingPathComponent("manifest.json").path
+        guard stat(path, &st) == 0 else { return "" }
+        return "\(st.st_ino):\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec):\(st.st_size)"
+    }
+
+    func installedBaseManifest() -> BasePackManifest? {
+        guard let dir = baseDirectoryURL else { return nil }
+        let url = dir.appendingPathComponent("manifest.json")
+        var st = stat()
+        guard lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(Self.maxBaseManifestBytes),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? Self.parseBaseManifest(from: data)
+    }
+
+    func hasCompleteBasePacks(for manifest: BasePackManifest) -> Bool {
+        guard manifest.isValid, let dir = baseDirectoryURL else { return false }
+        for entry in manifest.packs {
+            let fileURL = dir.appendingPathComponent(entry.file)
+            var st = stat()
+            guard lstat(fileURL.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size == off_t(entry.bytes) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    func installedBasePackURL(id: String) -> URL? {
+        guard let manifest = installedBaseManifest(),
+              let entry = manifest.entry(id: id),
+              let dir = baseDirectoryURL else {
+            return nil
+        }
+        let url = dir.appendingPathComponent(entry.file)
+        var st = stat()
+        guard lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size == off_t(entry.bytes) else {
+            return nil
+        }
+        return url
+    }
+
+    func basePackPartURL(for entry: BasePackEntry) -> URL? {
+        guard entry.isValid, let dir = baseDirectory else { return nil }
+        return dir.appendingPathComponent(entry.file + ".part")
+    }
+
+    func cleanupBasePackPartFiles() {
+        guard let dir = baseDirectoryURL,
+              let entries = try? files.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in entries where url.pathExtension == "part" || url.lastPathComponent.hasPrefix(".") {
+            try? files.removeItem(at: url)
+        }
+    }
+
+    func commitBasePackFile(id: String, tempFileURL: URL, entry: BasePackEntry) throws {
+        guard id == entry.id, entry.isValid else {
+            throw MPYError.invalid
+        }
+        let dir = try ensureBaseDirectory()
+        let dest = dir.appendingPathComponent(entry.file)
+        try Self.verifyPackFile(at: tempFileURL, expectedBytes: entry.bytes, expectedSHA256: entry.sha256, format: entry.format)
+
+        let sameDirectory = tempFileURL.deletingLastPathComponent().standardizedFileURL == dir.standardizedFileURL
+        if sameDirectory {
+            let fd = open(tempFileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw MPYError.unavailable }
+            let syncResult = fsync(fd)
+            close(fd)
+            guard syncResult == 0 else { throw MPYError.unavailable }
+            guard rename(tempFileURL.path, dest.path) == 0 else { throw MPYError.unavailable }
+            #if os(iOS)
+            try? files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: dest.path)
+            #endif
+            return
+        }
+
+        let staged = dir.appendingPathComponent(".\(entry.file).\(UUID().uuidString).tmp")
+        defer { try? files.removeItem(at: staged) }
+        guard files.createFile(atPath: staged.path, contents: nil, attributes: nil) else {
+            throw MPYError.unavailable
+        }
+        #if os(iOS)
+        try? files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: staged.path)
+        #endif
+        let srcFD = open(tempFileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else { throw MPYError.unavailable }
+        let srcHandle = FileHandle(fileDescriptor: srcFD, closeOnDealloc: true)
+        defer { try? srcHandle.close() }
+        let dstHandle = try FileHandle(forWritingTo: staged)
+        do {
+            let chunkSize = 64 * 1024
+            while true {
+                let data = try autoreleasepool {
+                    try srcHandle.read(upToCount: chunkSize)
+                }
+                guard let data, !data.isEmpty else { break }
+                try autoreleasepool {
+                    try dstHandle.write(contentsOf: data)
+                }
+            }
+            try dstHandle.synchronize()
+            try dstHandle.close()
+        } catch {
+            try? dstHandle.close()
+            throw MPYError.unavailable
+        }
+        try Self.verifyPackFile(at: staged, expectedBytes: entry.bytes, expectedSHA256: entry.sha256, format: entry.format)
+        guard rename(staged.path, dest.path) == 0 else {
+            throw MPYError.unavailable
+        }
+    }
+
+    func commitBaseManifest(_ manifest: BasePackManifest) throws {
+        guard manifest.isValid else {
+            throw MPYError.invalid
+        }
+        let dir = try ensureBaseDirectory()
+        guard hasCompleteBasePacks(for: manifest) else {
+            throw MPYError.invalid
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(manifest)
+        guard data.count <= Self.maxBaseManifestBytes else {
+            throw MPYError.tooLarge
+        }
+        let dest = dir.appendingPathComponent("manifest.json")
+        let temp = dir.appendingPathComponent(".manifest.\(UUID().uuidString).tmp")
+        defer { try? files.removeItem(at: temp) }
+        var options: Data.WritingOptions = [.withoutOverwriting]
+        #if os(iOS)
+        options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+        #endif
+        try data.write(to: temp, options: options)
+        let handle = try FileHandle(forWritingTo: temp)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(temp.path, dest.path) == 0 else {
+            throw MPYError.unavailable
+        }
     }
 
     static func validDomainURL(_ raw: String) -> Bool {
