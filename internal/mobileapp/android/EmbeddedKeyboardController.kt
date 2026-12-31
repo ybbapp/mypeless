@@ -123,6 +123,16 @@ internal class EmbeddedKeyboardController(
         PluginHost.emit("remoteinput", "builtinKeyboardEvent", payload)
     }
 
+    private fun emitPreedit(text: String, cursor: Int = -1) {
+        val resolvedCursor = if (text.isEmpty()) -1 else cursor
+        emitEvent(
+            JSONObject()
+                .put("action", "preedit")
+                .put("text", text)
+                .put("cursor", resolvedCursor)
+        )
+    }
+
     private fun emitMetrics(isVisible: Boolean, contentHeightDp: Double) {
         if (isVisible && kotlin.math.abs(contentHeightDp - lastReportedHeightDp) < 0.25) return
         lastReportedHeightDp = if (isVisible) contentHeightDp else -1.0
@@ -347,12 +357,12 @@ internal class EmbeddedKeyboardController(
             clearEnglishSuggestions(notify = false)
             imeSession.reset(password = secureField, zh = !secureField)
             kb.reset(EditorInfo(), InputFieldProfile.classify(0), oneHandedMode)
-            emitEvent(JSONObject().put("action", "preedit").put("text", ""))
+            emitPreedit("")
         } else if (imeSession.secure != secureField) {
             imeSession.reset(password = secureField, zh = !secureField)
             candidateExpanded = false
             clearEnglishSuggestions(notify = false)
-            emitEvent(JSONObject().put("action", "preedit").put("text", ""))
+            emitPreedit("")
         }
 
         kb.setSecureCollapsed(secureField)
@@ -393,7 +403,7 @@ internal class EmbeddedKeyboardController(
             imeSession.reset(password = secureField, zh = !secureField)
             candidateExpanded = false
             clearEnglishSuggestions(notify = false)
-            emitEvent(JSONObject().put("action", "preedit").put("text", ""))
+            emitPreedit("")
         }
         kb.setSecureCollapsed(secureField)
         kb.surface.syncLanguageAndAction()
@@ -415,6 +425,7 @@ internal class EmbeddedKeyboardController(
         clearEnglishSuggestions(notify = false)
         candidateExpanded = false
         imeSession.reset(password = secureField, zh = imeSession.chinese)
+        emitPreedit("")
         flushUserLexiconAsync()
         if (!visible && wrapper?.visibility != View.VISIBLE) return
         visible = false
@@ -554,8 +565,11 @@ internal class EmbeddedKeyboardController(
     }
 
     private fun afterSessionMutation() {
-        val preedit = if (imeSession.composing) imeSession.preview else ""
-        emitEvent(JSONObject().put("action", "preedit").put("text", preedit))
+        if (imeSession.composing) {
+            emitPreedit(imeSession.preview, imeSession.fullDisplayCursorOffset())
+        } else {
+            emitPreedit("")
+        }
         if (!imeSession.composing && candidateExpanded && imeSession.allChoices.isEmpty()) {
             candidateExpanded = false
             keyboardView?.setBodyMode(BodyMode.TYPING)
@@ -666,6 +680,7 @@ internal class EmbeddedKeyboardController(
     private fun moveComposingCursor(dir: Int): Boolean {
         if (!imeSession.composing) return false
         if (!imeSession.moveCursor(dir)) return false
+        emitPreedit(imeSession.preview, imeSession.fullDisplayCursorOffset())
         refreshTopStrip()
         return true
     }
@@ -677,6 +692,7 @@ internal class EmbeddedKeyboardController(
             keyboardView?.let { kb ->
                 kb.performKeyHaptic(IMEKeyboard.HapticKind.CHAR, kb)
             }
+            emitPreedit(imeSession.preview, imeSession.fullDisplayCursorOffset())
             refreshTopStrip()
         } else {
             keyboardView?.topStrip?.candidateBar?.setPreeditCursorOffset(imeSession.fullDisplayCursorOffset())
@@ -763,7 +779,7 @@ internal class EmbeddedKeyboardController(
                 items = items,
                 composing = composing,
                 previewText = imeSession.preview,
-                barOnly = composing,
+                barOnly = false,
                 showLeftDrawerBtn = !composing,
                 scrollResetKey = "${imeSession.raw}|${imeSession.generation}",
                 isEnglishMode = false,

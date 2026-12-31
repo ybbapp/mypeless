@@ -2154,11 +2154,7 @@ class MypelessIME : InputMethodService() {
         // Priority 3b: Chinese composing candidates
         if (!drawerVisible && keyboard.isLettersPage && session.chinese && session.composing) {
             val displayedChoices = session.allChoices
-            val barOnly = input.isBarOnly && !composingActive
-            val showPreeditRow = barOnly ||
-                !session.isCursorAtEnd ||
-                keyboard.isTrackpadActive ||
-                session.raw.length >= 3
+            val showPreeditRow = input.isBarOnly && !composingActive
             keyboard.topStrip.candidateBar.setPreeditCursorOffset(session.fullDisplayCursorOffset())
             keyboard.topStrip.showCandidates(
                 items = displayedChoices,

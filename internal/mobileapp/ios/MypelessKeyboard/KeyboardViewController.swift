@@ -1176,7 +1176,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private var shouldShowInlinePreedit: Bool {
-        session.composing && (!session.isCursorAtEnd || grid.isTrackpadActive || session.raw.count >= 3)
+        session.composing && !markedTextActive
     }
 
     private func handlePreeditCursorTap(_ displayOffset: Int) {

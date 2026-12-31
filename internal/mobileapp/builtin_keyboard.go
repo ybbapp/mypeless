@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"runtime"
 	"strings"
+	"sync"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -27,6 +29,72 @@ type builtinKeyboardEventPayload struct {
 	Action string `json:"action"`
 	Text   string `json:"text,omitempty"`
 	Delta  int    `json:"delta,omitempty"`
+	Cursor *int   `json:"cursor,omitempty"`
+}
+
+// builtinPreeditCursors keeps per-app cursor signals local to this file so
+// internal/mobileapp/app.go stays untouched while remaining leak-free via weak pointers.
+var builtinPreeditCursors sync.Map // map[weak.Pointer[app]]*ui.Signal[int]
+
+func (a *app) builtinPreeditCursorSignal() *ui.Signal[int] {
+	if a == nil {
+		return nil
+	}
+	wp := weak.Make(a)
+	if v, ok := builtinPreeditCursors.Load(wp); ok {
+		return v.(*ui.Signal[int])
+	}
+	sig := ui.NewSignal(-1)
+	actual, loaded := builtinPreeditCursors.LoadOrStore(wp, sig)
+	if !loaded {
+		runtime.AddCleanup(a, func(key weak.Pointer[app]) {
+			builtinPreeditCursors.Delete(key)
+		}, wp)
+	}
+	return actual.(*ui.Signal[int])
+}
+
+func (a *app) builtinPreeditCursorGet() int {
+	if sig := a.builtinPreeditCursorSignal(); sig != nil {
+		return sig.Get()
+	}
+	return -1
+}
+
+func (a *app) builtinPreeditCursorPeek() int {
+	if a == nil {
+		return -1
+	}
+	if v, ok := builtinPreeditCursors.Load(weak.Make(a)); ok {
+		return v.(*ui.Signal[int]).Peek()
+	}
+	return -1
+}
+
+func (a *app) setBuiltinPreedit(text string, cursor int) {
+	if a.builtinPreedit != nil {
+		a.builtinPreedit.Set(text)
+	}
+	if text == "" {
+		cursor = -1
+	}
+	if sig := a.builtinPreeditCursorSignal(); sig != nil {
+		sig.Set(cursor)
+	}
+}
+
+// formatPreeditWithCursor splits preedit at the given UTF-8 rune offset only when
+// the cursor sits strictly inside the composing string (0 <= cursor < len(runes)).
+// Empty strings and trailing cursors omit the caret so everyday typing stays clean.
+func formatPreeditWithCursor(preedit string, cursor int) (before, after string, showCaret bool) {
+	if preedit == "" {
+		return "", "", false
+	}
+	runes := []rune(preedit)
+	if cursor >= 0 && cursor < len(runes) {
+		return string(runes[:cursor]), string(runes[cursor:]), true
+	}
+	return preedit, "", false
 }
 
 func defaultBuiltinKeyboardSupported() bool {
@@ -209,8 +277,8 @@ func (a *app) showBuiltinKeyboardNative() {
 }
 
 func (a *app) hideBuiltinKeyboardNative() {
-	if a.builtinPreedit != nil && a.builtinPreedit.Peek() != "" {
-		a.builtinPreedit.Set("")
+	if (a.builtinPreedit != nil && a.builtinPreedit.Peek() != "") || a.builtinPreeditCursorPeek() != -1 {
+		a.setBuiltinPreedit("", -1)
 	}
 	if a.builtinKbdHeight != nil && a.builtinKbdHeight.Peek() != 0 {
 		a.builtinKbdHeight.Set(0)
@@ -247,9 +315,7 @@ func (a *app) openKeyboardWithSource(source string, focusInput bool) {
 		if a.keyboardSource != nil {
 			a.keyboardSource.Set(keyboardSourceBuiltin)
 		}
-		if a.builtinPreedit != nil {
-			a.builtinPreedit.Set("")
-		}
+		a.setBuiltinPreedit("", -1)
 		if a.builtinLastSent != nil {
 			a.builtinLastSent.Set("")
 		}
@@ -460,9 +526,15 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 		a.dismissKeyboard()
 		return
 	case "preedit":
-		if a.builtinPreedit != nil {
-			a.builtinPreedit.Set(ev.Text)
+		cursor := -1
+		if ev.Text != "" {
+			if ev.Cursor != nil {
+				cursor = *ev.Cursor
+			} else {
+				cursor = utf8.RuneCountInString(ev.Text)
+			}
 		}
+		a.setBuiltinPreedit(ev.Text, cursor)
 		if ev.Text == "" && a.mirror.pendingRemote != nil {
 			queued := a.mirror.pendingRemote
 			a.mirror.pendingRemote = nil
@@ -471,8 +543,8 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 		return
 	case "commit":
 		a.clearSecureFieldSubmit()
-		if a.builtinPreedit != nil && a.builtinPreedit.Peek() != "" {
-			a.builtinPreedit.Set("")
+		if (a.builtinPreedit != nil && a.builtinPreedit.Peek() != "") || a.builtinPreeditCursorPeek() != -1 {
+			a.setBuiltinPreedit("", -1)
 		}
 		text := strings.ReplaceAll(ev.Text, "\x00", "")
 		if text == "" {

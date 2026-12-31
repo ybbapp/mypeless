@@ -159,12 +159,14 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         }
         keyboardGrid.onTrackpadChanged = { [weak self] _ in
             guard let self, self.session.composing else { return }
+            self.emitPreedit(self.session.preedit, cursor: self.session.fullDisplayCursorOffset())
             self.refreshCandidates()
         }
         keyboardGrid.onMoveCursor = { [weak self] delta in
             guard let self else { return false }
             if self.session.composing && self.session.enabled && !self.secureField {
                 guard self.session.moveCursor(delta: delta) else { return false }
+                self.emitPreedit(self.session.preedit, cursor: self.session.fullDisplayCursorOffset())
                 self.refreshCandidates()
                 return true
             }
@@ -602,8 +604,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         onEvent?(payload)
     }
 
-    private func emitPreedit(_ text: String) {
-        emitEvent(["action": "preedit", "text": text])
+    private func emitPreedit(_ text: String, cursor: Int = -1) {
+        let resolvedCursor = text.isEmpty ? -1 : cursor
+        emitEvent(["action": "preedit", "text": text, "cursor": resolvedCursor])
     }
 
     private func toggleExpandedCandidates() {
@@ -713,7 +716,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
             }
             emitPreedit("")
         } else {
-            emitPreedit(session.preedit)
+            emitPreedit(session.preedit, cursor: session.fullDisplayCursorOffset())
         }
 
         keyboardGrid.show(session)
@@ -800,13 +803,14 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var shouldShowInlinePreedit: Bool {
-        session.composing && (!session.isCursorAtEnd || keyboardGrid.isTrackpadActive || session.raw.count >= 3)
+        false
     }
 
     private func handlePreeditCursorTap(_ displayOffset: Int) {
         guard session.enabled, session.composing else { return }
         let target = session.rawOffset(forFullDisplayOffset: displayOffset)
         if session.setCursor(target) {
+            emitPreedit(session.preedit, cursor: session.fullDisplayCursorOffset())
             refreshCandidates()
         }
     }
