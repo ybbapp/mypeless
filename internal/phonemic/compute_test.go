@@ -1664,3 +1664,122 @@ func TestComputePolishStyleValidationAndForwarding(t *testing.T) {
 		t.Fatalf("dictate must ignore polishStyle: out=%v last=%+v", out, backend.last)
 	}
 }
+
+func TestComputeIMEPackOptionalLMAndPredictMount(t *testing.T) {
+	// 1. Optional lm-zh.pack serving via /api/compute/ime/packs/lm-zh.pack
+	srcDir := filepath.Join(t.TempDir(), "src")
+	storeDir := filepath.Join(t.TempDir(), "store")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files, wantManifest, rawManifest := makeTestBundleWithLM(t, "v2-lmcompute01", 1024, 512, 256, 512)
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(srcDir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, imepack.BaseManifestFileName), rawManifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	store := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{srcDir}),
+		WithIMEBaseRemoteURL(""),
+	)
+	if !store.TryLocalSeed() {
+		t.Fatal("expected local seed with lm-zh to succeed")
+	}
+	service.SetIMEBasePackStore(store)
+
+	backend := &fakeIMEPredictBackend{canPredict: true}
+	service.SetCompute(backend)
+	handler := service.computeHandler(room, backend)
+
+	// lm-zh.pack served with ETag, Range, 304.
+	lmData := files["lm-zh.pack"]
+	lmETag := `"` + wantManifest.OptionalPacks[0].SHA256 + `"`
+	req := httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/lm-zh.pack", nil)
+	req.Header.Set("Authorization", bearer)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), lmData) || rec.Header().Get("ETag") != lmETag {
+		t.Fatalf("lm-zh download: got %d len=%d etag=%q", rec.Code, rec.Body.Len(), rec.Header().Get("ETag"))
+	}
+
+	// EscapedPath guard rejects encoded traversal to lm-zh.pack.
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ime/packs/%2e%2e/lm-zh.pack", nil)
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("encoded traversal lm-zh: got %d, want 404", rec.Code)
+	}
+
+	// 2. /api/compute/ping includes "ime_predict" in caps when backend supports it.
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ping", nil)
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping status = %d", rec.Code)
+	}
+	var ping struct {
+		Caps []string `json:"caps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ping); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(ping.Caps, "ime_predict") {
+		t.Fatalf("ping caps missing ime_predict: %v", ping.Caps)
+	}
+
+	// 3. POST /api/compute/ime/predict requires Bearer auth and serves predictions.
+	predictBody := `{"rawPinyin":"jintianwanshangqunachifan","topLocal":["今天晚上去哪吃饭"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/compute/ime/predict", strings.NewReader(predictBody))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth ime/predict status = %d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/compute/ime/predict", strings.NewReader(predictBody))
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth ime/predict status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var predResp domain.IMEPredictResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &predResp); err != nil {
+		t.Fatal(err)
+	}
+	if !predResp.OK || len(predResp.Candidates) != 1 || predResp.Candidates[0].Text != "今天晚上去哪儿吃饭" {
+		t.Fatalf("unexpected predict response: %+v", predResp)
+	}
+
+	// When CanIMEPredict becomes false, ping omits "ime_predict" and predict returns 204.
+	backend.canPredict = false
+	req = httptest.NewRequest(http.MethodGet, "/api/compute/ping", nil)
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	ping.Caps = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &ping)
+	if slices.Contains(ping.Caps, "ime_predict") {
+		t.Fatalf("ping caps should omit ime_predict when unavailable: %v", ping.Caps)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/compute/ime/predict", strings.NewReader(predictBody))
+	req.Header.Set("Authorization", bearer)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("disabled ime/predict status = %d, want 204", rec.Code)
+	}
+}

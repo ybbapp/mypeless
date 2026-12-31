@@ -28,6 +28,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
+	"github.com/ybbapp/mypeless/internal/imepack/importer"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
@@ -328,6 +329,11 @@ func (s *Service) handleIMEPackFile(w http.ResponseWriter, r *http.Request) {
 	}
 	path, entry, ready := store.PackFile(id)
 	if !ready {
+		if _, _, manifestReady := store.Manifest(); manifestReady {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(http.StatusNotFound)})
+			return
+		}
 		store.EnsureAsync()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -530,6 +536,14 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			s.handleIMEPackFile(w, r)
 			return
 		}
+		if r.URL.Path == imeDomainsManifestPath {
+			s.handleIMEDomainManifest(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, importer.UserDomainPathPrefix) {
+			s.handleIMEDomainFile(w, r)
+			return
+		}
 		if backend == nil {
 			fail(http.StatusServiceUnavailable)
 			return
@@ -555,10 +569,18 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			updateReadyVersion := s.updateReadyVersion
 			minMobileVersion := s.minMobileVersion
 			hasIncomingImage := s.onIncomingImage != nil
+			hasSvcCompute := s.compute != nil
 			s.mu.Unlock()
 			remoteEnabled, injectEnabled := s.remoteInjectInfo()
 			screenAvailable := s.hostScreenAvailable()
 			caps := hostCapabilities(remoteEnabled, screenAvailable, backend != nil, enabled && configured, hasIncomingImage)
+			canIMEPredict := s.canServeIMEPredict()
+			if !canIMEPredict && !hasSvcCompute {
+				canIMEPredict = canServeIMEPredictBackend(backend)
+			}
+			if canIMEPredict {
+				caps = append(caps, "ime_predict")
+			}
 			var pingTel *domain.CaptionTelemetry
 			if ct, ok := backend.(ComputeCaptionTelemetryBackend); ok {
 				if tel := ct.CaptionTelemetrySnapshot(); tel != nil && !tel.IsEmpty() {
@@ -589,6 +611,17 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				STTEngine: engine, RemoteEnabled: remoteEnabled, InjectEnabled: injectEnabled, ScreenAvailable: screenAvailable,
 				SharedMicActive: sharedMicActive, Caps: caps, Telemetry: pingTel,
 			})
+			return
+		}
+		if r.URL.Path == "/api/compute/ime/predict" {
+			s.mu.Lock()
+			hasSvcCompute := s.compute != nil
+			s.mu.Unlock()
+			if hasSvcCompute {
+				s.handleIMEPredict(w, r)
+			} else {
+				s.handleIMEPredictWithBackend(backend, w, r)
+			}
 			return
 		}
 		if r.URL.Path == "/api/compute/watch-state" {

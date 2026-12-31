@@ -33,6 +33,8 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/imepack"
+	"github.com/ybbapp/mypeless/internal/imepack/importer"
 	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
@@ -186,6 +188,17 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		vocabulary = words
 		vocabStore = words
 		phoneMic.EnableIME(filepath.Dir(path), words.ExportSnapshot)
+		words.SetOnChange(phoneMic.NotifyIMEUpdated)
+	}
+	var userDicts domain.UserDictionaryManager
+	if readingTable := loadBundledReadingTable(); true {
+		if ud, err := importer.NewUserDomainStore(filepath.Join(filepath.Dir(path), "ime", "domains"), readingTable); err != nil {
+			log.Printf("user domain dictionaries unavailable: %v", err)
+		} else {
+			ud.SetOnChange(phoneMic.NotifyIMEUpdated)
+			phoneMic.SetIMEUserDomainsStore(ud)
+			userDicts = phonemic.NewIMEUserDomainsStore(ud)
+		}
 	}
 	profileStore := profile.NewStore("")
 	settings, settingsErr := store.LoadSettings(ctx)
@@ -285,6 +298,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	})
 	go watchManagedOmniIntent(ctx, ctrl.Subscribe(ctx), omniMgr)
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
+	var _ domain.IMEPredictBackend = ctrl
 	phoneMic.SetCompute(ctrl)
 	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), trials.dispatch)
@@ -537,7 +551,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 		AsyncShow: true,
 	})
-	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
+	var uiCtrl domain.Controller = ctrl
+	if userDicts != nil {
+		uiCtrl = desktopUIController{Controller: ctrl, userDicts: userDicts}
+	}
+	opts := ui.MainWindowOptions(uiCtrl, tr, ui.MainViewOptions{
 		AgentPresenter:       presenter,
 		Navigator:            navigator,
 		Trial:                trialRunner{ctrl},
@@ -1403,4 +1421,34 @@ func newHeadlessUnattendedService(ctx context.Context, approvedDevicesPath strin
 		close(stopped)
 		svc.Close()
 	}, nil
+}
+
+type desktopUIController struct {
+	*pipeline.Controller
+	userDicts domain.UserDictionaryManager
+}
+
+func (c desktopUIController) UserDictionaries() domain.UserDictionaryManager {
+	return c.userDicts
+}
+
+func loadBundledReadingTable() *imepack.ReadingTable {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	resources := filepath.Dir(exe)
+	if runtime.GOOS == "darwin" {
+		resources = filepath.Join(resources, "..", "Resources")
+	}
+	data, err := os.ReadFile(filepath.Join(resources, "ime", "readings.tsv"))
+	if err != nil {
+		return nil
+	}
+	tbl, err := imepack.LoadReadingTable(data)
+	if err != nil {
+		log.Printf("load IME readings table: %v", err)
+		return nil
+	}
+	return tbl
 }

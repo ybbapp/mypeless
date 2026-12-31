@@ -43,6 +43,8 @@ type imeDecoderCache struct {
 	assoc        *imepack.Assoc
 	personalHash string
 	personal     *imepack.Pack
+	domainsRev   string
+	domains      []*imepack.Pack
 	packDirs     []string
 }
 
@@ -122,14 +124,34 @@ func (c *imeDecoderCache) refreshPersonalLocked(provider *imeProvider) {
 	}
 }
 
+func (c *imeDecoderCache) refreshDomainsLocked(domainsStore *IMEUserDomainsStore) {
+	if domainsStore == nil {
+		c.domains = nil
+		c.domainsRev = ""
+		return
+	}
+	rev := domainsStore.Revision()
+	if rev == c.domainsRev {
+		return
+	}
+	c.domains = domainsStore.LoadPacks()
+	c.domainsRev = rev
+}
+
 func (c *imeDecoderCache) decode(provider *imeProvider, cmd imeDecodeCommand) (bool, []imeDecodeCandidate) {
+	return c.decodeWithDomains(provider, nil, cmd)
+}
+
+func (c *imeDecoderCache) decodeWithDomains(provider *imeProvider, domainsStore *IMEUserDomainsStore, cmd imeDecodeCommand) (bool, []imeDecodeCandidate) {
 	c.mu.Lock()
 	c.ensureBundledLocked()
 	c.refreshPersonalLocked(provider)
+	c.refreshDomainsLocked(domainsStore)
 	decoder := imepack.Decoder{
 		Base:     c.base,
 		Personal: c.personal,
 		English:  c.english,
+		Domains:  c.domains,
 		Assoc:    c.assoc,
 	}
 	c.mu.Unlock()
@@ -168,7 +190,7 @@ func (c *imeDecoderCache) decode(provider *imeProvider, cmd imeDecodeCommand) (b
 		}
 		return true, out
 	default: // "zh"
-		if decoder.Base == nil && decoder.Personal == nil {
+		if decoder.Base == nil && decoder.Personal == nil && len(decoder.Domains) == 0 {
 			return false, nil
 		}
 		if cmd.Raw == "" {
@@ -210,7 +232,7 @@ func (s *Service) handleIMEDecode(dc *webrtc.DataChannel, cmd imeDecodeCommand) 
 	provider := s.ime
 	s.mu.Unlock()
 
-	available, items := s.imeDecoder.decode(provider, cmd)
+	available, items := s.imeDecoder.decodeWithDomains(provider, s.imeUserDomainsStore(), cmd)
 	if items == nil {
 		items = []imeDecodeCandidate{}
 	}

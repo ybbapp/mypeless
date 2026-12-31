@@ -262,3 +262,240 @@ func TestIMEBasePackStoreRejectsCorruptSHAWithoutReplacingExisting(t *testing.T)
 		t.Fatalf("existing file was modified: err=%v got=%q", err, string(got))
 	}
 }
+
+func makeTestBundleWithLM(t *testing.T, version string, zhSize, enSize, assocSize, lmSize int) (map[string][]byte, *imepack.BaseManifest, []byte) {
+	t.Helper()
+	files, m, _ := makeTestBundle(t, "full", zhSize, enSize, assocSize)
+	m.Version = version
+	if lmSize > 0 {
+		lm, lmSHA := makeTestPack(imepack.MLM1Magic, lmSize)
+		files["lm-zh.pack"] = lm
+		m.OptionalPacks = []imepack.BasePackEntry{
+			{
+				ID:     "lm-zh",
+				File:   "lm-zh.pack",
+				Format: "mlm1",
+				Bytes:  int64(len(lm)),
+				SHA256: lmSHA,
+				Path:   imepack.BasePackPath("lm-zh.pack"),
+			},
+		}
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files, m, raw
+}
+
+func TestIMEBasePackStoreOptionalLMAndGracefulFallback(t *testing.T) {
+	// 1. Optional lm-zh.pack succeeds alongside core 3 packs.
+	files, wantManifest, rawManifest := makeTestBundleWithLM(t, "v2-withlm000001", 1024, 512, 256, 512)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+imepack.BaseManifestFileName {
+			_, _ = w.Write(rawManifest)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	storeDir := filepath.Join(t.TempDir(), "store-lm")
+	store := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+		WithIMEBaseRemoteURL(srv.URL),
+		WithIMEBaseBackoff(5*time.Millisecond),
+		WithIMEBaseCooldown(0),
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store.Start(ctx)
+	if !store.Wait(ctx) {
+		t.Fatal("expected store with lm-zh to become ready")
+	}
+	lmPath, lmEntry, ok := store.PackFile("lm-zh")
+	if !ok || lmEntry.SHA256 != wantManifest.OptionalPacks[0].SHA256 {
+		t.Fatalf("expected PackFile(lm-zh) ready, got ok=%v entry=%+v", ok, lmEntry)
+	}
+	if err := imepack.VerifyBasePackFile(lmPath, lmEntry); err != nil {
+		t.Fatalf("verify lm-zh failed: %v", err)
+	}
+
+	// Reload from cache also serves lm-zh.
+	reloaded := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{}),
+		WithIMEBaseRemoteURL(""),
+	)
+	if !reloaded.TryLocalSeed() {
+		t.Fatal("expected cache reload with lm-zh")
+	}
+	if _, _, ok := reloaded.PackFile("lm-zh"); !ok {
+		t.Fatal("expected reloaded store to serve lm-zh")
+	}
+
+	// 2. If lm-zh.pack fails to download (404), core 3 packs STILL mark ready.
+	failLMSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+imepack.BaseManifestFileName {
+			_, _ = w.Write(rawManifest)
+			return
+		}
+		if r.URL.Path == "/lm-zh.pack" {
+			http.NotFound(w, r)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer failLMSrv.Close()
+
+	storeNoLM := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(filepath.Join(t.TempDir(), "store-no-lm")),
+		WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+		WithIMEBaseRemoteURL(failLMSrv.URL),
+		WithIMEBaseBackoff(5*time.Millisecond),
+		WithIMEBaseCooldown(0),
+	)
+	storeNoLM.Start(ctx)
+	if !storeNoLM.Wait(ctx) {
+		t.Fatal("core 3 packs must still mark ready when optional lm-zh.pack fails")
+	}
+	gotM, _, ready := storeNoLM.Manifest()
+	if !ready || len(gotM.Packs) != 3 || len(gotM.OptionalPacks) != 0 {
+		t.Fatalf("unexpected manifest on failed optional lm-zh: ready=%v m=%+v", ready, gotM)
+	}
+	if _, _, ok := storeNoLM.PackFile("lm-zh"); ok {
+		t.Fatal("uninstalled lm-zh must not report ready in PackFile")
+	}
+}
+
+func TestIMEBasePackStorePrimaryFallbackAndPeriodicRefresh(t *testing.T) {
+	files1, m1, raw1 := makeTestBundleWithLM(t, "v2-release000001", 1024, 512, 256, 0)
+	files2, m2, raw2 := makeTestBundleWithLM(t, "v2-release000002", 1024, 512, 256, 512)
+
+	var primaryHits atomic.Int32
+	var primaryUp atomic.Bool
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		if !primaryUp.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/"+imepack.BaseManifestFileName {
+			_, _ = w.Write(raw2)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files2[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer primary.Close()
+
+	var fallbackHits atomic.Int32
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		if r.URL.Path == "/"+imepack.BaseManifestFileName {
+			_, _ = w.Write(raw1)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files1[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer fallback.Close()
+
+	// Default URL priority check: primary is ime-packs-latest, fallback is releases/latest/download.
+	defStore := NewIMEBasePackStore()
+	urls := defStore.remoteURLs()
+	if len(urls) != 2 || urls[0] != DefaultIMEBasePrimaryRemoteURL || urls[1] != DefaultIMEBaseRemoteURL {
+		t.Fatalf("unexpected default remote URL priority: %v", urls)
+	}
+
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	storeDir := filepath.Join(t.TempDir(), "store-refresh")
+	store := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+		WithIMEBaseRemoteURL(primary.URL),
+		WithIMEBaseFallbackRemoteURL(fallback.URL),
+		WithIMEBaseBackoff(5*time.Millisecond),
+		WithIMEBaseCooldown(0),
+		WithIMEBaseRefreshInterval(24*time.Hour),
+		WithIMEBaseNow(func() time.Time { return now }),
+	)
+
+	// 1. Primary returns 404 -> falls back automatically to fallback URL and persists lastCheck.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := store.CheckForUpdatesNow(ctx); err != nil {
+		t.Fatalf("CheckForUpdatesNow fallback failed: %v", err)
+	}
+	if primaryHits.Load() == 0 || fallbackHits.Load() == 0 {
+		t.Fatalf("expected primary tried then fallback used: primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
+	}
+	got, _, ok := store.Manifest()
+	if !ok || got.Version != m1.Version {
+		t.Fatalf("unexpected manifest after fallback: ok=%v got=%+v", ok, got)
+	}
+	if store.readLastCheck().IsZero() {
+		t.Fatal("expected lastCheck timestamp persisted in storeDir")
+	}
+
+	// 2. Now primary comes up with v2 + lm-zh.pack; CheckForUpdatesNow picks it up.
+	primaryUp.Store(true)
+	now = now.Add(25 * time.Hour)
+	if err := store.CheckForUpdatesNow(ctx); err != nil {
+		t.Fatalf("CheckForUpdatesNow update failed: %v", err)
+	}
+	got, _, ok = store.Manifest()
+	if !ok || got.Version != m2.Version || len(got.OptionalPacks) != 1 {
+		t.Fatalf("expected updated manifest with lm-zh: ok=%v got=%+v", ok, got)
+	}
+	if _, _, ok := store.PackFile("lm-zh"); !ok {
+		t.Fatal("expected lm-zh available after CheckForUpdatesNow")
+	}
+
+	// 3. Startup periodic refresh triggers automatically when persisted lastCheck is > 24h stale.
+	staleStore := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{}),
+		WithIMEBaseRemoteURL(primary.URL),
+		WithIMEBaseRefreshInterval(24*time.Hour),
+		WithIMEBaseNow(func() time.Time { return now.Add(25 * time.Hour) }),
+	)
+	hitsBefore := primaryHits.Load()
+	pCtx, pCancel := context.WithCancel(ctx)
+	defer pCancel()
+	staleStore.Start(pCtx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if primaryHits.Load() > hitsBefore {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if primaryHits.Load() <= hitsBefore {
+		t.Fatal("expected startup periodic 24h refresh to query cloud when lastCheck > 24h old")
+	}
+}
