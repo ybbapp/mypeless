@@ -222,7 +222,11 @@ internal class EmbeddedKeyboardController(
         existingWrapper?.let { (it.parent as? ViewGroup)?.removeView(it) }
 
         activeContext = themedContext(activity)
-        val kb = IMEKeyboard(this, heightPreset)
+        val kb = IMEKeyboard(this, heightPreset).apply {
+            topStrip.candidateBar.onPreeditCursorTap = { displayOffset ->
+                onPreeditCursorTap(displayOffset)
+            }
+        }
         val density = activeContext.resources.displayMetrics.density.coerceAtLeast(1f)
         val topSwipeZonePx = 28f * density
         val swipeDismissMinPx = 36f * density
@@ -651,7 +655,30 @@ internal class EmbeddedKeyboardController(
         refreshTopStrip()
     }
 
+    private fun moveComposingCursor(dir: Int): Boolean {
+        if (!imeSession.composing) return false
+        if (!imeSession.moveCursor(dir)) return false
+        refreshTopStrip()
+        return true
+    }
+
+    private fun onPreeditCursorTap(displayOffset: Int) {
+        if (!imeSession.composing) return
+        val targetRaw = imeSession.rawOffsetForFullDisplay(displayOffset)
+        if (imeSession.setCursor(targetRaw)) {
+            keyboardView?.let { kb ->
+                kb.performKeyHaptic(IMEKeyboard.HapticKind.CHAR, kb)
+            }
+            refreshTopStrip()
+        } else {
+            keyboardView?.topStrip?.candidateBar?.setPreeditCursorOffset(imeSession.fullDisplayCursorOffset())
+        }
+    }
+
     override fun moveCursorByDpad(dir: Int): Boolean {
+        if (imeSession.composing) {
+            return moveComposingCursor(dir)
+        }
         clearEnglishSuggestions(notify = false)
         emitEvent(JSONObject().put("action", "moveCursor").put("delta", dir))
         return true
@@ -693,7 +720,7 @@ internal class EmbeddedKeyboardController(
             kb.setSecureCollapsed(true)
             return
         }
-        if (kb.isTrackpadActive) {
+        if (kb.isTrackpadActive && !imeSession.composing) {
             kb.topStrip.showTrackpad()
             return
         }
@@ -723,6 +750,7 @@ internal class EmbeddedKeyboardController(
         val items = imeSession.allChoices
         val composing = imeSession.composing
         if (composing || items.isNotEmpty()) {
+            kb.topStrip.candidateBar.setPreeditCursorOffset(if (composing) imeSession.fullDisplayCursorOffset() else -1)
             kb.topStrip.showCandidates(
                 items = items,
                 composing = composing,
@@ -736,6 +764,7 @@ internal class EmbeddedKeyboardController(
             )
             return
         }
+        kb.topStrip.candidateBar.setPreeditCursorOffset(-1)
         kb.topStrip.showCandidates(
             items = emptyList(),
             composing = false,

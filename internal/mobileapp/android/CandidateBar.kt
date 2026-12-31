@@ -1,18 +1,23 @@
 package dev.mygo
 
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 /**
  * Horizontal free-inertia scrolling candidate strip (zero `< >` page buttons).
@@ -48,12 +53,122 @@ internal class CandidateBar(
     }
     private val leftDivider = View(context).apply { setBackgroundColor(keyboard.hairlineColor) }
 
-    private val preview = keyboard.label("").apply {
+    private inner class PreeditCursorView : TextView(context) {
+        var cursorOffset: Int = -1
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        var onCursorTap: ((Int) -> Unit)? = null
+        private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = keyboard.accent
+            style = Paint.Style.FILL
+        }
+        private val cursorRect = RectF()
+        private val cursorWidthPx = keyboard.dpf(1.5f)
+        private val cursorCornerPx = cursorWidthPx * 0.5f
+
+        private fun computeHorizontalShift(textStr: String, availW: Float): Float {
+            if (textStr.isEmpty() || availW <= 0f) return 0f
+            val totalW = paint.measureText(textStr)
+            if (totalW <= availW) return 0f
+            val cursorIdx = if (cursorOffset in 0..textStr.length) cursorOffset else textStr.length
+            val cursorPos = paint.measureText(textStr, 0, cursorIdx)
+            val margin = keyboard.dpf(8f)
+            val minShift = (cursorPos - availW + margin).coerceAtLeast(0f)
+            val maxShift = (cursorPos - margin).coerceAtLeast(0f)
+            val rightAlignShift = (totalW - availW).coerceAtLeast(0f)
+            return rightAlignShift.coerceIn(minShift, maxShift).coerceIn(0f, rightAlignShift)
+        }
+
+        private fun nearestDisplayOffset(textStr: String, x: Float): Int {
+            val availW = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(0f)
+            val shift = computeHorizontalShift(textStr, availW)
+            val targetX = x - paddingLeft + shift
+            var bestIdx = 0
+            var bestDist = abs(targetX)
+            for (i in 1..textStr.length) {
+                val w = paint.measureText(textStr, 0, i)
+                val d = abs(targetX - w)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = i
+                }
+            }
+            return bestIdx
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val textStr = text?.toString().orEmpty()
+            if (textStr.isEmpty()) return
+            val availW = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(0f)
+            val shift = computeHorizontalShift(textStr, availW)
+            paint.color = currentTextColor
+            val fm = paint.fontMetrics
+            val baseline = height * 0.5f - (fm.ascent + fm.descent) * 0.5f
+            canvas.save()
+            canvas.clipRect(paddingLeft, 0, (width - paddingRight).coerceAtLeast(paddingLeft), height)
+            canvas.drawText(textStr, paddingLeft - shift, baseline, paint)
+            canvas.restore()
+            if (cursorOffset in 0..textStr.length) {
+                val prefixW = paint.measureText(textStr, 0, cursorOffset)
+                val minCx = paddingLeft.toFloat()
+                val maxCx = (width - paddingRight).toFloat().coerceAtLeast(minCx)
+                val cx = (paddingLeft - shift + prefixW).coerceIn(minCx, maxCx)
+                val vPad = keyboard.dpf(1f).coerceAtMost(height * 0.2f)
+                val bottom = (height - vPad).coerceAtLeast(vPad + cursorWidthPx)
+                cursorRect.set(cx - cursorWidthPx * 0.5f, vPad, cx + cursorWidthPx * 0.5f, bottom)
+                cursorPaint.color = keyboard.accent
+                canvas.drawRoundRect(cursorRect, cursorCornerPx, cursorCornerPx, cursorPaint)
+            }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val textStr = text?.toString().orEmpty()
+            val callback = onCursorTap
+            if (textStr.isNotEmpty() && callback != null) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        val idx = nearestDisplayOffset(textStr, event.x)
+                        callback(idx)
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val idx = nearestDisplayOffset(textStr, event.x)
+                        if (idx != cursorOffset) {
+                            callback(idx)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+    }
+
+    var onPreeditCursorTap: ((Int) -> Unit)?
+        get() = preview.onCursorTap
+        set(value) {
+            preview.onCursorTap = value
+        }
+
+    fun setPreeditCursorOffset(offset: Int) {
+        preview.cursorOffset = offset
+    }
+
+    private val preview = PreeditCursorView().apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         textSize = 11.5f
         letterSpacing = 0.03f
         typeface = keyboard.mediumTypeface
         setTextColor(keyboard.accentText)
+        includeFontPadding = false
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.START
         setPadding(keyboard.dp(10), 0, keyboard.dp(8), 0)
@@ -175,7 +290,8 @@ internal class CandidateBar(
         scrollResetKey: String,
         isEnglishMode: Boolean,
         allowExpand: Boolean,
-        isStale: Boolean = false
+        isStale: Boolean = false,
+        preeditCursorOffset: Int = -1
     ) {
         val leftVis = if (showLeftDrawerBtn) VISIBLE else GONE
         if (drawerBtn.visibility != leftVis) drawerBtn.visibility = leftVis
@@ -188,6 +304,11 @@ internal class CandidateBar(
             preview.text = previewText
         } else if (!showPreedit && preview.text.isNotEmpty()) {
             preview.text = ""
+        }
+        if (!showPreedit) {
+            preview.cursorOffset = -1
+        } else if (preeditCursorOffset >= 0) {
+            preview.cursorOffset = preeditCursorOffset
         }
 
         boundEnglishMode = isEnglishMode

@@ -329,9 +329,14 @@ class MypelessIME : InputMethodService() {
     // Inline composing text tracking & onUpdateSelection self-edit protection
     private var composingActive = false
     private var lastComposingText = ""
+    private var lastComposingCursor = -1
     private var composingConnection: InputConnection? = null
     private var selfComposingUntilMs = 0L
     private var cachedPolishHasContext: Boolean? = null
+
+    internal fun markSelfComposingGuard() {
+        selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+    }
 
     // Android 11+ (API 30+) Inline Autofill state with monotonic generation guard
     private var inlineSessionId = 0L
@@ -652,6 +657,9 @@ class MypelessIME : InputMethodService() {
         }
         keyboard = IMEKeyboard(keyboardHost, preset).apply {
             onHeightChanged = { syncImeRootLayout() }
+            topStrip.candidateBar.onPreeditCursorTap = { displayOffset ->
+                onPreeditCursorTap(displayOffset)
+            }
         }
         imeRoot.setBackgroundColor(keyboard.canvasBg)
         imeRoot.setPadding(imeInsets.left, 0, imeInsets.right, imeInsets.bottom)
@@ -940,16 +948,28 @@ class MypelessIME : InputMethodService() {
             return
         }
 
-        val matchesActiveComposing = composingActive &&
-            newSelStart == newSelEnd &&
-            candidatesStart >= 0 &&
-            candidatesEnd == newSelEnd &&
-            (candidatesEnd - candidatesStart) == lastComposingText.length
+        val composingStatus = ComposingSelectionPolicy.classify(
+            composingActive = composingActive,
+            newSelStart = newSelStart,
+            newSelEnd = newSelEnd,
+            candidatesStart = candidatesStart,
+            candidatesEnd = candidatesEnd,
+            lastComposingLength = lastComposingText.length,
+            expectedCursorOffset = input.session.fullDisplayCursorOffset()
+        )
         val isSelfComposingGuard = composingActive &&
             newSelStart == newSelEnd &&
-            (now <= selfComposingUntilMs || matchesActiveComposing)
+            (now <= selfComposingUntilMs || composingStatus == ComposingSelectionStatus.IN_SPAN_AT_CURSOR)
 
-        if (!isSelfComposingGuard) {
+        if (composingStatus == ComposingSelectionStatus.IN_SPAN_MOVED && now > selfComposingUntilMs) {
+            // User tapped directly inside the pinyin composing span in the host editor:
+            // update cursorOffset without clearing or abandoning the session.
+            val displayOffset = newSelStart - candidatesStart
+            val targetRaw = input.session.rawOffsetForFullDisplay(displayOffset)
+            input.session.setCursor(targetRaw)
+            input.recordHostComposingSelection(candidatesStart, newSelStart, lastComposingText.length)
+            lastComposingCursor = input.session.fullDisplayCursorOffset()
+        } else if (!isSelfComposingGuard) {
             if (composingActive) {
                 // External tap / cursor reposition after self-edit window:
                 // reset local tracking and composing session without deleting host text.
@@ -963,6 +983,8 @@ class MypelessIME : InputMethodService() {
                 cachedPolishHasContext = null
             }
             input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        } else if (composingActive && candidatesStart >= 0 && (candidatesEnd - candidatesStart) == lastComposingText.length) {
+            input.recordHostComposingAnchor(candidatesStart)
         }
         if (::keyboard.isInitialized && !keyboard.isTrackpadActive) {
             if (candidateExpanded && !input.session.composing) {
@@ -1566,14 +1588,49 @@ class MypelessIME : InputMethodService() {
             clearContextAssociations(clearDismissed = false)
             dismissQuickClipboard()
             dismissVoiceRevertOffer(refresh = false)
-            keyboard.topStrip.showTrackpad()
+            if (input.session.composing) {
+                refreshTopStrip()
+            } else {
+                keyboard.topStrip.showTrackpad()
+            }
         } else {
-            refreshContextAssociations()
+            if (!input.session.composing) {
+                refreshContextAssociations()
+            }
             refreshTopStrip()
         }
     }
 
+    internal fun moveComposingCursor(dir: Int): Boolean {
+        val session = input.session
+        if (!session.composing) return false
+        if (!session.moveCursor(dir)) return false
+        input.syncComposingCursor()
+        lastComposingCursor = session.fullDisplayCursorOffset()
+        refreshTopStrip()
+        return true
+    }
+
+    internal fun onPreeditCursorTap(displayOffset: Int) {
+        val session = input.session
+        if (!session.composing) return
+        val targetRaw = session.rawOffsetForFullDisplay(displayOffset)
+        if (session.setCursor(targetRaw)) {
+            if (::keyboard.isInitialized) {
+                keyboard.performKeyHaptic(IMEKeyboard.HapticKind.CHAR, keyboard)
+            }
+            input.syncComposingCursor()
+            lastComposingCursor = session.fullDisplayCursorOffset()
+            refreshTopStrip()
+        } else if (::keyboard.isInitialized) {
+            keyboard.topStrip.candidateBar.setPreeditCursorOffset(session.fullDisplayCursorOffset())
+        }
+    }
+
     internal fun moveCursorByDpad(dir: Int): Boolean {
+        if (input.session.composing) {
+            return moveComposingCursor(dir)
+        }
         val ic = currentInputConnection ?: return false
         if (dir < 0) {
             val beforeText = ic.getTextBeforeCursor(1, 0)
@@ -1889,6 +1946,7 @@ class MypelessIME : InputMethodService() {
     private fun resetComposingTracking() {
         composingActive = false
         lastComposingText = ""
+        lastComposingCursor = -1
         composingConnection = null
         selfComposingUntilMs = 0L
     }
@@ -1902,17 +1960,25 @@ class MypelessIME : InputMethodService() {
                 clearComposingText(erase = true)
                 return
             }
-            if (!composingActive || lastComposingText != preedit || composingConnection !== ic) {
+            val displayCursor = session.fullDisplayCursorOffset().coerceIn(0, preedit.length)
+            if (!composingActive || lastComposingText != preedit || lastComposingCursor != displayCursor || composingConnection !== ic) {
                 selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
-                // Skip duplicate Binder IPC when PinyinInput.preview() already pushed this exact span.
-                val applied = if (input.activeSpan == preedit && input.activeConnection === ic) {
+                // Skip duplicate Binder IPC when PinyinInput.preview() already pushed this exact span & cursor.
+                val alreadySynced = input.activeSpan == preedit &&
+                    input.activeConnection === ic &&
+                    (input.activeCursorOffset == displayCursor || input.activeAnchor < 0)
+                val applied = if (alreadySynced) {
                     true
                 } else {
-                    runCatching { ic.setComposingText(preedit, 1) }.getOrDefault(false)
+                    runCatching {
+                        input.syncComposingCursor()
+                        input.activeSpan == preedit
+                    }.getOrDefault(false)
                 }
                 if (applied) {
                     composingActive = true
                     lastComposingText = preedit
+                    lastComposingCursor = displayCursor
                     composingConnection = ic
                 } else {
                     resetComposingTracking()
@@ -1923,6 +1989,7 @@ class MypelessIME : InputMethodService() {
             // synchronize local tracking state cleanly.
             composingActive = false
             lastComposingText = ""
+            lastComposingCursor = -1
             composingConnection = null
         }
     }
@@ -1930,12 +1997,14 @@ class MypelessIME : InputMethodService() {
     private fun clearComposingText(erase: Boolean) {
         if (!composingActive) {
             lastComposingText = ""
+            lastComposingCursor = -1
             composingConnection = null
             return
         }
         val targetConnection = composingConnection
         composingActive = false
         lastComposingText = ""
+        lastComposingCursor = -1
         composingConnection = null
         if (!erase) return
         val ic = currentInputConnection
@@ -1997,8 +2066,8 @@ class MypelessIME : InputMethodService() {
             return
         }
 
-        // Priority 1: Trackpad
-        if (keyboard.isTrackpadActive) {
+        // Priority 1: Trackpad (keep CandidateBar preedit visible with live cursor when composing)
+        if (keyboard.isTrackpadActive && !session.composing) {
             keyboard.topStrip.showTrackpad()
             return
         }
@@ -2080,11 +2149,17 @@ class MypelessIME : InputMethodService() {
         // Priority 3b: Chinese composing candidates
         if (!drawerVisible && keyboard.isLettersPage && session.chinese && session.composing) {
             val displayedChoices = session.allChoices
+            val barOnly = input.isBarOnly && !composingActive
+            val showPreeditRow = barOnly ||
+                !session.isCursorAtEnd ||
+                keyboard.isTrackpadActive ||
+                session.raw.length >= 3
+            keyboard.topStrip.candidateBar.setPreeditCursorOffset(session.fullDisplayCursorOffset())
             keyboard.topStrip.showCandidates(
                 items = displayedChoices,
                 composing = true,
                 previewText = session.preview,
-                barOnly = input.isBarOnly && !composingActive,
+                barOnly = showPreeditRow,
                 showLeftDrawerBtn = false,
                 scrollResetKey = "zh:${session.generation}",
                 isEnglishMode = false,
