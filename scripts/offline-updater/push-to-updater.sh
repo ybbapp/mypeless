@@ -6,7 +6,11 @@ local_queue_script="${script_dir}/mypeless-update-queue.py"
 local_example_env="${script_dir}/offline-updater.env.example"
 
 host=""
-transport="hc"
+transport="rsync"
+file_transfer="auto"
+rsync_host=""
+hc_chunk_bytes="${HC_CHUNK_BYTES:-4194304}"
+hc_rsync_fallback_active=0
 channel="release"
 ipa_path=""
 apk_path=""
@@ -34,8 +38,11 @@ Required:
   --host <host>             Target management host name or address
 
 Transport & target script:
-  --transport <hc|ssh>      Remote transport (default: hc; uses 'hc exec [-i] --on <host>')
-  --remote-script <path>    Remote script path (default: ~/.local/bin/mypeless-update-queue.py)
+  --transport <rsync|hc|ssh>      Remote transport (default: rsync; remote commands via ssh for rsync/ssh or 'hc exec --on <host>' for hc)
+  --file-transfer <auto|rsync|hc|ssh>
+                                  File upload method (default: auto; prefers 'rsync -rzvP', with 4 MiB chunked 'hc exec -i' fallback under --transport hc)
+  --rsync-host <host>             Host/user@host for rsync transfers (default: --host value)
+  --remote-script <path>          Remote script path (default: ~/.local/bin/mypeless-update-queue.py)
 
 Artifacts & metadata:
   --channel <release|dev>   Artifact channel (default: release)
@@ -56,7 +63,7 @@ Actions:
   -h, --help                Show this help message and exit
 
 Examples:
-  # One-time management host bootstrap (via hc):
+  # One-time management host bootstrap (default rsync -rzvP + ssh):
   ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --setup
 
   # Push latest dev iOS & Android builds (queued for next non-holiday SGT 20:00-10:00 window):
@@ -64,9 +71,13 @@ Examples:
       --ipa build/ios-arm64/mypeless-remote.ipa \
       --apk build/android/mypeless-release.apk
 
-  # Push a release IPA and run immediately (bypassing schedule gate):
-  ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --channel release \
+  # Push via hc (prefers rsync -rzvP when SSH is reachable; auto-falls back to 4 MiB chunked hc exec -i):
+  ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport hc --channel release \
       --ipa dist/mypeless-remote.ipa --run-now --force
+
+  # Pure-hc host without SSH (force 4 MiB chunked hc exec -i; chunk size tunable via HC_CHUNK_BYTES):
+  ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport hc --file-transfer hc \
+      --channel release --ipa dist/mypeless-remote.ipa
 
   # Inspect remote queue status over ssh:
   ./scripts/offline-updater/push-to-updater.sh --host mgmt-mac --transport ssh --status
@@ -89,6 +100,12 @@ while [[ $# -gt 0 ]]; do
         --transport)
             require_value "$1" "${2:-}"
             transport="$2"; shift 2 ;;
+        --file-transfer)
+            require_value "$1" "${2:-}"
+            file_transfer="$2"; shift 2 ;;
+        --rsync-host)
+            require_value "$1" "${2:-}"
+            rsync_host="$2"; shift 2 ;;
         --channel)
             require_value "$1" "${2:-}"
             channel="$2"; shift 2 ;;
@@ -142,11 +159,27 @@ if [[ -z "$host" ]]; then
 fi
 
 case "$transport" in
-    hc|ssh) ;;
+    rsync|hc|ssh) ;;
     *)
-        echo "Error: invalid --transport '$transport' (expected 'hc' or 'ssh')" >&2
+        echo "Error: invalid --transport '$transport' (expected 'rsync', 'hc', or 'ssh')" >&2
         exit 2 ;;
 esac
+
+case "$file_transfer" in
+    auto|rsync|hc|ssh) ;;
+    *)
+        echo "Error: invalid --file-transfer '$file_transfer' (expected 'auto', 'rsync', 'hc', or 'ssh')" >&2
+        exit 2 ;;
+esac
+
+if [[ ! "$hc_chunk_bytes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: invalid HC_CHUNK_BYTES '$hc_chunk_bytes' (expected positive integer)" >&2
+    exit 2
+fi
+
+if [[ -z "$rsync_host" ]]; then
+    rsync_host="$host"
+fi
 
 case "$channel" in
     release|dev) ;;
@@ -186,16 +219,137 @@ run_remote() {
     fi
 }
 
-run_remote_with_stdin() {
-    local remote_sh="$1"
-    local stdin_file="$2"
-    if [[ "$transport" == "hc" ]]; then
-        hc exec -i --on "$host" -- /bin/bash -c "$remote_sh" < "$stdin_file"
-    else
-        local quoted_sh
-        quoted_sh="$(printf '%q' "$remote_sh")"
-        ssh "$host" "/bin/bash -c ${quoted_sh}" < "$stdin_file"
+cleanup_remote_path() {
+    local remote_path="$1"
+    [[ -n "$remote_path" ]] || return 0
+    local q_path
+    q_path="$(printf '%q' "$remote_path")"
+    run_remote "rm -f ${q_path}" >/dev/null 2>&1 || true
+}
+
+cleanup_remote_dir() {
+    local remote_dir="$1"
+    [[ -n "$remote_dir" ]] || return 0
+    local q_dir
+    q_dir="$(printf '%q' "$remote_dir")"
+    run_remote "rm -rf ${q_dir}" >/dev/null 2>&1 || true
+}
+
+rsync_upload_file() {
+    local local_file="$1"
+    local remote_tmp="$2"
+    local batch_mode="${3:-0}"
+    local src_file="$local_file"
+    if [[ -L "$src_file" ]]; then
+        local resolved=""
+        resolved="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$src_file" 2>/dev/null || true)"
+        if [[ -n "$resolved" && -f "$resolved" ]]; then
+            src_file="$resolved"
+        fi
     fi
+    if [[ "$batch_mode" -eq 1 ]]; then
+        rsync -rzvP -e "ssh -o BatchMode=yes -o ConnectTimeout=5" -- "$src_file" "${rsync_host}:${remote_tmp}"
+    else
+        rsync -rzvP -- "$src_file" "${rsync_host}:${remote_tmp}"
+    fi
+}
+
+ssh_stream_upload_file() {
+    local local_file="$1"
+    local remote_tmp="$2"
+    local remote_sh quoted_sh
+    remote_sh="cat > $(printf '%q' "$remote_tmp")"
+    quoted_sh="$(printf '%q' "$remote_sh")"
+    ssh "$host" "/bin/bash -c ${quoted_sh}" < "$local_file"
+}
+
+hc_chunked_upload_file() {
+    local local_file="$1"
+    local remote_tmp="$2"
+    local file_size="$3"
+    local label="$4"
+
+    local total_chunks=$(( (file_size + hc_chunk_bytes - 1) / hc_chunk_bytes ))
+    if [[ "$total_chunks" -gt 1 ]]; then
+        echo "Uploading ${label} via chunked hc exec -i (${total_chunks} chunks, ${hc_chunk_bytes} bytes/chunk)..." >&2
+    fi
+
+    # Truncate first so retries or rsync fallbacks never append onto partial data.
+    if ! hc exec --on "$host" -- /bin/sh -c ': > "$1"' sh "$remote_tmp"; then
+        return 1
+    fi
+
+    local chunk_idx=0
+    while [[ "$chunk_idx" -lt "$total_chunks" ]]; do
+        if ! dd if="$local_file" bs="$hc_chunk_bytes" skip="$chunk_idx" count=1 2>/dev/null \
+            | hc exec -i --on "$host" -- /bin/sh -c 'cat >> "$1"' sh "$remote_tmp"; then
+            return 1
+        fi
+        chunk_idx=$((chunk_idx + 1))
+    done
+    return 0
+}
+
+upload_file_to_remote() {
+    local local_file="$1"
+    local remote_tmp="$2"
+    local file_size="$3"
+    local label="$4"
+
+    case "$file_transfer" in
+        rsync)
+            if ! command -v rsync >/dev/null 2>&1; then
+                echo "Error: rsync not found in PATH (required for --file-transfer rsync)" >&2
+                return 1
+            fi
+            rsync_upload_file "$local_file" "$remote_tmp" 0
+            return $?
+            ;;
+        hc)
+            hc_chunked_upload_file "$local_file" "$remote_tmp" "$file_size" "$label"
+            return $?
+            ;;
+        ssh)
+            ssh_stream_upload_file "$local_file" "$remote_tmp"
+            return $?
+            ;;
+        auto)
+            case "$transport" in
+                rsync)
+                    if ! command -v rsync >/dev/null 2>&1; then
+                        echo "Error: rsync not found in PATH (required for --transport rsync; pass --transport hc or --transport ssh for another transport)" >&2
+                        return 1
+                    fi
+                    rsync_upload_file "$local_file" "$remote_tmp" 0
+                    return $?
+                    ;;
+                hc)
+                    if [[ "$hc_rsync_fallback_active" -eq 0 ]] && command -v rsync >/dev/null 2>&1; then
+                        if rsync_upload_file "$local_file" "$remote_tmp" 1; then
+                            return 0
+                        fi
+                        hc_rsync_fallback_active=1
+                        echo "Note: rsync transfer to ${rsync_host} failed; falling back to chunked hc exec -i (${hc_chunk_bytes}-byte chunks)." >&2
+                    elif [[ "$hc_rsync_fallback_active" -eq 0 ]]; then
+                        hc_rsync_fallback_active=1
+                        echo "Note: local rsync not found; falling back to chunked hc exec -i (${hc_chunk_bytes}-byte chunks)." >&2
+                    fi
+                    hc_chunked_upload_file "$local_file" "$remote_tmp" "$file_size" "$label"
+                    return $?
+                    ;;
+                ssh)
+                    if command -v rsync >/dev/null 2>&1; then
+                        rsync_upload_file "$local_file" "$remote_tmp" 0
+                        return $?
+                    fi
+                    echo "Note: local rsync not found; falling back to ssh stdin stream." >&2
+                    ssh_stream_upload_file "$local_file" "$remote_tmp"
+                    return $?
+                    ;;
+            esac
+            ;;
+    esac
+    return 1
 }
 
 compute_local_size() {
@@ -441,43 +595,62 @@ sync_remote_script() {
     local digest size sha
     digest="$(prepare_local_file_digest "$local_queue_script" "local queue script")"
     read -r size sha <<< "$digest"
-    echo "Syncing queue script to ${host}:${remote_script} (${transport}, ${size} bytes, sha256=${sha:0:12})..."
-    local verify_sh remote_sh
+    echo "Syncing queue script to ${host}:${remote_script} (${transport}/${file_transfer}, ${size} bytes, sha256=${sha:0:12})..."
+
+    local remote_tmp
+    remote_tmp="$(run_remote "set -euo pipefail; dest=${remote_script_expr}; mkdir -p \"\$(dirname \"\$dest\")\"; mktemp \"\$(dirname \"\$dest\")/.mypeless-update-queue.XXXXXX\"")"
+    if [[ -z "$remote_tmp" ]]; then
+        echo "Error: failed to create remote temp file for queue script on ${host}" >&2
+        exit 1
+    fi
+    if ! upload_file_to_remote "$local_queue_script" "$remote_tmp" "$size" "queue script"; then
+        cleanup_remote_path "$remote_tmp"
+        exit 1
+    fi
+
+    local q_tmp verify_sh remote_sh
+    q_tmp="$(printf '%q' "$remote_tmp")"
     verify_sh="$(remote_verify_file_script "tmp" "$size" "$sha" "queue script")"
     remote_sh="$(cat <<EOF
 set -euo pipefail
 dest=${remote_script_expr}
-mkdir -p "\$(dirname "\$dest")"
-tmp="\$(mktemp "\$(dirname "\$dest")/.mypeless-update-queue.XXXXXX")"
+tmp=${q_tmp}
 trap 'rm -f "\$tmp"' EXIT INT TERM
-cat > "\$tmp"
 ${verify_sh}
 chmod 755 "\$tmp"
 mv -f "\$tmp" "\$dest"
 EOF
 )"
-    run_remote_with_stdin "$remote_sh" "$local_queue_script"
+    run_remote "$remote_sh"
 }
 
 run_remote_setup() {
     sync_remote_script
     if [[ -f "$local_example_env" ]]; then
-        local env_digest env_size env_sha env_verify_sh example_sh
+        local env_digest env_size env_sha remote_tmp q_tmp env_verify_sh example_sh
         env_digest="$(prepare_local_file_digest "$local_example_env" "example env file")"
         read -r env_size env_sha <<< "$env_digest"
+        remote_tmp="$(run_remote 'set -euo pipefail; mkdir -p "$HOME/.config/mypeless"; mktemp "$HOME/.config/mypeless/.offline-updater.env.example.XXXXXX"')"
+        if [[ -z "$remote_tmp" ]]; then
+            echo "Error: failed to create remote temp file for offline-updater.env.example on ${host}" >&2
+            exit 1
+        fi
+        if ! upload_file_to_remote "$local_example_env" "$remote_tmp" "$env_size" "offline-updater.env.example"; then
+            cleanup_remote_path "$remote_tmp"
+            exit 1
+        fi
+        q_tmp="$(printf '%q' "$remote_tmp")"
         env_verify_sh="$(remote_verify_file_script "tmp" "$env_size" "$env_sha" "offline-updater.env.example")"
         example_sh="$(cat <<EOF
 set -euo pipefail
-mkdir -p "\$HOME/.config/mypeless"
 dest="\$HOME/.config/mypeless/offline-updater.env.example"
-tmp="\$(mktemp "\$HOME/.config/mypeless/.offline-updater.env.example.XXXXXX")"
+tmp=${q_tmp}
 trap 'rm -f "\$tmp"' EXIT INT TERM
-cat > "\$tmp"
 ${env_verify_sh}
 mv -f "\$tmp" "\$dest"
 EOF
 )"
-        run_remote_with_stdin "$example_sh" "$local_example_env"
+        run_remote "$example_sh"
     else
         run_remote 'set -euo pipefail; mkdir -p "$HOME/.config/mypeless"'
     fi
@@ -538,22 +711,36 @@ push_artifact() {
         extra_args+=" --target-devices $(printf '%q' "$devices_arg")"
     fi
 
-    local q_platform q_channel q_sha q_ext
+    local q_platform q_channel q_sha
     q_platform="$(printf '%q' "$platform")"
     q_channel="$(printf '%q' "$channel")"
     q_sha="$(printf '%q' "$sha")"
-    q_ext="$(printf '%q' "$ext")"
 
-    local verify_sh remote_sh
+    echo "Pushing ${platform} (${channel}) ${local_file} [${size} bytes, sha256=${sha:0:12}] to ${host} via ${transport}/${file_transfer}..."
+
+    local remote_tmpdir remote_target
+    remote_tmpdir="$(run_remote 'set -euo pipefail; mktemp -d "${TMPDIR:-/tmp}/mypeless-stage.XXXXXX"')"
+    if [[ -z "$remote_tmpdir" ]]; then
+        echo "Error: failed to create remote staging directory on ${host}" >&2
+        exit 1
+    fi
+    remote_target="${remote_tmpdir}/artifact${ext}"
+
+    if ! upload_file_to_remote "$local_file" "$remote_target" "$size" "${platform} artifact"; then
+        cleanup_remote_dir "$remote_tmpdir"
+        exit 1
+    fi
+
+    local q_tmpdir q_target verify_sh remote_sh
+    q_tmpdir="$(printf '%q' "$remote_tmpdir")"
+    q_target="$(printf '%q' "$remote_target")"
     verify_sh="$(remote_verify_file_script "target" "$size" "$sha" "${platform} artifact")"
 
-    echo "Pushing ${platform} (${channel}) ${local_file} [${size} bytes, sha256=${sha:0:12}] to ${host} via ${transport}..."
     remote_sh="$(cat <<EOF
 set -euo pipefail
-tmpdir="\$(mktemp -d "\${TMPDIR:-/tmp}/mypeless-stage.XXXXXX")"
+tmpdir=${q_tmpdir}
+target=${q_target}
 trap 'rm -rf "\$tmpdir"' EXIT INT TERM
-target="\$tmpdir/artifact${q_ext}"
-cat > "\$target"
 ${verify_sh}
 /usr/bin/python3 ${remote_script_expr} stage \
   --platform ${q_platform} \
@@ -563,7 +750,7 @@ ${verify_sh}
   --move${extra_args}
 EOF
 )"
-    run_remote_with_stdin "$remote_sh" "$local_file"
+    run_remote "$remote_sh"
 }
 
 if [[ $do_setup -eq 1 ]]; then
