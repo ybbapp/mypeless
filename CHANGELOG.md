@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.3.221] - 2027-01-01
+
+- **离线零拷贝 `mmap` 3-gram 语法语言模型（`MLM1` / `lm-zh.pack`）**：通过向后兼容的 `optional_packs` 清单分发 ~42.8 MiB 语法模型包，iOS / Android 双端落地 Viterbi 2/3-gram 回退打分，iOS `.appex` O(1) 头部校验打开且零脏内存占用。
+- **Mac 外部词库导入与局域网领域词库实时同步**：支持导入搜狗 `.scel`、RIME `.dict.yaml`、`.txt`/人名表生成 `MPY1` 用户领域词库包，新增局域网 `/api/compute/ime/domains/*` 同步接口，Mac 新学热词与用户词包变更通过防抖 `ime-updated` 推送即时下发手机。
+- **移动端统一拼音词库状态卡片与强制同步 UI**：展示词库层级（`tier`）、O(1) 词条总数、语言模型 / 个人词库 / 领域词包状态徽章与零术语提示，支持一键「立即同步」强制拉取最新词库。
+- **局域网私有 `✦` AI 整句候选**：新增 `POST /api/compute/ime/predict` 与 Compute Proxy 链路（跳过 Codex 与慢推理模型），内置 250ms 防抖、1200ms 超时与 3 次熔断保护，双端候选栏 #2 位防闪烁 + 120ms 防误触保护并自动写入本地 `UserLexiconStore` 学习。
+- **解耦词库发布流水线与桌面端 24 小时自动刷新**：提供 `make ime-publish-packs`（`ime-packs-latest` + `--latest` 桥接）独立发布词库资产，桌面端支持 24 小时周期自动刷新最新词库包。
+
 ## [0.3.220] - 2027-01-01
 
 - **修复终端多模态图片粘贴剪贴板竞态并新增文件 URL 快速路径**：为终端/Herdr 图片粘贴增加剪贴板保持屏障（`900ms`/`1200ms`）与 `public.file-url` + `public.png` 快速路径，消除 `No image or video found in the clipboard` 与多图连续粘贴错位问题，并加固 `PasteFile` 终端粘贴链路。
