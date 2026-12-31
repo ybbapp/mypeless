@@ -4952,7 +4952,15 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 	statusStrip := ui.Box().KeepFocus().Style(s.Width(s.Fill), s.Align(s.Stretch), s.Justify(s.Center))
 	a.attachSwipeDownDismiss(statusStrip)
 	statusStrip.Children(func() {
-		ui.DynamicOn(func() [5]string {
+		type statusKey struct {
+			mirrorState string
+			mirrorText  string
+			preedit     string
+			cursor      int
+			lastSent    string
+			mods        string
+		}
+		ui.DynamicOn(func() statusKey {
 			a.revision.Get()
 			if a.mirrorTick != nil {
 				a.mirrorTick.Get()
@@ -4961,6 +4969,7 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 			if a.builtinPreedit != nil {
 				preedit = a.builtinPreedit.Get()
 			}
+			cursor := a.builtinPreeditCursorGet()
 			lastSent := ""
 			if a.builtinLastSent != nil {
 				lastSent = a.builtinLastSent.Get()
@@ -4977,10 +4986,17 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 			} else if a.isMirrorActive() && a.mirror.state.Secure {
 				mirrorState = "secure"
 			}
-			return [5]string{mirrorState, mirrorText, preedit, lastSent, a.modifierHint()}
-		}, func(st [5]string) {
+			return statusKey{
+				mirrorState: mirrorState,
+				mirrorText:  mirrorText,
+				preedit:     preedit,
+				cursor:      cursor,
+				lastSent:    lastSent,
+				mods:        a.modifierHint(),
+			}
+		}, func(st statusKey) {
 			th := remotePalette(ctx.Theme().Dark)
-			mirrorState, mirrorText, preedit, lastSent, mods := st[0], st[1], st[2], st[3], st[4]
+			mirrorState, mirrorText, preedit, cursor, lastSent, mods := st.mirrorState, st.mirrorText, st.preedit, st.cursor, st.lastSent, st.mods
 			if (mirrorState == "secure" || mirrorState == "locked") && mods == "" && preedit == "" {
 				return
 			}
@@ -4989,21 +5005,48 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 				case mods != "":
 					ui.Text(t("armed", mods)).Style(s.Width(s.Fill), s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
 				case mirrorState == "mirror":
-					display := mirrorText
-					if preedit != "" {
+					if preedit == "" {
+						if mirrorText == "" {
+							ui.Text(t("hint")).Style(s.Width(s.Fill), s.FontSize(15), s.TextColor(th.TextMuted), s.MaxLines(1))
+						} else {
+							ui.Text(mirrorText).Style(s.Width(s.Fill), s.FontSize(15), s.LineHeight(1.35), s.TextColor(th.Text), s.MaxLines(3), s.Ellipsis("…"))
+						}
+					} else if before, after, showCaret := formatPreeditWithCursor(preedit, cursor); showCaret {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							if mirrorText != "" {
+								ui.Text(mirrorText+" ").Style(s.FontSize(15), s.TextColor(th.Text), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+							}
+							if before != "" {
+								ui.Text(before).Style(s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.NoShrink(true))
+							}
+							ui.Box().Style(s.Width(2), s.Height(17), s.Radius(1), s.Background(th.AccentText), s.NoShrink(true))
+							if after != "" {
+								ui.Text(after).Style(s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+							}
+						})
+					} else {
+						display := mirrorText
 						if display != "" {
 							display += " " + preedit
 						} else {
 							display = preedit
 						}
-					}
-					if display == "" {
-						ui.Text(t("hint")).Style(s.Width(s.Fill), s.FontSize(15), s.TextColor(th.TextMuted), s.MaxLines(1))
-					} else {
 						ui.Text(display).Style(s.Width(s.Fill), s.FontSize(15), s.LineHeight(1.35), s.TextColor(th.Text), s.MaxLines(3), s.Ellipsis("…"))
 					}
 				case preedit != "":
-					ui.Text(preedit).Style(s.Width(s.Fill), s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+					if before, after, showCaret := formatPreeditWithCursor(preedit, cursor); showCaret {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							if before != "" {
+								ui.Text(before).Style(s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.NoShrink(true))
+							}
+							ui.Box().Style(s.Width(2), s.Height(17), s.Radius(1), s.Background(th.AccentText), s.NoShrink(true))
+							if after != "" {
+								ui.Text(after).Style(s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+							}
+						})
+					} else {
+						ui.Text(preedit).Style(s.Width(s.Fill), s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
+					}
 				case lastSent != "":
 					ui.Text(t("directSent", lastSent)).Style(s.Width(s.Fill), s.FontSize(13.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"))
 				default:

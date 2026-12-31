@@ -416,3 +416,83 @@ func TestBuiltinKeyboardEstimatedHeightAndNativeOverride(t *testing.T) {
 		t.Fatalf("expected immediate estimated height 262 for compact preset, got %v", got)
 	}
 }
+
+func TestBuiltinKeyboardFormatPreeditWithCursor(t *testing.T) {
+	cases := []struct {
+		name      string
+		preedit   string
+		cursor    int
+		wantBef   string
+		wantAft   string
+		wantCaret bool
+	}{
+		{"empty string", "", -1, "", "", false},
+		{"empty with zero cursor", "", 0, "", "", false},
+		{"negative cursor hides caret", "sjsjssj", -1, "sjsjssj", "", false},
+		{"cursor at end hides caret", "sjsjssj", 7, "sjsjssj", "", false},
+		{"cursor past end hides caret", "sjsjssj", 99, "sjsjssj", "", false},
+		{"cursor at start", "sjsjssj", 0, "", "sjsjssj", true},
+		{"cursor in middle", "sjsjssj", 3, "sjs", "jssj", true},
+		{"chinese prefix rune split at space", "你好 ni hao", 2, "你好", " ni hao", true},
+		{"chinese prefix rune split inside pinyin", "你好 ni hao", 4, "你好 n", "i hao", true},
+		{"chinese prefix cursor at end", "你好 ni hao", 9, "你好 ni hao", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bef, aft, caret := formatPreeditWithCursor(tc.preedit, tc.cursor)
+			if bef != tc.wantBef || aft != tc.wantAft || caret != tc.wantCaret {
+				t.Fatalf("formatPreeditWithCursor(%q, %d) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.preedit, tc.cursor, bef, aft, caret, tc.wantBef, tc.wantAft, tc.wantCaret)
+			}
+		})
+	}
+}
+
+func TestBuiltinKeyboardPreeditCursorEventsAndReset(t *testing.T) {
+	v, _ := renderWithBuiltinKeyboard(t, nil)
+	a := v.remote
+
+	v.click("展开键盘")
+	v.Frame()
+
+	if got := a.builtinPreeditCursorPeek(); got != -1 {
+		t.Fatalf("expected initial cursor=-1, got %d", got)
+	}
+
+	// Backward-compatible preedit without cursor field defaults to rune count at end.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"你好 ni"}`))
+	if got := a.builtinPreeditCursorPeek(); got != 5 {
+		t.Fatalf("expected default rune-count cursor=5, got %d", got)
+	}
+
+	// Explicit cursor update with identical preedit string updates cursor signal.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"你好 ni","cursor":3}`))
+	if a.builtinPreedit.Peek() != "你好 ni" || a.builtinPreeditCursorPeek() != 3 {
+		t.Fatalf("expected preedit '你好 ni' cursor=3, got %q cursor=%d",
+			a.builtinPreedit.Peek(), a.builtinPreeditCursorPeek())
+	}
+
+	// Empty preedit resets cursor to -1 even if payload carries a stale cursor value.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"","cursor":2}`))
+	if a.builtinPreedit.Peek() != "" || a.builtinPreeditCursorPeek() != -1 {
+		t.Fatalf("expected cleared preedit and cursor=-1, got %q cursor=%d",
+			a.builtinPreedit.Peek(), a.builtinPreeditCursorPeek())
+	}
+
+	// Commit clears both preedit and cursor.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"sjsjssj","cursor":2}`))
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"commit","text":"视觉设计"}`))
+	if a.builtinPreedit.Peek() != "" || a.builtinPreeditCursorPeek() != -1 {
+		t.Fatalf("expected commit to clear preedit & cursor, got %q cursor=%d",
+			a.builtinPreedit.Peek(), a.builtinPreeditCursorPeek())
+	}
+
+	// Dismissing builtin keyboard resets both preedit and cursor.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"abc","cursor":1}`))
+	v.click("收起键盘")
+	v.Frame()
+	if a.builtinPreedit.Peek() != "" || a.builtinPreeditCursorPeek() != -1 {
+		t.Fatalf("expected dismiss to clear preedit & cursor, got %q cursor=%d",
+			a.builtinPreedit.Peek(), a.builtinPreeditCursorPeek())
+	}
+}

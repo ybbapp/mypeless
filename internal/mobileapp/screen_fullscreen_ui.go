@@ -652,6 +652,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 			locked   bool
 			active   string
 			preedit  string
+			cursor   int
 			lastSent string
 			mods     string
 			lang     domain.Language
@@ -665,6 +666,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 			if a.builtinPreedit != nil {
 				preedit = a.builtinPreedit.Get()
 			}
+			cursor := a.builtinPreeditCursorGet()
 			lastSent := ""
 			if a.builtinLastSent != nil {
 				lastSent = a.builtinLastSent.Get()
@@ -681,6 +683,7 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				locked:   a.mirror.screenLocked,
 				active:   active,
 				preedit:  preedit,
+				cursor:   cursor,
 				lastSent: lastSent,
 				mods:     a.modifierHint(),
 				lang:     a.resolveLocale(ctx),
@@ -728,6 +731,26 @@ func (a *app) ipadLandscapeKeyboardBar() {
 				s.BorderWidth(1), s.BorderColor(border),
 				s.Align(s.Center), s.Justify(s.Center),
 			).Children(func() {
+				if st.mods == "" && !hasBanner && st.preedit != "" {
+					if before, after, showCaret := formatPreeditWithCursor(st.preedit, st.cursor); showCaret {
+						ui.Row().Style(s.Align(s.Center)).Children(func() {
+							if before != "" {
+								ui.Text(before).Style(
+									s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg),
+									s.MaxLines(1), s.SingleLine(true), s.NoShrink(true),
+								)
+							}
+							ui.Box().Style(s.Width(1.5), s.Height(14), s.Radius(0.75), s.Background(fg), s.NoShrink(true))
+							if after != "" {
+								ui.Text(after).Style(
+									s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg),
+									s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+								)
+							}
+						})
+						return
+					}
+				}
 				ui.Text(text).Style(
 					s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg),
 					s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
