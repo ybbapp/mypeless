@@ -1,5 +1,28 @@
 import UIKit
 
+// Outer narrow-edge snapper for the embedded keyboard body area, deferring
+// to stripContainer (candidate bar / English suggestions) and one-handed rail buttons.
+private final class EmbeddedBodyContainerView: UIView {
+    weak var edgeSnapGrid: KeyboardGrid?
+    weak var stripView: UIView?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        if let hit = super.hitTest(point, with: event), hit !== self {
+            return hit
+        }
+        guard let grid = edgeSnapGrid, !grid.isHidden, grid.alpha > 0.01 else { return nil }
+        let ptInGrid = convert(point, to: grid)
+        if ptInGrid.y < 0, let strip = stripView, !strip.isHidden, strip.alpha > 0.01 {
+            let ptInStrip = convert(point, to: strip)
+            if strip.hitTest(ptInStrip, with: event) != nil {
+                return nil
+            }
+        }
+        return grid.edgeSnapHitTest(ptInGrid, allowTop: true)
+    }
+}
+
 // Hosts the native Mypeless keyboard (CandidateBar + EnglishSuggestions + CandidateGridPanel +
 // KeyboardGrid + OneHandedRail + KeyPopupView) docked flush to the bottom of the host UIWindow,
 // reusing the exact shared PinyinWorker, ExternalPackLoader, UserLexiconStore, and KeyboardLayoutSpec.
@@ -11,7 +34,7 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
     private let topHairline = UIView()
     private let contentStack = UIView()
     private let stripContainer = UIView()
-    private let bodyContainer = UIView()
+    private let bodyContainer = EmbeddedBodyContainerView()
 
     private let candidateBar = CandidateBar()
     private let englishSuggestions = EnglishSuggestions()
@@ -83,6 +106,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
         bodyContainer.backgroundColor = .clear
         bodyContainer.clipsToBounds = false
+        bodyContainer.edgeSnapGrid = keyboardGrid
+        bodyContainer.stripView = stripContainer
         contentStack.addSubview(bodyContainer)
 
         candidateBar.send = { [weak self] event in self?.handleSessionEvent(event) }
@@ -458,6 +483,26 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        let hit = super.hitTest(point, with: event)
+        if hit == nil || hit === self || hit === blurView || hit === contentStack || hit === bodyContainer {
+            if !expandedCandidates, !keyboardGrid.isHidden, keyboardGrid.alpha > 0.01 {
+                let ptInGrid = convert(point, to: keyboardGrid)
+                if ptInGrid.y < 0, !stripContainer.isHidden, stripContainer.alpha > 0.01 {
+                    let ptInStrip = convert(point, to: stripContainer)
+                    if stripContainer.hitTest(ptInStrip, with: event) != nil {
+                        return hit
+                    }
+                }
+                if let snapped = keyboardGrid.edgeSnapHitTest(ptInGrid, allowTop: true) {
+                    return snapped
+                }
+            }
+        }
+        return hit
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let safeBottom = safeAreaInsets.bottom
@@ -487,6 +532,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         let effectiveOneHanded: OneHandedMode = (isCompact || isPadLandscape || expandedCandidates) ? .off : oneHandedMode
         if effectiveOneHanded == .off {
             oneHandedRail.isHidden = true
+            keyboardGrid.snapLeftEdge = true
+            keyboardGrid.snapRightEdge = true
             keyboardGrid.frame = bodyContainer.bounds
         } else {
             let frames = KeyboardLayoutSpec.oneHandedFrames(
@@ -496,6 +543,9 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
                 isCompactHeight: isCompact
             )
             keyboardGrid.frame = frames.grid
+            let hasRail = frames.rail.map { $0.width >= 28 } ?? false
+            keyboardGrid.snapLeftEdge = !(hasRail && effectiveOneHanded == .right)
+            keyboardGrid.snapRightEdge = !(hasRail && effectiveOneHanded == .left)
             if let rail = frames.rail, rail.width >= 28 {
                 oneHandedRail.frame = rail
                 oneHandedRail.isHidden = false

@@ -472,10 +472,13 @@ final class KeyboardGrid: UIView {
     var onMoveCursor: ((Int) -> Bool)?
 
     var allowsEnglishAutoText = true
+    var snapLeftEdge = true
+    var snapRightEdge = true
 
     private var chinese = true
     private var secure = false
     private var composing = false
+    private var composingInput = ""
     private var page = KeyPage.letters
     private enum Shift { case off, once, locked }
     private var shift = Shift.off
@@ -612,6 +615,7 @@ final class KeyboardGrid: UIView {
         chinese = session.enabled
         secure = session.secure
         composing = session.composing
+        composingInput = session.raw
         if changed {
             shift = .off
             autoShiftActive = false
@@ -1127,79 +1131,197 @@ final class KeyboardGrid: UIView {
 
     // MARK: - Zero Dead-Zone Hit Testing
 
+    private func faceFrameInGrid(for cell: KeyCellView) -> CGRect {
+        let fb = cell.face.bounds
+        guard fb.width > 0, fb.height > 0 else { return cell.frame }
+        return CGRect(
+            x: cell.frame.midX - fb.width / 2,
+            y: cell.frame.midY - fb.height / 2,
+            width: fb.width,
+            height: fb.height
+        )
+    }
+
+    func edgeSnapHitTest(_ point: CGPoint, allowTop: Bool) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled,
+              bounds.width > 0, bounds.height > 0 else { return nil }
+        guard KeyboardEdgeSnapSpec.shouldSnapToGrid(
+            pointInGrid: point,
+            gridBounds: bounds,
+            snapLeft: snapLeftEdge,
+            snapRight: snapRightEdge,
+            allowTop: allowTop
+        ) else { return nil }
+        let clamped = KeyboardEdgeSnapSpec.clampedPoint(in: bounds, point: point)
+        if !globeButton.isHidden && globeButton.frame.contains(clamped) {
+            return globeButton
+        }
+        return self
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
         if !globeButton.isHidden && globeButton.frame.contains(point) {
             return globeButton
         }
-        return bounds.contains(point) ? self : nil
+        if bounds.contains(point) {
+            return self
+        }
+        // Top-edge snap is delegated to parent containers so candidate bar / strip always wins.
+        return edgeSnapHitTest(point, allowTop: false)
     }
 
     private func cell(at point: CGPoint) -> KeyCellView? {
         guard !rows.isEmpty, bounds.height > 0, bounds.width > 0 else { return nil }
         let rowH = bounds.height / 4
+        let clampedX = min(max(0, point.x), bounds.width)
         let clampedY = min(max(0, point.y), bounds.height - 0.5)
         let rowIndex = min(rows.count - 1, max(0, Int(clampedY / rowH)))
         let row = rows[rowIndex]
         guard !row.isEmpty else { return nil }
 
-        let x = min(max(0, point.x), bounds.width)
-        if rowIndex == 1 && page == .letters {
-            if let first = row.first, x < first.frame.minX { return first }
-            if let last = row.last, x >= last.frame.maxX { return last }
+        // 1. Direct visual keycap face hit always wins 100% deterministically
+        //    (no thumb Y-offset, no pinyin bias, no steal from neighbor key caps).
+        if page == .letters {
+            for r in rows {
+                for candidate in r where !candidate.isHidden {
+                    let faceRect = faceFrameInGrid(for: candidate)
+                    if faceRect.contains(CGPoint(x: clampedX, y: clampedY)) {
+                        if candidate.stroke == .globe { return nil }
+                        return candidate.isEnabledCell ? candidate : nil
+                    }
+                }
+            }
+
+            // 2. Touch landed in a visual gap on the letters page.
+            // Preserve Row 1 side-indent ownership for `a` and `l`.
+            if rowIndex == 1 {
+                if let first = row.first, clampedX < first.frame.minX, first.isEnabledCell { return first }
+                if let last = row.last, clampedX >= last.frame.maxX, last.isEnabledCell { return last }
+            }
+
+            // Row 2 left/right 3pt steal only when leftMod is NOT the pinyin separator `'`.
+            var inApostropheZGap = false
+            if rowIndex == 2 && row.count >= 4 {
+                let leftMod = row[0]
+                let firstLetter = row[1]
+                let leftIsApostrophe: Bool
+                if case .type("'") = leftMod.stroke {
+                    leftIsApostrophe = true
+                } else {
+                    leftIsApostrophe = false
+                }
+                if leftIsApostrophe {
+                    if clampedX >= leftMod.frame.minX && clampedX <= firstLetter.frame.midX {
+                        inApostropheZGap = true
+                        if clampedX < leftMod.frame.maxX {
+                            return leftMod.isEnabledCell ? leftMod : nil
+                        }
+                        return firstLetter.isEnabledCell ? firstLetter : nil
+                    }
+                } else if case .type(let s) = firstLetter.stroke, s != "'",
+                          clampedX >= leftMod.frame.maxX - 3 && clampedX < firstLetter.frame.maxX {
+                    return firstLetter.isEnabledCell ? firstLetter : nil
+                }
+
+                let lastLetter = row[row.count - 2]
+                let rightMod = row[row.count - 1]
+                if case .type = lastLetter.stroke,
+                   clampedX >= lastLetter.frame.minX && clampedX <= rightMod.frame.minX + 3 {
+                    return lastLetter.isEnabledCell ? lastLetter : nil
+                }
+            }
+
+            // 3. 2D visual-gap snap with -2.0pt thumb Y-offset calibration and optional
+            //    Mandarin pinyin legal-continuation bias strictly inside letter-row gaps.
+            let adjustedPoint = CGPoint(x: clampedX, y: max(0, clampedY + PinyinHitBiasSpec.thumbYOffset))
+            let inLetterGapArea = rows.count >= 4 ? (clampedY < rows[3][0].frame.minY) : true
+            let applyPinyinBias = chinese && !secure && inLetterGapArea && !inApostropheZGap
+            let contMask = applyPinyinBias ? PinyinHitBiasSpec.continuationMask(for: composingInput) : 0
+
+            let upperBoundRow = min(rows.count - 1, inLetterGapArea ? 2 : 3)
+            var bestCell: KeyCellView?
+            var bestScore = CGFloat.greatestFiniteMagnitude
+            var bestRawDist = CGFloat.greatestFiniteMagnitude
+
+            for rIdx in 0...upperBoundRow {
+                for candidate in rows[rIdx] where !candidate.isHidden && candidate.isEnabledCell {
+                    if candidate.stroke == .globe { continue }
+                    let faceRect = faceFrameInGrid(for: candidate)
+                    let keyText: String?
+                    let eligibleForBias: Bool
+                    if applyPinyinBias, rIdx <= 2, case .type(let s) = candidate.stroke, s != "'" {
+                        keyText = s
+                        eligibleForBias = true
+                    } else {
+                        keyText = nil
+                        eligibleForBias = false
+                    }
+                    let rawDist = PinyinHitBiasSpec.distance(from: adjustedPoint, to: faceRect)
+                    let score = PinyinHitBiasSpec.effectiveGapDistance(
+                        fromAdjustedPoint: adjustedPoint,
+                        toFaceFrame: faceRect,
+                        keyText: keyText,
+                        continuationMask: contMask,
+                        applyPinyinBias: eligibleForBias
+                    )
+                    if score < bestScore - 0.0001 || (abs(score - bestScore) <= 0.0001 && rawDist < bestRawDist) {
+                        bestScore = score
+                        bestRawDist = rawDist
+                        bestCell = candidate
+                    }
+                }
+            }
+            if let bestCell {
+                return bestCell
+            }
         }
 
+        // Non-letters pages (numbers / symbols / numpad) retain deterministic row-based hit testing.
         if rowIndex == 2 && !page.isNumpad && row.count >= 4 {
             let leftMod = row[0]
             let firstLetter = row[1]
-            if case .type(let s) = firstLetter.stroke, s != "'",
-               x >= leftMod.frame.maxX - 3 && x < firstLetter.frame.maxX {
+            let leftIsApostrophe: Bool
+            if case .type("'") = leftMod.stroke {
+                leftIsApostrophe = true
+            } else {
+                leftIsApostrophe = false
+            }
+            if !leftIsApostrophe,
+               case .type(let s) = firstLetter.stroke, s != "'",
+               clampedX >= leftMod.frame.maxX - 3 && clampedX < firstLetter.frame.maxX {
                 return firstLetter
             }
             let lastLetter = row[row.count - 2]
             let rightMod = row[row.count - 1]
             if case .type = lastLetter.stroke,
-               x >= lastLetter.frame.minX && x <= rightMod.frame.minX + 3 {
+               clampedX >= lastLetter.frame.minX && clampedX <= rightMod.frame.minX + 3 {
                 return lastLetter
             }
         }
 
-        // For letter rows (0..2), resolve inter-key gaps cleanly to the nearest letter center
-        // so tapping a key seam never drops or jumps across rows.
-        if page == .letters && rowIndex <= 2 {
-            var directHit: KeyCellView?
-            for cell in row where x >= cell.frame.minX && x <= cell.frame.maxX {
+        for cell in row {
+            if clampedX >= cell.frame.minX && clampedX <= cell.frame.maxX {
                 if cell.stroke == .globe { return nil }
-                directHit = cell.isEnabledCell ? cell : nil
-                break
-            }
-            if let directHit {
-                // If landing in the narrow visual gap outside face.frame between two adjacent
-                // character caps in the same row, pick whichever letter center is closer.
-                if case .type = directHit.stroke,
-                   !directHit.face.frame.contains(convert(point, to: directHit)) {
-                    let sameRowChars = row.filter {
-                        if case .type = $0.stroke { return $0.isEnabledCell }
-                        return false
-                    }
-                    if let nearest = sameRowChars.min(by: { abs($0.frame.midX - x) < abs($1.frame.midX - x) }),
-                       abs(nearest.frame.midX - x) <= nearest.frame.width * 0.65 {
-                        return nearest
-                    }
-                }
-                return directHit
-            }
-        } else {
-            for cell in row {
-                if x >= cell.frame.minX && x <= cell.frame.maxX {
-                    if cell.stroke == .globe { return nil }
-                    return cell.isEnabledCell ? cell : nil
-                }
+                return cell.isEnabledCell ? cell : nil
             }
         }
         if let nearest = row.filter({ $0.stroke != .globe && $0.isEnabledCell })
-            .min(by: { abs($0.frame.midX - x) < abs($1.frame.midX - x) }) {
+            .min(by: { abs($0.frame.midX - clampedX) < abs($1.frame.midX - clampedX) }) {
             return nearest
+        }
+        return nil
+    }
+
+    private func upperRow2LetterCell(nearX x: CGFloat) -> KeyCellView? {
+        guard page == .letters, rows.count >= 3 else { return nil }
+        let clampedX = min(max(0, x), bounds.width)
+        let row2 = rows[2]
+        guard let directlyAbove = row2.first(where: { clampedX >= $0.frame.minX && clampedX <= $0.frame.maxX }) else {
+            return nil
+        }
+        if case .type(let s) = directlyAbove.stroke, s != "'", directlyAbove.isEnabledCell {
+            return directlyAbove
         }
         return nil
     }
@@ -1220,22 +1342,6 @@ final class KeyboardGrid: UIView {
         return false
     }
 
-    private static func shouldSuppressFastBottomSwitch(
-        pointInKey: CGPoint,
-        keyBounds: CGRect,
-        elapsedSinceLastLetter: TimeInterval,
-        composing: Bool
-    ) -> Bool {
-        guard elapsedSinceLastLetter >= 0, elapsedSinceLastLetter < 0.09 else { return false }
-        guard keyBounds.width > 0, keyBounds.height > 0 else { return false }
-        let nx = (pointInKey.x - keyBounds.minX) / keyBounds.width
-        let ny = (pointInKey.y - keyBounds.minY) / keyBounds.height
-        if composing {
-            return nx < 0.14 || nx > 0.86 || ny < 0.22
-        }
-        return nx < 0.10 || nx > 0.90 || ny < 0.16
-    }
-
     // MARK: - Whole-Surface Multi-Touch Engine (Rollover + 0ms Feedback + Swipe-Up Punctuation + Trackpad)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1243,20 +1349,21 @@ final class KeyboardGrid: UIView {
         let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let point = touch.location(in: self)
-            guard let target = cell(at: point) else { continue }
+            guard var target = cell(at: point) else { continue }
 
-            // Tightened fast-typing mistouch guard (<90ms after last letter tap, extreme border only)
-            // so deliberate quick switches on 中/英 or 123 are never swallowed.
+            // Zero silent drop: taps inside the switch key's visual face ALWAYS fire immediately.
+            // Only composing-state taps in the empty gap strictly above 中/英 or 123 within 70ms
+            // of a letter tap redirect upward to the Row 2 letter directly above (if any).
             if isProtectedBottomSwitch(target.stroke) {
                 let elapsed = lastLetterKeyTime > 0 ? (now - lastLetterKeyTime) : .greatestFiniteMagnitude
                 let localPoint = convert(point, to: target)
-                if Self.shouldSuppressFastBottomSwitch(
+                if TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
                     pointInKey: localPoint,
-                    keyBounds: target.bounds,
+                    faceFrame: target.face.frame,
                     elapsedSinceLastLetter: elapsed,
                     composing: composing
-                ) {
-                    continue
+                ), let upperCell = upperRow2LetterCell(nearX: point.x) {
+                    target = upperCell
                 }
             }
 
@@ -1381,12 +1488,23 @@ final class KeyboardGrid: UIView {
                     continue
                 }
                 if let nextCell = cell(at: point), Self.isCharacterStroke(nextCell.stroke) {
-                    if nextCell !== track.cell {
-                        track.cell?.isPressed = false
-                        track.cell = nextCell
-                        track.stroke = nextCell.stroke
-                        nextCell.isPressed = true
-                        showPopupIfNeeded(for: id, cell: nextCell)
+                    if let currentCell = track.cell, nextCell !== currentCell {
+                        let curCenter = CGPoint(x: currentCell.frame.midX, y: currentCell.frame.midY)
+                        let nextCenter = CGPoint(x: nextCell.frame.midX, y: nextCell.frame.midY)
+                        if TypingMistouchSpec.shouldRetargetCharacterKey(
+                            startPoint: track.startPoint,
+                            currentPoint: point,
+                            currentKeyCenter: curCenter,
+                            candidateKeyCenter: nextCenter,
+                            keyWidth: track.initialCell.bounds.width,
+                            isOnInitialKey: currentCell === track.initialCell
+                        ) {
+                            currentCell.isPressed = false
+                            track.cell = nextCell
+                            track.stroke = nextCell.stroke
+                            nextCell.isPressed = true
+                            showPopupIfNeeded(for: id, cell: nextCell)
+                        }
                     }
                 }
                 continue

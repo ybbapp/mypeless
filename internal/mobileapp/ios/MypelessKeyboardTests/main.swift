@@ -3384,7 +3384,11 @@ do {
     check(gridSrc.contains("withAlphaComponent(0.42)"))
     check(gridSrc.contains("withAlphaComponent(0.28)"))
     check(gridSrc.contains("withDuration: 0.080"))
-    check(gridSrc.contains("elapsedSinceLastLetter < 0.09"))
+    check(gridSrc.contains("TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow"))
+    check(gridSrc.contains("TypingMistouchSpec.shouldRetargetCharacterKey"))
+    check(gridSrc.contains("PinyinHitBiasSpec.continuationMask"))
+    check(gridSrc.contains("edgeSnapHitTest"))
+    check(!gridSrc.contains("shouldSuppressFastBottomSwitch"))
     check(gridSrc.contains("UIImpactFeedbackGenerator(style: .rigid)"))
     check(gridSrc.contains("intensity: 0.65"))
     check(gridSrc.contains("intensity: 0.78"))
@@ -3402,3 +3406,222 @@ do {
     check(!embSrc.contains("var wait = !queuedEvents.isEmpty"))
 }
 print("Rapid typing rollover & non-blocking commit ordering tests passed")
+
+// MARK: - 36. Keyboard Gap Precision, Zero Silent Drop, Hysteresis, Edge Snap & Pinyin Continuation Bias
+
+do {
+    // 36.1 Zero silent drop on bottom-row switch keys (123 / 中/英)
+    // Key height 60pt, dy ~ 5.08pt -> face.frame = [2.8..46.3, 5.08..54.92]
+    let switchFace = CGRect(x: 2.8, y: 5.08, width: 43.5, height: 49.84)
+    // Tap inside face.frame 10ms after letter tap MUST respond (never redirect or drop)
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 5.08), faceFrame: switchFace, elapsedSinceLastLetter: 0.010, composing: true
+    ))
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 12.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.010, composing: true
+    ))
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 4.0, y: 7.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.010, composing: true
+    ))
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 30), faceFrame: switchFace, elapsedSinceLastLetter: 0.010, composing: false
+    ))
+    // Tap strictly in the top visual gap (< faceFrame.minY) while composing within 70ms -> redirect upward
+    check(TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 3.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.040, composing: true
+    ))
+    check(TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 0.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.069, composing: true
+    ))
+    // Outside 70ms window or not composing -> NEVER redirect
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 3.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.070, composing: true
+    ))
+    check(!TypingMistouchSpec.shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint(x: 24, y: 3.0), faceFrame: switchFace, elapsedSinceLastLetter: 0.040, composing: false
+    ))
+
+    // 36.2 Character-key drag hysteresis (deadband + 3.0pt center advantage)
+    let keyW: CGFloat = 39.3
+    let deadband = TypingMistouchSpec.retargetDeadband(keyWidth: keyW)
+    check(abs(deadband - keyW * 0.24) < 0.01 && deadband > 8.0)
+    // Minimum deadband floor is 8.0pt on very narrow one-handed keys
+    check(TypingMistouchSpec.retargetDeadband(keyWidth: 28.0) == 8.0)
+
+    let curCenter = CGPoint(x: 100, y: 90)
+    let nextCenter = CGPoint(x: 139.3, y: 90)
+    let startSeam = CGPoint(x: 118, y: 90)
+    // Micro-roll 4pt onto neighbor side -> MUST stay locked on initial key
+    check(!TypingMistouchSpec.shouldRetargetCharacterKey(
+        startPoint: startSeam,
+        currentPoint: CGPoint(x: 122, y: 90),
+        currentKeyCenter: curCenter,
+        candidateKeyCenter: nextCenter,
+        keyWidth: keyW,
+        isOnInitialKey: true
+    ))
+    // Moved 10pt (> deadband 9.43pt) but center advantage < 3.0pt (distCur=20, distNext=19.3) -> blocked
+    check(!TypingMistouchSpec.shouldRetargetCharacterKey(
+        startPoint: CGPoint(x: 110, y: 90),
+        currentPoint: CGPoint(x: 120, y: 90),
+        currentKeyCenter: curCenter,
+        candidateKeyCenter: nextCenter,
+        keyWidth: keyW,
+        isOnInitialKey: true
+    ))
+    // Moved 12pt (> deadband 9.43pt) AND center advantage > 3.0pt (distCur=22, distNext=17.3) -> switches!
+    check(TypingMistouchSpec.shouldRetargetCharacterKey(
+        startPoint: CGPoint(x: 110, y: 90),
+        currentPoint: CGPoint(x: 122, y: 90),
+        currentKeyCenter: curCenter,
+        candidateKeyCenter: nextCenter,
+        keyWidth: keyW,
+        isOnInitialKey: true
+    ))
+    // Already left initial key: small boundary jitter (advantage 2.0pt) does NOT oscillate back
+    check(!TypingMistouchSpec.shouldRetargetCharacterKey(
+        startPoint: startSeam,
+        currentPoint: CGPoint(x: 120.65, y: 90),
+        currentKeyCenter: curCenter,
+        candidateKeyCenter: nextCenter,
+        keyWidth: keyW,
+        isOnInitialKey: false
+    ))
+    // Already left initial key: clear 4.7pt advantage switches smoothly without deadband
+    check(TypingMistouchSpec.shouldRetargetCharacterKey(
+        startPoint: startSeam,
+        currentPoint: CGPoint(x: 122, y: 90),
+        currentKeyCenter: curCenter,
+        candidateKeyCenter: nextCenter,
+        keyWidth: keyW,
+        isOnInitialKey: false
+    ))
+
+    // 36.3 Relaxed 22pt side drag-out cancel margin (symmetric with -24pt top)
+    let gb = CGRect(x: 0, y: 0, width: 393, height: 240)
+    check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 10, y: 90), currentPoint: CGPoint(x: -18, y: 90), keyWidth: 39, gridBounds: gb
+    ))
+    check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 383, y: 90), currentPoint: CGPoint(x: 411, y: 90), keyWidth: 39, gridBounds: gb
+    ))
+    check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 0, y: 90), currentPoint: CGPoint(x: -22, y: 90), keyWidth: 39, gridBounds: gb
+    ))
+    check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 0, y: 90), currentPoint: CGPoint(x: -23, y: 90), keyWidth: 39, gridBounds: gb
+    ))
+    check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 393, y: 90), currentPoint: CGPoint(x: 416, y: 90), keyWidth: 39, gridBounds: gb
+    ))
+
+    // 36.4 Outer-edge snapping (zero dead zone, preserves Home Indicator lower 22pt+)
+    check(KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 100, y: -5), gridBounds: gb, allowTop: true))
+    check(!KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 100, y: -5), gridBounds: gb, allowTop: false))
+    check(!KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 100, y: -7), gridBounds: gb, allowTop: true))
+    check(KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 100, y: 252), gridBounds: gb))
+    check(!KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 100, y: 253), gridBounds: gb))
+    check(KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: -6, y: 120), gridBounds: gb, snapLeft: true, snapRight: false))
+    check(!KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: -6, y: 120), gridBounds: gb, snapLeft: false, snapRight: true))
+    check(KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 399, y: 120), gridBounds: gb, snapLeft: false, snapRight: true))
+    check(!KeyboardEdgeSnapSpec.shouldSnapToGrid(pointInGrid: CGPoint(x: 399, y: 120), gridBounds: gb, snapLeft: true, snapRight: false))
+    let clampedBottom = KeyboardEdgeSnapSpec.clampedPoint(in: gb, point: CGPoint(x: 200, y: 250))
+    check(clampedBottom.x == 200 && clampedBottom.y == 239.5)
+
+    // 36.5 Pinyin legal continuation table & gap-only bias (-4.5pt bonus, -2.0pt thumb Y offset)
+    check(PinyinHitBiasSpec.thumbYOffset == -2.0)
+    check(PinyinHitBiasSpec.continuationBonus == 4.5)
+
+    // Empty / new syllable start never begins with i, u, v
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "", with: "i"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "", with: "u"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "", with: "v"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "", with: "y"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "", with: "a"))
+
+    // Incomplete initials/prefixes
+    check(PinyinHitBiasSpec.canContinue(composingInput: "zh", with: "a"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "zh", with: "s"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "sh", with: "e"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "sh", with: "d"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "sh", with: "i"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "sh", with: "k"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "n", with: "i"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "n", with: "j"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "beij", with: "i"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "beij", with: "o"))
+
+    // Complete syllable "xi": can extend (xiu/xiong/xia/xie/xin) OR start new syllable (not i/u/v)
+    check(PinyinHitBiasSpec.canContinue(composingInput: "xi", with: "u")) // xiu
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "xi", with: "i")) // neither xii nor new syllable i
+    check(PinyinHitBiasSpec.canContinue(composingInput: "xi", with: "s")) // new syllable s...
+    check(PinyinHitBiasSpec.canContinue(composingInput: "xi", with: "a")) // xia & new syllable a...
+
+    // Apostrophe resets active segment
+    check(PinyinHitBiasSpec.canContinue(composingInput: "ni'h", with: "a"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "ni'h", with: "s"))
+    check(!PinyinHitBiasSpec.canContinue(composingInput: "ni'", with: "u"))
+    check(PinyinHitBiasSpec.canContinue(composingInput: "ni'", with: "y"))
+
+    // Invalid/unknown pinyin returns mask 0 (neutral geometric fallback)
+    check(PinyinHitBiasSpec.continuationMask(for: "zzzz") == 0)
+
+    // Gap-score tests on realistic 393pt keycaps (dx = 2.8pt -> 5.6pt gap)
+    let leftFace = CGRect(x: 2.8, y: 65.08, width: 33.7, height: 49.84)
+    let rightFace = CGRect(x: 42.1, y: 65.08, width: 33.7, height: 49.84)
+    let gapMid = CGPoint(x: 39.3, y: 90.0)
+    // "zh" + gap between a/s (even 1.2pt closer to s) -> a wins!
+    let zhMask = PinyinHitBiasSpec.continuationMask(for: "zh")
+    let gapCloserRight = CGPoint(x: 40.5, y: 90.0)
+    let scoreA = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapCloserRight, toFaceFrame: leftFace, keyText: "a", continuationMask: zhMask, applyPinyinBias: true)
+    let scoreS = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapCloserRight, toFaceFrame: rightFace, keyText: "s", continuationMask: zhMask, applyPinyinBias: true)
+    check(scoreA < scoreS)
+
+    // "sh" + gap between e/d -> e wins!
+    let shMask = PinyinHitBiasSpec.continuationMask(for: "sh")
+    let scoreE = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: leftFace, keyText: "e", continuationMask: shMask, applyPinyinBias: true)
+    let scoreD = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: rightFace, keyText: "d", continuationMask: shMask, applyPinyinBias: true)
+    check(scoreE < scoreD)
+
+    // "n" + gap between i/j -> i wins!
+    let nMask = PinyinHitBiasSpec.continuationMask(for: "n")
+    let scoreNi = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: leftFace, keyText: "i", continuationMask: nMask, applyPinyinBias: true)
+    let scoreNj = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: rightFace, keyText: "j", continuationMask: nMask, applyPinyinBias: true)
+    check(scoreNi < scoreNj)
+
+    // Empty "" + gap between u/y -> y wins!
+    let emptyMask = PinyinHitBiasSpec.continuationMask(for: "")
+    let scoreU = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: leftFace, keyText: "u", continuationMask: emptyMask, applyPinyinBias: true)
+    let scoreY = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapMid, toFaceFrame: rightFace, keyText: "y", continuationMask: emptyMask, applyPinyinBias: true)
+    check(scoreY < scoreU)
+
+    // Both legal ("xi" + gap between a/s) -> falls back to pure geometric nearest distance!
+    let xiMask = PinyinHitBiasSpec.continuationMask(for: "xi")
+    let scoreXiA = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapCloserRight, toFaceFrame: leftFace, keyText: "a", continuationMask: xiMask, applyPinyinBias: true)
+    let scoreXiS = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: gapCloserRight, toFaceFrame: rightFace, keyText: "s", continuationMask: xiMask, applyPinyinBias: true)
+    check(scoreXiS < scoreXiA)
+
+    // English mode (applyPinyinBias == false) -> pure geometric distance
+    let scoreEngU = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: CGPoint(x: 38.0, y: 90.0), toFaceFrame: leftFace, keyText: "u", continuationMask: emptyMask, applyPinyinBias: false)
+    let scoreEngY = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: CGPoint(x: 38.0, y: 90.0), toFaceFrame: rightFace, keyText: "y", continuationMask: emptyMask, applyPinyinBias: false)
+    check(scoreEngU < scoreEngY)
+
+    // Direct face.frame hit on i/u is NEVER hijacked (checked before gap resolution in KeyboardGrid.cell(at:))
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let gridSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardGrid.swift"), encoding: .utf8)
+    let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
+    check(leftFace.contains(CGPoint(x: 20.0, y: 90.0)))
+    check(gridSrc.contains("if faceRect.contains(CGPoint(x: clampedX, y: clampedY))"))
+    check(gridSrc.contains("inApostropheZGap"))
+    check(gridSrc.contains("composingInput = session.raw"))
+    check(gridSrc.contains("upperRow2LetterCell"))
+    check(kvcSrc.contains("class KeyboardBodyContainerView"))
+    check(kvcSrc.contains("grid.snapLeftEdge"))
+    check(embSrc.contains("class EmbeddedBodyContainerView"))
+    check(embSrc.contains("keyboardGrid.snapLeftEdge"))
+    check(embSrc.contains("hit === blurView"))
+}
+print("Keyboard gap precision, zero silent drop, hysteresis, edge snap & pinyin continuation tests passed")
