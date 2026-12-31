@@ -45,6 +45,23 @@ internal class TopStrip(
     private val keyboard: IMEKeyboard,
     private val ime: IMEKeyboardHost
 ) : FrameLayout(ime.hostContext) {
+    var embeddedMode: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            drawerDotBound = false
+            inlineDrawerDotBound = false
+            drawerTitleLabel.visibility = if (value) VISIBLE else GONE
+            drawerHostPill.visibility = if (value) GONE else VISIBLE
+            drawerSettingsBtn.visibility = if (value) INVISIBLE else VISIBLE
+            drawerSettingsBtn.isEnabled = !value
+            drawerSettingsBtn.importantForAccessibility = if (value) {
+                IMPORTANT_FOR_ACCESSIBILITY_NO
+            } else {
+                IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            }
+        }
+
     private enum class Slot {
         IDLE,
         DRAWER,
@@ -217,10 +234,26 @@ internal class TopStrip(
             ime.toggleDrawerHostPicker()
         }
     }
+    private val drawerTitleLabel = keyboard.label("键盘工具").apply {
+        gravity = Gravity.CENTER
+        textSize = if (keyboard.landscape) 12.5f else 13f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.ink)
+        setSingleLine()
+        ellipsize = TextUtils.TruncateAt.END
+        visibility = GONE
+    }
     private val drawerCenterSlot = FrameLayout(context).apply {
         addView(
             drawerHostPill,
             LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
+                marginStart = keyboard.dp(8)
+                marginEnd = keyboard.dp(8)
+            }
+        )
+        addView(
+            drawerTitleLabel,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
                 marginStart = keyboard.dp(8)
                 marginEnd = keyboard.dp(8)
             }
@@ -399,7 +432,8 @@ internal class TopStrip(
         addView(inlineMicBtn, LinearLayout.LayoutParams(squircleSizePx, squircleSizePx))
     }
     private var lastInlineViews: List<View> = emptyList()
-    private var lastInlineDrawerColor: Int = Int.MIN_VALUE
+    private var lastInlineDrawerColor: Int? = null
+    private var inlineDrawerDotBound = false
 
     // Slot 5 / 6: Precision Slate × Mint Wave Idle Toolbar + Optional Clipboard Quick-Paste Capsule
     private val drawerToggleBtn = ImageView(context).apply {
@@ -640,7 +674,8 @@ internal class TopStrip(
     }
 
     private var activeSlot: Slot = Slot.IDLE
-    private var lastDrawerDotColor: Int = Int.MIN_VALUE
+    private var lastDrawerDotColor: Int? = null
+    private var drawerDotBound = false
 
     private val bottomHairline = View(context).apply {
         setBackgroundColor(keyboard.hairlineColor)
@@ -729,9 +764,11 @@ internal class TopStrip(
         // In secure password fields, strictly hide drawer and voice controls
         inlineDrawerBtn.visibility = if (secure) GONE else VISIBLE
         inlineMicBtn.visibility = if (secure) GONE else VISIBLE
-        if (!secure && lastInlineDrawerColor != statusDotColor) {
-            lastInlineDrawerColor = statusDotColor
-            inlineDrawerBtn.setImageDrawable(brandMarkDrawable(statusDotColor))
+        val dotColor = if (embeddedMode) null else statusDotColor
+        if (!secure && (!inlineDrawerDotBound || lastInlineDrawerColor != dotColor)) {
+            inlineDrawerDotBound = true
+            lastInlineDrawerColor = dotColor
+            inlineDrawerBtn.setImageDrawable(brandMarkDrawable(dotColor))
         }
 
         val unchanged = views.size == lastInlineViews.size &&
@@ -768,6 +805,20 @@ internal class TopStrip(
 
     fun showDrawer(hostLabel: String, statusDotColor: Int, hostPickerActive: Boolean) {
         switchSlot(Slot.DRAWER)
+        if (embeddedMode) {
+            drawerHostPill.visibility = GONE
+            drawerTitleLabel.text = hostLabel.ifEmpty { "键盘工具" }
+            drawerTitleLabel.visibility = VISIBLE
+            drawerSettingsBtn.visibility = INVISIBLE
+            drawerSettingsBtn.isEnabled = false
+            drawerSettingsBtn.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            return
+        }
+        drawerTitleLabel.visibility = GONE
+        drawerHostPill.visibility = VISIBLE
+        drawerSettingsBtn.visibility = VISIBLE
+        drawerSettingsBtn.isEnabled = true
+        drawerSettingsBtn.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
         drawerHostLabel.text = hostLabel
         drawerHostDot.background = keyboard.dotDrawable(statusDotColor, 7)
         if (hostPickerActive != lastDrawerPillActive) {
@@ -952,9 +1003,11 @@ internal class TopStrip(
         revertLabel: String? = null
     ) {
         switchSlot(Slot.IDLE)
-        if (statusDotColor != lastDrawerDotColor) {
-            lastDrawerDotColor = statusDotColor
-            drawerToggleBtn.setImageDrawable(brandMarkDrawable(statusDotColor))
+        val dotColor = if (embeddedMode) null else statusDotColor
+        if (!drawerDotBound || dotColor != lastDrawerDotColor) {
+            drawerDotBound = true
+            lastDrawerDotColor = dotColor
+            drawerToggleBtn.setImageDrawable(brandMarkDrawable(dotColor))
         }
         val narrowScreen = resources.configuration.screenWidthDp in 1..329
         if (revertLabel != null) {

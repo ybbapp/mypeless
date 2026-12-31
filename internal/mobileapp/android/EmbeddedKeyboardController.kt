@@ -1,17 +1,26 @@
 package dev.mygo
 
 import android.app.Activity
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,6 +42,7 @@ internal class EmbeddedKeyboardController(
     private val lexiconQueue = Executors.newSingleThreadExecutor()
     private val engine by lazy { SharedPinyinEngine(appContext, packs) }
     private val imePrefs by lazy { appContext.getSharedPreferences("mypeless_ime_prefs", Context.MODE_PRIVATE) }
+    private val clipboard by lazy { appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
 
     private var activeContext: Context = appContext
     override val hostContext: Context get() = activeContext
@@ -52,6 +62,7 @@ internal class EmbeddedKeyboardController(
     private var englishSuggestions: List<Candidate> = emptyList()
     private var englishGen = 0L
     private var candidateExpanded = false
+    private var drawerVisible = false
     private var imeInsets = ImeInsets(0, 0, 0)
     private var lastReportedHeightDp = -1.0
     private val touchScreenLoc = IntArray(2)
@@ -233,6 +244,7 @@ internal class EmbeddedKeyboardController(
 
         activeContext = themedContext(activity)
         val kb = IMEKeyboard(this, heightPreset).apply {
+            topStrip.embeddedMode = true
             topStrip.candidateBar.onPreeditCursorTap = { displayOffset ->
                 onPreeditCursorTap(displayOffset)
             }
@@ -351,6 +363,7 @@ internal class EmbeddedKeyboardController(
         val container = wrapper ?: return
 
         visible = true
+        drawerVisible = false
         if (!wasVisible) {
             candidateExpanded = false
             synchronized(decodeLock) { nextDecodeJob = null }
@@ -402,10 +415,24 @@ internal class EmbeddedKeyboardController(
         if (imeSession.secure != secureField) {
             imeSession.reset(password = secureField, zh = !secureField)
             candidateExpanded = false
+            drawerVisible = false
             clearEnglishSuggestions(notify = false)
             emitPreedit("")
         }
+        if (secureField && drawerVisible) {
+            drawerVisible = false
+        }
         kb.setSecureCollapsed(secureField)
+        kb.setBodyMode(
+            when {
+                drawerVisible && !secureField -> BodyMode.DRAWER
+                candidateExpanded && !secureField -> BodyMode.CANDIDATE_GRID
+                else -> BodyMode.TYPING
+            }
+        )
+        if (drawerVisible && !secureField) {
+            renderDrawer(kb)
+        }
         kb.surface.syncLanguageAndAction()
         if (!imeSession.chinese && !secureField) {
             scheduleEnglishSuggestions()
@@ -424,9 +451,11 @@ internal class EmbeddedKeyboardController(
         synchronized(decodeLock) { nextDecodeJob = null }
         clearEnglishSuggestions(notify = false)
         candidateExpanded = false
+        drawerVisible = false
         imeSession.reset(password = secureField, zh = imeSession.chinese)
         emitPreedit("")
         flushUserLexiconAsync()
+        keyboardView?.setBodyMode(BodyMode.TYPING)
         if (!visible && wrapper?.visibility != View.VISIBLE) return
         visible = false
         keyboardView?.surface?.cancelActiveTouches()
@@ -666,7 +695,8 @@ internal class EmbeddedKeyboardController(
 
     override fun setCandidateExpanded(expanded: Boolean) {
         val allow = expanded && imeSession.allChoices.isNotEmpty() && !secureField
-        if (candidateExpanded == allow) return
+        if (candidateExpanded == allow && (!allow || !drawerVisible)) return
+        if (allow) drawerVisible = false
         candidateExpanded = allow
         keyboardView?.setBodyMode(if (allow) BodyMode.CANDIDATE_GRID else BodyMode.TYPING)
         if (allow) {
@@ -723,25 +753,285 @@ internal class EmbeddedKeyboardController(
     }
 
     override fun onDismissSuggestionsOrDrawer() {
+        if (drawerVisible) {
+            returnToTyping()
+            return
+        }
         if (candidateExpanded) {
             setCandidateExpanded(false)
             return
         }
-        emitEvent(JSONObject().put("action", "switchSystem"))
+        if (!imeSession.chinese && englishSuggestions.isNotEmpty()) {
+            clearEnglishSuggestions(notify = true)
+            return
+        }
+        if (!imeSession.composing && imeSession.allChoices.isNotEmpty()) {
+            imeSession.reset(password = secureField, zh = imeSession.chinese)
+            refreshTopStrip()
+        }
+    }
+
+    override fun returnToTyping() {
+        drawerVisible = false
+        candidateExpanded = false
+        keyboardView?.candidateGrid?.stopDeleteRepeat()
+        keyboardView?.setBodyMode(BodyMode.TYPING)
+        refreshTopStrip()
     }
 
     override fun triggerVoice() {
-        emitEvent(JSONObject().put("action", "hide"))
+        if (secureField) return
+        drawerVisible = false
+        candidateExpanded = false
+        keyboardView?.candidateGrid?.stopDeleteRepeat()
+        keyboardView?.setBodyMode(BodyMode.TYPING)
+        refreshTopStrip()
+        emitEvent(JSONObject().put("action", "voiceStart"))
     }
 
     override fun toggleDrawer() {
-        emitEvent(JSONObject().put("action", "switchSystem"))
+        if (secureField) return
+        val kb = keyboardView ?: return
+        if (drawerVisible) {
+            returnToTyping()
+            return
+        }
+        if (candidateExpanded) {
+            candidateExpanded = false
+            kb.candidateGrid.stopDeleteRepeat()
+        }
+        drawerVisible = true
+        kb.setBodyMode(BodyMode.DRAWER)
+        renderDrawer(kb)
+        refreshTopStrip()
+    }
+
+    private fun inspectDrawerClipboardHasText(): Boolean {
+        if (secureField) return false
+        val desc = runCatching { clipboard?.primaryClipDescription }.getOrNull() ?: return false
+        return (0 until desc.mimeTypeCount).any { idx ->
+            val mime = desc.getMimeType(idx)
+            mime.startsWith("text/") ||
+                mime == ClipDescription.MIMETYPE_TEXT_PLAIN ||
+                mime == ClipDescription.MIMETYPE_TEXT_HTML
+        }
+    }
+
+    private fun pasteClipboardFromDrawer() {
+        val text = runCatching {
+            val clip = clipboard?.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            clip.getItemAt(0)?.coerceToText(activeContext)?.toString()?.take(65536)
+        }.getOrNull()
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(appContext, "剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        returnToTyping()
+        emitEvent(JSONObject().put("action", "commit").put("text", text))
+    }
+
+    private fun renderDrawer(kb: IMEKeyboard) {
+        with(kb) {
+            drawerPanel.removeAllViews()
+            val gap = dp(if (landscape) 6 else 8)
+            val badgeSizePx = dp(if (landscape) 28 else 34)
+            val badgeRadiusDp = if (landscape) 8 else 10
+            val iconSizeDp = if (landscape) 18 else 20
+
+            fun addToolCard(
+                row: LinearLayout,
+                title: String,
+                subtitle: String,
+                icon: Drawable,
+                badgeFill: Int,
+                badgeBorder: Int = Color.TRANSPARENT,
+                subtitleColor: Int = secondaryInk,
+                active: Boolean = false,
+                addStartMargin: Boolean = false,
+                onClick: () -> Unit
+            ) {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    background = flatRipple(
+                        fill = if (active) accentSoft else cardBg,
+                        radiusDp = 14,
+                        hInsetDp = 0f,
+                        vInsetDp = 0f,
+                        border = if (active) accent else cardBorder,
+                        borderWidthDp = if (active) 0.75f else 0.5f
+                    )
+                    setPadding(dp(6), dp(if (landscape) 5 else 8), dp(6), dp(if (landscape) 5 else 8))
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        playKeySound()
+                        onClick()
+                    }
+                }
+                val iconBadge = FrameLayout(context).apply {
+                    background = cardDrawable(
+                        fill = badgeFill,
+                        border = badgeBorder,
+                        radiusDp = badgeRadiusDp,
+                        borderWidthDp = 0.5f
+                    )
+                    val iv = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER
+                        setImageDrawable(icon)
+                    }
+                    addView(
+                        iv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            Gravity.CENTER
+                        )
+                    )
+                }
+                val titleView = label(title).apply {
+                    textSize = if (landscape) 12f else 12.5f
+                    typeface = mediumTypeface
+                    setTextColor(if (active) accentText else ink)
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                card.addView(iconBadge, LinearLayout.LayoutParams(badgeSizePx, badgeSizePx))
+                card.addView(
+                    titleView,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(if (landscape) 4 else 6)
+                    }
+                )
+                if (!landscape) {
+                    val subtitleView = label(subtitle).apply {
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT
+                        setTextColor(if (active) accentText else subtitleColor)
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    card.addView(
+                        subtitleView,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(2)
+                        }
+                    )
+                }
+                row.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (addStartMargin) marginStart = gap
+                })
+            }
+
+            val clipHasContent = inspectDrawerClipboardHasText()
+            val oneHandActive = oneHandedMode != OneHandedMode.NORMAL
+            val numpadActive = isNumpadPage
+
+            // Row 1: 剪贴板, 单手模式, 数字键盘
+            val row1 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            addToolCard(
+                row = row1,
+                title = "剪贴板",
+                subtitle = if (clipHasContent) "点击粘贴" else IMEDrawerSpec.clipboardSubtitle(hasShareLink = false, hasContent = false),
+                icon = MypelessClipboardDrawable(
+                    baseColor = ink,
+                    density = dpf(1f),
+                    sizeDp = iconSizeDp
+                ),
+                badgeFill = tileSlateBg
+            ) {
+                pasteClipboardFromDrawer()
+            }
+            addToolCard(
+                row = row1,
+                title = "单手模式",
+                subtitle = IMEDrawerSpec.oneHandedSubtitle(oneHandedMode),
+                icon = MypelessOneHandedDrawable(
+                    baseColor = if (oneHandActive) accentText else ink,
+                    mode = oneHandedMode,
+                    density = dpf(1f),
+                    sizeDp = iconSizeDp
+                ),
+                badgeFill = if (oneHandActive) tileBlueBg else tileSlateBg,
+                active = oneHandActive,
+                addStartMargin = true
+            ) {
+                setOneHandedMode(oneHandedMode.next())
+                renderDrawer(kb)
+            }
+            addToolCard(
+                row = row1,
+                title = "数字键盘",
+                subtitle = IMEDrawerSpec.numpadSubtitle(numpadActive),
+                icon = MypelessNumpadDrawable(
+                    baseColor = if (numpadActive) accentText else ink,
+                    density = dpf(1f),
+                    sizeDp = iconSizeDp
+                ),
+                badgeFill = if (numpadActive) tileBlueBg else tileSlateBg,
+                active = numpadActive,
+                addStartMargin = true
+            ) {
+                val wasNumpad = isNumpadPage
+                returnToTyping()
+                if (wasNumpad) surface.openLetters() else surface.openNumpad()
+            }
+            drawerPanel.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            // Row 2: 切换输入法, 收起键盘
+            val row2 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            addToolCard(
+                row = row2,
+                title = "切换输入法",
+                subtitle = "系统键盘",
+                icon = MypelessSwitchIMEDrawable(voiceMintIcon, dpf(1f), iconSizeDp),
+                badgeFill = voiceMintBg,
+                badgeBorder = voiceMintBorder
+            ) {
+                returnToTyping()
+                emitEvent(JSONObject().put("action", "switchSystem"))
+            }
+            addToolCard(
+                row = row2,
+                title = "收起键盘",
+                subtitle = "隐藏键盘",
+                icon = MypelessHideKeyboardDrawable(ink, dpf(1f), iconSizeDp),
+                badgeFill = tileSlateBg,
+                addStartMargin = true
+            ) {
+                returnToTyping()
+                emitEvent(JSONObject().put("action", "hide"))
+            }
+            drawerPanel.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = gap
+            })
+        }
     }
 
     override fun refreshTopStrip() {
         val kb = keyboardView ?: return
         if (secureField) {
             kb.setSecureCollapsed(true)
+            return
+        }
+        if (drawerVisible) {
+            kb.topStrip.showDrawer(
+                hostLabel = "键盘工具",
+                statusDotColor = kb.statusOffline,
+                hostPickerActive = false
+            )
             return
         }
         if (kb.isTrackpadActive && !imeSession.composing) {
@@ -789,16 +1079,12 @@ internal class EmbeddedKeyboardController(
             return
         }
         kb.topStrip.candidateBar.setPreeditCursorOffset(-1)
-        kb.topStrip.showCandidates(
-            items = emptyList(),
-            composing = false,
-            previewText = "",
-            barOnly = false,
-            showLeftDrawerBtn = true,
-            scrollResetKey = "empty",
-            isEnglishMode = false,
-            allowExpand = false,
-            isStale = false
+        kb.topStrip.showIdle(
+            statusDotColor = kb.statusOffline,
+            clipLabel = null,
+            clipExtractedUrl = null,
+            syncedClipLabel = null,
+            canPolish = false
         )
     }
 }
