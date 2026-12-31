@@ -205,14 +205,21 @@ func TestPasteVerifyChangedRestoresEarlyAndPostsReturn(t *testing.T) {
 		if !slices.Equal(fd.postKeys, []domain.KeyPress{returnKey}) {
 			t.Fatalf("postKeys = %+v, want [%+v]", fd.postKeys, returnKey)
 		}
-		if fd.released != 1 || fd.restoreCalls != 0 {
-			t.Fatalf("released=%d restoreCalls=%d", fd.released, fd.restoreCalls)
+		b.inject.Lock()
+		restoresBefore := fd.restoreCalls
+		b.inject.Unlock()
+		if fd.released != 1 || restoresBefore != 0 {
+			t.Fatalf("released=%d restoreCalls=%d", fd.released, restoresBefore)
 		}
 		// Total 150ms since paste -> early restore fires 30ms later.
 		time.Sleep(30 * time.Millisecond)
 		synctest.Wait()
-		if fd.restoreCalls != 1 || !reflect.DeepEqual(fd.board.items, original) {
-			t.Fatalf("expected early restore at 150ms: restoreCalls=%d board=%+v", fd.restoreCalls, fd.board)
+		b.inject.Lock()
+		restoresAfter := fd.restoreCalls
+		itemsAfter := fd.board.items
+		b.inject.Unlock()
+		if restoresAfter != 1 || !reflect.DeepEqual(itemsAfter, original) {
+			t.Fatalf("expected early restore at 150ms: restoreCalls=%d board=%+v", restoresAfter, itemsAfter)
 		}
 	})
 }
@@ -239,13 +246,19 @@ func TestPasteVerifyCaretOnlyWaitsFullRestoreWindow(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 		synctest.Wait()
-		if fd.restoreCalls != 0 {
-			t.Fatalf("caret-only change restored too early: %d", fd.restoreCalls)
+		b.inject.Lock()
+		restoresEarly := fd.restoreCalls
+		b.inject.Unlock()
+		if restoresEarly != 0 {
+			t.Fatalf("caret-only change restored too early: %d", restoresEarly)
 		}
 		time.Sleep(700 * time.Millisecond)
 		synctest.Wait()
-		if fd.restoreCalls != 1 {
-			t.Fatalf("expected restore after verify window: %d", fd.restoreCalls)
+		b.inject.Lock()
+		restoresAfter := fd.restoreCalls
+		b.inject.Unlock()
+		if restoresAfter != 1 {
+			t.Fatalf("expected restore after verify window: %d", restoresAfter)
 		}
 	})
 }

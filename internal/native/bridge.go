@@ -49,16 +49,21 @@ type softNewlineTyper interface {
 }
 
 type bridge struct {
-	platform               func() (desktop, error)
-	pasteDelay             time.Duration
-	interleavedPasteWait   time.Duration
-	interleavedRestoreWait time.Duration
-	verifyTimeout          time.Duration
-	verifyInterval         time.Duration
-	postPasteDelay         time.Duration
-	clockNow               func() time.Time
-	inject                 sync.Mutex
-	restore                *pendingClipboardRestore
+	platform                 func() (desktop, error)
+	pasteDelay               time.Duration
+	interleavedPasteWait     time.Duration
+	interleavedRestoreWait   time.Duration
+	terminalImagePasteWait   time.Duration
+	terminalImageRestoreWait time.Duration
+	terminalFilePasteSpacing time.Duration
+	verifyTimeout            time.Duration
+	verifyInterval           time.Duration
+	postPasteDelay           time.Duration
+	clockNow                 func() time.Time
+	stageMultimodalPNG       func(pngData []byte) (string, error)
+	inject                   sync.Mutex
+	restore                  *pendingClipboardRestore
+	lastFilePasteAt          time.Time
 }
 
 type pendingClipboardRestore struct {
@@ -70,14 +75,38 @@ type pendingClipboardRestore struct {
 // NewNativeBridge creates a bridge to foreground apps and macOS services.
 func NewNativeBridge() domain.NativeBridge {
 	return &bridge{
-		platform:               sync.OnceValues(newDesktop),
-		pasteDelay:             250 * time.Millisecond,
-		interleavedPasteWait:   defaultInterleavedPasteWait,
-		interleavedRestoreWait: defaultInterleavedRestoreWait,
-		verifyTimeout:          defaultPasteVerifyTimeout,
-		verifyInterval:         defaultPasteVerifyInterval,
-		postPasteDelay:         defaultPostPasteDelay,
+		platform:                 sync.OnceValues(newDesktop),
+		pasteDelay:               250 * time.Millisecond,
+		interleavedPasteWait:     defaultInterleavedPasteWait,
+		interleavedRestoreWait:   defaultInterleavedRestoreWait,
+		terminalImagePasteWait:   defaultTerminalImagePasteWait,
+		terminalImageRestoreWait: defaultTerminalImageRestoreWait,
+		terminalFilePasteSpacing: defaultTerminalFilePasteSpacing,
+		verifyTimeout:            defaultPasteVerifyTimeout,
+		verifyInterval:           defaultPasteVerifyInterval,
+		postPasteDelay:           defaultPostPasteDelay,
 	}
+}
+
+func (b *bridge) getTerminalImagePasteWait() time.Duration {
+	if b.terminalImagePasteWait > 0 {
+		return b.terminalImagePasteWait
+	}
+	return defaultTerminalImagePasteWait
+}
+
+func (b *bridge) getTerminalImageRestoreWait() time.Duration {
+	if b.terminalImageRestoreWait > 0 {
+		return b.terminalImageRestoreWait
+	}
+	return defaultTerminalImageRestoreWait
+}
+
+func (b *bridge) getTerminalFilePasteSpacing() time.Duration {
+	if b.terminalFilePasteSpacing > 0 {
+		return b.terminalFilePasteSpacing
+	}
+	return defaultTerminalFilePasteSpacing
 }
 
 func (b *bridge) backend(ctx context.Context) (desktop, error) {
