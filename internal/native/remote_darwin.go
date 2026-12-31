@@ -93,6 +93,56 @@ func (desk *macDesktop) isScreenLocked() bool {
 	return isSessionScreenLocked(desk.api)
 }
 
+func (desk *macDesktop) isSecureInput() bool {
+	if desk.secureInputFn != nil {
+		return desk.secureInputFn()
+	}
+	if desk.api != nil && desk.secureInputEnabled() {
+		return true
+	}
+	return desk.isFocusedSecureField()
+}
+
+func (desk *macDesktop) isFocusedSecureField() bool {
+	a := desk.api
+	if a == nil || a.axTrusted == nil || a.axCreateApp == nil || a.axCopy == nil ||
+		a.release == nil || a.typeID == nil || a.stringTypeID == nil || !a.axTrusted() {
+		return false
+	}
+	defer autoreleasePool()()
+	app := send[objc.ID](workspace(), "frontmostApplication")
+	if app == 0 {
+		return false
+	}
+	pid := send[int32](app, "processIdentifier")
+	if pid <= 0 {
+		return false
+	}
+	appRef := a.axCreateApp(pid)
+	if appRef == 0 {
+		return false
+	}
+	defer a.release(appRef)
+	if a.axTimeout != nil {
+		a.axTimeout(appRef, 0.1)
+	}
+	elem, status := a.copyAX(appRef, "AXFocusedUIElement")
+	if status != 0 || elem == 0 {
+		return false
+	}
+	defer a.release(elem)
+	if a.axTimeout != nil {
+		a.axTimeout(elem, 0.1)
+	}
+	if subrole, _ := a.axStringPresent(elem, axSubrole); subrole == axSecureTextField {
+		return true
+	}
+	if role, _ := a.axStringPresent(elem, axRole); role == axSecureTextField {
+		return true
+	}
+	return false
+}
+
 func (b *bridge) remote(ctx context.Context) (*macDesktop, error) {
 	backend, err := b.backend(ctx)
 	if err != nil {
@@ -700,6 +750,15 @@ func asciiKeySpec(r rune) (code uint16, shift bool, ok bool) {
 func (desk *macDesktop) typeRemoteText(ctx context.Context, text string) error {
 	const maxUnicodeUnits = 20
 	held := desk.heldModifiersMask()
+	hardwareKeysChecked := false
+	useHardwareKeys := false
+	shouldUseHardwareKeys := func() bool {
+		if !hardwareKeysChecked {
+			hardwareKeysChecked = true
+			useHardwareKeys = desk.isScreenLocked() || held != 0 || desk.isSecureInput()
+		}
+		return useHardwareKeys
+	}
 	var unicodeBuf []rune
 	flushUnicode := func() error {
 		if len(unicodeBuf) == 0 {
@@ -735,21 +794,24 @@ func (desk *macDesktop) typeRemoteText(ctx context.Context, text string) error {
 		if r == '\r' && i+1 < len(runes) && runes[i+1] == '\n' {
 			continue
 		}
-		if code, shift, ok := asciiKeySpec(r); ok {
-			if err := flushUnicode(); err != nil {
-				return err
-			}
-			flags := held
-			if shift {
-				flags |= cgFlagMaskShift
-			}
-			if err := desk.postKeyWithTap(cgEventTapHID, 0, code, flags, nil); err != nil {
-				if desk.secureInputEnabled() && isSecureInputDiagnosticErr(err) {
-					return errors.Join(domain.ErrSecureInput, err)
+		isControlKey := r == '\n' || r == '\r' || r == '\t'
+		if isControlKey || (r >= 0x20 && r <= 0x7e && shouldUseHardwareKeys()) {
+			if code, shift, ok := asciiKeySpec(r); ok {
+				if err := flushUnicode(); err != nil {
+					return err
 				}
-				return err
+				flags := held
+				if shift {
+					flags |= cgFlagMaskShift
+				}
+				if err := desk.postKeyWithTap(cgEventTapHID, 0, code, flags, nil); err != nil {
+					if desk.secureInputEnabled() && isSecureInputDiagnosticErr(err) {
+						return errors.Join(domain.ErrSecureInput, err)
+					}
+					return err
+				}
+				continue
 			}
-			continue
 		}
 		unicodeBuf = append(unicodeBuf, r)
 	}

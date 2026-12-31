@@ -738,14 +738,120 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 	desk.mouse.heldMods = held
 	b := &bridge{platform: func() (desktop, error) { return desk, nil }}
 
-	// 1. Unlocked session: ASCII uses virtual keyCodes + Shift on kCGHIDEventTap (0);
-	// CRLF collapses to a single Enter; non-ASCII falls back to Unicode string on HID tap.
+	assertHardwareAb1Bang := func(label string, wantHeld uint64) {
+		t.Helper()
+		posted = nil
+		if err := b.TypeRemoteText(ctx, "Ab1!"); err != nil {
+			t.Fatalf("%s TypeRemoteText(Ab1!) err = %v", label, err)
+		}
+		if len(posted) != 8 {
+			t.Fatalf("%s posted %d events, want 8: %+v", label, len(posted), posted)
+		}
+		for i, e := range posted {
+			if e.tap != cgEventTapHID {
+				t.Fatalf("%s event[%d] tap=%d, want kCGHIDEventTap (%d)", label, i, e.tap, cgEventTapHID)
+			}
+			if e.userData != domain.InjectedEventMarker {
+				t.Fatalf("%s event[%d] userData=%#x, want %#x", label, i, e.userData, domain.InjectedEventMarker)
+			}
+			if len(e.unicode) != 0 {
+				t.Fatalf("%s event[%d] unexpectedly used unicode string: %+v", label, i, e)
+			}
+		}
+		if posted[0].code != 0 || posted[0].flags != (wantHeld|cgFlagMaskShift) ||
+			posted[2].code != 11 || posted[2].flags != wantHeld ||
+			posted[4].code != 18 || posted[4].flags != wantHeld ||
+			posted[6].code != 18 || posted[6].flags != (wantHeld|cgFlagMaskShift) {
+			t.Fatalf("%s unexpected hardware keyCodes: %+v", label, posted)
+		}
+	}
+
+	// 1. Normal mode (unlocked, non-secure, held == 0): printable ASCII goes through
+	// virtualKey=0 + CGEventKeyboardSetUnicodeString so macOS Chinese IME does not
+	// intercept Latin letters as Pinyin; only \n/\r/\t use hardware keyCodes after flush.
+	desk.mouse.heldMods = 0
+	locked = false
+	secureInput = false
+	for _, sample := range []string{"hello", "a", "Hello 世界 123!"} {
+		posted = nil
+		if err := b.TypeRemoteText(ctx, sample); err != nil {
+			t.Fatalf("normal TypeRemoteText(%q) failed: %v", sample, err)
+		}
+		if len(posted) != 2 {
+			t.Fatalf("normal TypeRemoteText(%q) posted %d events, want 2: %+v", sample, len(posted), posted)
+		}
+		wantUnits := utf16.Encode([]rune(sample))
+		for i, e := range posted {
+			if e.tap != cgEventTapHID || e.code != 0 || e.flags != 0 ||
+				e.userData != domain.InjectedEventMarker || !slices.Equal(e.unicode, wantUnits) {
+				t.Fatalf("normal TypeRemoteText(%q) event[%d] = %+v, want tap=HID code=0 flags=0 unicode=%v",
+					sample, i, e, wantUnits)
+			}
+		}
+	}
+	if !desk.mouse.needsCursorWake.Load() {
+		t.Fatal("expected TypeRemoteText to set needsCursorWake")
+	}
+
+	// Mixed printable ASCII + Chinese + \n/\t/\r\n: flush Unicode before hardware Return/Tab.
+	posted = nil
+	if err := b.TypeRemoteText(ctx, "hi\nworld\t!"); err != nil {
+		t.Fatalf("normal mixed control TypeRemoteText failed: %v", err)
+	}
+	if len(posted) != 10 {
+		t.Fatalf("normal mixed control posted %d events, want 10: %+v", len(posted), posted)
+	}
+	if posted[0].code != 0 || !slices.Equal(posted[0].unicode, utf16.Encode([]rune("hi"))) ||
+		posted[2].code != 36 || len(posted[2].unicode) != 0 ||
+		posted[4].code != 0 || !slices.Equal(posted[4].unicode, utf16.Encode([]rune("world"))) ||
+		posted[6].code != 48 || len(posted[6].unicode) != 0 ||
+		posted[8].code != 0 || !slices.Equal(posted[8].unicode, utf16.Encode([]rune("!"))) {
+		t.Fatalf("unexpected normal mixed control sequence: %+v", posted)
+	}
+
+	posted = nil
 	if err := b.TypeRemoteText(ctx, "aA!\r\n中😀"); err != nil {
-		t.Fatalf("TypeRemoteText failed: %v", err)
+		t.Fatalf("normal CRLF TypeRemoteText failed: %v", err)
+	}
+	if len(posted) != 6 {
+		t.Fatalf("normal CRLF posted %d events, want 6: %+v", len(posted), posted)
+	}
+	if posted[0].code != 0 || posted[0].flags != 0 || !slices.Equal(posted[0].unicode, utf16.Encode([]rune("aA!"))) ||
+		posted[2].code != 36 || len(posted[2].unicode) != 0 ||
+		posted[4].code != 0 || posted[4].flags != 0 || !slices.Equal(posted[4].unicode, utf16.Encode([]rune("中😀"))) {
+		t.Fatalf("unexpected normal CRLF sequence: %+v", posted)
+	}
+
+	// Mixed ASCII + CJK longer than maxUnicodeUnits (20) splits into bounded Unicode chunks.
+	posted = nil
+	longMixed := strings.Repeat("a中", 12) // 24 UTF-16 units
+	if err := b.TypeRemoteText(ctx, longMixed); err != nil {
+		t.Fatalf("long mixed TypeRemoteText failed: %v", err)
+	}
+	if len(posted) != 4 {
+		t.Fatalf("long mixed posted %d events, want 4: %+v", len(posted), posted)
+	}
+	allUnits := utf16.Encode([]rune(longMixed))
+	if !slices.Equal(posted[0].unicode, allUnits[:20]) || !slices.Equal(posted[2].unicode, allUnits[20:]) {
+		t.Fatalf("unexpected long mixed chunking: %+v, %+v", posted[0].unicode, posted[2].unicode)
+	}
+
+	// 2. Held modifier mode (held != 0): ASCII uses hardware virtual keyCodes + held flags.
+	desk.mouse.heldMods = held
+	posted = nil
+	if err := b.TypeRemoteText(ctx, "a"); err != nil {
+		t.Fatalf("held TypeRemoteText(a) failed: %v", err)
+	}
+	if len(posted) != 2 || posted[0].code != 0 || posted[0].flags != held || len(posted[0].unicode) != 0 {
+		t.Fatalf("held TypeRemoteText(a) = %+v, want hardware code=0 flags=%#x unicode=nil", posted, held)
+	}
+	posted = nil
+	if err := b.TypeRemoteText(ctx, "aA!\r\n中😀"); err != nil {
+		t.Fatalf("held TypeRemoteText failed: %v", err)
 	}
 	// Expect down+up for: 'a', 'A', '!', '\n', and Unicode chunk "中😀" => 10 events.
 	if len(posted) != 10 {
-		t.Fatalf("posted %d events, want 10: %+v", len(posted), posted)
+		t.Fatalf("held posted %d events, want 10: %+v", len(posted), posted)
 	}
 	for i, e := range posted {
 		if e.tap != cgEventTapHID {
@@ -755,38 +861,48 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 			t.Fatalf("event[%d] userData=%#x, want %#x", i, e.userData, domain.InjectedEventMarker)
 		}
 	}
-	if posted[0].code != 0 || posted[0].flags != held {
-		t.Fatalf("'a' event = %+v, want code=0 flags=%#x", posted[0], held)
+	if posted[0].code != 0 || posted[0].flags != held || len(posted[0].unicode) != 0 {
+		t.Fatalf("'a' event = %+v, want code=0 flags=%#x unicode=nil", posted[0], held)
 	}
-	if posted[2].code != 0 || posted[2].flags != (held|cgFlagMaskShift) {
-		t.Fatalf("'A' event = %+v, want code=0 flags=%#x", posted[2], held|cgFlagMaskShift)
+	if posted[2].code != 0 || posted[2].flags != (held|cgFlagMaskShift) || len(posted[2].unicode) != 0 {
+		t.Fatalf("'A' event = %+v, want code=0 flags=%#x unicode=nil", posted[2], held|cgFlagMaskShift)
 	}
-	if posted[4].code != 18 || posted[4].flags != (held|cgFlagMaskShift) {
-		t.Fatalf("'!' event = %+v, want code=18 flags=%#x", posted[4], held|cgFlagMaskShift)
+	if posted[4].code != 18 || posted[4].flags != (held|cgFlagMaskShift) || len(posted[4].unicode) != 0 {
+		t.Fatalf("'!' event = %+v, want code=18 flags=%#x unicode=nil", posted[4], held|cgFlagMaskShift)
 	}
-	if posted[6].code != 36 || posted[6].flags != held {
-		t.Fatalf("CRLF event = %+v, want single Enter code=36", posted[6])
+	if posted[6].code != 36 || posted[6].flags != held || len(posted[6].unicode) != 0 {
+		t.Fatalf("CRLF event = %+v, want single Enter code=36 unicode=nil", posted[6])
 	}
 	wantUnicode := utf16.Encode([]rune("中😀"))
 	if posted[8].code != 0 || !slices.Equal(posted[8].unicode, wantUnicode) {
 		t.Fatalf("Unicode event = %+v, want code=0 units=%v", posted[8], wantUnicode)
 	}
-	if !desk.mouse.needsCursorWake.Load() {
-		t.Fatal("expected TypeRemoteText to set needsCursorWake")
-	}
 
-	// 2. Dictation InjectText STILL rejects AXSecureTextField with ErrSecureField,
+	// 3. Dictation InjectText STILL rejects AXSecureTextField with ErrSecureField,
 	// whereas TypeRemoteText does NOT route through InjectText / ErrSecureField.
 	dictationBridge, _ := newVerifyingTestBridge(pasteTarget{pid: 42, secureField: true})
 	if _, err := dictationBridge.InjectText(ctx, domain.InjectionRequest{Text: "secret", Method: domain.OutputAuto}); !errors.Is(err, domain.ErrSecureField) {
 		t.Fatalf("dictation InjectText on secure field = %v, want ErrSecureField", err)
 	}
 
-	// 3. Locked screen does NOT short-circuit TypeRemoteText or PressKey;
-	// both attempt delivery via kCGHIDEventTap (0) with virtual keyCodes.
+	// 4. Secure input modes (Carbon IsSecureEventInputEnabled and AXSecureTextField hook)
+	// preserve hardware virtual keyCodes + Shift on kCGHIDEventTap even when held == 0.
+	desk.mouse.heldMods = 0
+	locked = false
+	secureInput = true
+	assertHardwareAb1Bang("carbon secure input", 0)
+	secureInput = false
+	desk.secureInputFn = func() bool { return true }
+	assertHardwareAb1Bang("secureInputFn hook", 0)
+	desk.secureInputFn = nil
+
+	// 5. Locked screen preserves hardware virtual keyCodes on kCGHIDEventTap (both held == 0 and held != 0).
+	locked = true
+	assertHardwareAb1Bang("locked (no mods)", 0)
+
+	desk.mouse.heldMods = held
 	posted = nil
 	pressKeyTaps = nil
-	locked = true
 	if err := b.TypeRemoteText(ctx, "Pa1!"); err != nil {
 		t.Fatalf("locked TypeRemoteText err = %v, want nil (attempt via HID tap)", err)
 	}
@@ -824,7 +940,7 @@ func TestTypeRemoteTextBypassesSecureFieldAndUsesHIDTap(t *testing.T) {
 		t.Fatalf("unexpected locked PressKey codes: %+v", posted)
 	}
 
-	// 4. Event creation failure while IsSecureEventInputEnabled wraps ErrSecureInput ONLY (not ErrScreenLocked).
+	// 6. Event creation failure while IsSecureEventInputEnabled wraps ErrSecureInput ONLY (not ErrScreenLocked).
 	locked = true
 	secureInput = true
 	failCreateKey = true
