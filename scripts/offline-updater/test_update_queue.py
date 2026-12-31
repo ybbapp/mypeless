@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -753,6 +754,151 @@ class QueueExecutionTests(unittest.TestCase):
 
 
 class PushScriptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.remote_home = self.root / "remote-home"
+        self.remote_tmp = self.root / "remote-tmp"
+        self.artifacts_dir = self.root / "artifacts"
+        self.hc_log = self.root / "mock-hc.jsonl"
+        self.launchctl_log = self.root / "mock-launchctl.jsonl"
+        for d in (self.bin_dir, self.remote_home, self.remote_tmp, self.artifacts_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._install_mock_tools()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _install_mock_tools(self) -> None:
+        mock_hc = self.bin_dir / "hc"
+        mock_hc.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+def main():
+    args = sys.argv[1:]
+    log_path = os.environ["MOCK_HC_LOG"]
+    if not args or args[0] != "exec":
+        sys.stderr.write(f"mock-hc: unsupported subcommand: {args!r}\\n")
+        return 2
+
+    i = 1
+    has_stdin = False
+    target_host = None
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-i", "--stdin"):
+            has_stdin = True
+            i += 1
+        elif tok in ("--on", "--cwd", "--env", "--timeout"):
+            if tok == "--on" and i + 1 < len(args):
+                target_host = args[i + 1]
+            i += 2
+        elif tok == "--json":
+            i += 1
+        else:
+            break
+    cmd = args[i:]
+    if not cmd:
+        sys.stderr.write("mock-hc: missing command argv\\n")
+        return 2
+
+    raw_stdin = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
+    entry = {
+        "subcommand": "exec",
+        "host": target_host,
+        "has_stdin": has_stdin,
+        "stdin_len": len(raw_stdin),
+        "cmd": cmd,
+    }
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+    # Enforce real hc exec semantics: fail loudly if piped stdin is supplied without -i/--stdin.
+    if raw_stdin and not has_stdin:
+        sys.stderr.write("mock-hc error: hc exec invoked with piped stdin without -i/--stdin\\n")
+        return 99
+
+    forwarded = raw_stdin if has_stdin else b""
+    fault = os.environ.get("MOCK_HC_FAULT", "").strip()
+    if has_stdin and forwarded and fault:
+        if fault == "drop_stdin":
+            forwarded = b""
+        elif fault == "truncate_stdin":
+            forwarded = forwarded[: max(1, len(forwarded) // 2)]
+        elif fault == "corrupt_stdin":
+            ba = bytearray(forwarded)
+            ba[len(ba) // 2] ^= 0xFF
+            forwarded = bytes(ba)
+
+    remote_env = dict(os.environ)
+    remote_env["HOME"] = os.environ["MOCK_REMOTE_HOME"]
+    remote_env["TMPDIR"] = os.environ["MOCK_REMOTE_TMPDIR"]
+    proc = subprocess.run(cmd, input=forwarded, env=remote_env, check=False)
+    return proc.returncode
+
+if __name__ == "__main__":
+    sys.exit(main())
+""",
+            encoding="utf-8",
+        )
+        mock_hc.chmod(mock_hc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        mock_launchctl = self.bin_dir / "launchctl"
+        mock_launchctl.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["MOCK_LAUNCHCTL_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        mock_launchctl.chmod(mock_launchctl.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _run_push(
+        self,
+        args: typing.Sequence[str],
+        fault: str = "",
+        extra_env: typing.Optional[typing.Dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["MOCK_HC_LOG"] = str(self.hc_log)
+        env["MOCK_LAUNCHCTL_LOG"] = str(self.launchctl_log)
+        env["MOCK_REMOTE_HOME"] = str(self.remote_home)
+        env["MOCK_REMOTE_TMPDIR"] = str(self.remote_tmp)
+        env["MOCK_HC_FAULT"] = fault
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(PUSH_SCRIPT), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def _read_hc_calls(self) -> typing.List[typing.Dict[str, typing.Any]]:
+        if not self.hc_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.hc_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
     def test_push_script_bash_syntax_and_help(self) -> None:
         syntax = subprocess.run(["bash", "-n", str(PUSH_SCRIPT)], capture_output=True, text=True, check=False)
         self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
@@ -763,6 +909,173 @@ class PushScriptTests(unittest.TestCase):
         self.assertIn("--transport", help_res.stdout)
         self.assertIn("--channel", help_res.stdout)
         self.assertIn("--setup", help_res.stdout)
+
+    def test_push_hc_setup_and_ipa_end_to_end(self) -> None:
+        ipa = make_synthetic_ipa(
+            self.artifacts_dir / "synthetic.ipa",
+            bundle_id="com.example.mypeless.remote",
+            version="2.4.0",
+            build="91",
+            payload_salt=bytes(range(256)) * 8,
+        )
+        local_script_sha, local_script_size = uq.compute_sha256(QUEUE_SCRIPT)
+        local_ipa_sha, local_ipa_size = uq.compute_sha256(ipa)
+        example_env = SCRIPT_DIR / "offline-updater.env.example"
+        local_env_sha, local_env_size = uq.compute_sha256(example_env)
+
+        res = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--setup", "--ipa", str(ipa)]
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+        calls = self._read_hc_calls()
+        self.assertGreaterEqual(len(calls), 4)
+        for call in calls:
+            self.assertEqual(call["host"], "mock-mgmt")
+            if call["stdin_len"] > 0:
+                self.assertTrue(call["has_stdin"], msg=f"Missing -i on stdin hc exec call: {call}")
+        stdin_calls = [c for c in calls if c["stdin_len"] > 0]
+        self.assertEqual(len(stdin_calls), 3)
+
+        # Verify remote queue script landed with exact bytes, SHA-256, and executable bit.
+        remote_script = self.remote_home / ".local" / "bin" / "mypeless-update-queue.py"
+        self.assertTrue(remote_script.is_file())
+        self.assertTrue(os.access(remote_script, os.X_OK))
+        remote_script_sha, remote_script_size = uq.compute_sha256(remote_script)
+        self.assertEqual(remote_script_size, local_script_size)
+        self.assertGreater(remote_script_size, 0)
+        self.assertEqual(remote_script_sha, local_script_sha)
+
+        # Verify example env file landed with exact bytes & SHA-256.
+        remote_env = self.remote_home / ".config" / "mypeless" / "offline-updater.env.example"
+        self.assertTrue(remote_env.is_file())
+        remote_env_sha, remote_env_size = uq.compute_sha256(remote_env)
+        self.assertEqual(remote_env_size, local_env_size)
+        self.assertEqual(remote_env_sha, local_env_sha)
+
+        # Verify LaunchAgent plist written and mock launchctl called.
+        plist_path = self.remote_home / "Library" / "LaunchAgents" / f"{uq.LAUNCH_AGENT_LABEL}.plist"
+        self.assertTrue(plist_path.is_file())
+        self.assertTrue(self.launchctl_log.is_file())
+        self.assertIn("bootstrap", self.launchctl_log.read_text(encoding="utf-8"))
+
+        # Verify staged IPA manifest and exact binary payload + SHA-256.
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        manifest = uq.load_current_manifest(state_dir, "ios")
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["sha256"], local_ipa_sha)
+        self.assertEqual(manifest["size"], local_ipa_size)
+        self.assertEqual(manifest["version"], "2.4.0")
+        self.assertEqual(manifest["build"], "91")
+        self.assertEqual(manifest["bundle_id"], "com.example.mypeless.remote")
+
+        staged_ipa = state_dir / "packages" / "ios" / manifest["filename"]
+        self.assertTrue(staged_ipa.is_file())
+        staged_sha, staged_size = uq.compute_sha256(staged_ipa)
+        self.assertEqual(staged_size, local_ipa_size)
+        self.assertEqual(staged_sha, local_ipa_sha)
+        # Ensure remote staging temp directory was cleaned up.
+        self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+    def test_push_hc_fails_closed_on_zero_bytes_and_corruption(self) -> None:
+        # 1. Script upload receives 0 bytes -> must fail non-zero and leave no file or temp file.
+        res_zero_script = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"],
+            fault="drop_stdin",
+        )
+        self.assertNotEqual(res_zero_script.returncode, 0)
+        self.assertIn("0 bytes", res_zero_script.stderr)
+        remote_bin = self.remote_home / ".local" / "bin"
+        self.assertFalse((remote_bin / "mypeless-update-queue.py").exists())
+        self.assertEqual([p.name for p in remote_bin.iterdir()] if remote_bin.exists() else [], [])
+
+        # Sync a clean script so we can test preserving it on corrupt re-sync + artifact failure modes.
+        res_ok_sync = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"]
+        )
+        self.assertEqual(res_ok_sync.returncode, 0, msg=res_ok_sync.stderr)
+        remote_script = remote_bin / "mypeless-update-queue.py"
+        orig_sha, orig_size = uq.compute_sha256(remote_script)
+
+        # 2. Script re-sync receives same-length corrupted bytes -> fails closed, keeps existing script intact.
+        res_corrupt_script = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--sync-script"],
+            fault="corrupt_stdin",
+        )
+        self.assertNotEqual(res_corrupt_script.returncode, 0)
+        self.assertIn("SHA-256 mismatch", res_corrupt_script.stderr)
+        after_sha, after_size = uq.compute_sha256(remote_script)
+        self.assertEqual((after_sha, after_size), (orig_sha, orig_size))
+        self.assertEqual([p.name for p in remote_bin.iterdir()], ["mypeless-update-queue.py"])
+
+        # 3. IPA artifact upload failure modes: 0 bytes, truncated, and same-length SHA-256 corruption.
+        ipa = make_synthetic_ipa(self.artifacts_dir / "fail-modes.ipa", payload_salt=b"corrupt-test")
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        cases = [
+            ("drop_stdin", "0 bytes"),
+            ("truncate_stdin", "size mismatch"),
+            ("corrupt_stdin", "SHA-256 mismatch"),
+        ]
+        for fault_mode, expected_err in cases:
+            with self.subTest(fault=fault_mode):
+                res = self._run_push(
+                    ["--host", "mock-mgmt", "--transport", "hc", "--ipa", str(ipa)],
+                    fault=fault_mode,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected_err, res.stderr)
+                self.assertFalse((state_dir / "current-ios.json").exists())
+                self.assertEqual(list(self.remote_tmp.iterdir()), [])
+
+    def test_push_hc_apk_version_passthrough_and_unknown_warning(self) -> None:
+        res_sync = self._run_push(["--host", "mock-mgmt", "--transport", "hc", "--sync-script"])
+        self.assertEqual(res_sync.returncode, 0, msg=res_sync.stderr)
+
+        state_dir = self.remote_home / "Library" / "Application Support" / "MypelessUpdater"
+        apk = self.artifacts_dir / "app-release.apk"
+        apk.write_bytes(b"SYNTHETIC-APK-BINARY-\x00\xff\x01\x02")
+        apk_sha, apk_size = uq.compute_sha256(apk)
+
+        # Explicit --version/--build/--bundle-id pass cleanly through.
+        res_explicit = self._run_push(
+            [
+                "--host",
+                "mock-mgmt",
+                "--transport",
+                "hc",
+                "--apk",
+                str(apk),
+                "--version",
+                "2.5.0",
+                "--build",
+                "88",
+                "--bundle-id",
+                "com.example.mypeless.android",
+            ]
+        )
+        self.assertEqual(res_explicit.returncode, 0, msg=res_explicit.stderr)
+        manifest = uq.load_current_manifest(state_dir, "android")
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["version"], "2.5.0")
+        self.assertEqual(manifest["build"], "88")
+        self.assertEqual(manifest["bundle_id"], "com.example.mypeless.android")
+        self.assertEqual(manifest["sha256"], apk_sha)
+        self.assertEqual(manifest["size"], apk_size)
+
+        # Without --version/--build on a synthetic APK lacking manifest metadata -> warns clearly and still stages.
+        res_unknown = self._run_push(
+            ["--host", "mock-mgmt", "--transport", "hc", "--apk", str(apk)],
+            extra_env={"HOME": str(self.root / "no-android-sdk-home"), "ANDROID_HOME": "", "ANDROID_SDK_ROOT": ""},
+        )
+        self.assertEqual(res_unknown.returncode, 0, msg=res_unknown.stderr)
+        self.assertIn("Warning: Android APK metadata incomplete", res_unknown.stderr)
+        manifest2 = uq.load_current_manifest(state_dir, "android")
+        self.assertIsNotNone(manifest2)
+        assert manifest2 is not None
+        self.assertEqual(manifest2["sha256"], apk_sha)
+        self.assertEqual(manifest2["size"], apk_size)
 
 
 if __name__ == "__main__":
