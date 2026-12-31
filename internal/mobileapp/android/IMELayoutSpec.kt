@@ -1,5 +1,6 @@
 package dev.mygo
 
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -114,6 +115,10 @@ internal object IMELayoutSpec {
     // Minimum safe bottom chin for standalone system IME in portrait gesture-nav OEM ROMs
     // (Flyme/ColorOS report nav.bottom == 0 while floating ~42-48dp corner icons at screen bottom).
     const val STANDALONE_MIN_BOTTOM_CHIN_DP = 48f
+
+    // Narrow band directly below keyboard bottom edge inside the standalone portrait chin
+    // snapped to Row 3 keys (leaving the remaining 36dp+ untouched for system gestures).
+    const val BOTTOM_CHIN_SNAP_BAND_DP = 12f
 
     // Subtle top edge corner radius for seamless transition into host app content
     const val KEYBOARD_TOP_CORNER_RADIUS_DP = 12
@@ -312,6 +317,58 @@ internal object IMELayoutSpec {
     }
 
     /**
+     * Exact screen-space coordinate fallback for pre-API-29 multi-touch MotionEvents where
+     * `getRawX(idx)/getRawY(idx)` is unavailable.
+     */
+    fun computeRawPointerCoord(raw0: Float, local0: Float, localI: Float): Float =
+        (raw0 - local0) + localI
+
+    /**
+     * Multi-touch screen-coordinate hit test for EmbeddedKeyboardController.
+     * Checks [actionIndex] first and then every other active pointer index.
+     * Returns true iff at least one pointer falls inside `[rectLeft, rectTop, rectRight, rectBottom)`.
+     */
+    fun containsAnyPointer(
+        rectLeft: Float,
+        rectTop: Float,
+        rectRight: Float,
+        rectBottom: Float,
+        actionIndex: Int,
+        pointerXs: FloatArray,
+        pointerYs: FloatArray,
+        pointerCount: Int = minOf(pointerXs.size, pointerYs.size)
+    ): Boolean {
+        if (pointerCount <= 0 || rectRight <= rectLeft || rectBottom <= rectTop) return false
+        fun inside(x: Float, y: Float): Boolean =
+            x >= rectLeft && x < rectRight && y >= rectTop && y < rectBottom
+        if (actionIndex in 0 until pointerCount && inside(pointerXs[actionIndex], pointerYs[actionIndex])) {
+            return true
+        }
+        for (i in 0 until pointerCount) {
+            if (i == actionIndex) continue
+            if (inside(pointerXs[i], pointerYs[i])) return true
+        }
+        return false
+    }
+
+    /**
+     * Returns true when a portrait ACTION_DOWN in the standalone IME root lands in the narrow
+     * `0..12dp` band immediately beneath [keyboardBottomPx] while a bottom chin is active.
+     * Everything below that band remains completely untouched for system navigation gestures.
+     */
+    fun shouldSnapBottomChinTouch(
+        isLandscape: Boolean,
+        paddingBottomPx: Int,
+        keyboardBottomPx: Float,
+        touchY: Float,
+        density: Float
+    ): Boolean {
+        if (isLandscape || paddingBottomPx <= 0 || density <= 0f) return false
+        val bandPx = minOf(BOTTOM_CHIN_SNAP_BAND_DP * density, paddingBottomPx.toFloat())
+        return touchY >= keyboardBottomPx && touchY <= keyboardBottomPx + bandPx
+    }
+
+    /**
      * Computes bottom-anchored left/right system gesture exclusion bands for API 29+.
      * Floors maxHeightDp * density so each side stays strictly <= 200dp across all DPIs
      * while prioritizing rows 3 -> 2 -> 1 against side back-gesture hijacking.
@@ -467,25 +524,118 @@ internal data class CompoundPunctuation(
 internal object IMEKeyboardLayoutSpec {
     const val COMPOUND_SWIPE_UP_THRESHOLD_DP = 16f
     const val DOUBLE_SPACE_PERIOD_MS = 400L
-    const val FAST_TYPING_SWITCH_GUARD_MS = 120L
+    const val FAST_TYPING_SWITCH_REDIRECT_MS = 70L
+    const val CHAR_RETARGET_DEADBAND_MIN_DP = 8f
+    const val CHAR_RETARGET_DEADBAND_WIDTH_RATIO = 0.24f
+    const val CHAR_RETARGET_CENTER_ADVANTAGE_DP = 3f
+    const val CHAR_CANCEL_SIDE_DP = 22f
+    const val THUMB_Y_BIAS_DP = -2.0f
+    const val PINYIN_GAP_BIAS_DP = 4.5f
 
     /**
-     * Guards against accidental thumb rollovers onto bottom-row `123` / `中⇄英` right after
-     * a letter key without swallowing deliberate taps on the key face or outer left edge.
+     * Zero-silent-drop bottom-row switch guard:
+     * - Any tap inside a switch key's visual face (`y >= visualTop`) ALWAYS responds immediately.
+     * - Only when [composing] is true, [elapsedSinceLetterMs] is in `0 until 70L`, and the tap
+     *   falls strictly inside the top visual gap (`y < visualTop`) should the caller redirect
+     *   upward to the Row 2 character key directly above (or fire the switch key if none).
      */
-    fun shouldSuppressFastTypingSwitch(
+    fun shouldRedirectFastTypingSwitchToRow2(
         elapsedSinceLetterMs: Long,
         composing: Boolean,
-        nx: Float,
-        ny: Float,
-        isLeftEdgeKey: Boolean = false
+        y: Float,
+        visualTop: Float
+    ): Boolean =
+        composing &&
+            elapsedSinceLetterMs in 0L until FAST_TYPING_SWITCH_REDIRECT_MS &&
+            y < visualTop
+
+    /**
+     * Row 2 left-function hit-box rule: only let the first letter (`z`) expand 3dp left
+     * toward control keys like Shift; keep Chinese composing apostrophe (`'`) faithful to its
+     * visual seam.
+     */
+    fun shouldExpandRow2LeftLetter(
+        leftIsControl: Boolean,
+        leftIsApostrophe: Boolean
+    ): Boolean = leftIsControl && !leftIsApostrophe
+
+    /**
+     * Character-key ACTION_MOVE hysteresis / deadband:
+     * - Leaving the initial pressed key requires moving farther than
+     *   `max(8dp, startKeyWidth * 0.24f)` from `(downX, downY)`.
+     * - Both leaving the initial key and subsequent continuous slides require the next key's
+     *   center to be closer than the current key's center by at least `3dp`.
+     */
+    fun shouldRetargetCharacterKey(
+        stillOnStartKey: Boolean,
+        downX: Float,
+        downY: Float,
+        curX: Float,
+        curY: Float,
+        startKeyWidthPx: Float,
+        currentCenterX: Float,
+        currentCenterY: Float,
+        nextCenterX: Float,
+        nextCenterY: Float,
+        density: Float
     ): Boolean {
-        if (elapsedSinceLetterMs !in 0L until FAST_TYPING_SWITCH_GUARD_MS) return false
-        val topLimit = if (composing) 0.16f else 0.12f
-        val sideLimit = if (composing) 0.10f else 0.08f
-        val nearLeft = !isLeftEdgeKey && nx < sideLimit
-        val nearRight = nx > 1f - sideLimit
-        return nearLeft || nearRight || ny < topLimit
+        if (density <= 0f) return false
+        if (stillOnStartKey) {
+            val deadbandPx = maxOf(
+                CHAR_RETARGET_DEADBAND_MIN_DP * density,
+                startKeyWidthPx * CHAR_RETARGET_DEADBAND_WIDTH_RATIO
+            )
+            val moveDist = hypot((curX - downX).toDouble(), (curY - downY).toDouble()).toFloat()
+            if (moveDist <= deadbandPx) return false
+        }
+        val advantagePx = CHAR_RETARGET_CENTER_ADVANTAGE_DP * density
+        val curDist = hypot((curX - currentCenterX).toDouble(), (curY - currentCenterY).toDouble()).toFloat()
+        val nextDist = hypot((curX - nextCenterX).toDouble(), (curY - nextCenterY).toDouble()).toFloat()
+        return nextDist + advantagePx < curDist
+    }
+
+    /**
+     * Euclidean distance from point `(px, py)` to axis-aligned rectangle `[left, top, right, bottom]`.
+     * Returns 0f when inside or on the border.
+     */
+    fun distanceToRect(
+        px: Float,
+        py: Float,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float
+    ): Float {
+        val dx = when {
+            px < left -> left - px
+            px > right -> px - right
+            else -> 0f
+        }
+        val dy = when {
+            py < top -> top - py
+            py > bottom -> py - bottom
+            else -> 0f
+        }
+        return hypot(dx.toDouble(), dy.toDouble()).toFloat()
+    }
+
+    /**
+     * Effective gap-snapping distance for a letter candidate (lower wins).
+     * Grants a `-4.5dp` advantage to legal Mandarin pinyin continuations strictly during
+     * Chinese composing/letters mode inside inter-letter visual gaps.
+     */
+    fun effectiveGapDistance(
+        rawDistPx: Float,
+        letter: Char,
+        chinesePinyinActive: Boolean,
+        continuationMask: Int,
+        density: Float
+    ): Float {
+        if (!chinesePinyinActive || density <= 0f) return rawDistPx
+        val lower = letter.lowercaseChar()
+        if (lower !in 'a'..'z') return rawDistPx
+        val isValid = (continuationMask and (1 shl (lower - 'a'))) != 0
+        return if (isValid) rawDistPx - PINYIN_GAP_BIAS_DP * density else rawDistPx
     }
 
     private val LETTERS_ROWS = listOf(
@@ -639,4 +789,159 @@ internal object IMEDrawerSpec {
 
     fun numpadSubtitle(isNumpadActive: Boolean): String =
         if (isNumpadActive) "返回字母" else "3×4 大键"
+}
+
+/**
+ * Lightweight, zero-allocation Mandarin pinyin continuation matcher for inter-letter gap
+ * hit-target biasing on the LETTERS keyboard page (aligned 1:1 with iOS and PinyinDecoder).
+ *
+ * Uses a flat prefix trie built once over the 416 standard Mandarin syllables and a 6-bit
+ * rolling DP over the trailing raw pinyin segment (after the last apostrophe `'`).
+ */
+internal object PinyinContinuationSpec {
+    private val STANDARD_SYLLABLES = arrayOf(
+        "a", "ai", "an", "ang", "ao",
+        "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+        "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+        "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+        "e", "ei", "en", "eng", "er",
+        "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+        "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+        "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+        "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+        "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+        "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+        "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+        "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+        "o", "ou",
+        "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+        "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+        "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+        "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+        "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+        "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+        "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+        "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+        "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
+    )
+
+    val SYLLABLE_COUNT: Int get() = STANDARD_SYLLABLES.size
+
+    private const val ALPHA = 26
+    private const val MAX_SYL_LEN = 6
+
+    private val children: IntArray
+    private val childMask: IntArray
+    private val isSyllable: BooleanArray
+
+    /**
+     * Bitmask of letters allowed to begin a new Mandarin syllable (excludes `i`, `u`, `v`).
+     */
+    val NEW_SYLLABLE_START_MASK: Int
+
+    init {
+        val childList = ArrayList<Int>(480 * ALPHA)
+        val maskList = ArrayList<Int>(480)
+        val endList = ArrayList<Boolean>(480)
+        fun allocNode(): Int {
+            val id = maskList.size
+            repeat(ALPHA) { childList.add(-1) }
+            maskList.add(0)
+            endList.add(false)
+            return id
+        }
+        allocNode() // root = 0
+        for (syl in STANDARD_SYLLABLES) {
+            var node = 0
+            for (i in 0 until syl.length) {
+                val c = syl[i] - 'a'
+                if (c !in 0 until ALPHA) continue
+                val slot = node * ALPHA + c
+                var next = childList[slot]
+                if (next < 0) {
+                    next = allocNode()
+                    childList[slot] = next
+                    maskList[node] = maskList[node] or (1 shl c)
+                }
+                node = next
+            }
+            endList[node] = true
+        }
+        children = childList.toIntArray()
+        childMask = maskList.toIntArray()
+        isSyllable = endList.toBooleanArray()
+        // Explicitly strip i/u/v (already absent from standard syllables, enforced as invariant).
+        val forbidden = (1 shl ('i' - 'a')) or (1 shl ('u' - 'a')) or (1 shl ('v' - 'a'))
+        NEW_SYLLABLE_START_MASK = childMask[0] and forbidden.inv()
+    }
+
+    private fun walkNode(raw: CharSequence, start: Int, end: Int): Int {
+        var node = 0
+        for (i in start until end) {
+            val ch = raw[i].lowercaseChar()
+            val idx = ch - 'a'
+            if (idx !in 0 until ALPHA) return -1
+            node = children[node * ALPHA + idx]
+            if (node < 0) return -1
+        }
+        return node
+    }
+
+    /**
+     * Returns a 26-bit mask where bit `(ch - 'a')` is 1 iff lowercase ASCII letter `ch`
+     * can legally continue the current trailing pinyin syllable or start a new valid
+     * Mandarin syllable (excluding `i`, `u`, `v` at syllable start).
+     *
+     * Zero heap allocations. Returns 0 only when the trailing segment cannot be parsed
+     * as valid pinyin syllables/prefixes (caller falls back to pure geometric hit testing).
+     */
+    fun validContinuationMask(rawInput: CharSequence): Int {
+        val total = rawInput.length
+        if (total == 0) return NEW_SYLLABLE_START_MASK
+        var chunkStart = total
+        while (chunkStart > 0) {
+            val ch = rawInput[chunkStart - 1]
+            if (ch == '\'' || !(ch in 'a'..'z' || ch in 'A'..'Z')) break
+            chunkStart--
+        }
+        val chunkLen = total - chunkStart
+        if (chunkLen == 0) return NEW_SYLLABLE_START_MASK
+
+        // Rolling 6-bit DP: bit 0 is dp[i], bit d is dp[i - d] (d in 0..5).
+        var validEndMask = 1
+        for (i in 1..chunkLen) {
+            val maxL = minOf(MAX_SYL_LEN, i)
+            var dpI = false
+            for (l in 1..maxL) {
+                if ((validEndMask and (1 shl (l - 1))) == 0) continue
+                val node = walkNode(rawInput, chunkStart + i - l, chunkStart + i)
+                if (node >= 0 && isSyllable[node]) {
+                    dpI = true
+                    break
+                }
+            }
+            validEndMask = ((validEndMask shl 1) or (if (dpI) 1 else 0)) and 0x3F
+        }
+
+        var result = 0
+        val maxTail = minOf(MAX_SYL_LEN - 1, chunkLen)
+        for (tailLen in 0..maxTail) {
+            if ((validEndMask and (1 shl tailLen)) == 0) continue
+            if (tailLen == 0) {
+                result = result or NEW_SYLLABLE_START_MASK
+            } else {
+                val node = walkNode(rawInput, total - tailLen, total)
+                if (node >= 0) {
+                    result = result or childMask[node]
+                }
+            }
+        }
+        return result
+    }
+
+    fun canContinue(rawInput: CharSequence, letter: Char): Boolean {
+        val lower = letter.lowercaseChar()
+        if (lower !in 'a'..'z') return false
+        return (validContinuationMask(rawInput) and (1 shl (lower - 'a'))) != 0
+    }
 }

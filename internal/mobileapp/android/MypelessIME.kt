@@ -24,6 +24,7 @@ import android.util.Size
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -426,7 +427,103 @@ class MypelessIME : InputMethodService() {
         KeyboardHeightPreset.fromPref(imePrefs.getString("keyboardHeight", null))
 
     private fun createImeRoot(): FrameLayout {
-        val root = FrameLayout(this).apply {
+        val root = object : FrameLayout(this@MypelessIME) {
+            private val rootLoc = IntArray(2)
+            private val surfaceLoc = IntArray(2)
+            private var chinSnapActive = false
+            private var chinSnapPointerId = -1
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                val action = ev.actionMasked
+                if (action == MotionEvent.ACTION_DOWN) {
+                    chinSnapActive = false
+                    chinSnapPointerId = -1
+                    if (::keyboard.isInitialized &&
+                        keyboard.bodyMode == BodyMode.TYPING &&
+                        keyboard.surface.visibility == View.VISIBLE &&
+                        keyboard.surface.width > 0 &&
+                        keyboard.surface.height > 0 &&
+                        ev.x >= keyboard.left && ev.x < keyboard.right &&
+                        IMELayoutSpec.shouldSnapBottomChinTouch(
+                            isLandscape = keyboard.landscape,
+                            paddingBottomPx = paddingBottom,
+                            keyboardBottomPx = keyboard.bottom.toFloat(),
+                            touchY = ev.y,
+                            density = resources.displayMetrics.density
+                        )
+                    ) {
+                        chinSnapActive = true
+                        chinSnapPointerId = ev.getPointerId(0)
+                        return forwardToSurface(ev, clampInitialDownY = true)
+                    }
+                } else if (chinSnapActive) {
+                    val handled = if (::keyboard.isInitialized && keyboard.surface.width > 0 && keyboard.surface.height > 0) {
+                        forwardToSurface(ev, clampInitialDownY = false)
+                    } else {
+                        super.dispatchTouchEvent(ev)
+                    }
+                    if (action == MotionEvent.ACTION_POINTER_UP && ev.getPointerId(ev.actionIndex) == chinSnapPointerId) {
+                        chinSnapPointerId = -1
+                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        chinSnapActive = false
+                        chinSnapPointerId = -1
+                    }
+                    return handled
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+
+            private fun forwardToSurface(ev: MotionEvent, clampInitialDownY: Boolean): Boolean {
+                val surface = keyboard.surface
+                getLocationInWindow(rootLoc)
+                surface.getLocationInWindow(surfaceLoc)
+                val offsetX = (surfaceLoc[0] - rootLoc[0]).toFloat()
+                val offsetY = (surfaceLoc[1] - rootLoc[1]).toFloat()
+                val surfaceMaxY = (surface.height - 1f).coerceAtLeast(0f)
+                val count = ev.pointerCount
+                val remapped = if (count == 1) {
+                    val copy = MotionEvent.obtain(ev)
+                    val targetDy = if (clampInitialDownY) surfaceMaxY - ev.y else -offsetY
+                    copy.offsetLocation(-offsetX, targetDy)
+                    copy
+                } else {
+                    val props = Array(count) { i ->
+                        MotionEvent.PointerProperties().also { ev.getPointerProperties(i, it) }
+                    }
+                    val coords = Array(count) { i ->
+                        MotionEvent.PointerCoords().also {
+                            ev.getPointerCoords(i, it)
+                            it.x -= offsetX
+                            it.y -= offsetY
+                            if (clampInitialDownY && props[i].id == chinSnapPointerId) {
+                                it.y = surfaceMaxY
+                            }
+                        }
+                    }
+                    MotionEvent.obtain(
+                        ev.downTime,
+                        ev.eventTime,
+                        ev.action,
+                        count,
+                        props,
+                        coords,
+                        ev.metaState,
+                        ev.buttonState,
+                        ev.xPrecision,
+                        ev.yPrecision,
+                        ev.deviceId,
+                        ev.edgeFlags,
+                        ev.source,
+                        ev.flags
+                    )
+                }
+                return try {
+                    surface.dispatchTouchEvent(remapped)
+                } finally {
+                    remapped.recycle()
+                }
+            }
+        }.apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         // Attach on imeRoot inside mInputFrame (not decorView) so OEMs with

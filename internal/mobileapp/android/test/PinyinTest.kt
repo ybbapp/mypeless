@@ -910,15 +910,215 @@ private fun testLayoutSpec() {
     check(IMELayoutSpec.computeSystemGestureExclusionRects(0, 300, 2.0f).isEmpty())
     check(IMELayoutSpec.computeSystemGestureExclusionRects(300, 0, 2.0f).isEmpty())
 
-    // Fast-typing switch guard: tightened window & thinner borders avoid swallowing deliberate taps
-    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(120L, composing = true, nx = 0.02f, ny = 0.02f))
-    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.50f, ny = 0.50f))
-    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.20f, ny = 0.25f))
-    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.04f, ny = 0.50f, isLeftEdgeKey = true))
-    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.95f, ny = 0.50f, isLeftEdgeKey = true))
-    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = true, nx = 0.50f, ny = 0.10f))
-    check(IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = false, nx = 0.04f, ny = 0.50f, isLeftEdgeKey = false))
-    check(!IMEKeyboardLayoutSpec.shouldSuppressFastTypingSwitch(50L, composing = false, nx = 0.12f, ny = 0.20f))
+    // Zero-silent-drop bottom-row switch guard & hit-precision unit tests
+    testKeyboardHitPrecision()
+}
+
+private fun testKeyboardHitPrecision() {
+    // 1. Multi-touch ownership (EmbeddedKeyboardController.ownsTouch pure helpers)
+    val kbLeft = 0f
+    val kbTop = 1600f
+    val kbRight = 1080f
+    val kbBottom = 2400f
+    // Pointer 0 outside (desktop), Pointer 1 inside keyboard -> true
+    check(
+        IMELayoutSpec.containsAnyPointer(
+            rectLeft = kbLeft, rectTop = kbTop, rectRight = kbRight, rectBottom = kbBottom,
+            actionIndex = 1,
+            pointerXs = floatArrayOf(540f, 300f),
+            pointerYs = floatArrayOf(800f, 1900f),
+            pointerCount = 2
+        )
+    )
+    // Pointer 0 inside keyboard, Pointer 1 outside -> true
+    check(
+        IMELayoutSpec.containsAnyPointer(
+            rectLeft = kbLeft, rectTop = kbTop, rectRight = kbRight, rectBottom = kbBottom,
+            actionIndex = 1,
+            pointerXs = floatArrayOf(300f, 540f),
+            pointerYs = floatArrayOf(1900f, 800f),
+            pointerCount = 2
+        )
+    )
+    // All pointers outside (desktop 2-finger pinch/pan) -> false
+    check(
+        !IMELayoutSpec.containsAnyPointer(
+            rectLeft = kbLeft, rectTop = kbTop, rectRight = kbRight, rectBottom = kbBottom,
+            actionIndex = 1,
+            pointerXs = floatArrayOf(200f, 800f),
+            pointerYs = floatArrayOf(500f, 1200f),
+            pointerCount = 2
+        )
+    )
+    // Single pointer outside / inside / exact boundary checks
+    check(!IMELayoutSpec.containsAnyPointer(kbLeft, kbTop, kbRight, kbBottom, 0, floatArrayOf(540f), floatArrayOf(1599.9f), 1))
+    check(IMELayoutSpec.containsAnyPointer(kbLeft, kbTop, kbRight, kbBottom, 0, floatArrayOf(540f), floatArrayOf(1600f), 1))
+    check(!IMELayoutSpec.containsAnyPointer(kbLeft, kbTop, kbRight, kbBottom, 0, floatArrayOf(540f), floatArrayOf(2400f), 1))
+    check(!IMELayoutSpec.containsAnyPointer(kbLeft, kbTop, kbRight, kbBottom, 0, floatArrayOf(), floatArrayOf(), 0))
+    // Pre-API-29 fallback coordinate formula: raw0 - local0 + localI
+    check(IMELayoutSpec.computeRawPointerCoord(raw0 = 250f, local0 = 200f, localI = 600f) == 650f)
+    check(IMELayoutSpec.computeRawPointerCoord(raw0 = 100f, local0 = 80f, localI = 1800f) == 1820f)
+
+    // 2. Zero Silent Drop for bottom-row 123 / 中英 switch keys
+    check(IMEKeyboardLayoutSpec.FAST_TYPING_SWITCH_REDIRECT_MS == 70L)
+    val switchVisualTop = 184.75f * 3f
+    // Keycap face taps (y >= visualTop) ALWAYS fire immediately even at 10ms / 0ms while composing
+    check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 10L, composing = true, y = switchVisualTop, visualTop = switchVisualTop))
+    check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 0L, composing = true, y = switchVisualTop + 20f, visualTop = switchVisualTop))
+    check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 40L, composing = false, y = switchVisualTop - 5f, visualTop = switchVisualTop))
+    // Composing + 40ms + strictly above visualTop (top visual gap) -> redirect to Row 2
+    check(IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 40L, composing = true, y = switchVisualTop - 1f, visualTop = switchVisualTop))
+    check(IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 69L, composing = true, y = switchVisualTop - 0.1f, visualTop = switchVisualTop))
+    // At or past 70ms -> do not redirect
+    check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 70L, composing = true, y = switchVisualTop - 5f, visualTop = switchVisualTop))
+    check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = -1L, composing = true, y = switchVisualTop - 5f, visualTop = switchVisualTop))
+
+    // 3. Character-key ACTION_MOVE hysteresis / deadband + 22dp side cancel
+    check(IMEKeyboardLayoutSpec.CHAR_CANCEL_SIDE_DP == 22f)
+    val density = 3f
+    val keyW = 34f * density // deadband = max(8dp, 34dp * 0.24 = 8.16dp) = 24.48px
+    // Small micro-roll within deadband (4dp) stays locked even if next key is much closer
+    check(
+        !IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+            stillOnStartKey = true,
+            downX = 100f, downY = 100f,
+            curX = 112f, curY = 100f,
+            startKeyWidthPx = keyW,
+            currentCenterX = 80f, currentCenterY = 100f,
+            nextCenterX = 112f, nextCenterY = 100f,
+            density = density
+        )
+    )
+    // Moved past deadband (12dp) but next center is only 1dp closer (< 3dp advantage) -> stay locked (anti-jitter)
+    check(
+        !IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+            stillOnStartKey = true,
+            downX = 100f, downY = 100f,
+            curX = 136f, curY = 100f,
+            startKeyWidthPx = keyW,
+            currentCenterX = 100f, currentCenterY = 100f,
+            nextCenterX = 169f, nextCenterY = 100f, // curDist=36px (12dp), nextDist=33px (11dp), advantage=1dp
+            density = density
+        )
+    )
+    // Moved past deadband (15dp) AND next center is > 3dp closer -> retarget allowed
+    check(
+        IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+            stillOnStartKey = true,
+            downX = 100f, downY = 100f,
+            curX = 145f, curY = 100f,
+            startKeyWidthPx = keyW,
+            currentCenterX = 100f, currentCenterY = 100f,
+            nextCenterX = 169f, nextCenterY = 100f, // curDist=45px (15dp), nextDist=24px (8dp), advantage=7dp
+            density = density
+        )
+    )
+    // Continuous slide after leaving start key still enforces 3dp center advantage
+    check(
+        !IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+            stillOnStartKey = false,
+            downX = 0f, downY = 0f,
+            curX = 152f, curY = 100f,
+            startKeyWidthPx = keyW,
+            currentCenterX = 100f, currentCenterY = 100f, // 52px
+            nextCenterX = 198f, nextCenterY = 100f,    // 46px (diff=6px = 2dp < 3dp)
+            density = density
+        )
+    )
+    check(
+        IMEKeyboardLayoutSpec.shouldRetargetCharacterKey(
+            stillOnStartKey = false,
+            downX = 0f, downY = 0f,
+            curX = 156f, curY = 100f,
+            startKeyWidthPx = keyW,
+            currentCenterX = 100f, currentCenterY = 100f, // 56px
+            nextCenterX = 198f, nextCenterY = 100f,    // 42px (diff=14px = 4.67dp > 3dp)
+            density = density
+        )
+    )
+
+    // 4. Row 2 left-letter expansion protects Chinese composing apostrophe `'`
+    check(IMEKeyboardLayoutSpec.shouldExpandRow2LeftLetter(leftIsControl = true, leftIsApostrophe = false))
+    check(!IMEKeyboardLayoutSpec.shouldExpandRow2LeftLetter(leftIsControl = true, leftIsApostrophe = true))
+    check(!IMEKeyboardLayoutSpec.shouldExpandRow2LeftLetter(leftIsControl = false, leftIsApostrophe = false))
+
+    // 5. Full-screen bottom chin narrow-band snapping (0..12dp portrait only)
+    val chinPx = IMELayoutSpec.dpToPx(48, density)
+    val imeKbBottom = 296f * density
+    check(IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = false, paddingBottomPx = chinPx, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom, density = density))
+    check(IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = false, paddingBottomPx = chinPx, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom + 12f * density, density = density))
+    check(!IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = false, paddingBottomPx = chinPx, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom + 12.5f * density, density = density))
+    check(!IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = false, paddingBottomPx = chinPx, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom + 36f * density, density = density))
+    check(!IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = true, paddingBottomPx = chinPx, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom + 4f * density, density = density))
+    check(!IMELayoutSpec.shouldSnapBottomChinTouch(isLandscape = false, paddingBottomPx = 0, keyboardBottomPx = imeKbBottom, touchY = imeKbBottom + 4f * density, density = density))
+
+    // 6. Pinyin continuation table, thumb Y bias, 2D rect distance & gap weighting
+    check(PinyinContinuationSpec.SYLLABLE_COUNT == 416)
+    check(IMEKeyboardLayoutSpec.THUMB_Y_BIAS_DP == -2.0f)
+    check(IMEKeyboardLayoutSpec.PINYIN_GAP_BIAS_DP == 4.5f)
+    check(IMEKeyboardLayoutSpec.distanceToRect(5f, 5f, 0f, 0f, 10f, 10f) == 0f)
+    check(IMEKeyboardLayoutSpec.distanceToRect(13f, 14f, 0f, 0f, 10f, 10f) == 5f)
+
+    // New syllable start excludes i / u / v
+    for (badStart in listOf('i', 'u', 'v')) {
+        check(!PinyinContinuationSpec.canContinue("", badStart)) { "New syllable must not start with $badStart" }
+        check(!PinyinContinuationSpec.canContinue("ni'", badStart)) { "Post-apostrophe must not start with $badStart" }
+    }
+    for (goodStart in listOf('a', 'e', 'o', 'n', 'y', 'w', 'z', 's', 'c')) {
+        check(PinyinContinuationSpec.canContinue("", goodStart)) { "Expected valid start $goodStart" }
+    }
+    // `zh` -> a/e/i/o/u legal; s/d/k/l illegal
+    for (ok in listOf('a', 'e', 'i', 'o', 'u')) {
+        check(PinyinContinuationSpec.canContinue("zh", ok)) { "Expected zh+$ok legal" }
+    }
+    for (bad in listOf('s', 'd', 'k', 'l', 'z')) {
+        check(!PinyinContinuationSpec.canContinue("zh", bad)) { "Expected zh+$bad illegal" }
+    }
+    // `sh` -> i legal, k illegal
+    check(PinyinContinuationSpec.canContinue("sh", 'i'))
+    check(!PinyinContinuationSpec.canContinue("sh", 'k'))
+    // `ni` -> u legal (niu), i illegal (no nii or i-start)
+    check(PinyinContinuationSpec.canContinue("ni", 'u'))
+    check(!PinyinContinuationSpec.canContinue("ni", 'i'))
+    // Multi-syllable tail segmentation:
+    // `zhan`+g (`zhang`), `zhan`+i (`zha`+`ni`), `nihao`+u (`ni`+`ha`+`ou`) are legal;
+    // `nihao`+i/v and `niha`+u/v are illegal.
+    check(PinyinContinuationSpec.canContinue("zhan", 'g'))
+    check(PinyinContinuationSpec.canContinue("zhan", 'i'))
+    check(!PinyinContinuationSpec.canContinue("nihao", 'i'))
+    check(PinyinContinuationSpec.canContinue("nihao", 'u'))
+    check(!PinyinContinuationSpec.canContinue("nihao", 'v'))
+    check(!PinyinContinuationSpec.canContinue("niha", 'u'))
+    check(!PinyinContinuationSpec.canContinue("niha", 'v'))
+    // Invalid raw chunk returns 0 (pure geometric fallback)
+    check(PinyinContinuationSpec.validContinuationMask("vvv") == 0)
+
+    // Gap distance weighting: `zh` after a/s gap favors `a` over `s`
+    val zhMask = PinyinContinuationSpec.validContinuationMask("zh")
+    val aScore = IMEKeyboardLayoutSpec.effectiveGapDistance(3.0f * density, 'a', true, zhMask, density)
+    val sScore = IMEKeyboardLayoutSpec.effectiveGapDistance(2.0f * density, 's', true, zhMask, density)
+    check(aScore < sScore) { "Expected a ($aScore) to beat s ($sScore) after 'zh'" }
+    // `sh` after i/k gap favors `i` over `k`
+    val shMask = PinyinContinuationSpec.validContinuationMask("sh")
+    check(
+        IMEKeyboardLayoutSpec.effectiveGapDistance(3.0f * density, 'i', true, shMask, density) <
+            IMEKeyboardLayoutSpec.effectiveGapDistance(2.0f * density, 'k', true, shMask, density)
+    )
+    // Start of syllable u/y gap favors `y` over `u`
+    val startMask = PinyinContinuationSpec.validContinuationMask("")
+    check(
+        IMEKeyboardLayoutSpec.effectiveGapDistance(3.0f * density, 'y', true, startMask, density) <
+            IMEKeyboardLayoutSpec.effectiveGapDistance(2.0f * density, 'u', true, startMask, density)
+    )
+    // Keycap face direct hit (0f distance) stays untouched, and English mode applies zero bias
+    check(IMEKeyboardLayoutSpec.effectiveGapDistance(0f, 'i', false, startMask, density) == 0f)
+    check(IMEKeyboardLayoutSpec.effectiveGapDistance(2.0f * density, 'y', false, startMask, density) == 2.0f * density)
+    // Equal validity (both valid) preserves pure geometry
+    check(
+        IMEKeyboardLayoutSpec.effectiveGapDistance(2.0f * density, 'q', true, startMask, density) <
+            IMEKeyboardLayoutSpec.effectiveGapDistance(2.5f * density, 'w', true, startMask, density)
+    )
+    println("Keyboard hit-precision, multi-touch, zero-silent-drop, hysteresis, chin-snap & pinyin continuation tests passed")
 }
 
 private fun testInputFieldProfile() {
