@@ -100,9 +100,16 @@ func run() error {
 	check := flag.Bool("check", false, "repeat compilation and verify")
 	out := flag.String("out", os.Getenv("IME_DIST"), "absolute output directory")
 	source := flag.String("source", "modern", "modern or aosp")
+	profile := flag.String("profile", profileFull, "full or seed")
 	noAssoc := flag.Bool("no-assoc", false, "omit the independent LGPL model")
 	host := flag.String("domain-url", "https://github.com/ybbapp/mypeless/releases/download/ime-domains", "HTTPS directory for hosted domain packs")
 	flag.Parse()
+	if err := validateProfile(*profile); err != nil {
+		return err
+	}
+	if *source == "aosp" && *profile == profileSeed {
+		return errors.New("profile=seed is only supported with source=modern")
+	}
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return err
@@ -112,6 +119,8 @@ func run() error {
 		*out = filepath.Join(cache, "v2")
 		if *source == "aosp" {
 			*out = filepath.Join(cache, "v1")
+		} else if *profile == profileSeed {
+			*out = filepath.Join(cache, "v2", "seed")
 		}
 	}
 	if !filepath.IsAbs(*out) {
@@ -121,7 +130,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	build := compile
+	build := func(data []byte) (map[string][]byte, error) {
+		files, err := compile(data)
+		if err != nil {
+			return nil, err
+		}
+		files[imeBaseManifestFile], err = encodeIMEBaseManifest(*profile, files)
+		return files, err
+	}
 	dirs := []string{"tech-glossary", "wanxiang"}
 	switch *source {
 	case "aosp":
@@ -141,7 +157,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		build = func(data []byte) (map[string][]byte, error) { return src.build(data, *host) }
+		build = func(data []byte) (map[string][]byte, error) { return src.buildProfile(data, *host, *profile) }
 	default:
 		return fmt.Errorf("unknown source %q", *source)
 	}
@@ -176,12 +192,26 @@ func run() error {
 			if len(pack.Words) != 64406 || bytes.Count(files["readings.tsv"], []byte{10}) != 65105 {
 				return errors.New("unexpected AOSP dictionary size")
 			}
-		} else if err = checkModern(files, decoder); err != nil {
-			return err
+			if err = verifyIMEBaseManifest(files[imeBaseManifestFile], *profile, files); err != nil {
+				return err
+			}
+		} else if *profile == profileSeed {
+			if err = checkSeed(files, decoder); err != nil {
+				return err
+			}
+		} else {
+			if err = checkModern(files, decoder); err != nil {
+				return err
+			}
+			if err = verifyIMEBaseManifest(files[imeBaseManifestFile], *profile, files); err != nil {
+				return err
+			}
 		}
-		fmt.Printf("double build identical: %d words, SHA-256 %s\n", len(pack.Words), digest(files["base-zh.pack"]))
-		if err := checkRanking(decoder); err != nil {
-			return err
+		fmt.Printf("double build identical (%s): %d words, SHA-256 %s\n", *profile, len(pack.Words), digest(files["base-zh.pack"]))
+		if *profile != profileSeed {
+			if err := checkRanking(decoder); err != nil {
+				return err
+			}
 		}
 	}
 	for _, name := range []string{"NOTICE", "LICENSE", "CHANGES", "lock.json"} {

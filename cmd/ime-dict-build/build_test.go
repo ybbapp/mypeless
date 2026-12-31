@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -328,5 +331,187 @@ func TestModernSupplementAndTermsValidation(t *testing.T) {
 		if !seenSupp[w] || floors[w] < 20000 {
 			t.Fatalf("R74 low-freq word %q missing or floor too low (%d)", w, floors[w])
 		}
+	}
+}
+
+func TestValidateProfile(t *testing.T) {
+	if err := validateProfile("full"); err != nil {
+		t.Fatalf("expected full valid: %v", err)
+	}
+	if err := validateProfile("seed"); err != nil {
+		t.Fatalf("expected seed valid: %v", err)
+	}
+	for _, bad := range []string{"", "mini", "FULL", "Seed"} {
+		if err := validateProfile(bad); err == nil {
+			t.Fatalf("expected invalid profile %q to fail", bad)
+		}
+	}
+}
+
+func TestIMEBaseManifestDeterministicAndVerified(t *testing.T) {
+	zh, err := imepack.Encode(false, 1, []imepack.Word{
+		{Text: "你", Freq: 100, Readings: []imepack.Reading{{Full: "ni", Short: "n"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	en, err := imepack.Encode(false, 1, []imepack.Word{
+		{Text: "hello", Freq: 100, Readings: []imepack.Reading{{Full: "hello", Short: "hello"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assoc, err := imepack.EncodeAssoc(map[string][]imepack.Edge{
+		"今天": {{Target: "天气", Weight: 1000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		"base-zh.pack":  zh,
+		"base-en.pack":  en,
+		"assoc-zh.pack": assoc,
+	}
+	a, err := encodeIMEBaseManifest("seed", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := encodeIMEBaseManifest("seed", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Fatalf("manifest not deterministic:\n%s\n---\n%s", a, b)
+	}
+	var m imeBaseManifest
+	if err := json.Unmarshal(a, &m); err != nil {
+		t.Fatal(err)
+	}
+	combinedSum := sha256.Sum256([]byte(digest(zh) + digest(en) + digest(assoc)))
+	wantVersion := fmt.Sprintf("v2-%x", combinedSum)[:15]
+	if m.Schema != 1 || m.Tier != "seed" || m.Version != wantVersion {
+		t.Fatalf("unexpected manifest header: %+v (want version %s)", m, wantVersion)
+	}
+	if len(m.Packs) != 3 ||
+		m.Packs[0].ID != "base-zh" || m.Packs[0].Format != "mpy1" || m.Packs[0].Path != "/api/compute/ime/packs/base-zh.pack" ||
+		m.Packs[1].ID != "base-en" || m.Packs[1].Format != "mpy1" || m.Packs[1].Path != "/api/compute/ime/packs/base-en.pack" ||
+		m.Packs[2].ID != "assoc-zh" || m.Packs[2].Format != "mpa1" || m.Packs[2].Path != "/api/compute/ime/packs/assoc-zh.pack" {
+		t.Fatalf("unexpected packs: %+v", m.Packs)
+	}
+	if err := verifyIMEBaseManifest(a, "seed", files); err != nil {
+		t.Fatalf("verifyIMEBaseManifest failed: %v", err)
+	}
+	if err := verifyIMEBaseManifest(a, "full", files); err == nil {
+		t.Fatalf("expected tier mismatch to fail")
+	}
+	tampered := bytes.Clone(a)
+	tampered = bytes.Replace(tampered, []byte("base-zh.pack"), []byte("bad-zh.pack"), 1)
+	if err := verifyIMEBaseManifest(tampered, "seed", files); err == nil {
+		t.Fatalf("expected tampered manifest to fail")
+	}
+
+	// Verify optional packs are cleanly omitted (--no-assoc / aosp).
+	onlyZH := map[string][]byte{"base-zh.pack": zh}
+	rawOnly, err := encodeIMEBaseManifest("full", onlyZH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyIMEBaseManifest(rawOnly, "full", onlyZH); err != nil {
+		t.Fatalf("verify single-pack manifest failed: %v", err)
+	}
+}
+
+func TestDictionaryWithBudgetAndCap(t *testing.T) {
+	entries := []entry{
+		{text: "你", spelling: "ni", freq: 100, key: imepack.Reading{Full: "ni", Short: "n"}},
+		{text: "好", spelling: "hao", freq: 90, key: imepack.Reading{Full: "hao", Short: "h"}},
+		{text: "我", spelling: "wo", freq: 80, key: imepack.Reading{Full: "wo", Short: "w"}},
+		{text: "们", spelling: "men", freq: 70, key: imepack.Reading{Full: "men", Short: "m"}},
+		{text: "你好", spelling: "ni hao", freq: 500, key: imepack.Reading{Full: "nihao", Short: "nh"}},
+		{text: "我们", spelling: "wo men", freq: 400, key: imepack.Reading{Full: "women", Short: "wm"}},
+		{text: "今天", spelling: "jin tian", freq: 300, key: imepack.Reading{Full: "jintian", Short: "jt"}},
+	}
+	lm := &languageModel{
+		tokens:   []string{"你好", "我们", "今天"},
+		index:    map[string]uint32{"你好": 0, "我们": 1, "今天": 2},
+		unigrams: []float32{-2.0, -2.1, -2.5},
+		bigrams:  []lmBigram{{from: 0, to: 1, prob: -1.0}, {from: 1, to: 2, prob: -1.1}},
+	}
+	words := dictionaryWithBudget(sorted(entries), 1024, lm, 2, 16, 16, false)
+	singles := 0
+	multis := 0
+	for _, w := range words {
+		if len([]rune(w.Text)) == 1 {
+			singles++
+		} else {
+			multis++
+		}
+	}
+	if singles != 4 || multis != 2 {
+		t.Fatalf("expected 4 single + 2 multi words, got single=%d multi=%d (%v)", singles, multis, words)
+	}
+	data, err := imepack.Encode(false, 1, words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > 1024 {
+		t.Fatalf("encoded pack %d exceeds budget 1024", len(data))
+	}
+	// Edge reserve should keep at least one edge for 你好 -> 我们.
+	p, err := imepack.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := imepack.Decoder{Base: p}
+	if links := d.Next("你好", 1); len(links) == 0 || links[0].Target != "我们" {
+		t.Fatalf("expected reserved edge 你好 -> 我们, got %v", links)
+	}
+
+	// Test English word cap.
+	en := []entry{
+		english("alpha", 500),
+		english("beta", 400),
+		english("gamma", 300),
+		english("delta", 200),
+	}
+	enWords := dictionaryWithCap(sorted(en), 4096, 2)
+	if len(enWords) != 2 || enWords[0].Text != "alpha" || enWords[1].Text != "beta" {
+		t.Fatalf("unexpected capped English words: %+v", enWords)
+	}
+}
+
+func TestAssociationsFromLMBudget(t *testing.T) {
+	words := []imepack.Word{
+		{Text: "今天", Freq: 1000},
+		{Text: "天气", Freq: 900},
+		{Text: "晚上", Freq: 800},
+		{Text: "下午", Freq: 700},
+		{Text: "工作", Freq: 600},
+	}
+	lm := &languageModel{
+		tokens:   []string{"今天", "天气", "晚上", "下午", "工作"},
+		index:    map[string]uint32{"今天": 0, "天气": 1, "晚上": 2, "下午": 3, "工作": 4},
+		unigrams: []float32{-2.0, -2.5, -2.7, -2.8, -2.4},
+		bigrams: []lmBigram{
+			{from: 0, to: 1, prob: -1.5},
+			{from: 0, to: 2, prob: -1.6},
+			{from: 0, to: 3, prob: -1.7},
+			{from: 0, to: 4, prob: -1.8},
+		},
+	}
+	data, err := associationsFromLMBudget(lm, words, 3, 2, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > 256 {
+		t.Fatalf("assoc pack %d exceeds 256 byte budget", len(data))
+	}
+	a, err := imepack.ParseAssoc(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := a.Next("今天", 5)
+	if len(links) != 3 || links[0].Target != "天气" || links[1].Target != "晚上" || links[2].Target != "下午" {
+		t.Fatalf("unexpected budgeted associations: %v", links)
 	}
 }

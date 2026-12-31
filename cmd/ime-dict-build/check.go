@@ -5,9 +5,107 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/imepack"
 )
+
+func checkSeed(files map[string][]byte, d imepack.Decoder) error {
+	var err error
+	baseBytes := len(files["base-zh.pack"])
+	enBytes := len(files["base-en.pack"])
+	assocBytes := len(files["assoc-zh.pack"])
+	totalBytes := baseBytes + enBytes + assocBytes
+	if baseBytes > seedBaseLimit {
+		return fmt.Errorf("seed base-zh.pack %d exceeds limit %d", baseBytes, seedBaseLimit)
+	}
+	if enBytes > seedEnglishLimit {
+		return fmt.Errorf("seed base-en.pack %d exceeds limit %d", enBytes, seedEnglishLimit)
+	}
+	if assocBytes > seedAssocLimit {
+		return fmt.Errorf("seed assoc-zh.pack %d exceeds limit %d", assocBytes, seedAssocLimit)
+	}
+	if totalBytes > seedTotalLimit {
+		return fmt.Errorf("seed total pack size %d exceeds limit %d", totalBytes, seedTotalLimit)
+	}
+	if err = verifyIMEBaseManifest(files[imeBaseManifestFile], profileSeed, files); err != nil {
+		return err
+	}
+
+	d.English, err = imepack.ParseEnglish(files["base-en.pack"])
+	if err != nil {
+		return err
+	}
+	singleCount, edgeCount := 0, 0
+	singleSet := make(map[string]bool, 9000)
+	for _, w := range d.Base.Words {
+		if utf8.RuneCountInString(w.Text) == 1 {
+			singleCount++
+			singleSet[w.Text] = true
+		}
+		edgeCount += len(w.Edges)
+	}
+	fmt.Printf("seed zh=%d (single=%d, multi=%d, edges=%d, bytes=%d) en=%d (bytes=%d) assoc=%d total=%d\n",
+		len(d.Base.Words), singleCount, len(d.Base.Words)-singleCount, edgeCount, baseBytes,
+		len(d.English.Words), enBytes, assocBytes, totalBytes)
+	if singleCount < 6000 || singleCount > 10000 {
+		return fmt.Errorf("unexpected seed single-char count: %d", singleCount)
+	}
+	for _, ch := range strings.Fields("的 我 你 是 了 在 不 有 这 那 中 国 人 大 来 去 说 看 好 谢 机 脑 输 入 法 什 么 可 以") {
+		if !singleSet[ch] {
+			return fmt.Errorf("seed base-zh.pack missing essential single char %q", ch)
+		}
+	}
+	if len(d.Base.Words)-singleCount < 15000 {
+		return fmt.Errorf("seed multi-char word count too small: %d", len(d.Base.Words)-singleCount)
+	}
+	if len(d.English.Words) < 5000 {
+		return fmt.Errorf("seed English word count too small: %d", len(d.English.Words))
+	}
+	for _, term := range strings.Fields("GitHub Docker OpenAI iPhone") {
+		got := d.CompleteEnglish(strings.ToLower(term), 1)
+		if len(got) != 1 || got[0].Text != term {
+			return fmt.Errorf("seed English lookup %s: %v", term, got)
+		}
+	}
+	if b := files["assoc-zh.pack"]; b != nil {
+		d.Assoc, err = imepack.ParseAssoc(b)
+		if err != nil {
+			return err
+		}
+		fmt.Println("seed assoc edges", binary.LittleEndian.Uint32(b[16:]))
+		for _, src := range []string{"今天", "微信", "手机"} {
+			links := d.Next(src, 5)
+			fmt.Println(src, links)
+			for _, target := range reviewed[src] {
+				if !slices.ContainsFunc(links, func(e imepack.Edge) bool { return e.Target == target }) {
+					return fmt.Errorf("seed missing %s -> %s", src, target)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct{ key, want string }{
+		{"nihao", "你好"},
+		{"women", "我们"},
+		{"jintian", "今天"},
+		{"shijian", "时间"},
+		{"gongzuo", "工作"},
+		{"shouji", "手机"},
+		{"diannao", "电脑"},
+		{"shurufa", "输入法"},
+		{"xiexie", "谢谢"},
+		{"buhaoyisi", "不好意思"},
+		{"shenme", "什么"},
+		{"keyi", "可以"},
+	} {
+		got := d.Decode(tc.key, "", 5)
+		if len(got) == 0 || got[0].Text != tc.want || got[0].Consumed != len(tc.key) {
+			return fmt.Errorf("seed expected %s first for %s, got %v", tc.want, tc.key, got)
+		}
+		fmt.Printf("%s → %s #1\n", tc.key, tc.want)
+	}
+	return nil
+}
 
 func checkModern(files map[string][]byte, d imepack.Decoder) error {
 	var err error

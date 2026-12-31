@@ -70,31 +70,78 @@ fi
 # pion/ice -> github.com/wlynxg/anet uses go:linkname net.zoneCache on Android.
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 
+ime_pack_tier="${IME_PACK_TIER:-seed}"
+case "$ime_pack_tier" in
+    seed|full) ;;
+    *) echo "Error: invalid IME_PACK_TIER=$ime_pack_tier (expected seed or full)" >&2; exit 2 ;;
+esac
 if [[ -z "${IME_DIST:-}" ]]; then
     ime_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
     if [[ "$(uname -s)" == Darwin ]]; then ime_cache="$HOME/Library/Caches"; fi
-    IME_DIST="$ime_cache/mypeless/ime/v2"
+    ime_base_dist="$ime_cache/mypeless/ime/v2"
+    if [[ "$ime_pack_tier" == "full" ]]; then
+        IME_DIST="$ime_base_dist"
+    else
+        ime_seed_dist="$ime_base_dist/seed"
+        if [[ ! -f "$ime_seed_dist/base-zh.pack" && -f "$ime_base_dist/base-zh.pack" ]]; then
+            echo "Seed IME pack missing at $ime_seed_dist; building with make ime-build-seed..." >&2
+            if make ime-build-seed IME_SEED_DIST="$ime_seed_dist"; then
+                IME_DIST="$ime_seed_dist"
+            else
+                echo "Warning: make ime-build-seed failed; falling back to full pack at $ime_base_dist." >&2
+                IME_DIST="$ime_base_dist"
+                ime_pack_tier="full"
+            fi
+        else
+            IME_DIST="$ime_seed_dist"
+        fi
+    fi
 fi
-export IME_DIST
-if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]] && grep -q '^ime-check:' Makefile; then
-    make ime-check
+export IME_DIST IME_PACK_TIER="$ime_pack_tier"
+echo "Using IME pack dir: $IME_DIST (tier=$ime_pack_tier)"
+if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
+    if [[ "$ime_pack_tier" == "seed" ]] && grep -q '^ime-check-seed:' Makefile; then
+        make ime-check-seed IME_SEED_DIST="$IME_DIST"
+    elif grep -q '^ime-check:' Makefile; then
+        make ime-check IME_DIST="$IME_DIST"
+    fi
 fi
 ime_packs_json=""
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 || -f "$IME_DIST/base-zh.pack" || -f "$IME_DIST/base-en.pack" || -f "$IME_DIST/assoc-zh.pack" ]]; then
-    ime_packs_json=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" <<'PY'
+    ime_packs_json=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" "$ime_pack_tier" <<'PY'
 import hashlib, json, pathlib, sys
 dist = pathlib.Path(sys.argv[1])
 require_pack = sys.argv[2] == '1'
 no_assoc = sys.argv[3] in ('1', 'true')
-limits = {
-    'base-zh.pack': (96, 40 * 1024 * 1024, b'MPY1'),
-    'base-en.pack': (96, 16 * 1024 * 1024, b'MPY1'),
-    'assoc-zh.pack': (64, 16 * 1024 * 1024, b'MPA1'),
-}
+tier = sys.argv[4]
+base_manifest_path = dist / 'ime-base-manifest.json'
+base_meta = json.loads(base_manifest_path.read_bytes()) if base_manifest_path.is_file() else None
+if base_meta is not None:
+    if base_meta.get('schema') != 1 or base_meta.get('tier') not in ('seed', 'full'):
+        sys.exit(f'Invalid {base_manifest_path}: schema={base_meta.get("schema")!r} tier={base_meta.get("tier")!r}')
+    effective_tier = base_meta['tier']
+else:
+    effective_tier = tier
+
+if effective_tier == 'seed':
+    limits = {
+        'base-zh.pack': (96, 2306867, b'MPY1'),
+        'base-en.pack': (96, 576716, b'MPY1'),
+        'assoc-zh.pack': (64, 262144, b'MPA1'),
+    }
+    total_limit = 3 * 1024 * 1024
+else:
+    limits = {
+        'base-zh.pack': (96, 40 * 1024 * 1024, b'MPY1'),
+        'base-en.pack': (96, 16 * 1024 * 1024, b'MPY1'),
+        'assoc-zh.pack': (64, 16 * 1024 * 1024, b'MPA1'),
+    }
+    total_limit = None
 required = {'base-zh.pack', 'base-en.pack'} if require_pack else set()
 if require_pack and not no_assoc:
     required.add('assoc-zh.pack')
 verified = {}
+total_bytes = 0
 manifest = dist / 'manifest.json'
 meta = json.loads(manifest.read_bytes()) if manifest.is_file() else None
 if require_pack and meta is None:
@@ -115,6 +162,7 @@ for name, (min_sz, max_sz, magic) in limits.items():
         sys.exit(f'Invalid IME pack magic for {pack}: {data[:4]!r}')
     sha = hashlib.sha256(data).hexdigest()
     verified[name] = sha
+    total_bytes += sz
     if name == 'base-zh.pack' and meta is not None:
         expected = dict(format=1, baseVersion=1, bytes=len(data), sha256=sha)
         if any(meta.get(k) != v for k, v in expected.items()):
@@ -126,6 +174,21 @@ for name, (min_sz, max_sz, magic) in limits.items():
                 sys.exit(f'IME manifest mismatch for {name}')
         elif name != 'base-zh.pack' and require_pack:
             sys.exit(f'IME manifest missing entry for {name}')
+
+if total_limit is not None and total_bytes > total_limit:
+    sys.exit(f'Seed IME pack total {total_bytes} exceeds limit {total_limit}')
+
+if base_meta is not None:
+    spec_map = {p.get('file'): p for p in base_meta.get('packs', []) if isinstance(p, dict)}
+    for name, sha in verified.items():
+        spec = spec_map.get(name)
+        if spec is None:
+            sys.exit(f'{base_manifest_path} missing entry for {name}')
+        if spec.get('bytes') != (dist / name).stat().st_size or spec.get('sha256') != sha:
+            sys.exit(f'{base_manifest_path} mismatch for {name}')
+    verified['ime-base-manifest.json'] = hashlib.sha256(base_manifest_path.read_bytes()).hexdigest()
+elif require_pack:
+    sys.exit(f'Missing {base_manifest_path}')
 
 print(json.dumps(verified))
 PY
@@ -186,8 +249,10 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     for name, sha in expected.items():
         asset_path = f'assets/ime/{name}'
         item = apk.getinfo(asset_path)
-        if item.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(item)).hexdigest() != sha:
-            sys.exit(f'APK IME pack {asset_path} compressed or different from IME_DIST')
+        if name.endswith('.pack') and item.compress_type != zipfile.ZIP_STORED:
+            sys.exit(f'APK IME pack {asset_path} must be stored uncompressed')
+        if hashlib.sha256(apk.read(item)).hexdigest() != sha:
+            sys.exit(f'APK IME asset {asset_path} differs from IME_DIST')
 PY
 fi
 

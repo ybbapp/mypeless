@@ -27,7 +27,26 @@ if (manifestPath && resourcePath && System.getenv('MYPELESS_IME_XML')) {
 def cache = System.getProperty('os.name').startsWith('Mac') ?
     new File(System.getProperty('user.home'), 'Library/Caches') :
     new File(System.getenv('XDG_CACHE_HOME') ?: System.getProperty('user.home') + '/.cache')
-def dist = new File(System.getenv('IME_DIST') ?: new File(cache, 'mypeless/ime/v2').path)
+def packTier = (System.getenv('IME_PACK_TIER') ?: 'seed').toLowerCase()
+if (packTier != 'seed' && packTier != 'full') {
+    throw new GradleException("Invalid IME_PACK_TIER=${packTier} (expected seed or full)")
+}
+def distEnv = System.getenv('IME_DIST')
+def baseDist = new File(cache, 'mypeless/ime/v2')
+def seedDist = new File(baseDist, 'seed')
+def dist
+if (distEnv) {
+    dist = new File(distEnv)
+} else if (packTier == 'full') {
+    dist = baseDist
+} else if (new File(seedDist, 'base-zh.pack').isFile()) {
+    dist = seedDist
+} else if (new File(baseDist, 'base-zh.pack').isFile()) {
+    logger.warn("IME seed pack missing at ${seedDist}; falling back to full pack at ${baseDist}. Run 'make ime-build-seed' to slim the APK.")
+    dist = baseDist
+} else {
+    dist = seedDist
+}
 gradle.beforeProject { project ->
     project.pluginManager.withPlugin('com.android.application') {
         def android = project.extensions.getByName('android')
@@ -47,7 +66,8 @@ gradle.beforeProject { project ->
                 from(dist) {
                     include 'base-zh.pack', 'base-en.pack', 'assoc-zh.pack',
                             'NOTICE', 'LICENSE', 'CHANGES', 'lock.json',
-                            'wanxiang-lock.json', 'libime-lm-lock.json', 'manifest.json'
+                            'wanxiang-lock.json', 'libime-lm-lock.json', 'manifest.json',
+                            'ime-base-manifest.json'
                     into 'ime'
                 }
                 into assets

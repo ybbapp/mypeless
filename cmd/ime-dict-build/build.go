@@ -75,10 +75,18 @@ func parse(data []byte) ([]entry, error) {
 }
 
 func dictionary(entries []entry, limit int) []imepack.Word {
-	return dictionaryWithLM(entries, limit, nil)
+	return dictionaryWithCap(entries, limit, 0)
+}
+
+func dictionaryWithCap(entries []entry, limit, maxWords int) []imepack.Word {
+	return dictionaryWithBudget(entries, limit, nil, maxWords, 0, 0, false)
 }
 
 func dictionaryWithLM(entries []entry, limit int, lm *languageModel) []imepack.Word {
+	return dictionaryWithBudget(entries, limit, lm, 0, 0, 900000, true)
+}
+
+func dictionaryWithBudget(entries []entry, limit int, lm *languageModel, maxMultiWords, edgeReserve, maxEdgesCap int, preserveFull bool) []imepack.Word {
 	var words []imepack.Word
 	for _, x := range entries {
 		if len(words) == 0 || words[len(words)-1].Text != x.text {
@@ -101,15 +109,42 @@ func dictionaryWithLM(entries []entry, limit int, lm *languageModel) []imepack.W
 	})
 	ids := make(map[string]int, len(words))
 	remaining := limit - imepack.Header
+	wordBudget := remaining
+	if !preserveFull && edgeReserve > 0 {
+		wordBudget = max(0, remaining-edgeReserve)
+	}
+	multiCount := 0
 	for i, w := range words {
-		remaining -= 24 + len(w.Text)
-		for _, r := range w.Readings {
-			remaining -= 32 + len(r.Full) + len(r.Short)
-		}
-		if remaining < 0 {
+		isSingle := utf8.RuneCountInString(w.Text) == 1
+		if maxMultiWords > 0 && !isSingle && multiCount >= maxMultiWords {
 			words = words[:i]
-			remaining = 0
 			break
+		}
+		cost := 24 + len(w.Text)
+		for _, r := range w.Readings {
+			cost += 32 + len(r.Full) + len(r.Short)
+		}
+		if preserveFull {
+			remaining -= cost
+			if remaining < 0 {
+				words = words[:i]
+				remaining = 0
+				break
+			}
+		} else {
+			budget := wordBudget
+			if isSingle {
+				budget = remaining
+			}
+			if cost > budget {
+				words = words[:i]
+				break
+			}
+			remaining -= cost
+			wordBudget -= cost
+		}
+		if !isSingle {
+			multiCount++
 		}
 		ids[w.Text] = i
 	}
@@ -197,7 +232,11 @@ func dictionaryWithLM(entries []entry, limit int, lm *languageModel) []imepack.W
 	slices.SortFunc(links, compare)
 	maxEdges := remaining / 8
 	if lm != nil {
-		maxEdges = min(maxEdges, 900000)
+		capEdges := maxEdgesCap
+		if capEdges <= 0 {
+			capEdges = 900000
+		}
+		maxEdges = min(maxEdges, capEdges)
 	}
 	for _, l := range links[:min(len(links), maxEdges)] {
 		words[l.id].Edges = append(words[l.id].Edges, l.Edge)

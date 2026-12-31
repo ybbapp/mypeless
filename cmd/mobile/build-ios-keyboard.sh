@@ -344,26 +344,51 @@ if [[ "$include_live_activity" == "1" ]]; then
         "$src/MypelessLiveActivity/"*.swift -o "$live_appex/MypelessLiveActivity"
 fi
 
-dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v2}"
-if [[ -z "${IME_DIST:-}" && ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v2/base-zh.pack" ]]; then
-    dist="$HOME/.cache/mypeless/ime/v2"
+ime_pack_tier="${IME_PACK_TIER:-seed}"
+case "$ime_pack_tier" in
+    seed|full) ;;
+    *) echo "Error: invalid IME_PACK_TIER=$ime_pack_tier (expected seed or full)" >&2; exit 2 ;;
+esac
+if [[ -z "${IME_DIST:-}" ]]; then
+    if [[ "$ime_pack_tier" == "full" ]]; then
+        dist="$HOME/Library/Caches/mypeless/ime/v2"
+        if [[ ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v2/base-zh.pack" ]]; then
+            dist="$HOME/.cache/mypeless/ime/v2"
+        fi
+    else
+        dist="$HOME/Library/Caches/mypeless/ime/v2/seed"
+        if [[ ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v2/seed/base-zh.pack" ]]; then
+            dist="$HOME/.cache/mypeless/ime/v2/seed"
+        fi
+    fi
+else
+    dist="$IME_DIST"
 fi
+echo "Using IME pack dir: $dist (tier=$ime_pack_tier)"
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
     required_packs=(base-zh.pack base-en.pack)
     if [[ "${IME_NO_ASSOC:-0}" != 1 && "${IME_NO_ASSOC:-}" != true ]]; then
         required_packs+=(assoc-zh.pack)
     fi
     [[ -f "$dist/manifest.json" ]] || {
-        echo "Missing IME manifest in $dist. Run make ime-check first." >&2; exit 1;
+        echo "Missing IME manifest in $dist. Run make ime-check-seed (or make ime-check for full) first." >&2; exit 1;
+    }
+    [[ -f "$dist/ime-base-manifest.json" ]] || {
+        echo "Missing ime-base-manifest.json in $dist. Run make ime-build-all first." >&2; exit 1;
     }
     for pack_name in "${required_packs[@]}"; do
         [[ -f "$dist/$pack_name" ]] || {
-            echo "Missing required IME pack $dist/$pack_name. Run make ime-check first." >&2; exit 1;
+            echo "Missing required IME pack $dist/$pack_name. Run make ime-check-seed (or make ime-check for full) first." >&2; exit 1;
         }
     done
-    if grep -q '^ime-check:' Makefile; then
+    if [[ "$ime_pack_tier" == "seed" ]] && grep -q '^ime-check-seed:' Makefile; then
+        make ime-check-seed IME_SEED_DIST="$work/ime-check"
+        for pack_name in "${required_packs[@]}" ime-base-manifest.json; do
+            cmp "$work/ime-check/$pack_name" "$dist/$pack_name"
+        done
+    elif [[ "$ime_pack_tier" == "full" ]] && grep -q '^ime-check:' Makefile; then
         make ime-check IME_DIST="$work/ime-check"
-        for pack_name in "${required_packs[@]}"; do
+        for pack_name in "${required_packs[@]}" ime-base-manifest.json; do
             cmp "$work/ime-check/$pack_name" "$dist/$pack_name"
         done
     fi
@@ -401,7 +426,11 @@ if [[ -f "$dist/base-zh.pack" ]]; then
         if [[ -f "$dist/$notice" ]]; then cp "$dist/$notice" "$appex/IME-$notice"; fi
     done
 else
-    echo "Warning: missing $dist/base-zh.pack. Run make ime-check for offline Chinese input. English and voice remain available." >&2
+    if [[ "$ime_pack_tier" == "seed" ]]; then
+        echo "Warning: missing seed pack $dist/base-zh.pack. Run make ime-build-seed for offline Chinese input (<= 3.0 MiB). English and voice remain available." >&2
+    else
+        echo "Warning: missing $dist/base-zh.pack. Run make ime-check for offline Chinese input. English and voice remain available." >&2
+    fi
 fi
 if [[ -f "$dist/base-en.pack" ]]; then
     cp "$dist/base-en.pack" "$appex/base-en.pack"
@@ -411,25 +440,51 @@ if [[ -f "$dist/assoc-zh.pack" ]]; then
     cp "$dist/assoc-zh.pack" "$appex/assoc-zh.pack"
     "$work/check-pack" mpa "$appex/assoc-zh.pack" 16777216
 fi
+if [[ -f "$dist/ime-base-manifest.json" && ( -f "$appex/base-zh.pack" || -f "$appex/base-en.pack" || -f "$appex/assoc-zh.pack" ) ]]; then
+    cp "$dist/ime-base-manifest.json" "$appex/ime-base-manifest.json"
+fi
 if [[ ( -f "$appex/base-zh.pack" || -f "$appex/base-en.pack" || -f "$appex/assoc-zh.pack" ) && ( -f "$dist/manifest.json" || "${REQUIRE_IME_PACK:-0}" == 1 ) ]]; then
-    python3 - "$appex" "$dist/manifest.json" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" <<'PY'
+    python3 - "$appex" "$dist/manifest.json" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" "$ime_pack_tier" <<'PY'
 import hashlib, json, pathlib, sys
 appex = pathlib.Path(sys.argv[1])
 manifest = pathlib.Path(sys.argv[2])
 require_pack = sys.argv[3] == '1'
 no_assoc = sys.argv[4] in ('1', 'true')
+tier = sys.argv[5]
 if not manifest.is_file():
     sys.exit(f'Missing IME manifest: {manifest}')
 meta = json.loads(manifest.read_text())
 files = meta.get('files') if isinstance(meta.get('files'), dict) else {}
-limits = {
-    'base-zh.pack': 40 * 1024 * 1024,
-    'base-en.pack': 16 * 1024 * 1024,
-    'assoc-zh.pack': 16 * 1024 * 1024,
-}
+base_manifest = appex / 'ime-base-manifest.json'
+base_meta = json.loads(base_manifest.read_text()) if base_manifest.is_file() else None
+if base_meta is not None:
+    if base_meta.get('schema') != 1 or base_meta.get('tier') not in ('seed', 'full'):
+        sys.exit(f'Invalid ime-base-manifest.json: schema={base_meta.get("schema")!r} tier={base_meta.get("tier")!r}')
+    effective_tier = base_meta['tier']
+else:
+    if require_pack:
+        sys.exit(f'Missing embedded ime-base-manifest.json in {appex}')
+    effective_tier = tier
+
+if effective_tier == 'seed':
+    limits = {
+        'base-zh.pack': 2306867,
+        'base-en.pack': 576716,
+        'assoc-zh.pack': 262144,
+    }
+    total_limit = 3 * 1024 * 1024
+else:
+    limits = {
+        'base-zh.pack': 40 * 1024 * 1024,
+        'base-en.pack': 16 * 1024 * 1024,
+        'assoc-zh.pack': 16 * 1024 * 1024,
+    }
+    total_limit = None
 required = {'base-zh.pack', 'base-en.pack'} if require_pack else set()
 if require_pack and not no_assoc:
     required.add('assoc-zh.pack')
+total_bytes = 0
+verified = {}
 for name, limit in limits.items():
     pack = appex / name
     if not pack.is_file():
@@ -440,6 +495,8 @@ for name, limit in limits.items():
     if size > limit:
         sys.exit(f'{name} exceeds {limit} byte limit')
     sha = hashlib.sha256(pack.read_bytes()).hexdigest()
+    verified[name] = (size, sha)
+    total_bytes += size
     if name == 'base-zh.pack':
         if (meta.get('format'), meta.get('baseVersion'), meta.get('bytes'), meta.get('sha256')) != (1, 1, size, sha):
             sys.exit('Invalid base-zh.pack manifest or SHA-256')
@@ -449,6 +506,14 @@ for name, limit in limits.items():
             sys.exit(f'Manifest mismatch for {name}')
     elif name != 'base-zh.pack' and require_pack:
         sys.exit(f'Manifest missing entry for {name}')
+if total_limit is not None and total_bytes > total_limit:
+    sys.exit(f'Embedded seed IME packs total {total_bytes} exceeds {total_limit} byte limit')
+if base_meta is not None:
+    spec_map = {p.get('file'): p for p in base_meta.get('packs', []) if isinstance(p, dict)}
+    for name, (size, sha) in verified.items():
+        spec = spec_map.get(name)
+        if spec is None or spec.get('bytes') != size or spec.get('sha256') != sha:
+            sys.exit(f'ime-base-manifest.json mismatch for {name}')
 PY
 fi
 if [[ "$include_watch" == "1" ]]; then
@@ -602,7 +667,7 @@ PY
     codesign --verify --strict --deep "$live_bundle"
 fi
 keyboard="${app[0]}/PlugIns/MypelessKeyboard.appex"
-for bundled_pack in base-zh.pack base-en.pack assoc-zh.pack; do
+for bundled_pack in base-zh.pack base-en.pack assoc-zh.pack ime-base-manifest.json; do
     if [[ -f "$appex/$bundled_pack" ]]; then cmp "$appex/$bundled_pack" "$keyboard/$bundled_pack"; fi
 done
 security cms -D -i "${app[0]}/embedded.mobileprovision" > "$work/host.plist"
