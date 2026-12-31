@@ -178,8 +178,46 @@ if [[ ! -f "$ime_seed_dist/ime-base-manifest.json" || ! -f "$ime_seed_dist/base-
     echo "Error: missing seed IME packs in $ime_seed_dist. Run 'make ime-build-all' first." >&2
     exit 1
 fi
-python3 - "$ime_full_dist" "$ime_seed_dist" <<'PY'
+ime_optional_files=$(python3 - "$ime_full_dist" "$ime_seed_dist" <<'PY'
 import hashlib, json, pathlib, sys
+
+def is_hex_sha256(val) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in '0123456789abcdef' for c in val)
+
+def verify_pack_file(dist: pathlib.Path, manifest_path: pathlib.Path, spec: dict, pid: str, fname: str, fmt: str, magic: bytes, min_bytes: int, max_bytes: int) -> int:
+    if spec.get('file') != fname or spec.get('format') != fmt:
+        sys.exit(f'Error: {manifest_path} invalid entry for {pid}: {spec!r}')
+    want_path = f'/api/compute/ime/packs/{fname}'
+    if spec.get('path') not in (None, '', want_path):
+        sys.exit(f'Error: {manifest_path} invalid path for {pid}: {spec.get("path")!r}')
+    want_bytes = spec.get('bytes')
+    if not isinstance(want_bytes, int) or isinstance(want_bytes, bool) or want_bytes < min_bytes or want_bytes > max_bytes:
+        sys.exit(f'Error: {manifest_path} invalid bytes for {pid}: {want_bytes!r}')
+    want_sha = spec.get('sha256')
+    if not is_hex_sha256(want_sha):
+        sys.exit(f'Error: {manifest_path} invalid sha256 for {pid}: {want_sha!r}')
+    p = dist / fname
+    if not p.is_file() or p.is_symlink():
+        sys.exit(f'Error: missing IME pack {p}. Run make ime-build-all first.')
+    if p.stat().st_size != want_bytes:
+        sys.exit(f'Error: byte size mismatch for {p} against {manifest_path}')
+    h = hashlib.sha256()
+    header = bytearray()
+    total_read = 0
+    with p.open('rb') as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            if len(header) < 4:
+                header.extend(chunk[: 4 - len(header)])
+            total_read += len(chunk)
+            h.update(chunk)
+    if bytes(header) != magic:
+        sys.exit(f'Error: invalid magic for {p}: {bytes(header)!r}')
+    if total_read != want_bytes or h.hexdigest() != want_sha:
+        sys.exit(f'Error: SHA-256 or byte mismatch for {p} against {manifest_path}')
+    return total_read
 
 def verify_dir(dist: pathlib.Path, want_tier: str, total_limit=None):
     manifest_path = dist / 'ime-base-manifest.json'
@@ -191,36 +229,71 @@ def verify_dir(dist: pathlib.Path, want_tier: str, total_limit=None):
     packs = meta.get('packs')
     if not isinstance(packs, list):
         sys.exit(f'Error: invalid packs list in {manifest_path}')
-    by_id = {p.get('id'): p for p in packs if isinstance(p, dict)}
     expected = [
-        ('base-zh', 'base-zh.pack', 'mpy1', b'MPY1'),
-        ('base-en', 'base-en.pack', 'mpy1', b'MPY1'),
-        ('assoc-zh', 'assoc-zh.pack', 'mpa1', b'MPA1'),
+        ('base-zh', 'base-zh.pack', 'mpy1', b'MPY1', 96, 48 * 1024 * 1024),
+        ('base-en', 'base-en.pack', 'mpy1', b'MPY1', 96, 16 * 1024 * 1024),
+        ('assoc-zh', 'assoc-zh.pack', 'mpa1', b'MPA1', 64, 16 * 1024 * 1024),
     ]
+    if len(packs) != len(expected):
+        sys.exit(f'Error: {manifest_path} packs[] must contain exactly {len(expected)} entries, got {len(packs)}')
+    by_id = {}
+    for p in packs:
+        if not isinstance(p, dict) or not isinstance(p.get('id'), str):
+            sys.exit(f'Error: malformed pack entry in {manifest_path}: {p!r}')
+        if p['id'] in by_id:
+            sys.exit(f'Error: duplicate pack id {p["id"]!r} in {manifest_path}')
+        by_id[p['id']] = p
     total = 0
-    for pid, fname, fmt, magic in expected:
+    for pid, fname, fmt, magic, min_b, max_b in expected:
         spec = by_id.get(pid)
         if spec is None:
             sys.exit(f'Error: {manifest_path} missing pack id={pid}. Run make ime-build-all first.')
-        if spec.get('file') != fname or spec.get('format') != fmt:
-            sys.exit(f'Error: {manifest_path} invalid entry for {pid}: {spec!r}')
-        p = dist / fname
-        if not p.is_file():
-            sys.exit(f'Error: missing IME pack {p}. Run make ime-build-all first.')
-        data = p.read_bytes()
-        if data[:4] != magic:
-            sys.exit(f'Error: invalid magic for {p}: {data[:4]!r}')
-        sha = hashlib.sha256(data).hexdigest()
-        if spec.get('bytes') != len(data) or spec.get('sha256') != sha:
-            sys.exit(f'Error: SHA-256 or byte mismatch for {p} against {manifest_path}')
-        total += len(data)
+        total += verify_pack_file(dist, manifest_path, spec, pid, fname, fmt, magic, min_b, max_b)
+
+    optional_catalog = {
+        'lm-zh': ('lm-zh.pack', 'mlm1', b'MLM1', 64, 68 * 1024 * 1024),
+    }
+    verified_optional = []
+    optional_packs = meta.get('optional_packs')
+    if optional_packs is not None:
+        if not isinstance(optional_packs, list):
+            sys.exit(f'Error: invalid optional_packs list in {manifest_path}')
+        if want_tier == 'seed' and len(optional_packs) > 0:
+            sys.exit(f'Error: seed manifest {manifest_path} must not contain optional_packs')
+        seen_opt = set()
+        for spec in optional_packs:
+            if not isinstance(spec, dict) or not isinstance(spec.get('id'), str):
+                sys.exit(f'Error: malformed optional pack entry in {manifest_path}: {spec!r}')
+            pid = spec['id']
+            if pid in seen_opt:
+                sys.exit(f'Error: duplicate optional pack id {pid!r} in {manifest_path}')
+            if pid not in optional_catalog:
+                sys.exit(f'Error: unsupported optional pack id {pid!r} in {manifest_path}')
+            seen_opt.add(pid)
+            fname, fmt, magic, min_b, max_b = optional_catalog[pid]
+            verify_pack_file(dist, manifest_path, spec, pid, fname, fmt, magic, min_b, max_b)
+            verified_optional.append(fname)
+
     if total_limit is not None and total > total_limit:
         sys.exit(f'Error: seed IME packs in {dist} total {total} bytes (exceeds {total_limit})')
+    return verified_optional
 
-verify_dir(pathlib.Path(sys.argv[1]), 'full')
+full_optional = verify_dir(pathlib.Path(sys.argv[1]), 'full')
 verify_dir(pathlib.Path(sys.argv[2]), 'seed', total_limit=3 * 1024 * 1024)
+for fname in full_optional:
+    print(fname)
 PY
-echo "[ime] Verified full packs ($ime_full_dist) and seed packs ($ime_seed_dist)."
+)
+if [[ -n "$ime_optional_files" ]]; then
+    while IFS= read -r opt_fname; do
+        if [[ -n "$opt_fname" ]]; then
+            ime_pack_assets+=("$ime_full_dist/$opt_fname")
+        fi
+    done <<< "$ime_optional_files"
+    echo "[ime] Verified full packs ($ime_full_dist; optional: $(printf '%s' "$ime_optional_files" | tr '\n' ' ' | sed 's/ $//')) and seed packs ($ime_seed_dist)."
+else
+    echo "[ime] Verified full packs ($ime_full_dist; optional: none) and seed packs ($ime_seed_dist)."
+fi
 
 log_dir=$(mktemp -d "${TMPDIR:-/tmp}/mypeless-release-logs.XXXXXX")
 
