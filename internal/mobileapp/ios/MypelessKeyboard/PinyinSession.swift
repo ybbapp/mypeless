@@ -16,6 +16,7 @@ struct PinyinSession {
     private var undo = false
     private var recent = ""
     private(set) var raw = ""
+    private(set) var cursorOffset = 0
     private(set) var generation = 0
     private(set) var page = 0
     private(set) var candidates = [PinyinCandidate]()
@@ -34,6 +35,7 @@ struct PinyinSession {
     var enabled: Bool { effectiveChinese && !voice }
     var previous: String { stack.last?.last ?? recent }
     var composing: Bool { !raw.isEmpty || !stack.isEmpty }
+    var isCursorAtEnd: Bool { cursorOffset == raw.count }
     var selected: String { stack.map { $0.text }.joined() }
     var rawPreedit: String { selected + raw }
     var preedit: String {
@@ -41,6 +43,78 @@ struct PinyinSession {
         guard !raw.isEmpty else { return sel }
         let formatted = PinyinDecoder.formatPreedit(raw)
         return sel.isEmpty ? formatted : "\(sel) \(formatted)"
+    }
+
+    static func displayCursorOffset(rawOffset: Int, in formattedRaw: String) -> Int {
+        guard rawOffset > 0 else { return 0 }
+        var consumedRaw = 0
+        var displayIdx = 0
+        for ch in formattedRaw {
+            displayIdx += 1
+            if ch != " " {
+                consumedRaw += 1
+                if consumedRaw == rawOffset {
+                    return displayIdx
+                }
+            }
+        }
+        return formattedRaw.count
+    }
+
+    static func rawOffset(forDisplayOffset displayOffset: Int, in formattedRaw: String, rawLength: Int) -> Int {
+        guard rawLength > 0, displayOffset > 0 else { return 0 }
+        let clampedDisplay = min(displayOffset, formattedRaw.count)
+        var consumedRaw = 0
+        for (i, ch) in formattedRaw.enumerated() {
+            if i >= clampedDisplay { break }
+            if ch != " " {
+                consumedRaw += 1
+            }
+        }
+        return min(max(0, consumedRaw), rawLength)
+    }
+
+    static func matchMarkedTextInternalCursor(before: String, after: String, markedText: String) -> Int? {
+        guard !markedText.isEmpty else { return nil }
+        let total = markedText.count
+        for split in stride(from: total, through: 0, by: -1) {
+            let idx = markedText.index(markedText.startIndex, offsetBy: split)
+            if before.hasSuffix(markedText[..<idx]) && after.hasPrefix(markedText[idx...]) {
+                return split
+            }
+        }
+        return nil
+    }
+
+    func fullDisplayCursorOffset() -> Int {
+        let sel = selected
+        guard !raw.isEmpty else { return sel.count }
+        let formatted = PinyinDecoder.formatPreedit(raw)
+        let prefixLen = sel.isEmpty ? 0 : (sel.count + 1)
+        return prefixLen + Self.displayCursorOffset(rawOffset: cursorOffset, in: formatted)
+    }
+
+    func rawOffset(forFullDisplayOffset displayOffset: Int) -> Int {
+        let sel = selected
+        guard !raw.isEmpty else { return 0 }
+        let prefixLen = sel.isEmpty ? 0 : (sel.count + 1)
+        if displayOffset <= prefixLen { return 0 }
+        let formatted = PinyinDecoder.formatPreedit(raw)
+        return Self.rawOffset(forDisplayOffset: displayOffset - prefixLen, in: formatted, rawLength: raw.count)
+    }
+
+    @discardableResult
+    mutating func moveCursor(delta: Int) -> Bool {
+        setCursor(cursorOffset + delta)
+    }
+
+    @discardableResult
+    mutating func setCursor(_ index: Int) -> Bool {
+        let clamped = min(max(0, index), raw.count)
+        guard clamped != cursorOffset else { return false }
+        cursorOffset = clamped
+        undo = false
+        return true
     }
     var visible: [PinyinCandidate] { Array(candidates.dropFirst(page * 5).prefix(5)) }
     var more: Bool { (page + 1) * 5 < candidates.count }
@@ -91,6 +165,7 @@ struct PinyinSession {
     private mutating func clear(_ last: String = "") {
         stack = []
         raw = ""
+        cursorOffset = 0
         recent = last
         undo = false
         voice = false
@@ -119,6 +194,7 @@ struct PinyinSession {
     private mutating func choose(_ value: PinyinCandidate) -> [Action] {
         let wasComposing = composing
         let prevContext = recent
+        let oldCursor = cursorOffset
         let consumed = min(value.consumed, raw.count)
         let keys = String(raw.prefix(consumed))
         raw.removeFirst(consumed)
@@ -133,6 +209,11 @@ struct PinyinSession {
             )
             clear(value.last.isEmpty ? value.text : value.last)
             return [.insert(text)]
+        }
+        if oldCursor >= consumed + raw.count || oldCursor <= consumed {
+            cursorOffset = raw.count
+        } else {
+            cursorOffset = max(0, oldCursor - consumed)
         }
         lastCommit = nil
         stack.append(Segment(text: value.text, keys: keys, last: value.last))
@@ -156,9 +237,20 @@ struct PinyinSession {
             guard composing else { clear(); return [.delete] }
             if (undo || raw.isEmpty), let segment = stack.popLast() {
                 raw = segment.keys + raw
+                cursorOffset = raw.count
                 undo = !stack.isEmpty
+            } else if cursorOffset == 0 {
+                return []
             } else if !raw.isEmpty {
-                raw.removeLast()
+                let clamped = min(cursorOffset, raw.count)
+                if clamped == raw.count {
+                    raw.removeLast()
+                } else {
+                    let delIdx = raw.index(raw.startIndex, offsetBy: clamped - 1)
+                    raw.remove(at: delIdx)
+                }
+                cursorOffset = clamped - 1
+                undo = false
             }
             if !composing { clear() } else { invalidate(preserveStale: true) }
         case .space, .enter:
@@ -168,7 +260,14 @@ struct PinyinSession {
             return [.insert(text)]
         case .type(let text) where enabled && text.utf8.count == 1 && (text.first?.isLowercase == true || (composing && text.first?.isLetter == true) || (text == "'" && !raw.isEmpty)):
             guard raw.count + stack.reduce(0, { $0 + $1.keys.count }) < 64 else { return [.limit] }
-            raw += text.lowercased()
+            let lowered = text.lowercased()
+            if cursorOffset >= raw.count {
+                raw += lowered
+            } else {
+                let insertIdx = raw.index(raw.startIndex, offsetBy: cursorOffset)
+                raw.insert(contentsOf: lowered, at: insertIdx)
+            }
+            cursorOffset = min(raw.count, cursorOffset + lowered.count)
             undo = false
             invalidate(preserveStale: true)
         case .toggle, .numbers, .type:

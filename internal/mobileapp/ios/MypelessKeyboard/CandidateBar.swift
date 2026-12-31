@@ -208,8 +208,13 @@ extension UIScrollView {
 final class CandidateBar: UIView {
     var send: ((PinyinSession.Event) -> Void)?
     var onToggleExpand: (() -> Void)?
+    var onPreeditCursorTap: ((Int) -> Void)?
 
     private let composition = UILabel()
+    private let preeditCursorView = UIView()
+    private var preeditTapGesture: UITapGestureRecognizer?
+    private var cachedPreeditPrefixWidths = [CGFloat]()
+    private var preeditCursorOffset: Int?
     private let scrollClipView = UIView()
     let scrollView = CandidateScrollView()
     private let fadeLayer = CAGradientLayer()
@@ -258,7 +263,19 @@ final class CandidateBar: UIView {
         backgroundColor = .clear
 
         composition.isHidden = true
+        composition.isUserInteractionEnabled = true
+        let preeditTap = UITapGestureRecognizer(target: self, action: #selector(handlePreeditTap(_:)))
+        preeditTap.cancelsTouchesInView = true
+        composition.addGestureRecognizer(preeditTap)
+        preeditTapGesture = preeditTap
         addSubview(composition)
+
+        preeditCursorView.isUserInteractionEnabled = false
+        preeditCursorView.backgroundColor = Palette.blueAccent
+        preeditCursorView.layer.cornerRadius = 0.75
+        preeditCursorView.layer.cornerCurve = .continuous
+        preeditCursorView.isHidden = true
+        addSubview(preeditCursorView)
 
         scrollClipView.backgroundColor = .clear
         scrollClipView.clipsToBounds = true
@@ -403,15 +420,17 @@ final class CandidateBar: UIView {
         setNeedsLayout()
     }
 
-    func show(_ session: PinyinSession, limit: Bool, expanded: Bool, showInlinePreedit: Bool = false) {
+    func show(_ session: PinyinSession, limit: Bool, expanded: Bool, showInlinePreedit: Bool = false, preeditCursorOffset: Int? = nil) {
         let prevComposing = isComposing
         let prevPreedit = showsPreeditStrip
+        let prevCursorOffset = self.preeditCursorOffset
         isComposing = session.composing
         isStale = session.isStale
         lastSelected = session.selected
         lastRaw = session.raw
         lastLimit = limit
         self.showInlinePreedit = showInlinePreedit
+        self.preeditCursorOffset = session.composing ? (preeditCursorOffset ?? session.fullDisplayCursorOffset()) : nil
 
         let list = session.displayCandidates
         let freshResult = !isStale && (lastFreshGeneration != session.generation)
@@ -429,6 +448,9 @@ final class CandidateBar: UIView {
         if scrollView.alpha != 1.0 { scrollView.alpha = 1.0 }
 
         refreshPreedit()
+        if prevCursorOffset != self.preeditCursorOffset || prevPreedit != showsPreeditStrip {
+            updatePreeditCursor()
+        }
 
         let chipsChanged = candidatesChanged(list) || isComposing != renderedComposing || prevPreedit != showsPreeditStrip || prevComposing != isComposing
         candidates = list
@@ -506,17 +528,84 @@ final class CandidateBar: UIView {
     }
 
     private func refreshPreedit() {
+        preeditTapGesture?.isEnabled = showsPreeditStrip && !lastLimit && onPreeditCursorTap != nil
         guard showsCompositionLabel else {
             if composition.attributedText != nil { composition.attributedText = nil }
+            cachedPreeditPrefixWidths.removeAll(keepingCapacity: true)
+            preeditCursorView.isHidden = true
             return
         }
-        composition.attributedText = Self.preeditText(
+        let attr = Self.preeditText(
             selected: lastSelected,
             raw: lastRaw,
             limit: lastLimit,
             expanded: isExpanded,
             compact: isCompactLayout
         )
+        composition.attributedText = attr
+        if showsPreeditStrip && !lastLimit {
+            cachedPreeditPrefixWidths = Self.measurePrefixWidths(attr: attr)
+        } else {
+            cachedPreeditPrefixWidths.removeAll(keepingCapacity: true)
+        }
+        updatePreeditCursor()
+    }
+
+    private func updatePreeditCursor() {
+        guard showsPreeditStrip, isComposing, !lastLimit,
+              let cursorOffset = preeditCursorOffset,
+              !cachedPreeditPrefixWidths.isEmpty,
+              composition.bounds.height > 0 else {
+            preeditCursorView.isHidden = true
+            return
+        }
+        let clamped = min(max(0, cursorOffset), cachedPreeditPrefixWidths.count - 1)
+        let prefixW = cachedPreeditPrefixWidths[clamped]
+        let cursorW: CGFloat = 1.5
+        let cursorH: CGFloat = min(composition.bounds.height, isCompactLayout ? 10.5 : 12.0)
+        let x = composition.frame.minX + min(prefixW, max(0, composition.bounds.width - cursorW))
+        let y = composition.frame.midY - cursorH / 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        preeditCursorView.frame = CGRect(x: x, y: y, width: cursorW, height: cursorH)
+        preeditCursorView.isHidden = false
+        bringSubviewToFront(preeditCursorView)
+        CATransaction.commit()
+    }
+
+    @objc private func handlePreeditTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended,
+              showsPreeditStrip, isComposing, !lastLimit,
+              !cachedPreeditPrefixWidths.isEmpty else { return }
+        let tapX = max(0, gesture.location(in: composition).x)
+        var bestIndex = 0
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (i, w) in cachedPreeditPrefixWidths.enumerated() {
+            let d = abs(tapX - w)
+            if d < bestDist {
+                bestDist = d
+                bestIndex = i
+            }
+        }
+        feedback.selectionChanged()
+        feedback.prepare()
+        onPreeditCursorTap?(bestIndex)
+    }
+
+    private static func measurePrefixWidths(attr: NSAttributedString) -> [CGFloat] {
+        let str = attr.string
+        var widths = [CGFloat]()
+        widths.reserveCapacity(str.count + 1)
+        widths.append(0)
+        guard !str.isEmpty else { return widths }
+        var idx = str.startIndex
+        while idx < str.endIndex {
+            idx = str.index(after: idx)
+            let utf16Len = str.utf16.distance(from: str.startIndex, to: idx)
+            let sub = attr.attributedSubstring(from: NSRange(location: 0, length: utf16Len))
+            widths.append(sub.size().width)
+        }
+        return widths
     }
 
     override func layoutSubviews() {
@@ -597,6 +686,7 @@ final class CandidateBar: UIView {
 
         if isExpanded {
             composition.frame = CGRect(x: 12, y: 0, width: max(0, rightEdge - 16), height: height)
+            preeditCursorView.isHidden = true
             return
         }
 
@@ -605,6 +695,7 @@ final class CandidateBar: UIView {
         if showsPreeditStrip {
             composition.frame = CGRect(x: 10, y: preeditY, width: max(0, areaW - 14), height: preeditH)
         }
+        updatePreeditCursor()
 
         let rowY: CGFloat = showsPreeditStrip ? (preeditY + preeditH) : 0
         let rowH = max(0, height - rowY)

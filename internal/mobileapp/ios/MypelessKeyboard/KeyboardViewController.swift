@@ -227,6 +227,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var selfEditUntil: TimeInterval = 0
     private var markedTextActive = false
     private var lastMarkedText = ""
+    private var lastMarkedCursorUTF16 = -1
     private var queued = [PinyinSession.Event]()
     private var showingVoice = false
     private var drawerOpen = false
@@ -371,6 +372,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
         topStrip.candidateBar.send = { [weak self] event in self?.handle(event) }
         topStrip.candidateBar.onToggleExpand = { [weak self] in self?.toggleCandidateExpanded() }
+        topStrip.candidateBar.onPreeditCursorTap = { [weak self] displayOffset in
+            self?.handlePreeditCursorTap(displayOffset)
+        }
         topStrip.englishSuggestions.offlineSuggest = { [weak self] word in
             guard let self else { return [] }
             return await self.worker.suggestEnglish(word)
@@ -1163,24 +1167,45 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expandedFetched = false
     }
 
+    private var shouldShowInlinePreedit: Bool {
+        session.composing && (!session.isCursorAtEnd || grid.isTrackpadActive || session.raw.count >= 3)
+    }
+
+    private func handlePreeditCursorTap(_ displayOffset: Int) {
+        guard visible, !showingVoice, session.enabled, session.composing else { return }
+        let target = session.rawOffset(forFullDisplayOffset: displayOffset)
+        if session.setCursor(target) {
+            syncMarkedText(force: true)
+            topStrip.candidateBar.show(
+                session,
+                limit: lastLimitHit,
+                expanded: candidateExpanded,
+                showInlinePreedit: shouldShowInlinePreedit
+            )
+        }
+    }
+
     private func resetMarkedTextTracking() {
         markedTextActive = false
         lastMarkedText = ""
+        lastMarkedCursorUTF16 = -1
     }
 
-    private func syncMarkedText() {
+    private func syncMarkedText(force: Bool = false) {
         if session.composing && !secure && !showingVoice && session.enabled {
             let preedit = session.preedit
             guard !preedit.isEmpty else {
                 clearMarkedText(commit: false)
                 return
             }
-            if !markedTextActive || lastMarkedText != preedit {
+            let displayCursor = session.fullDisplayCursorOffset()
+            let cursorUTF16 = (String(preedit.prefix(displayCursor)) as NSString).length
+            if force || !markedTextActive || lastMarkedText != preedit || lastMarkedCursorUTF16 != cursorUTF16 {
                 selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
-                let cursor = (preedit as NSString).length
-                textDocumentProxy.setMarkedText(preedit, selectedRange: NSRange(location: cursor, length: 0))
+                textDocumentProxy.setMarkedText(preedit, selectedRange: NSRange(location: cursorUTF16, length: 0))
                 markedTextActive = true
                 lastMarkedText = preedit
+                lastMarkedCursorUTF16 = cursorUTF16
             }
         } else if markedTextActive {
             clearMarkedText(commit: false)
@@ -1190,11 +1215,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func clearMarkedText(commit: Bool) {
         guard markedTextActive else {
             lastMarkedText = ""
+            lastMarkedCursorUTF16 = -1
             return
         }
         let text = lastMarkedText
         markedTextActive = false
         lastMarkedText = ""
+        lastMarkedCursorUTF16 = -1
         guard sameDocument else { return }
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
         textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
@@ -1354,7 +1381,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
                 self.session.receive(finalValues, generation: current.generation)
-                self.topStrip.candidateBar.show(self.session, limit: self.lastLimitHit, expanded: self.candidateExpanded)
+                self.topStrip.candidateBar.show(
+                    self.session,
+                    limit: self.lastLimitHit,
+                    expanded: self.candidateExpanded,
+                    showInlinePreedit: self.shouldShowInlinePreedit
+                )
                 if self.candidateExpanded {
                     self.candidateGrid.update(candidates: self.session.displayCandidates,
                                               composing: self.session.composing,
@@ -1433,8 +1465,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             var prevContext = committed.previous
             if prevContext.isEmpty && !secure && !session.secure {
                 var before = textDocumentProxy.documentContextBeforeInput ?? ""
-                if markedTextActive && !lastMarkedText.isEmpty && before.hasSuffix(lastMarkedText) {
-                    before.removeLast(lastMarkedText.count)
+                let after = textDocumentProxy.documentContextAfterInput ?? ""
+                if markedTextActive && !lastMarkedText.isEmpty,
+                   let split = PinyinSession.matchMarkedTextInternalCursor(before: before, after: after, markedText: lastMarkedText) {
+                    before.removeLast(split)
                 }
                 prevContext = ContextAssociationSpec.extractHanTail(from: before, maxChars: 4)
             }
@@ -1498,7 +1532,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
         }
         grid.show(session)
-        topStrip.candidateBar.show(session, limit: lastLimitHit, expanded: candidateExpanded)
+        topStrip.candidateBar.show(
+            session,
+            limit: lastLimitHit,
+            expanded: candidateExpanded,
+            showInlinePreedit: shouldShowInlinePreedit
+        )
         if candidateExpanded {
             candidateGrid.update(candidates: session.displayCandidates,
                                  composing: session.composing,
@@ -1632,13 +1671,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if now > selfEditUntil && (session.composing || candidateExpanded || markedTextActive) {
             // Distinguish genuine external tap/cursor move from delayed host selectionDidChange
-            // callbacks: if the text before cursor still ends with our active marked text and
-            // nothing is selected, preserve composing & partial-pick state!
+            // callbacks or user tapping directly inside the active marked pinyin string.
             let hasSelection = textDocumentProxy.selectedText?.isEmpty == false
             let before = textDocumentProxy.documentContextBeforeInput ?? ""
-            let stillOnMarkedText = session.composing && markedTextActive && !lastMarkedText.isEmpty &&
-                !hasSelection && before.hasSuffix(lastMarkedText)
-            if !stillOnMarkedText {
+            let after = textDocumentProxy.documentContextAfterInput ?? ""
+            if session.composing && markedTextActive && !lastMarkedText.isEmpty && !hasSelection,
+               let split = PinyinSession.matchMarkedTextInternalCursor(before: before, after: after, markedText: lastMarkedText) {
+                if lastMarkedText == session.preedit {
+                    let target = session.rawOffset(forFullDisplayOffset: split)
+                    if session.setCursor(target) {
+                        lastMarkedCursorUTF16 = (String(lastMarkedText.prefix(split)) as NSString).length
+                        topStrip.candidateBar.show(
+                            session,
+                            limit: lastLimitHit,
+                            expanded: candidateExpanded,
+                            showInlinePreedit: shouldShowInlinePreedit
+                        )
+                    }
+                }
+            } else {
                 resetTyping(newField: false, clearProxyMarkedText: false)
             }
         }
@@ -1796,10 +1847,29 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             updateEnglishSuggestions()
             updatePolish()
         }
+        if session.composing {
+            topStrip.candidateBar.show(
+                session,
+                limit: lastLimitHit,
+                expanded: candidateExpanded,
+                showInlinePreedit: shouldShowInlinePreedit
+            )
+        }
         syncTopStripMode()
     }
 
     private func moveCursor(by dir: Int) -> Bool {
+        if session.composing && session.enabled && !secure && !showingVoice {
+            guard session.moveCursor(delta: dir) else { return false }
+            syncMarkedText()
+            topStrip.candidateBar.show(
+                session,
+                limit: lastLimitHit,
+                expanded: candidateExpanded,
+                showInlinePreedit: shouldShowInlinePreedit
+            )
+            return true
+        }
         let proxy = textDocumentProxy
         let beforePrev = proxy.documentContextBeforeInput?.suffix(4)
         let afterPrev = proxy.documentContextAfterInput?.prefix(4)
@@ -1817,7 +1887,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         if grid.isTrackpadActive {
-            topStrip.setMode(.trackpad)
+            if session.enabled && session.composing {
+                topStrip.setMode(.composing)
+            } else {
+                topStrip.setMode(.trackpad)
+            }
             return
         }
         if drawerOpen {
