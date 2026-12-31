@@ -28,6 +28,9 @@ func checkSeed(files map[string][]byte, d imepack.Decoder) error {
 	if totalBytes > seedTotalLimit {
 		return fmt.Errorf("seed total pack size %d exceeds limit %d", totalBytes, seedTotalLimit)
 	}
+	if files["lm-zh.pack"] != nil {
+		return fmt.Errorf("seed profile must not include lm-zh.pack")
+	}
 	if err = verifyIMEBaseManifest(files[imeBaseManifestFile], profileSeed, files); err != nil {
 		return err
 	}
@@ -140,6 +143,27 @@ func checkModern(files map[string][]byte, d imepack.Decoder) error {
 					return fmt.Errorf("missing %s -> %s", src, target)
 				}
 			}
+		}
+	}
+	if b := files["lm-zh.pack"]; b != nil {
+		lmPack, err := imepack.OpenLM(b, true)
+		if err != nil {
+			return fmt.Errorf("open lm-zh.pack: %w", err)
+		}
+		if err := lmPack.Validate(); err != nil {
+			return fmt.Errorf("validate lm-zh.pack: %w", err)
+		}
+		fmt.Printf("lm-zh: bytes=%d unigrams=%d bigrams=%d parents=%d trigrams=%d pool=%d unkProbQ=%d\n",
+			len(b), lmPack.UnigramCount(), lmPack.BigramCount(), lmPack.TrigramParentCount(),
+			lmPack.TrigramCount(), lmPack.PoolBytes(), lmPack.UnkProbQ())
+		if lmPack.UnigramCount() < 50000 || lmPack.BigramCount() < 2000000 || lmPack.TrigramCount() < 1000000 {
+			return fmt.Errorf("unexpected lm-zh.pack counts: V=%d B=%d P=%d T=%d",
+				lmPack.UnigramCount(), lmPack.BigramCount(), lmPack.TrigramParentCount(), lmPack.TrigramCount())
+		}
+		wToday, ok1 := lmPack.WordID("今天")
+		wWeather, ok2 := lmPack.WordID("天气")
+		if !ok1 || !ok2 || lmPack.BigramIndex(wToday, wWeather) < 0 || lmPack.TransitionBoost(wToday, wWeather) <= 0 {
+			return fmt.Errorf("lm-zh.pack missing expected bigram 今天 -> 天气")
 		}
 	}
 	check := func(key, want string) error {

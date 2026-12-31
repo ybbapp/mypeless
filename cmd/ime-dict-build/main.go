@@ -102,6 +102,8 @@ func run() error {
 	source := flag.String("source", "modern", "modern or aosp")
 	profile := flag.String("profile", profileFull, "full or seed")
 	noAssoc := flag.Bool("no-assoc", false, "omit the independent LGPL model")
+	noLMDefault := os.Getenv("IME_NO_LM") == "1" || strings.EqualFold(os.Getenv("IME_NO_LM"), "true")
+	noLM := flag.Bool("no-lm", noLMDefault, "omit the independent LGPL 3-gram language model sidecar")
 	host := flag.String("domain-url", "https://github.com/ybbapp/mypeless/releases/download/ime-domains", "HTTPS directory for hosted domain packs")
 	flag.Parse()
 	if err := validateProfile(*profile); err != nil {
@@ -157,7 +159,9 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		build = func(data []byte) (map[string][]byte, error) { return src.buildProfile(data, *host, *profile) }
+		build = func(data []byte) (map[string][]byte, error) {
+			return src.buildProfileWithOptions(data, *host, *profile, *noLM)
+		}
 	default:
 		return fmt.Errorf("unknown source %q", *source)
 	}
@@ -254,7 +258,7 @@ func run() error {
 		}
 		fmt.Println(filepath.Join(*out, name), len(files[name]))
 	}
-	for _, name := range []string{"assoc-zh.pack", "base-en.pack", "pack-tech-ai-dev.pack", "pack-tech-semi-ee.pack", "domains-manifest.json"} {
+	for _, name := range []string{"assoc-zh.pack", "lm-zh.pack", "base-en.pack", "pack-tech-ai-dev.pack", "pack-tech-semi-ee.pack", "domains-manifest.json"} {
 		if files[name] == nil {
 			if err = os.Remove(filepath.Join(*out, name)); err != nil && !os.IsNotExist(err) {
 				return err

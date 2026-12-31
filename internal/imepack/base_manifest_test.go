@@ -92,6 +92,58 @@ func TestValidateBaseManifest(t *testing.T) {
 		{"short sha", clone(func(m *BaseManifest) { m.Packs[0].SHA256 = "abcd" })},
 		{"bad path traversal", clone(func(m *BaseManifest) { m.Packs[0].Path = "/api/compute/ime/packs/../secret" })},
 		{"bad path mismatch", clone(func(m *BaseManifest) { m.Packs[0].Path = "/api/compute/ime/packs/base-en.pack" })},
+		{"lm-zh inside required packs", clone(func(m *BaseManifest) {
+			m.Packs = append(m.Packs, BasePackEntry{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mlm1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64), Path: "/api/compute/ime/packs/lm-zh.pack",
+			})
+		})},
+		{"unknown optional id", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "evil-lm", File: "lm-zh.pack", Format: "mlm1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64), Path: "/api/compute/ime/packs/lm-zh.pack",
+			}}
+		})},
+		{"core pack inside optional", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{m.Packs[0]}
+		})},
+		{"duplicate optional id", clone(func(m *BaseManifest) {
+			entry := BasePackEntry{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mlm1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64), Path: "/api/compute/ime/packs/lm-zh.pack",
+			}
+			m.OptionalPacks = []BasePackEntry{entry, entry}
+		})},
+		{"optional bad file", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "lm-zh", File: "other.pack", Format: "mlm1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64),
+			}}
+		})},
+		{"optional bad format", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mpy1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64),
+			}}
+		})},
+		{"optional too small", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mlm1", Bytes: 95,
+				SHA256: strings.Repeat("d", 64),
+			}}
+		})},
+		{"optional too large", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mlm1", Bytes: (68 << 20) + 1,
+				SHA256: strings.Repeat("d", 64),
+			}}
+		})},
+		{"optional bad path", clone(func(m *BaseManifest) {
+			m.OptionalPacks = []BasePackEntry{{
+				ID: "lm-zh", File: "lm-zh.pack", Format: "mlm1", Bytes: 256,
+				SHA256: strings.Repeat("d", 64), Path: "/api/compute/ime/packs/base-zh.pack",
+			}}
+		})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,6 +151,67 @@ func TestValidateBaseManifest(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestOptionalPacksManifestHelpersAndBackwardCompat(t *testing.T) {
+	lmEntry := BasePackEntry{
+		ID:     "lm-zh",
+		File:   "lm-zh.pack",
+		Format: "mlm1",
+		Bytes:  1024,
+		SHA256: strings.Repeat("d", 64),
+	}
+	m := &BaseManifest{
+		Schema:  1,
+		Version: "v2-abcdef012345",
+		Tier:    "full",
+		Packs: []BasePackEntry{
+			{ID: "base-zh", File: "base-zh.pack", Format: "mpy1", Bytes: 128, SHA256: strings.Repeat("a", 64)},
+			{ID: "base-en", File: "base-en.pack", Format: "mpy1", Bytes: 128, SHA256: strings.Repeat("b", 64)},
+			{ID: "assoc-zh", File: "assoc-zh.pack", Format: "mpa1", Bytes: 128, SHA256: strings.Repeat("c", 64)},
+		},
+		OptionalPacks: []BasePackEntry{lmEntry},
+	}
+	if err := ValidateBaseManifest(m); err != nil {
+		t.Fatalf("expected valid manifest with optional lm-zh, got %v", err)
+	}
+	norm := NormalizeBaseManifest(m)
+	gotOpt, ok := norm.OptionalEntry("lm-zh")
+	if !ok || gotOpt.Path != "/api/compute/ime/packs/lm-zh.pack" {
+		t.Fatalf("OptionalEntry(lm-zh) = %+v, %v", gotOpt, ok)
+	}
+	if _, ok := norm.OptionalEntry("missing"); ok {
+		t.Fatal("expected OptionalEntry(missing) to return false")
+	}
+	all := norm.AllEntries()
+	if len(all) != 4 || all[3].ID != "lm-zh" {
+		t.Fatalf("unexpected AllEntries: %+v", all)
+	}
+	if id, ok := BasePackIDByFile("lm-zh.pack"); !ok || id != "lm-zh" {
+		t.Fatalf("BasePackIDByFile(lm-zh.pack) = %q, %v", id, ok)
+	}
+
+	// Backward compatibility proof: an old v0.3.215-v0.3.220 3-pack parser ignores optional_packs.
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type legacyBaseManifest struct {
+		Schema  int             `json:"schema"`
+		Version string          `json:"version"`
+		Tier    string          `json:"tier,omitempty"`
+		Packs   []BasePackEntry `json:"packs"`
+	}
+	var legacy legacyBaseManifest
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		t.Fatalf("legacy parser failed to unmarshal manifest with optional_packs: %v", err)
+	}
+	if legacy.Schema != 1 || legacy.Version != norm.Version || len(legacy.Packs) != 3 {
+		t.Fatalf("legacy parser got unexpected result: %+v", legacy)
+	}
+	if legacy.Packs[0].ID != "base-zh" || legacy.Packs[1].ID != "base-en" || legacy.Packs[2].ID != "assoc-zh" {
+		t.Fatalf("legacy packs mismatch: %+v", legacy.Packs)
 	}
 }
 
@@ -161,6 +274,21 @@ func TestVerifyBasePackFile(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected valid assoc pack, got %v", err)
 	}
+
+	lmData, lmSum := makeFakePack(MLM1Magic, 128)
+	lmPath := filepath.Join(dir, "lm-zh.pack")
+	if err := os.WriteFile(lmPath, lmData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyBasePackFile(lmPath, BasePackEntry{
+		ID:     "lm-zh",
+		File:   "lm-zh.pack",
+		Format: "mlm1",
+		Bytes:  int64(len(lmData)),
+		SHA256: lmSum,
+	}); err != nil {
+		t.Fatalf("expected valid lm-zh pack, got %v", err)
+	}
 }
 
 func TestBuildBaseManifestFromDirDeterministicAndReuse(t *testing.T) {
@@ -220,5 +348,33 @@ func TestBuildBaseManifestFromDirDeterministicAndReuse(t *testing.T) {
 	}
 	if mRebuilt.Version == "v2-customreuse" || mRebuilt.Version == m1.Version {
 		t.Fatalf("expected recomputed version after tamper, got %q", mRebuilt.Version)
+	}
+
+	// Adding optional lm-zh.pack in dir2 must preserve the exact core Version
+	// while exposing lm-zh under OptionalPacks for tier="full", and omitting it for tier="seed".
+	lmData, lmSum := makeFakePack(MLM1Magic, 256)
+	if err := os.WriteFile(filepath.Join(dir2, "lm-zh.pack"), lmData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mFullWithLM, err := BuildBaseManifestFromDir(dir2, "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mFullWithLM.Version != m2.Version {
+		t.Fatalf("optional lm-zh must not change top-level Version: got %q, want %q", mFullWithLM.Version, m2.Version)
+	}
+	if len(mFullWithLM.Packs) != 3 {
+		t.Fatalf("expected 3 core packs, got %d", len(mFullWithLM.Packs))
+	}
+	lmEntry, ok := mFullWithLM.OptionalEntry("lm-zh")
+	if !ok || lmEntry.SHA256 != lmSum || lmEntry.Format != "mlm1" || lmEntry.Path != "/api/compute/ime/packs/lm-zh.pack" {
+		t.Fatalf("unexpected optional lm-zh entry: %+v (%v)", lmEntry, ok)
+	}
+	mSeedWithLM, err := BuildBaseManifestFromDir(dir2, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mSeedWithLM.OptionalPacks) != 0 {
+		t.Fatalf("seed tier must omit optional_packs, got %+v", mSeedWithLM.OptionalPacks)
 	}
 }

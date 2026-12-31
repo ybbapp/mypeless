@@ -36,16 +36,33 @@ var basePackSpecs = []basePackSpec{
 	{id: "assoc-zh", file: "assoc-zh.pack", format: "mpa1", magic: "MPA1", minHeader: 64, maxBytes: 16 << 20},
 }
 
+var optionalPackSpecs = []basePackSpec{
+	{id: "lm-zh", file: "lm-zh.pack", format: "mlm1", magic: MLM1Magic, minHeader: MLM1Header, maxBytes: MaxLM},
+}
+
 var basePackSpecByID = map[string]basePackSpec{
 	"base-zh":  basePackSpecs[0],
 	"base-en":  basePackSpecs[1],
 	"assoc-zh": basePackSpecs[2],
 }
 
+var optionalPackSpecByID = map[string]basePackSpec{
+	"lm-zh": optionalPackSpecs[0],
+}
+
 var basePackSpecByFile = map[string]basePackSpec{
 	"base-zh.pack":  basePackSpecs[0],
 	"base-en.pack":  basePackSpecs[1],
 	"assoc-zh.pack": basePackSpecs[2],
+	"lm-zh.pack":    optionalPackSpecs[0],
+}
+
+func anyPackSpecByID(id string) (basePackSpec, bool) {
+	if spec, ok := basePackSpecByID[id]; ok {
+		return spec, true
+	}
+	spec, ok := optionalPackSpecByID[id]
+	return spec, ok
 }
 
 // BasePackEntry describes a single immutable dictionary pack file in ime-base-manifest.json.
@@ -59,11 +76,39 @@ type BasePackEntry struct {
 }
 
 // BaseManifest describes the shared base dictionary pack bundle (schema = 1).
+// Packs always contains the 3 required core packs (base-zh, base-en, assoc-zh),
+// and Version is derived strictly from Packs for backward compatibility.
+// OptionalPacks holds optional sidecars such as lm-zh.
 type BaseManifest struct {
-	Schema  int             `json:"schema"`
-	Version string          `json:"version"`
-	Tier    string          `json:"tier,omitempty"`
-	Packs   []BasePackEntry `json:"packs"`
+	Schema        int             `json:"schema"`
+	Version       string          `json:"version"`
+	Tier          string          `json:"tier,omitempty"`
+	Packs         []BasePackEntry `json:"packs"`
+	OptionalPacks []BasePackEntry `json:"optional_packs,omitempty"`
+}
+
+// OptionalEntry returns the optional pack entry matching id, if present.
+func (m *BaseManifest) OptionalEntry(id string) (BasePackEntry, bool) {
+	if m == nil {
+		return BasePackEntry{}, false
+	}
+	for _, entry := range m.OptionalPacks {
+		if entry.ID == id {
+			return entry, true
+		}
+	}
+	return BasePackEntry{}, false
+}
+
+// AllEntries returns all core Packs followed by any OptionalPacks.
+func (m *BaseManifest) AllEntries() []BasePackEntry {
+	if m == nil {
+		return nil
+	}
+	out := make([]BasePackEntry, 0, len(m.Packs)+len(m.OptionalPacks))
+	out = append(out, m.Packs...)
+	out = append(out, m.OptionalPacks...)
+	return out
 }
 
 // BasePackIDByFile returns the canonical pack ID for an exact whitelisted pack filename.
@@ -95,6 +140,13 @@ func NormalizeBaseManifest(m *BaseManifest) *BaseManifest {
 		p.Path = BasePackPath(p.File)
 		out.Packs[i] = p
 	}
+	if len(m.OptionalPacks) > 0 {
+		out.OptionalPacks = make([]BasePackEntry, len(m.OptionalPacks))
+		for i, p := range m.OptionalPacks {
+			p.Path = BasePackPath(p.File)
+			out.OptionalPacks[i] = p
+		}
+	}
 	return out
 }
 
@@ -114,12 +166,7 @@ func validManifestVersion(v string) bool {
 	return true
 }
 
-// ValidateBasePackEntry validates a single entry against the strict pack whitelist and size limits.
-func ValidateBasePackEntry(entry BasePackEntry) error {
-	spec, ok := basePackSpecByID[entry.ID]
-	if !ok {
-		return fmt.Errorf("invalid base pack id %q", entry.ID)
-	}
+func validatePackEntryWithSpec(entry BasePackEntry, spec basePackSpec) error {
 	if hasPathTraversal(entry.File) || filepath.Base(entry.File) != entry.File || entry.File != spec.file {
 		return fmt.Errorf("invalid base pack file %q for %s", entry.File, entry.ID)
 	}
@@ -139,6 +186,24 @@ func ValidateBasePackEntry(entry BasePackEntry) error {
 		}
 	}
 	return nil
+}
+
+// ValidateBasePackEntry validates a single core entry against the strict pack whitelist and size limits.
+func ValidateBasePackEntry(entry BasePackEntry) error {
+	spec, ok := basePackSpecByID[entry.ID]
+	if !ok {
+		return fmt.Errorf("invalid base pack id %q", entry.ID)
+	}
+	return validatePackEntryWithSpec(entry, spec)
+}
+
+// ValidateOptionalPackEntry validates a single optional pack entry against the strict optional whitelist and size limits.
+func ValidateOptionalPackEntry(entry BasePackEntry) error {
+	spec, ok := optionalPackSpecByID[entry.ID]
+	if !ok {
+		return fmt.Errorf("invalid optional pack id %q", entry.ID)
+	}
+	return validatePackEntryWithSpec(entry, spec)
 }
 
 // ValidateBaseManifest validates schema, version, tier, whitelist membership, and absence of path traversal.
@@ -168,15 +233,29 @@ func ValidateBaseManifest(m *BaseManifest) error {
 		}
 		seen[entry.ID] = struct{}{}
 	}
+	seenOpt := make(map[string]struct{}, len(m.OptionalPacks))
+	for _, entry := range m.OptionalPacks {
+		if err := ValidateOptionalPackEntry(entry); err != nil {
+			return err
+		}
+		if _, dup := seenOpt[entry.ID]; dup {
+			return fmt.Errorf("duplicate optional pack id %q", entry.ID)
+		}
+		seenOpt[entry.ID] = struct{}{}
+	}
 	return nil
 }
 
 // VerifyBasePackFile streams the file in 64 KiB chunks to verify exact size, header magic, and SHA-256.
+// It supports both core base packs and whitelisted optional packs.
 func VerifyBasePackFile(path string, entry BasePackEntry) error {
-	if err := ValidateBasePackEntry(entry); err != nil {
+	spec, ok := anyPackSpecByID(entry.ID)
+	if !ok {
+		return fmt.Errorf("invalid base pack id %q", entry.ID)
+	}
+	if err := validatePackEntryWithSpec(entry, spec); err != nil {
 		return err
 	}
-	spec := basePackSpecByID[entry.ID]
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -279,10 +358,26 @@ func BuildBaseManifestFromDir(dir, tier string) (*BaseManifest, error) {
 	if existing, err := ReadBaseManifestFile(manifestPath); err == nil {
 		if existing.Tier == "" || existing.Tier == tier {
 			allOK := true
-			for _, entry := range existing.Packs {
+			for _, entry := range existing.AllEntries() {
 				if VerifyBasePackFile(filepath.Join(dir, entry.File), entry) != nil {
 					allOK = false
 					break
+				}
+			}
+			if allOK && tier == "seed" && len(existing.OptionalPacks) > 0 {
+				allOK = false
+			}
+			// If tier is full and a whitelisted optional pack exists on disk that is not
+			// yet recorded in the existing manifest, rebuild so it is discovered.
+			if allOK && tier == "full" {
+				for _, spec := range optionalPackSpecs {
+					if _, listed := existing.OptionalEntry(spec.id); listed {
+						continue
+					}
+					if info, statErr := os.Stat(filepath.Join(dir, spec.file)); statErr == nil && info.Mode().IsRegular() {
+						allOK = false
+						break
+					}
 				}
 			}
 			if allOK {
@@ -292,57 +387,80 @@ func BuildBaseManifestFromDir(dir, tier string) (*BaseManifest, error) {
 		}
 	}
 
-	entries := make([]BasePackEntry, 0, len(basePackSpecs))
-	combined := sha256.New()
-	for _, spec := range basePackSpecs {
+	inspectPack := func(spec basePackSpec) (BasePackEntry, error) {
 		filePath := filepath.Join(dir, spec.file)
 		f, err := os.Open(filePath)
 		if err != nil {
-			return nil, err
+			return BasePackEntry{}, err
 		}
 		info, statErr := f.Stat()
 		if statErr != nil {
 			_ = f.Close()
-			return nil, statErr
+			return BasePackEntry{}, statErr
 		}
 		if !info.Mode().IsRegular() {
 			_ = f.Close()
-			return nil, fmt.Errorf("base pack %s is not a regular file", spec.id)
+			return BasePackEntry{}, fmt.Errorf("base pack %s is not a regular file", spec.id)
 		}
 		if info.Size() < spec.minHeader || info.Size() > spec.maxBytes {
 			_ = f.Close()
-			return nil, fmt.Errorf("invalid base pack size %d for %s", info.Size(), spec.id)
+			return BasePackEntry{}, fmt.Errorf("invalid base pack size %d for %s", info.Size(), spec.id)
 		}
 		size, magic, fileSHA, hashErr := hashBasePackStream(f, spec.maxBytes)
 		_ = f.Close()
 		if hashErr != nil {
-			return nil, hashErr
+			return BasePackEntry{}, hashErr
 		}
 		if size != info.Size() {
-			return nil, fmt.Errorf("base pack %s size changed during read", spec.id)
+			return BasePackEntry{}, fmt.Errorf("base pack %s size changed during read", spec.id)
 		}
 		if size < spec.minHeader || size > spec.maxBytes {
-			return nil, fmt.Errorf("invalid base pack size %d for %s", size, spec.id)
+			return BasePackEntry{}, fmt.Errorf("invalid base pack size %d for %s", size, spec.id)
 		}
 		if magic != spec.magic {
-			return nil, fmt.Errorf("base pack %s magic mismatch: got %q, want %q", spec.id, magic, spec.magic)
+			return BasePackEntry{}, fmt.Errorf("base pack %s magic mismatch: got %q, want %q", spec.id, magic, spec.magic)
 		}
-		entries = append(entries, BasePackEntry{
+		return BasePackEntry{
 			ID:     spec.id,
 			File:   spec.file,
 			Format: spec.format,
 			Bytes:  size,
 			SHA256: fileSHA,
 			Path:   BasePackPath(spec.file),
-		})
-		_, _ = io.WriteString(combined, spec.id+"\x00"+strconv.FormatInt(size, 10)+"\x00"+fileSHA+"\n")
+		}, nil
+	}
+
+	entries := make([]BasePackEntry, 0, len(basePackSpecs))
+	combined := sha256.New()
+	for _, spec := range basePackSpecs {
+		entry, err := inspectPack(spec)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+		_, _ = io.WriteString(combined, entry.ID+"\x00"+strconv.FormatInt(entry.Bytes, 10)+"\x00"+entry.SHA256+"\n")
+	}
+
+	var optionalEntries []BasePackEntry
+	if tier == "full" {
+		for _, spec := range optionalPackSpecs {
+			entry, err := inspectPack(spec)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, err
+			}
+			optionalEntries = append(optionalEntries, entry)
+		}
 	}
 
 	combinedHex := hex.EncodeToString(combined.Sum(nil))
 	return &BaseManifest{
-		Schema:  BaseManifestSchema,
-		Version: "v2-" + combinedHex[:12],
-		Tier:    tier,
-		Packs:   entries,
+		Schema:        BaseManifestSchema,
+		Version:       "v2-" + combinedHex[:12],
+		Tier:          tier,
+		Packs:         entries,
+		OptionalPacks: optionalEntries,
 	}, nil
 }

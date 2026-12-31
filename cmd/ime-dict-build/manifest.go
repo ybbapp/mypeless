@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
 const (
@@ -38,10 +40,11 @@ type imeBasePackSpec struct {
 }
 
 type imeBaseManifest struct {
-	Schema  int               `json:"schema"`
-	Version string            `json:"version"`
-	Tier    string            `json:"tier"`
-	Packs   []imeBasePackSpec `json:"packs"`
+	Schema        int               `json:"schema"`
+	Version       string            `json:"version"`
+	Tier          string            `json:"tier"`
+	Packs         []imeBasePackSpec `json:"packs"`
+	OptionalPacks []imeBasePackSpec `json:"optional_packs,omitempty"`
 }
 
 var basePackCatalog = []struct {
@@ -53,6 +56,16 @@ var basePackCatalog = []struct {
 	{id: "base-zh", file: "base-zh.pack", format: "mpy1", magic: "MPY1"},
 	{id: "base-en", file: "base-en.pack", format: "mpy1", magic: "MPY1"},
 	{id: "assoc-zh", file: "assoc-zh.pack", format: "mpa1", magic: "MPA1"},
+}
+
+var optionalPackCatalog = []struct {
+	id        string
+	file      string
+	format    string
+	magic     string
+	minHeader int
+}{
+	{id: "lm-zh", file: "lm-zh.pack", format: "mlm1", magic: imepack.MLM1Magic, minHeader: imepack.MLM1Header},
 }
 
 func validateProfile(profile string) error {
@@ -92,12 +105,33 @@ func buildIMEBaseManifest(tier string, files map[string][]byte) (imeBaseManifest
 	if len(packs) == 0 {
 		return imeBaseManifest{}, fmt.Errorf("no base packs present for %s", imeBaseManifestFile)
 	}
+	var optionalPacks []imeBasePackSpec
+	if tier == profileFull {
+		for _, spec := range optionalPackCatalog {
+			data, ok := files[spec.file]
+			if !ok || len(data) == 0 {
+				continue
+			}
+			if len(data) < spec.minHeader || string(data[:4]) != spec.magic {
+				return imeBaseManifest{}, fmt.Errorf("%s: invalid magic (expected %s)", spec.file, spec.magic)
+			}
+			optionalPacks = append(optionalPacks, imeBasePackSpec{
+				ID:     spec.id,
+				File:   spec.file,
+				Format: spec.format,
+				Bytes:  len(data),
+				SHA256: digest(data),
+				Path:   imeBasePackPathPrefix + spec.file,
+			})
+		}
+	}
 	combined := digest([]byte(hashJoin.String()))
 	return imeBaseManifest{
-		Schema:  imeBaseManifestSchema,
-		Version: "v2-" + combined[:12],
-		Tier:    tier,
-		Packs:   packs,
+		Schema:        imeBaseManifestSchema,
+		Version:       "v2-" + combined[:12],
+		Tier:          tier,
+		Packs:         packs,
+		OptionalPacks: optionalPacks,
 	}, nil
 }
 
@@ -128,6 +162,15 @@ func verifyIMEBaseManifest(data []byte, wantTier string, files map[string][]byte
 	}
 	if !bytes.Equal(bytes.TrimSpace(data), wantRaw) {
 		return fmt.Errorf("%s mismatch against expected %s manifest", imeBaseManifestFile, wantTier)
+	}
+	if len(want.Packs) == len(basePackCatalog) {
+		var shared imepack.BaseManifest
+		if err := json.Unmarshal(data, &shared); err != nil {
+			return fmt.Errorf("parse %s as BaseManifest: %w", imeBaseManifestFile, err)
+		}
+		if err := imepack.ValidateBaseManifest(&shared); err != nil {
+			return fmt.Errorf("validate %s: %w", imeBaseManifestFile, err)
+		}
 	}
 	return nil
 }
