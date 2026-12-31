@@ -1,0 +1,8 @@
+万象语法模型数据 (wanxiang-lts-zh-hans.gram) © amzxyz and rime-wanxiang-data contributors
+https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+Mypeless reads wanxiang-lts-zh-hans.gram via pure-Go Rime::Grammar/1.0 Darts-clone
+reader, statistically calibrates overlapping collocation scores to log10 probability
+scale against libime-lm, and distills modern Chinese collocations into the independent
+MLM1 language model sidecar (lm-zh.pack). Omit with --no-wanxiang-gram or
+IME_NO_WANXIANG_GRAM=1. See lock.json.

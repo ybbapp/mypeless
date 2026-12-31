@@ -100,7 +100,11 @@ release: ## Build and publish GitHub Release (macOS + Windows + optional Android
 IME_DIST_DEFAULT := $(HOME)/Library/Caches/mypeless/ime/v2
 IME_SEED_DIST_DEFAULT := $(if $(IME_DIST),$(IME_DIST),$(IME_DIST_DEFAULT))/seed
 IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
-	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
+	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) \
+	$(if $(filter 1 true,$(IME_NO_LM)),--no-lm) \
+	$(if $(IME_WANXIANG_GRAM),--wanxiang-gram "$(IME_WANXIANG_GRAM)") \
+	$(if $(filter 1 true,$(IME_NO_WANXIANG_GRAM)),--no-wanxiang-gram) \
+	$(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
 	$(if $(IME_INPUT),--input "$(IME_INPUT)") $(if $(IME_DIST),--out "$(IME_DIST)")
 IME_SEED_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
 	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
