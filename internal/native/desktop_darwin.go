@@ -157,6 +157,7 @@ type macDesktop struct {
 	appSwitch      *appSwitcher
 	board          sync.Mutex
 	screenLockedFn func() bool
+	secureInputFn  func() bool
 }
 
 func newDesktop() (desktop, error) {
