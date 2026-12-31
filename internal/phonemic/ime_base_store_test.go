@@ -499,3 +499,226 @@ func TestIMEBasePackStorePrimaryFallbackAndPeriodicRefresh(t *testing.T) {
 		t.Fatal("expected startup periodic 24h refresh to query cloud when lastCheck > 24h old")
 	}
 }
+
+func TestIMEBasePackStoreParallelDownloadFourPacks(t *testing.T) {
+	files, wantManifest, rawManifest := makeTestBundleWithLM(t, "v2-parallel0001", 4096, 2048, 1024, 4096)
+	const perPackDelay = 150 * time.Millisecond
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var packHits atomic.Int32
+
+	updateMax := func(cur int32) {
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev {
+				return
+			}
+			if maxInFlight.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+imepack.BaseManifestFileName {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(rawManifest)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		packHits.Add(1)
+		cur := inFlight.Add(1)
+		updateMax(cur)
+		defer inFlight.Add(-1)
+
+		time.Sleep(perPackDelay)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	storeDir := filepath.Join(t.TempDir(), "store-parallel-4")
+	store := NewIMEBasePackStore(
+		WithIMEBaseStoreDir(storeDir),
+		WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+		WithIMEBaseRemoteURL(srv.URL),
+		WithIMEBaseBackoff(5*time.Millisecond),
+		WithIMEBaseCooldown(0),
+	)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if err := store.CheckForUpdatesNow(ctx); err != nil {
+		t.Fatalf("parallel CheckForUpdatesNow failed: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if packHits.Load() != 4 {
+		t.Fatalf("expected 4 pack downloads, got %d", packHits.Load())
+	}
+	if got := maxInFlight.Load(); got < 2 {
+		t.Fatalf("expected concurrent pack downloads (maxInFlight >= 2), got %d", got)
+	}
+	serialFloor := 4 * perPackDelay
+	if elapsed >= serialFloor {
+		t.Fatalf("expected parallel wall time < serial sum (%v), got %v (maxInFlight=%d)", serialFloor, elapsed, maxInFlight.Load())
+	}
+	t.Logf("Desktop 4-pack parallel sync: maxInFlight=%d elapsed=%v (serial sum >= %v)", maxInFlight.Load(), elapsed, serialFloor)
+
+	gotManifest, _, ok := store.Manifest()
+	if !ok || gotManifest.Version != wantManifest.Version || len(gotManifest.OptionalPacks) != 1 {
+		t.Fatalf("unexpected manifest after parallel sync: ok=%v got=%+v", ok, gotManifest)
+	}
+	for _, id := range []string{"base-zh", "base-en", "assoc-zh", "lm-zh"} {
+		p, e, ok := store.PackFile(id)
+		if !ok {
+			t.Fatalf("missing pack %s after parallel sync", id)
+		}
+		if err := imepack.VerifyBasePackFile(p, e); err != nil {
+			t.Fatalf("verify %s failed: %v", id, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, imepack.BaseManifestFileName)); err != nil {
+		t.Fatalf("expected manifest.json committed on disk: %v", err)
+	}
+}
+
+func TestIMEBasePackStoreParallelOptionalFailureIsolationAndCoreCancellation(t *testing.T) {
+	files, wantManifest, rawManifest := makeTestBundleWithLM(t, "v2-parallel0002", 2048, 1024, 512, 2048)
+
+	t.Run("optional failure does not block or cancel core 3 packs", func(t *testing.T) {
+		const coreDelay = 120 * time.Millisecond
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/"+imepack.BaseManifestFileName {
+				_, _ = w.Write(rawManifest)
+				return
+			}
+			if r.URL.Path == "/lm-zh.pack" {
+				http.Error(w, "optional unavailable", http.StatusInternalServerError)
+				return
+			}
+			name := strings.TrimPrefix(r.URL.Path, "/")
+			data, ok := files[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			time.Sleep(coreDelay)
+			_, _ = w.Write(data)
+		}))
+		defer srv.Close()
+
+		storeDir := filepath.Join(t.TempDir(), "store-opt-fail")
+		store := NewIMEBasePackStore(
+			WithIMEBaseStoreDir(storeDir),
+			WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+			WithIMEBaseRemoteURL(srv.URL),
+		)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if err := store.CheckForUpdatesNow(ctx); err != nil {
+			t.Fatalf("expected core 3 packs to commit despite optional lm-zh failure: %v", err)
+		}
+		if maxInFlight.Load() < 2 {
+			t.Fatalf("expected core packs to download concurrently, maxInFlight=%d", maxInFlight.Load())
+		}
+		got, _, ready := store.Manifest()
+		if !ready || got.Version != wantManifest.Version || len(got.Packs) != 3 || len(got.OptionalPacks) != 0 {
+			t.Fatalf("unexpected manifest: ready=%v got=%+v", ready, got)
+		}
+		if _, _, ok := store.PackFile("lm-zh"); ok {
+			t.Fatal("failed optional lm-zh must not be reported ready")
+		}
+	})
+
+	t.Run("core failure cancels sibling downloads and never commits manifest", func(t *testing.T) {
+		var siblingCancelled atomic.Int32
+		siblingsStarted := make(chan struct{}, 3)
+		siblingDone := make(chan struct{}, 3)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/"+imepack.BaseManifestFileName {
+				_, _ = w.Write(rawManifest)
+				return
+			}
+			if r.URL.Path == "/base-zh.pack" {
+				// Wait until at least one sibling request is actually in-flight, then fail base-zh.
+				select {
+				case <-siblingsStarted:
+				case <-time.After(500 * time.Millisecond):
+				}
+				http.Error(w, "core pack failure", http.StatusInternalServerError)
+				return
+			}
+			select {
+			case siblingsStarted <- struct{}{}:
+			default:
+			}
+			defer func() {
+				select {
+				case siblingDone <- struct{}{}:
+				default:
+				}
+			}()
+			select {
+			case <-r.Context().Done():
+				siblingCancelled.Add(1)
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		storeDir := filepath.Join(t.TempDir(), "store-core-fail")
+		store := NewIMEBasePackStore(
+			WithIMEBaseStoreDir(storeDir),
+			WithIMEBaseLocalDirs([]string{filepath.Join(t.TempDir(), "missing")}),
+			WithIMEBaseRemoteURL(srv.URL),
+		)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		err := store.CheckForUpdatesNow(ctx)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected CheckForUpdatesNow to fail when required base-zh fails")
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Fatalf("expected sibling downloads to cancel promptly, took %v", elapsed)
+		}
+		// Wait briefly for the server handler goroutine to observe TCP close / r.Context().Done().
+		select {
+		case <-siblingDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		if siblingCancelled.Load() < 1 {
+			t.Fatalf("expected at least 1 sibling download cancelled, got %d", siblingCancelled.Load())
+		}
+		if _, _, ready := store.Manifest(); ready {
+			t.Fatal("store must not become ready on core pack failure")
+		}
+		if _, statErr := os.Stat(filepath.Join(storeDir, imepack.BaseManifestFileName)); !os.IsNotExist(statErr) {
+			t.Fatalf("manifest.json must not be committed when a core pack fails, err=%v", statErr)
+		}
+	})
+}

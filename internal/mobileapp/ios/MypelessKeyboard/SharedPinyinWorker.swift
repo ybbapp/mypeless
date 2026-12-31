@@ -157,6 +157,7 @@ private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate {
     private var receivedBytes = 0
     private var removePartOnError = false
     private var finished = false
+    private var cancelled = false
     private var continuation: CheckedContinuation<Void, Error>?
     private var task: URLSessionDataTask?
     private var session: URLSession?
@@ -172,11 +173,12 @@ private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate {
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                if Task.isCancelled {
+                lock.lock()
+                if cancelled || Task.isCancelled {
+                    lock.unlock()
                     cont.resume(throwing: URLError(.cancelled))
                     return
                 }
-                lock.lock()
                 continuation = cont
                 let urlSession = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
                 session = urlSession
@@ -187,6 +189,7 @@ private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate {
             }
         } onCancel: {
             lock.lock()
+            cancelled = true
             let activeTask = task
             lock.unlock()
             activeTask?.cancel()
@@ -344,6 +347,7 @@ actor ExternalPackLoader {
     private static let baseManifestTimeout: TimeInterval = 5
     private static let basePackRequestTimeout: TimeInterval = 30
     private static let basePackResourceTimeout: TimeInterval = 180
+    private static let basePackMaxConcurrentDownloads = 4
 
     private let storeFactory: () -> IMEPackStore?
     private var personalStamp: String = ""
@@ -777,7 +781,7 @@ actor ExternalPackLoader {
         return URL(string: baseURL + "ime-base-manifest.json")
     }
 
-    private func makePackURL(entry: BasePackEntry, baseURL: String?, lanHost: LANHostInfo?) -> URL? {
+    private static func makePackURL(entry: BasePackEntry, baseURL: String?, lanHost: LANHostInfo?) -> URL? {
         if let lanHost {
             var comps = URLComponents()
             comps.scheme = "http"
@@ -788,6 +792,103 @@ actor ExternalPackLoader {
         }
         guard let baseURL else { return nil }
         return URL(string: baseURL + entry.file)
+    }
+
+    private struct PackDownloadJob {
+        let entry: BasePackEntry
+        let isOptional: Bool
+    }
+
+    private struct PackDownloadResult {
+        let entry: BasePackEntry
+        let isOptional: Bool
+        let result: Result<Void, Error>
+    }
+
+    private static func makePackSessionConfiguration(allowExpensive: Bool) -> URLSessionConfiguration {
+        let packConfig = URLSessionConfiguration.ephemeral
+        packConfig.timeoutIntervalForRequest = Self.basePackRequestTimeout
+        packConfig.timeoutIntervalForResource = Self.basePackResourceTimeout
+        packConfig.allowsExpensiveNetworkAccess = allowExpensive
+        packConfig.allowsConstrainedNetworkAccess = allowExpensive
+        return packConfig
+    }
+
+    // Off-actor streaming download + 64 KiB SHA-256 verification + atomic fsync/rename into
+    // a distinct `.part` file per entry.id so up to 4 packs download and verify concurrently.
+    private static func downloadAndCommitPack(
+        _ entry: BasePackEntry,
+        baseURL: String?,
+        lanHost: LANHostInfo?,
+        allowExpensive: Bool,
+        store: IMEPackStore
+    ) async -> Result<Void, Error> {
+        if Task.isCancelled {
+            return .failure(URLError(.cancelled))
+        }
+        guard let dir = store.baseDirectory else { return .failure(MPYError.unavailable) }
+        let existingURL = dir.appendingPathComponent(entry.file)
+        if (try? IMEPackStore.verifyPackFile(
+            at: existingURL,
+            expectedBytes: entry.bytes,
+            expectedSHA256: entry.sha256,
+            format: entry.format
+        )) != nil {
+            return .success(())
+        }
+        guard let partURL = store.basePackPartURL(for: entry),
+              let packURL = makePackURL(entry: entry, baseURL: baseURL, lanHost: lanHost) else {
+            return .failure(MPYError.unavailable)
+        }
+
+        var resumeOffset = 0
+        var st = stat()
+        if lstat(partURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+            let currentSize = Int(st.st_size)
+            if currentSize == entry.bytes {
+                if (try? store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)) != nil {
+                    return .success(())
+                }
+                try? FileManager.default.removeItem(at: partURL)
+            } else if currentSize > 0 && currentSize < entry.bytes {
+                resumeOffset = currentSize
+            } else {
+                try? FileManager.default.removeItem(at: partURL)
+            }
+        }
+
+        var req = URLRequest(url: packURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.basePackRequestTimeout)
+        if let lanHost {
+            req.setValue("Bearer " + lanHost.token, forHTTPHeaderField: "Authorization")
+            if let deviceID = lanHost.deviceID {
+                req.setValue(deviceID, forHTTPHeaderField: "X-Mypeless-Device-ID")
+            }
+        }
+        if resumeOffset > 0 {
+            req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+        }
+
+        let downloader = StreamingFileDownloader(
+            destination: partURL,
+            expectedBytes: entry.bytes,
+            resumeOffset: resumeOffset
+        )
+        let packConfig = makePackSessionConfiguration(allowExpensive: allowExpensive)
+        do {
+            try await downloader.download(request: req, configuration: packConfig)
+        } catch {
+            return .failure(error)
+        }
+        if Task.isCancelled {
+            return .failure(URLError(.cancelled))
+        }
+        do {
+            try store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)
+            return .success(())
+        } catch {
+            try? FileManager.default.removeItem(at: partURL)
+            return .failure(error)
+        }
     }
 
     private func syncBasePacksFromSource(
@@ -844,113 +945,102 @@ actor ExternalPackLoader {
             return .upToDate
         }
 
-        let packConfig = URLSessionConfiguration.ephemeral
-        packConfig.timeoutIntervalForRequest = Self.basePackRequestTimeout
-        packConfig.timeoutIntervalForResource = Self.basePackResourceTimeout
-        packConfig.allowsExpensiveNetworkAccess = allowExpensive
-        packConfig.allowsConstrainedNetworkAccess = allowExpensive
+        _ = try? store.ensureBaseDirectory()
 
-        func downloadAndCommit(_ entry: BasePackEntry) async -> Result<Void, Error> {
-            guard let dir = store.baseDirectory else { return .failure(MPYError.unavailable) }
-            let existingURL = dir.appendingPathComponent(entry.file)
-            if (try? IMEPackStore.verifyPackFile(
-                at: existingURL,
-                expectedBytes: entry.bytes,
-                expectedSHA256: entry.sha256,
-                format: entry.format
-            )) != nil {
-                return .success(())
-            }
-            guard let partURL = store.basePackPartURL(for: entry),
-                  let packURL = makePackURL(entry: entry, baseURL: baseURL, lanHost: lanHost) else {
-                return .failure(MPYError.unavailable)
-            }
-
-            var resumeOffset = 0
-            var st = stat()
-            if lstat(partURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
-                let currentSize = Int(st.st_size)
-                if currentSize == entry.bytes {
-                    if (try? store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)) != nil {
-                        return .success(())
-                    }
-                    try? FileManager.default.removeItem(at: partURL)
-                } else if currentSize > 0 && currentSize < entry.bytes {
-                    resumeOffset = currentSize
-                } else {
-                    try? FileManager.default.removeItem(at: partURL)
-                }
-            }
-
-            var req = URLRequest(url: packURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.basePackRequestTimeout)
-            if let lanHost {
-                req.setValue("Bearer " + lanHost.token, forHTTPHeaderField: "Authorization")
-                if let deviceID = lanHost.deviceID {
-                    req.setValue(deviceID, forHTTPHeaderField: "X-Mypeless-Device-ID")
-                }
-            }
-            if resumeOffset > 0 {
-                req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
-            }
-
-            let downloader = StreamingFileDownloader(
-                destination: partURL,
-                expectedBytes: entry.bytes,
-                resumeOffset: resumeOffset
-            )
-            do {
-                try await downloader.download(request: req, configuration: packConfig)
-            } catch {
-                return .failure(error)
-            }
-            do {
-                try store.commitBasePackFile(id: entry.id, tempFileURL: partURL, entry: entry)
-                return .success(())
-            } catch {
-                try? FileManager.default.removeItem(at: partURL)
-                return .failure(error)
-            }
-        }
-
-        // Step 1: Sync all 3 core packs strictly; failure aborts before committing manifest.
+        // Build the wave of needed required core packs + optional packs (up to 4 concurrent).
+        var jobs = [PackDownloadJob]()
         if !coreUpToDate {
             for entry in remote.packs {
-                if Task.isCancelled { return .cancelled }
-                switch await downloadAndCommit(entry) {
-                case .success:
-                    continue
-                case .failure(let error):
-                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                        return .cancelled
+                jobs.append(PackDownloadJob(entry: entry, isOptional: false))
+            }
+        }
+        var succeededOptionalIDs = Set<String>()
+        for entry in remoteOptionals {
+            let alreadyInstalled = installed?.optionalEntry(id: entry.id)?.sha256 == entry.sha256 &&
+                store.installedOptionalPackURL(id: entry.id) != nil
+            if alreadyInstalled {
+                succeededOptionalIDs.insert(entry.id)
+            } else {
+                jobs.append(PackDownloadJob(entry: entry, isOptional: true))
+            }
+        }
+
+        var firstCoreError: Error?
+        var optionalChanged = false
+        var optionalErrorCode: String?
+
+        await withTaskGroup(of: PackDownloadResult.self) { group in
+            let maxConcurrent = min(Self.basePackMaxConcurrentDownloads, jobs.count)
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard nextIndex < jobs.count, firstCoreError == nil, !Task.isCancelled else { return }
+                let job = jobs[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let result = await Self.downloadAndCommitPack(
+                        job.entry,
+                        baseURL: baseURL,
+                        lanHost: lanHost,
+                        allowExpensive: allowExpensive,
+                        store: store
+                    )
+                    return PackDownloadResult(entry: job.entry, isOptional: job.isOptional, result: result)
+                }
+            }
+
+            for _ in 0..<maxConcurrent {
+                enqueueNext()
+            }
+
+            while let item = await group.next() {
+                if !item.isOptional {
+                    switch item.result {
+                    case .success:
+                        enqueueNext()
+                    case .failure(let error):
+                        // Required core pack failure cancels all sibling downloads immediately.
+                        if firstCoreError == nil {
+                            firstCoreError = error
+                        }
+                        group.cancelAll()
                     }
-                    return .failed(Self.mapSyncError(error, allowExpensive: allowExpensive))
+                } else {
+                    switch item.result {
+                    case .success:
+                        succeededOptionalIDs.insert(item.entry.id)
+                        if installed?.optionalEntry(id: item.entry.id)?.sha256 != item.entry.sha256 {
+                            optionalChanged = true
+                        }
+                    case .failure(let error):
+                        // Optional pack failure is isolated & non-fatal; never cancel core packs.
+                        if !Task.isCancelled && (error as? URLError)?.code != .cancelled {
+                            optionalErrorCode = Self.mapSyncError(error, allowExpensive: allowExpensive)
+                        }
+                    }
+                    enqueueNext()
                 }
             }
         }
 
-        // Step 2: Sync optional packs (e.g. lm-zh.pack) best-effort.
-        // If lm-zh fails, the 3 core packs STILL commit cleanly!
+        if Task.isCancelled {
+            return .cancelled
+        }
+        if let coreError = firstCoreError {
+            if (coreError as? URLError)?.code == .cancelled {
+                return .cancelled
+            }
+            return .failed(Self.mapSyncError(coreError, allowExpensive: allowExpensive))
+        }
+
+        // Preserve manifest order for optional packs (falling back to previously verified optional on failure).
         var committedOptionals = [BasePackEntry]()
-        var optionalChanged = false
-        var optionalErrorCode: String?
         for entry in remoteOptionals {
-            if Task.isCancelled { return .cancelled }
-            switch await downloadAndCommit(entry) {
-            case .success:
+            if succeededOptionalIDs.contains(entry.id) {
                 committedOptionals.append(entry)
-                if installed?.optionalEntry(id: entry.id)?.sha256 != entry.sha256 {
-                    optionalChanged = true
-                }
-            case .failure(let error):
-                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                    return .cancelled
-                }
-                optionalErrorCode = Self.mapSyncError(error, allowExpensive: allowExpensive)
-                // Preserve previously verified optional entry if still intact on disk.
-                if let prevOpt = installed?.optionalEntry(id: entry.id),
-                   store.installedOptionalPackURL(id: prevOpt.id) != nil {
-                    committedOptionals.append(prevOpt)
-                }
+            } else if let prevOpt = installed?.optionalEntry(id: entry.id),
+                      store.installedOptionalPackURL(id: prevOpt.id) != nil {
+                committedOptionals.append(prevOpt)
             }
         }
 
