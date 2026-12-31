@@ -77,6 +77,7 @@ type preferences struct {
 	FullscreenVirtualTrackpad bool    `json:"fullscreenVirtualTrackpad"`
 	Theme                     string  `json:"theme"`
 	KeyboardHeight            string  `json:"keyboardHeight,omitempty"`
+	AICandidateEnabled        bool    `json:"aiCandidateEnabled"`
 	PreferSystemKeyboard      bool    `json:"preferSystemKeyboard,omitempty"`
 	FullscreenMirrorHand      bool    `json:"fullscreenMirrorHand,omitempty"`
 	ScreenZoom                float64 `json:"screenZoom,omitempty"`
@@ -127,7 +128,7 @@ func screenQualityUIFor(a *app) *screenQualityUIState {
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{FullscreenVirtualTrackpad: true, Theme: "auto", KeyboardHeight: keyboardHeightStandard, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{FullscreenVirtualTrackpad: true, Theme: "auto", KeyboardHeight: keyboardHeightStandard, AICandidateEnabled: true, ScreenQuality: screenQualityAuto, ScreenTransport: screenTransportWebRTC, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		defaults.ScreenZoomVersion = currentScreenZoomVersion

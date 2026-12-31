@@ -35,6 +35,9 @@ func SupportedLanguages() []string {
 type app struct {
 	packJobs                               chan packJob
 	packStatus                             string
+	dictStatus                             imeDictStatus
+	dictStatusFn                           func(context.Context) (imeDictStatus, error)
+	dictSyncNowFn                          func(context.Context, map[string]any) (imeDictStatus, error)
 	handset                                *handsetMode
 	desktop                                desktopView
 	window                                 *mygo.Window
@@ -479,12 +482,15 @@ func Open() {
 		if json.Unmarshal(raw, &req) != nil || req.ID == "" {
 			return
 		}
-		if req.Op != "cancel" && remote.window != nil {
+		if shouldNoteVoiceActivityForProxyOp(req.Op) && remote.window != nil {
 			remote.window.Update(remote.noteVoiceActivity)
 		}
 		go remote.runComputeProxyRequest(context.Background(), req, func(payload map[string]any) {
 			_ = plugin.Call(context.Background(), "computeProxyResponse", payload, nil)
 		})
+	})
+	offDictStatus := plugin.On("imeDictStatus", func(raw []byte) {
+		remote.handleDictStatusEvent(raw)
 	})
 	offBuiltinKbdMetrics := plugin.On("builtinKeyboardMetrics", func(raw []byte) {
 		remote.handleBuiltinKeyboardMetrics(raw)
@@ -527,6 +533,7 @@ func Open() {
 		offBackground()
 		offLAN()
 		offComputeProxy()
+		offDictStatus()
 		offBuiltinKbdMetrics()
 		offBuiltinKbdEvent()
 		offAudio()
