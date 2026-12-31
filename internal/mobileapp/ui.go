@@ -5080,8 +5080,6 @@ func (a *app) remoteBuiltinKeyboardDeck(send func(), size ui.Reader[ui.Size], in
 					a.switchKeyboardSource(keyboardSourceSystem)
 				})
 				ui.Box().Style(s.Grow(1))
-				a.micButtons(dark)
-				ui.Box().Style(s.Width(4))
 				white := s.Hex("#FFFFFF")
 				ui.Box().Role(ui.RoleButton).Label(t("return")).OnClick(send).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
 					circle := ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}
