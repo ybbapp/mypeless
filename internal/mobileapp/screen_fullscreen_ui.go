@@ -841,40 +841,45 @@ func (a *app) ipadLandscapeKeyboardBar() {
 					}, 40, 40)
 				}
 			})
-			watch(a, func() voiceView { return a.voiceControls() }, func() {
-				st := a.voiceControls()
-				icon := "mic"
-				label := t("voice")
-				if st.recording || st.starting {
-					icon = "stop"
-					label = t("stop")
-				} else if st.skip {
-					icon = "skip"
-					label = t("skip")
+			ui.DynamicOn(a.activeKeyboardSource, func(source string) {
+				if source == keyboardSourceBuiltin {
+					return
 				}
-				btn := a.fullscreenDarkIconBtn(label, icon, func() {
-					a.lastActivity = ctx.Now()
-					switch {
-					case st.recording || st.starting:
-						a.stopVoice("stop")
-						if a.pad.haptic != nil {
-							a.pad.haptic.Light()
-						}
-					case st.skip:
-						a.pad.send(command{Type: "dictation", Action: "skip"})
-						if a.pad.haptic != nil {
-							a.pad.haptic.Light()
-						}
-					case !st.busy:
-						if a.muted {
-							a.setMuted(false)
-						}
-						a.startVoice()
+				watch(a, func() voiceView { return a.voiceControls() }, func() {
+					st := a.voiceControls()
+					icon := "mic"
+					label := t("voice")
+					if st.recording || st.starting {
+						icon = "stop"
+						label = t("stop")
+					} else if st.skip {
+						icon = "skip"
+						label = t("skip")
 					}
-				}, 42, 40)
-				if st.recording {
-					btn.Style(s.Background(s.Hex("#0D9488")), s.BorderWidth(0))
-				}
+					btn := a.fullscreenDarkIconBtn(label, icon, func() {
+						a.lastActivity = ctx.Now()
+						switch {
+						case st.recording || st.starting:
+							a.stopVoice("stop")
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						case st.skip:
+							a.pad.send(command{Type: "dictation", Action: "skip"})
+							if a.pad.haptic != nil {
+								a.pad.haptic.Light()
+							}
+						case !st.busy:
+							if a.muted {
+								a.setMuted(false)
+							}
+							a.startVoice()
+						}
+					}, 42, 40)
+					if st.recording {
+						btn.Style(s.Background(s.Hex("#0D9488")), s.BorderWidth(0))
+					}
+				})
 			})
 			ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnClick(send).Style(
 				s.Width(64), s.Height(42), s.NoShrink(true), s.Radius(14),

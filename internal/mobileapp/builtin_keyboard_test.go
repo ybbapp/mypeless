@@ -496,3 +496,225 @@ func TestBuiltinKeyboardPreeditCursorEventsAndReset(t *testing.T) {
 			a.builtinPreedit.Peek(), a.builtinPreeditCursorPeek())
 	}
 }
+
+func TestBuiltinKeyboardRemovesRedundantVoiceButton(t *testing.T) {
+	v, _ := renderWithBuiltinKeyboard(t, nil)
+	a := v.remote
+
+	v.click("展开键盘")
+	v.Frame()
+	if a.activeKeyboardSourcePeek() != keyboardSourceBuiltin {
+		t.Fatalf("expected builtin keyboard source, got %q", a.activeKeyboardSourcePeek())
+	}
+	if _, found := v.Find("切换语音"); found {
+		t.Fatal("remoteBuiltinKeyboardDeck must not render redundant 切换语音 button")
+	}
+
+	v.click("切系统键盘")
+	v.Frame()
+	if a.activeKeyboardSourcePeek() != keyboardSourceSystem {
+		t.Fatalf("expected system keyboard source, got %q", a.activeKeyboardSourcePeek())
+	}
+	if _, found := v.Find("切换语音"); !found {
+		t.Fatal("remoteSystemKeyboardDeck must keep 切换语音 button")
+	}
+}
+
+func TestIPadLandscapeKeyboardBarVoiceButtonBySource(t *testing.T) {
+	v, _ := renderWithBuiltinKeyboard(t, nil)
+	v.Resize(1180, 820)
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":2560,"height":1600,"fps":60,"tier":4,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	v.click("展开键盘")
+	v.remote.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":196}`))
+	v.Frame()
+	if v.remote.activeKeyboardSourcePeek() != keyboardSourceBuiltin {
+		t.Fatalf("expected builtin keyboard source, got %q", v.remote.activeKeyboardSourcePeek())
+	}
+	v.bounds("iPad紧凑键盘控制条")
+	if _, found := v.Find("语音输入"); found {
+		t.Fatal("ipadLandscapeKeyboardBar must not render voice button in builtin keyboard mode")
+	}
+
+	v.click("切系统键盘")
+	v.Frame()
+	if v.remote.activeKeyboardSourcePeek() != keyboardSourceSystem {
+		t.Fatalf("expected system keyboard source, got %q", v.remote.activeKeyboardSourcePeek())
+	}
+	if _, found := v.Find("语音输入"); !found {
+		t.Fatal("ipadLandscapeKeyboardBar must retain voice button in system keyboard mode")
+	}
+}
+
+func TestBuiltinKeyboardVoiceStartEvent(t *testing.T) {
+	t.Run("connected idle hides keyboard and starts dictation", func(t *testing.T) {
+		v, calls := renderWithBuiltinKeyboard(t, nil)
+		a := v.remote
+
+		v.click("展开键盘")
+		a.handleBuiltinKeyboardMetrics([]byte(`{"visible":true,"height":292}`))
+		v.Frame()
+		beforeMsgs := len(v.messages)
+
+		a.handleBuiltinKeyboardEvent([]byte(`{"action":"voiceStart"}`))
+		v.Frame()
+
+		if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() || a.builtinKbdHeight.Peek() != 0 {
+			t.Fatalf("expected voice mode with hidden builtin keyboard: mode=%s open=%v h=%v",
+				a.composerModeValue(), a.keyboardOpen.Peek(), a.builtinKbdHeight.Peek())
+		}
+		if (*calls)[len(*calls)-1].method != "hideBuiltinKeyboard" {
+			t.Fatalf("expected hideBuiltinKeyboard call, got %+v", *calls)
+		}
+		gotStart := false
+		for _, m := range v.messages[beforeMsgs:] {
+			if m.Type == "dictation" && m.Action == "start" {
+				gotStart = true
+			}
+		}
+		if !gotStart {
+			t.Fatalf("expected dictation start command, got %+v", v.messages[beforeMsgs:])
+		}
+	})
+
+	t.Run("muted connected unmutes and starts dictation", func(t *testing.T) {
+		v, _ := renderWithBuiltinKeyboard(t, nil)
+		a := v.remote
+		a.muted = true
+
+		v.click("展开键盘")
+		v.Frame()
+		beforeMsgs := len(v.messages)
+
+		a.handleBuiltinKeyboardEvent([]byte(`{"action":"voiceStart"}`))
+		v.Frame()
+
+		if a.muted {
+			t.Fatal("expected voiceStart to unmute when connected and idle")
+		}
+		if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() {
+			t.Fatalf("expected voice mode: mode=%s open=%v", a.composerModeValue(), a.keyboardOpen.Peek())
+		}
+		gotUnmute := false
+		gotStart := false
+		for _, m := range v.messages[beforeMsgs:] {
+			if m.Type == "mute-state" && m.Muted != nil && !*m.Muted {
+				gotUnmute = true
+			}
+			if m.Type == "dictation" && m.Action == "start" {
+				gotStart = true
+			}
+		}
+		if !gotUnmute || !gotStart {
+			t.Fatalf("expected unmute + dictation start, got %+v", v.messages[beforeMsgs:])
+		}
+	})
+
+	t.Run("disconnected hides keyboard without sending commands", func(t *testing.T) {
+		v, calls := renderWithBuiltinKeyboard(t, nil)
+		a := v.remote
+
+		v.click("展开键盘")
+		v.Frame()
+		a.connected = false
+		beforeMsgs := len(v.messages)
+
+		a.handleBuiltinKeyboardEvent([]byte(`{"action":"voiceStart"}`))
+		v.Frame()
+
+		if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() {
+			t.Fatalf("expected voice mode while disconnected: mode=%s open=%v", a.composerModeValue(), a.keyboardOpen.Peek())
+		}
+		if (*calls)[len(*calls)-1].method != "hideBuiltinKeyboard" {
+			t.Fatalf("expected hideBuiltinKeyboard call, got %+v", *calls)
+		}
+		if len(v.messages) != beforeMsgs {
+			t.Fatalf("expected no commands when disconnected, got %+v", v.messages[beforeMsgs:])
+		}
+	})
+
+	t.Run("already busy hides keyboard without re-starting dictation", func(t *testing.T) {
+		v, _ := renderWithBuiltinKeyboard(t, nil)
+		a := v.remote
+
+		v.click("展开键盘")
+		v.Frame()
+		a.caption.Phase = "transcribing"
+		beforeMsgs := len(v.messages)
+
+		a.handleBuiltinKeyboardEvent([]byte(`{"action":"voiceStart"}`))
+		v.Frame()
+
+		if a.composerModeValue() != "voice" || a.keyboardOpen.Peek() {
+			t.Fatalf("expected voice mode: mode=%s open=%v", a.composerModeValue(), a.keyboardOpen.Peek())
+		}
+		if len(v.messages) != beforeMsgs {
+			t.Fatalf("expected no dictation start while busy, got %+v", v.messages[beforeMsgs:])
+		}
+	})
+}
+
+func TestBuiltinKeyboardPasteEvent(t *testing.T) {
+	v, calls := renderWithBuiltinKeyboard(t, nil)
+	a := v.remote
+
+	v.click("展开键盘")
+	v.Frame()
+
+	// Empty paste is a safe no-op and preserves preedit.
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"preedit","text":"ni"}`))
+	beforeEmpty := len(v.messages)
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"paste","text":""}`))
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"paste"}`))
+	if len(v.messages) != beforeEmpty || a.builtinPreedit.Peek() != "ni" {
+		t.Fatalf("expected empty paste to be no-op, msgs=%+v preedit=%q", v.messages[beforeEmpty:], a.builtinPreedit.Peek())
+	}
+
+	// Direct paste clears preedit, sends text, updates return key to 发送.
+	beforeCalls := len(*calls)
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"paste","text":"剪贴板内容"}`))
+	if a.builtinPreedit.Peek() != "" || a.builtinLastSent.Peek() != "剪贴板内容" {
+		t.Fatalf("expected preedit cleared and lastSent updated, preedit=%q lastSent=%q",
+			a.builtinPreedit.Peek(), a.builtinLastSent.Peek())
+	}
+	if got := v.last(); got.Type != "text" || got.Text != "剪贴板内容" {
+		t.Fatalf("expected direct text command from paste, got %+v", got)
+	}
+	if len(*calls) <= beforeCalls || (*calls)[len(*calls)-1].method != "updateBuiltinKeyboard" {
+		t.Fatalf("expected updateBuiltinKeyboard after first direct paste, got %+v", *calls)
+	}
+
+	// Armed modifier + single ASCII paste inserts literal text instead of shortcut.
+	v.click("⌘")
+	beforeModPaste := len(v.messages)
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"paste","text":"k"}`))
+	if got := v.messages[beforeModPaste]; got.Type != "text" || got.Text != "k" {
+		t.Fatalf("expected paste to send literal text even with armed modifier, got %+v", got)
+	}
+
+	// Mirror mode paste inserts into mirrored buffer instead of sending raw text.
+	a.receiveInputMirrorState(&domain.InputMirrorSnapshot{
+		Active:   true,
+		Editable: true,
+		AppName:  "Notes",
+		BundleID: "com.apple.Notes",
+		Text:     "Hi ",
+		SelStart: 3,
+		SelEnd:   3,
+		Revision: 1,
+	})
+	beforeMirror := len(v.messages)
+	a.handleBuiltinKeyboardEvent([]byte(`{"action":"paste","text":"世界"}`))
+	if a.text.Peek() != "Hi 世界" {
+		t.Fatalf("expected mirrored text 'Hi 世界', got %q", a.text.Peek())
+	}
+	for _, m := range v.messages[beforeMirror:] {
+		if m.Type == "text" {
+			t.Fatalf("mirror paste must not send raw text command, got %+v", m)
+		}
+	}
+}

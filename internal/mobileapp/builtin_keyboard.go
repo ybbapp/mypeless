@@ -525,6 +525,42 @@ func (a *app) handleBuiltinKeyboardEvent(raw []byte) {
 	case "hide":
 		a.dismissKeyboard()
 		return
+	case "voiceStart":
+		a.setComposerMode("voice", false)
+		if a.connected && !a.reconnecting {
+			state := a.voiceControls()
+			if !state.recording && !state.starting && !state.busy {
+				if a.muted {
+					a.setMuted(false)
+				}
+				a.startVoice()
+			}
+		}
+		return
+	case "paste":
+		text := strings.ReplaceAll(ev.Text, "\x00", "")
+		if text == "" {
+			return
+		}
+		a.clearSecureFieldSubmit()
+		if (a.builtinPreedit != nil && a.builtinPreedit.Peek() != "") || a.builtinPreeditCursorPeek() != -1 {
+			a.setBuiltinPreedit("", -1)
+		}
+		if a.isMirrorEditing() {
+			a.builtinMirrorInsert(text)
+			return
+		}
+		if a.sendDirectTextChunks(text) {
+			wasEmpty := a.builtinLastSent == nil || a.builtinLastSent.Peek() == ""
+			a.setBuiltinLastSent(text)
+			if wasEmpty && a.builtinLastSent != nil && a.builtinLastSent.Peek() != "" {
+				a.syncBuiltinKeyboardState()
+			}
+			if a.pad.haptic != nil {
+				a.pad.haptic.Success()
+			}
+		}
+		return
 	case "preedit":
 		cursor := -1
 		if ev.Text != "" {
