@@ -831,12 +831,16 @@ enum ContextAssociationSpec {
 
 enum TypingMistouchSpec {
     static let fastTypingGuardWindow: TimeInterval = 0.18
+    static let fastBottomSwitchRedirectWindow: TimeInterval = 0.070
     static let dragOutCancelMinDistance: CGFloat = 58
     static let dragOutCancelWidthMultiplier: CGFloat = 1.65
+    static let dragOutCancelSideMargin: CGFloat = 22.0
+    static let retargetDeadbandMin: CGFloat = 8.0
+    static let retargetDeadbandWidthMultiplier: CGFloat = 0.24
+    static let retargetCenterAdvantage: CGFloat = 3.0
 
-    // Protects bottom-row switch keys (中/英, 123) from accidental thumb grazes during fast
-    // continuous letter typing (<180ms since last letter key). Within the guard window, edge/top
-    // grazes are suppressed while deliberate centered taps still pass through.
+    // Legacy guard retained for API compatibility; KeyboardGrid now uses
+    // `shouldRedirectFastBottomSwitchToUpperRow` so key-cap taps are never dropped.
     static func shouldSuppressBottomSwitchTap(
         pointInKey: CGPoint,
         keyBounds: CGRect,
@@ -849,13 +853,55 @@ enum TypingMistouchSpec {
         guard keyBounds.width > 0, keyBounds.height > 0 else { return false }
         let nx = (pointInKey.x - keyBounds.minX) / keyBounds.width
         let ny = (pointInKey.y - keyBounds.minY) / keyBounds.height
-        // While actively composing pinyin within 180ms of a letter tap, require a very deliberate
-        // lower-center hit to avoid wiping in-progress pinyin on a stray thumb brush.
         if composing {
             return nx < 0.24 || nx > 0.76 || ny < 0.34
         }
-        // Outside composing but still within fast-typing burst, guard the top & side borders.
         return nx < 0.18 || nx > 0.82 || ny < 0.24
+    }
+
+    // Zero silent drop: never swallows a tap inside the key cap's visual `faceFrame`.
+    // Only redirects taps in the empty visual gap strictly above a bottom-row switch key
+    // (`pointInKey.y < faceFrame.minY`) within 70ms of a letter tap while composing pinyin.
+    static func shouldRedirectFastBottomSwitchToUpperRow(
+        pointInKey: CGPoint,
+        faceFrame: CGRect,
+        elapsedSinceLastLetter: TimeInterval,
+        composing: Bool
+    ) -> Bool {
+        guard composing,
+              elapsedSinceLastLetter >= 0,
+              elapsedSinceLastLetter < fastBottomSwitchRedirectWindow,
+              faceFrame.width > 0,
+              faceFrame.height > 0 else {
+            return false
+        }
+        return pointInKey.y < faceFrame.minY
+    }
+
+    static func retargetDeadband(keyWidth: CGFloat) -> CGFloat {
+        max(retargetDeadbandMin, keyWidth * retargetDeadbandWidthMultiplier)
+    }
+
+    // Hysteresis lock for character-key drag moves:
+    // - While still on the initial key, requires movement beyond `retargetDeadband`
+    //   AND at least 3.0pt center-distance advantage for the candidate key.
+    // - After leaving the initial key, still requires 3.0pt center-distance advantage
+    //   so thumb jitter near a seam never oscillates between neighbors.
+    static func shouldRetargetCharacterKey(
+        startPoint: CGPoint,
+        currentPoint: CGPoint,
+        currentKeyCenter: CGPoint,
+        candidateKeyCenter: CGPoint,
+        keyWidth: CGFloat,
+        isOnInitialKey: Bool
+    ) -> Bool {
+        if isOnInitialKey {
+            let moved = hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y)
+            guard moved > retargetDeadband(keyWidth: keyWidth) else { return false }
+        }
+        let currentDist = hypot(currentPoint.x - currentKeyCenter.x, currentPoint.y - currentKeyCenter.y)
+        let nextDist = hypot(currentPoint.x - candidateKeyCenter.x, currentPoint.y - candidateKeyCenter.y)
+        return nextDist + retargetCenterAdvantage < currentDist
     }
 
     // Cancels a held character key when the finger slides well past micro-adjustment range
@@ -869,11 +915,209 @@ enum TypingMistouchSpec {
         if currentPoint.y < -24 || currentPoint.y > gridBounds.height + 16 {
             return true
         }
-        if currentPoint.x < -12 || currentPoint.x > gridBounds.width + 12 {
+        if currentPoint.x < -dragOutCancelSideMargin || currentPoint.x > gridBounds.width + dragOutCancelSideMargin {
             return true
         }
         let threshold = max(dragOutCancelMinDistance, keyWidth * dragOutCancelWidthMultiplier)
         return hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) > threshold
+    }
+}
+
+// MARK: - Narrow Outer-Edge Snapping Spec (Zero Dead Zone Without Hijacking System Gestures)
+
+enum KeyboardEdgeSnapSpec {
+    static let topMargin: CGFloat = 6.0
+    static let bottomMargin: CGFloat = 12.0
+    static let sideMargin: CGFloat = 8.0
+
+    static func shouldSnapToGrid(
+        pointInGrid: CGPoint,
+        gridBounds: CGRect,
+        snapLeft: Bool = true,
+        snapRight: Bool = true,
+        allowTop: Bool = true
+    ) -> Bool {
+        guard gridBounds.width > 0, gridBounds.height > 0 else { return false }
+        let minX = snapLeft ? (gridBounds.minX - sideMargin) : gridBounds.minX
+        let maxX = snapRight ? (gridBounds.maxX + sideMargin) : gridBounds.maxX
+        let minY = allowTop ? (gridBounds.minY - topMargin) : gridBounds.minY
+        let maxY = gridBounds.maxY + bottomMargin
+        return pointInGrid.x >= minX && pointInGrid.x <= maxX &&
+               pointInGrid.y >= minY && pointInGrid.y <= maxY
+    }
+
+    static func clampedPoint(in gridBounds: CGRect, point: CGPoint) -> CGPoint {
+        guard gridBounds.width > 0, gridBounds.height > 0 else { return point }
+        return CGPoint(
+            x: min(max(gridBounds.minX + 0.5, point.x), gridBounds.maxX - 0.5),
+            y: min(max(gridBounds.minY + 0.5, point.y), gridBounds.maxY - 0.5)
+        )
+    }
+}
+
+// MARK: - Pinyin Gap-Only Continuation Bias & Thumb Y-Offset Spec
+
+enum PinyinHitBiasSpec {
+    static let thumbYOffset: CGFloat = -2.0
+    static let continuationBonus: CGFloat = 4.5
+
+    // Base-27 packing: 1..26 for 'a'..'z'; max 6-letter code < 27^6 = 387,420,489 < UInt32.max.
+    private static let validSyllables: [String] = [
+        "a", "ai", "an", "ang", "ao",
+        "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+        "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+        "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+        "e", "ei", "en", "eng", "er",
+        "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+        "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+        "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+        "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+        "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+        "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+        "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+        "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+        "o", "ou",
+        "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+        "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+        "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+        "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+        "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+        "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+        "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+        "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+        "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
+    ]
+
+    private static let tables: (syllables: Set<UInt32>, continuations: [UInt32: UInt32], startMask: UInt32) = {
+        var sylSet = Set<UInt32>(minimumCapacity: validSyllables.count)
+        var contMap = [UInt32: UInt32](minimumCapacity: 600)
+        var startMask: UInt32 = 0
+        for syl in validSyllables {
+            var code: UInt32 = 0
+            for (idx, b) in syl.utf8.enumerated() {
+                guard b >= 97 && b <= 122 else { break }
+                let letterIdx = UInt32(b - 97)
+                let bit: UInt32 = 1 << letterIdx
+                if idx == 0 {
+                    startMask |= bit
+                } else {
+                    contMap[code, default: 0] |= bit
+                }
+                code = code * 27 + (letterIdx + 1)
+            }
+            sylSet.insert(code)
+        }
+        return (sylSet, contMap, startMask)
+    }()
+
+    static func letterBit(_ letter: Character) -> UInt32 {
+        guard letter.utf8.count == 1, let b = letter.utf8.first else { return 0 }
+        let lower = (b >= 65 && b <= 90) ? (b + 32) : b
+        guard lower >= 97 && lower <= 122 else { return 0 }
+        return 1 << UInt32(lower - 97)
+    }
+
+    // Zero-allocation Mandarin pinyin continuation mask for the chunk after the last `'`.
+    // Returns a 26-bit mask (bit 0 = 'a' .. bit 25 = 'z'). Returns 0 if the input cannot
+    // be segmented as valid pinyin (falling back to pure geometric gap distance).
+    static func continuationMask(for composingInput: String) -> UInt32 {
+        if composingInput.isEmpty {
+            return tables.startMask
+        }
+        let result = composingInput.utf8.withContiguousStorageIfAvailable { buf in
+            computeContinuationMask(buf)
+        }
+        if let result {
+            return result
+        }
+        // Rare non-contiguous bridged-string fallback
+        var copy = composingInput
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { buf in
+            computeContinuationMask(buf)
+        } ?? 0
+    }
+
+    private static func computeContinuationMask(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
+        let total = buf.count
+        guard total > 0 else { return tables.startMask }
+        // Restrict to the active segment after the last apostrophe separator.
+        var start = total
+        while start > 0 && buf[start - 1] != 39 {
+            start -= 1
+        }
+        let n = total - start
+        if n == 0 {
+            return tables.startMask
+        }
+        // Supports arbitrary length up to 128 bytes via two-word bitset without allocation.
+        if n > 127 { return 0 }
+        var reachLo: UInt64 = 1
+        var reachHi: UInt64 = 0
+        @inline(__always) func isReachable(_ idx: Int) -> Bool {
+            idx < 64 ? ((reachLo & (1 &<< UInt64(idx))) != 0) : ((reachHi & (1 &<< UInt64(idx - 64))) != 0)
+        }
+        @inline(__always) func markReachable(_ idx: Int) {
+            if idx < 64 { reachLo |= (1 &<< UInt64(idx)) } else { reachHi |= (1 &<< UInt64(idx - 64)) }
+        }
+
+        let sylSet = tables.syllables
+        let contMap = tables.continuations
+        var mask: UInt32 = 0
+        for i in 0..<n {
+            guard isReachable(i) else { continue }
+            let maxL = min(6, n - i)
+            var code: UInt32 = 0
+            for l in 1...maxL {
+                let b = buf[start + i + l - 1]
+                let lower = (b >= 65 && b <= 90) ? (b + 32) : b
+                guard lower >= 97 && lower <= 122 else { return 0 }
+                code = code * 27 + UInt32(lower - 96)
+                if sylSet.contains(code) {
+                    markReachable(i + l)
+                }
+                if i + l == n, let cont = contMap[code] {
+                    mask |= cont
+                }
+            }
+        }
+        if isReachable(n) {
+            mask |= tables.startMask
+        }
+        return mask
+    }
+
+    static func canContinue(composingInput: String, with letter: Character) -> Bool {
+        let bit = letterBit(letter)
+        guard bit != 0 else { return false }
+        return (continuationMask(for: composingInput) & bit) != 0
+    }
+
+    static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return hypot(dx, dy)
+    }
+
+    static func effectiveGapDistance(
+        fromAdjustedPoint point: CGPoint,
+        toFaceFrame faceFrame: CGRect,
+        keyText: String?,
+        continuationMask: UInt32,
+        applyPinyinBias: Bool
+    ) -> CGFloat {
+        let rawDist = distance(from: point, to: faceFrame)
+        guard applyPinyinBias,
+              continuationMask != 0,
+              let text = keyText,
+              text.utf8.count == 1,
+              let byte = text.utf8.first else {
+            return rawDist
+        }
+        let lower = (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+        guard lower >= 97 && lower <= 122 else { return rawDist }
+        let bit: UInt32 = 1 << UInt32(lower - 97)
+        return (continuationMask & bit) != 0 ? (rawDist - continuationBonus) : rawDist
     }
 }
 

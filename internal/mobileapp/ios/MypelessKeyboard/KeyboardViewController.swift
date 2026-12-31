@@ -54,6 +54,29 @@ private final class SyncedClipboardBox {
     }
 }
 
+// Outer narrow-edge snapper wrapping the keyboard grid without stealing taps from
+// topStrip (candidate bar), one-handed rail buttons, or lower Home Indicator gestures.
+private final class KeyboardBodyContainerView: UIView {
+    weak var edgeSnapGrid: KeyboardGrid?
+    weak var topStripView: UIView?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        if let hit = super.hitTest(point, with: event), hit !== self {
+            return hit
+        }
+        guard let grid = edgeSnapGrid, !grid.isHidden, grid.alpha > 0.01 else { return nil }
+        let ptInGrid = convert(point, to: grid)
+        if ptInGrid.y < 0, let topStrip = topStripView, !topStrip.isHidden, topStrip.alpha > 0.01 {
+            let ptInStrip = convert(point, to: topStrip)
+            if topStrip.hitTest(ptInStrip, with: event) != nil {
+                return nil
+            }
+        }
+        return grid.edgeSnapHitTest(ptInGrid, allowTop: true)
+    }
+}
+
 final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private enum Phase { case idle, opening, recording, processing }
     private var phase = Phase.idle
@@ -160,7 +183,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // Unified v3 UI structure
     private let topStrip = TopStripView()
-    private let body = UIView()
+    private let body = KeyboardBodyContainerView()
     private let grid = KeyboardGrid()
     private let oneHandedRail = UIView()
     private let oneHandedRestoreButton = UIButton(type: .system)
@@ -287,6 +310,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         view.isOpaque = false
         body.backgroundColor = .clear
         body.isOpaque = false
+        body.clipsToBounds = false
+        body.edgeSnapGrid = grid
+        body.topStripView = topStrip
 
         heightPreset = loadCachedHeightPreset()
         clipboardPreviewPref = loadCachedClipboardPreview()
@@ -995,6 +1021,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.frame = frames.grid
 
         let showRail = !grid.isHidden && frames.rail != nil
+        grid.snapLeftEdge = !(showRail && oneHandedMode == .right)
+        grid.snapRightEdge = !(showRail && oneHandedMode == .left)
         oneHandedRail.isHidden = !showRail
         guard let railFrame = frames.rail else { return }
 
