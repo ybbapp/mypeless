@@ -3,7 +3,30 @@ package domain
 import (
 	"context"
 	"errors"
+	"strings"
 )
+
+const (
+	PolishStyleDefault    = ""
+	PolishStyleConcise    = "concise"
+	PolishStyleStructured = "structured"
+	PolishStyleRich       = "rich"
+)
+
+// NormalizePolishStyle trims whitespace and lowercases a polish style directive.
+func NormalizePolishStyle(raw string) string {
+	return strings.TrimSpace(strings.ToLower(raw))
+}
+
+// ValidPolishStyle reports whether style is in the allowed polish style whitelist.
+func ValidPolishStyle(style string) bool {
+	switch style {
+	case PolishStyleDefault, PolishStyleConcise, PolishStyleStructured, PolishStyleRich:
+		return true
+	default:
+		return false
+	}
+}
 
 var ErrRemoteDisabled = errors.New("remote control is disabled")
 
@@ -45,6 +68,7 @@ type ComputeRequest struct {
 	AppName        string               `json:"appName"`
 	DeviceName     string               `json:"deviceName"`
 	SkipPolish     bool                 `json:"skipPolish"`
+	PolishStyle    string               `json:"polishStyle,omitempty"`
 	Audio          *AudioBuffer         `json:"-"`
 }
 

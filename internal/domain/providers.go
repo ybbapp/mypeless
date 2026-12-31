@@ -226,6 +226,7 @@ type PolishRequest struct {
 	StructuredPrompt   bool
 	PromptCacheKey     string
 	CanRequestFullASR  bool
+	PolishStyle        string
 	Images             []ImageAttachment
 	ScreenContext      string
 }

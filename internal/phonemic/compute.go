@@ -721,6 +721,11 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				fail(http.StatusBadRequest)
 				return
 			}
+			req.PolishStyle = domain.NormalizePolishStyle(req.PolishStyle)
+			if !domain.ValidPolishStyle(req.PolishStyle) {
+				failCode(http.StatusBadRequest, "invalid_polish_style")
+				return
+			}
 		} else {
 			query := r.URL.Query()
 			var ok bool
@@ -841,6 +846,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		injectDone:
 			if err != nil {
 				if errors.Is(err, domain.ErrNoSpeech) {
+					logComputeNoSpeech(r.URL.Path+"?inject=1", req, req.Audio, false)
 					failCode(http.StatusUnprocessableEntity, "no_speech")
 					return
 				}
@@ -869,6 +875,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		result, err := backend.RemoteCompute(ctx, req)
 		if err != nil {
 			if errors.Is(err, domain.ErrNoSpeech) {
+				logComputeNoSpeech(r.URL.Path, req, req.Audio, false)
 				failCode(http.StatusUnprocessableEntity, "no_speech")
 				return
 			}
@@ -887,6 +894,22 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			ElapsedMS int64  `json:"elapsedMs"`
 		}{hud, result, result.FinalText, true, time.Since(started).Milliseconds()})
 	})
+}
+
+func logComputeNoSpeech(route string, req domain.ComputeRequest, audio *domain.AudioBuffer, hasImages bool) {
+	samples := 0
+	audioSec := 0.0
+	if audio != nil {
+		samples = len(audio.Samples)
+		if audio.Format.SampleRate > 0 {
+			ch := max(1, audio.Format.Channels)
+			audioSec = float64(samples) / float64(audio.Format.SampleRate*ch)
+		} else if audio.Duration > 0 {
+			audioSec = audio.Duration.Seconds()
+		}
+	}
+	log.Printf("phone compute no_speech: route=%s sessionId=%s samples=%d audio_sec=%.3f has_images=%t",
+		route, strings.TrimSpace(req.SessionID), samples, audioSec, hasImages)
 }
 
 func parseBoolQuery(value string) (bool, bool) {
@@ -1475,6 +1498,7 @@ func (s *Service) handleWatchStream(
 		}
 		audio := decodePCMBuffer(rawPCM, audioFormat)
 		if audio == nil {
+			logComputeNoSpeech("/api/compute/watch-stream", req, nil, false)
 			backendErr = domain.ErrNoSpeech
 			return
 		}
@@ -1486,6 +1510,7 @@ func (s *Service) handleWatchStream(
 		}
 		res, runErr := backend.RemoteCompute(streamCtx, reqCopy)
 		if runErr == nil && strings.TrimSpace(res.FinalText) == "" {
+			logComputeNoSpeech("/api/compute/watch-stream", reqCopy, audio, false)
 			runErr = domain.ErrNoSpeech
 		}
 		var outOutcome domain.RemoteInjectOutcome

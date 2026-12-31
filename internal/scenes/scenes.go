@@ -557,8 +557,26 @@ func BuildPolishPrompt(req domain.PolishRequest) (systemPrompt, userPrompt strin
 	usr.WriteString("<transcript>\n")
 	usr.WriteString(escapeTagData(req.Text))
 	usr.WriteString("\n</transcript>")
+	if directive := polishStyleDirective(req.PolishStyle); directive != "" {
+		usr.WriteString("\n\n<style_directive>\n")
+		usr.WriteString(directive)
+		usr.WriteString("\n</style_directive>")
+	}
 
 	return systemPrompt, usr.String()
+}
+
+func polishStyleDirective(style string) string {
+	switch domain.NormalizePolishStyle(style) {
+	case domain.PolishStyleConcise:
+		return "润色方向：精简。删去冗余表达，保留核心意思，言简意赅；不要编造事实。仅输出最终润色文本，不要加前言、解释或额外包裹。"
+	case domain.PolishStyleStructured:
+		return "润色方向：结构化。把内容整理成清晰的层次、要点或步骤，保留全部关键信息，不杜撰内容；仅输出最终润色文本，不要加前言、解释或额外包裹。"
+	case domain.PolishStyleRich:
+		return "润色方向：丰富。在忠实原意的基础上补全表达细节、逻辑衔接与得体语气，使文字更饱满完整，不编造事实；仅输出最终润色文本，不要加前言、解释或额外包裹。"
+	default:
+		return ""
+	}
 }
 
 // BuildLivePolishPrompt builds a live incremental preview prompt that shares
