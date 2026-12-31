@@ -335,9 +335,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var syncedClipboard: SyncedClipboardStore?
     private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
     private lazy var embeddedKeyboard = EmbeddedKeyboardManager()
-    private lazy var photoPicker = PhotoPickerManager { [weak self] in
-        self?.recoverAudioAfterCamera()
-    }
+    private lazy var photoPicker = PhotoPickerManager(onPickerDismissed: { [weak self] in
+        self?.recoverAudioAfterPicker()
+    })
 
     private func lexiconStore() -> UserLexiconStore {
         if let existing = userLexicon { return existing }
@@ -673,20 +673,23 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         bridgeAlert?.title = "录音中断，可发送已录部分"
     }
 
-    private func recoverAudioAfterCamera() {
+    private func recoverAudioAfterPicker() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.keyboardCapturing else { return }
             let shouldBeLive = self.recording || self.bridge != nil || self.keepAlive ||
                 self.hostVoiceBridge.isArmed || (self.activeCallUUID != nil && self.callAudioActive)
             guard shouldBeLive else { return }
             let sessionInterrupted = self.interrupted
-            let engineStopped = self.engine?.isRunning != true
+            let bridgeNeedsResume = self.bridge != nil && self.bridgePaused && !self.bridgeFinished
+            let engineNeedsResume = self.bridge == nil &&
+                (self.recording || self.keepAlive || (self.activeCallUUID != nil && self.callAudioActive)) &&
+                (self.engine?.isRunning != true || (self.recording && !self.tapped))
             if sessionInterrupted {
                 self.interrupted = false
                 self.reportCallReady()
                 self.hostVoiceBridge.handleInterruption(began: false)
             }
-            if sessionInterrupted || engineStopped {
+            if sessionInterrupted || engineNeedsResume || bridgeNeedsResume {
                 self.recoverAudio()
             }
         }
