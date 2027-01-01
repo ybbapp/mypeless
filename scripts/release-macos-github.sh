@@ -458,6 +458,49 @@ if [[ -n "$android_apk" && -f "$android_apk" ]]; then
     go run scripts/sign-update-manifest.go "${sign_args[@]}"
 fi
 
+ios_mode=${RELEASE_IOS_UNSIGNED:-auto}
+ios_dir=build/ios-arm64
+ios_name="mypeless-remote-${version}-unsigned.ipa"
+ios_manifest="$ios_dir/update-ios-unsigned.json"
+ios_ready=0
+case "$ios_mode" in
+    0) ;;
+    auto|1)
+        signed_ipa=${IOS_SIGNED_IPA:-$ios_dir/mypeless-remote-${version}-keyboard.ipa}
+        if [[ ! -f "$signed_ipa" && -z "${IOS_SIGNED_IPA:-}" ]]; then
+            # Keep private builds and their logs outside the upload directory.
+            if (umask 077
+                unset MYGO_UPDATER_PRIVATE_KEY
+                IOS_OUTPUT_DIR="$log_dir" CHANNEL=stable BUILD_MODE=release IME_PACK_TIER=seed \
+                REQUIRE_IME_PACK=1 IME_NO_ASSOC=0 ALLOW_PROVISIONING_UPDATES=0 \
+                INCLUDE_WATCH=1 INCLUDE_LIVE_ACTIVITY=1 ./scripts/install-ios.sh --build-only
+            ) >/dev/null 2>&1; then
+                signed_ipa="$log_dir/mypeless-remote-${version}-keyboard.ipa"
+            fi
+        fi
+        if [[ -f "$signed_ipa" ]]; then
+            mkdir -p "$ios_dir"
+            repo=$(plutil -extract updates.github raw mygo.json)
+            ios_build=$(plutil -extract ios.buildNumber raw cmd/mobile/mygo.json)
+            ios_args=(--input "$signed_ipa" --output "$ios_dir/$ios_name" --channel release
+                      --version "$version" --build "$ios_build" --allow-missing-optional)
+            python3 scripts/ios-unsigned-template.py "${ios_args[@]}"
+            python3 scripts/ios-unsigned-template.py "${ios_args[@]}" --verify-only --manifest-out "$log_dir/template.json"
+            go run scripts/sign-update-manifest.go -ios-unsigned -ipa "$ios_dir/$ios_name" \
+                -template-meta "$log_dir/template.json" -manifest "$ios_manifest" \
+                -version "$version" -build "$ios_build" -channel release -tag "$tag" \
+                -url "https://github.com/${repo}/releases/download/${tag}/$ios_name"
+            ios_ready=1
+        elif [[ "$ios_mode" == 1 || -n "${IOS_SIGNED_IPA:-}" ]]; then
+            echo 'Error: required signed iOS input unavailable.' >&2
+            exit 1
+        else
+            echo '[ios] Skipping unsigned template, offline input unavailable.'
+        fi
+        ;;
+    *) echo 'Error: RELEASE_IOS_UNSIGNED must be auto, 0 or 1.' >&2; exit 2 ;;
+esac
+
 # Verify speech-helper is present inside the update archive when built on macOS 26+ SDK.
 if [[ -f "$package_dir/Mypeless.app/Contents/Helpers/mypeless-speech-helper" ]]; then
     if ! tar -tzf "$archive" | grep -q "Contents/Helpers/mypeless-speech-helper"; then
@@ -511,6 +554,10 @@ manifest_assets=(
 )
 if [[ -n "$android_manifest" && -f "$android_manifest" ]]; then
     manifest_assets+=("$android_manifest")
+fi
+if [[ "$ios_ready" == 1 ]]; then
+    binary_assets+=("$ios_dir/$ios_name")
+    manifest_assets+=("$ios_manifest")
 fi
 
 {

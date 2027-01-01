@@ -19,8 +19,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 func main() {
@@ -33,6 +37,12 @@ func main() {
 	}
 
 	var (
+		iosMode        = flag.Bool("ios-unsigned", false, "sign a verified iOS template")
+		ipa            = flag.String("ipa", "", "unsigned IPA")
+		metadata       = flag.String("template-meta", "", "verified template metadata")
+		build          = flag.String("build", "", "iOS build number")
+		channel        = flag.String("channel", "release", "release or dev")
+		tag            = flag.String("tag", "", "release tag")
 		androidMode    = flag.Bool("android", false, "generate and sign an Android APK update manifest")
 		manifestPath   = flag.String("manifest", "", "output manifest path (e.g. build/android/update-android-arm64.json)")
 		apkPath        = flag.String("apk", "", "path to Android APK file")
@@ -46,6 +56,13 @@ func main() {
 		attachManifest = flag.String("attach-manifest", "", "optional existing desktop manifest JSON to embed android metadata into")
 	)
 	flag.Parse()
+	if *iosMode {
+		if err := signIOS(*ipa, *metadata, *manifestPath, *configPath, *versionFlag, *build, *channel, *tag, *downloadURL); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if !*androidMode || *manifestPath == "" || *apkPath == "" || *downloadURL == "" {
 		fmt.Fprintf(os.Stderr, "usage:\n")
@@ -58,6 +75,71 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+type iosPayload struct {
+	Schema     int      `json:"schema"`
+	Target     string   `json:"target"`
+	Channel    string   `json:"channel"`
+	Version    string   `json:"version"`
+	Build      string   `json:"buildNumber"`
+	Tag        string   `json:"tag"`
+	URL        string   `json:"url"`
+	Size       int64    `json:"size"`
+	SHA256     string   `json:"sha256"`
+	Components []string `json:"components"`
+}
+
+func signIOS(ipa, metadata, manifest, config, version, build, channel, tag, download string) error {
+	wantURL := "https://github.com/" + updater.DefaultGitHubRepo + "/releases/download/" + tag + "/mypeless-remote-" + version + "-unsigned.ipa"
+	buildNumber, err := strconv.Atoi(build)
+	if err != nil || buildNumber <= 0 || download != wantURL || !regexp.MustCompile(`^[0-9]+(\.[0-9]+){2}$`).MatchString(version) ||
+		tag != "v"+version || (channel != "release" && channel != "dev") {
+		return fmt.Errorf("invalid iOS release parameters")
+	}
+	raw, err := os.ReadFile(metadata)
+	var p iosPayload
+	if err != nil || json.Unmarshal(raw, &p) != nil || p.Schema != 1 || p.Target != "ios-unsigned" ||
+		p.Version != version || p.Build != build || p.Channel != channel {
+		return fmt.Errorf("invalid iOS template metadata")
+	}
+	allowed := map[string]bool{"host": true, "keyboard": true, "watch": true, "liveactivity": true, "share": true}
+	for _, part := range p.Components {
+		if !allowed[part] {
+			return fmt.Errorf("invalid iOS component")
+		}
+		delete(allowed, part)
+	}
+	if allowed["host"] || allowed["keyboard"] {
+		return fmt.Errorf("missing required iOS component")
+	}
+	f, err := os.Open(ipa)
+	if err != nil {
+		return fmt.Errorf("cannot open unsigned IPA")
+	}
+	defer f.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil || size <= 0 || size > 512<<20 || size != p.Size || hex.EncodeToString(h.Sum(nil)) != p.SHA256 {
+		return fmt.Errorf("IPA differs from verified template")
+	}
+	p.Tag, p.URL = tag, download
+	payload, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	priv, pub, err := loadKeyPair(config)
+	if err != nil {
+		return fmt.Errorf("invalid iOS update signing key configuration")
+	}
+	digest := sha256.Sum256(append([]byte("mypeless/ios-template/v1\n"), payload...))
+	signature := updater.SignDigest(priv, digest[:])
+	if err := updater.VerifyDigestSignature(pub, digest[:], signature); err != nil {
+		return err
+	}
+	return writeJSON(manifest, map[string]string{
+		"payloadBase64": base64.StdEncoding.EncodeToString(payload), "signature": signature,
+	})
 }
 
 func loadKeyPair(configPath string) (ed25519.PrivateKey, ed25519.PublicKey, error) {
