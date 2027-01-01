@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"hash"
@@ -30,12 +31,16 @@ const (
 )
 
 type fileControlMessage struct {
-	Type   string `json:"type"`
-	ID     string `json:"id"`
-	Name   string `json:"name,omitempty"`
-	MIME   string `json:"mime,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	SHA256 string `json:"sha256,omitempty"`
+	Purpose string `json:"purpose,omitempty"`
+	BatchID string `json:"batchId,omitempty"`
+	Index   int    `json:"index,omitempty"`
+	Count   int    `json:"count,omitempty"`
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	MIME    string `json:"mime,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
 }
 
 type fileResultMessage struct {
@@ -48,6 +53,7 @@ type fileResultMessage struct {
 }
 
 type activeFileTransfer struct {
+	focus      fileControlMessage
 	id         string
 	name       string
 	mime       string
@@ -60,6 +66,7 @@ type activeFileTransfer struct {
 }
 
 type fileReceiver struct {
+	share   peerShare
 	mu      sync.Mutex
 	current *activeFileTransfer
 }
@@ -82,6 +89,11 @@ func (rx *fileReceiver) close() {
 	if rx == nil {
 		return
 	}
+	rx.share.cancel("")
+	rx.abortFile()
+}
+
+func (rx *fileReceiver) abortFile() {
 	rx.mu.Lock()
 	defer rx.mu.Unlock()
 	rx.abortLocked()
@@ -274,7 +286,7 @@ func (s *Service) receiveFileMessage(room *pairing, p *peer, dc *webrtc.DataChan
 		return
 	}
 	var ctrl fileControlMessage
-	if json.Unmarshal(msg.Data, &ctrl) != nil {
+	if jsonv2.Unmarshal(msg.Data, &ctrl, jsonv2.RejectUnknownMembers(true)) != nil {
 		return
 	}
 	switch ctrl.Type {
@@ -283,11 +295,16 @@ func (s *Service) receiveFileMessage(room *pairing, p *peer, dc *webrtc.DataChan
 	case "file-end":
 		s.handleFileEnd(room, p, dc, ctrl)
 	case "file-cancel":
+		batch := ""
 		p.fileRx.mu.Lock()
 		if p.fileRx.current != nil && (ctrl.ID == "" || p.fileRx.current.id == ctrl.ID) {
+			batch = p.fileRx.current.focus.BatchID
 			p.fileRx.abortLocked()
 		}
 		p.fileRx.mu.Unlock()
+		if batch != "" {
+			p.fileRx.share.cancel(batch)
+		}
 	}
 }
 
@@ -317,6 +334,12 @@ func (s *Service) handleFileStart(room *pairing, p *peer, dc *webrtc.DataChannel
 		}
 	}
 
+	if ctrl.Purpose != "" || ctrl.BatchID != "" || ctrl.Count != 0 || ctrl.Index != 0 {
+		if ctrl.Purpose != "focus" || !domain.ValidShareID(ctrl.BatchID) || ctrl.Count > 9 || ctrl.Index < 0 || ctrl.Index >= ctrl.Count || wantHash == "" || !s.beginFocusFile(room, p, dc, ctrl) {
+			sendFileResult(dc, fileResultMessage{ID: id, Error: "focus_unavailable"})
+			return
+		}
+	}
 	safeName := sanitizeDropFilename(ctrl.Name, ctrl.MIME)
 	dir := s.resolveDropDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -346,6 +369,7 @@ func (s *Service) handleFileStart(room *pairing, p *peer, dc *webrtc.DataChannel
 	rx.mu.Lock()
 	rx.abortLocked()
 	rx.current = &activeFileTransfer{
+		focus:      ctrl,
 		id:         id,
 		name:       safeName,
 		mime:       strings.TrimSpace(ctrl.MIME),
@@ -421,6 +445,14 @@ func (s *Service) handleFileEnd(room *pairing, p *peer, dc *webrtc.DataChannel, 
 		return
 	}
 
+	if cur.focus.Purpose == "focus" {
+		result := fileResultMessage{ID: cur.id, Name: cur.name, OK: s.pasteFocusFile(room, p, dc, cur)}
+		if !result.OK {
+			result.Error = "focus_unavailable"
+		}
+		sendFileResult(dc, result)
+		return
+	}
 	if isDroppedImage(cur.path, cur.mime) {
 		s.mu.Lock()
 		handler := s.onIncomingImage

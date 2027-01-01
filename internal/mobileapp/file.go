@@ -91,6 +91,7 @@ func (remote *app) isPickingAttachment() bool {
 }
 
 func (remote *app) handleHide() {
+	remote.interruptShare()
 	remote.releaseModifiersOnBackground()
 	remote.stopLANDiscovery()
 	if !remote.isPickingAttachment() {
@@ -138,17 +139,29 @@ func defaultCleanupPickedFiles() bool {
 }
 
 func sendFile(ctx context.Context, channel fileChannel, id, name string, data []byte) (err error) {
+	return sendFileFrames(ctx, channel, id, name, data, "", "", 0, 0)
+}
+func sendFileFrames(ctx context.Context, channel fileChannel, id, name string, data []byte, kind, batch string, index, count int) (err error) {
 	if len(data) == 0 || len(data) > maxDropFileBytes {
 		return errFileSize
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	kind := mime.TypeByExtension(filepath.Ext(name))
+	if kind == "" {
+		kind = mime.TypeByExtension(filepath.Ext(name))
+	}
 	if kind == "" {
 		kind = http.DetectContentType(data)
 	}
-	start, _ := json.Marshal(map[string]any{"type": "file-start", "id": id, "name": name, "mime": kind, "size": len(data), "sha256": fmt.Sprintf("%x", sha256.Sum256(data))})
+	header := map[string]any{"type": "file-start", "id": id, "name": name, "mime": kind, "size": len(data), "sha256": fmt.Sprintf("%x", sha256.Sum256(data))}
+	if batch != "" {
+		header["purpose"] = "focus"
+		header["batchId"] = batch
+		header["index"] = index
+		header["count"] = count
+	}
+	start, _ := json.Marshal(header)
 	if err := channel.SendText(string(start)); err != nil {
 		return err
 	}
@@ -575,6 +588,10 @@ func (remote *app) handleDroppedFile(entry droppedEntry) {
 		return
 	}
 	entry.TempOwned = true
+	if remote.shareVisible() {
+		removeIfTemp(entry)
+		return
+	}
 	if !remote.connected || remote.reconnecting {
 		_ = os.Remove(entry.Path)
 		remote.status = "请先连接电脑再拖入图片或文件"
@@ -725,6 +742,9 @@ func (remote *app) sendBatchEntry(entry droppedEntry) {
 }
 
 func (remote *app) transfer(photo bool) {
+	if remote.shareVisible() {
+		return
+	}
 	remote.closeHostMenu()
 	remote.setTools("")
 	if remote.activeFileChannel() == nil || remote.stopTransfer != nil || !remote.hasControl() || !remote.connected || remote.reconnecting {

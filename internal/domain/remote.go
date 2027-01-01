@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -77,4 +78,19 @@ type RemoteVolumeStatus struct {
 // spawning external processes.
 type RemoteVolumeReader interface {
 	SystemVolume(ctx context.Context) (RemoteVolumeStatus, error)
+}
+
+const ShareFocusCapability = "share-focus-v1"
+
+var shareIDPattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+func ValidShareID(id string) bool { return shareIDPattern.MatchString(id) }
+
+// ShareDesktop is optional. Platforms without a verifiable focus fail closed.
+type ShareDesktop interface {
+	CaptureShareFocus(context.Context) (ShareFocus, error)
+}
+type ShareFocus interface {
+	Send(ctx context.Context, text, path, mime string, authorized func() bool) error
+	Close()
 }

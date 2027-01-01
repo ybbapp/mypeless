@@ -240,6 +240,7 @@ type controlRequest struct {
 	RemainingMS, TotalMS int
 }
 type event struct {
+	Caps []string
 	pack packJob
 	screenState
 	IsController, IsRequester, Muted, CanSkipPolish, AutoPolish, OK bool
@@ -1195,6 +1196,12 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	peer.signalingDirect.Store(isDirect)
 	socket = dialed
 	defer socket.CloseNow()
+	channelChanged := func() { notify(event{Type: "share-channel"}) }
+	peer.file.OnOpen(channelChanged)
+	peer.file.OnClose(channelChanged)
+	if peer.file.ReadyState() == webrtc.DataChannelStateOpen {
+		channelChanged()
+	}
 	peer.file.OnMessage(func(data webrtc.DataChannelMessage) {
 		var message event
 		if data.IsString && json.Unmarshal(data.Data, &message) == nil && message.Type == "file-result" {
