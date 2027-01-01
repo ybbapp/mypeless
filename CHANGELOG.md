@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.3.228] - 2027-01-01
+
+- 修复 iPad 横屏、分屏和缩放桌面模式下右侧边缘滚动缺失的问题。
+- 修复桌面内置 `mobiledeploy` 在默认 CommandLineTools 环境下的部署问题：自动探测 `Xcode.app` 的 `DEVELOPER_DIR`，正确判定已配对空闲设备在线，并为旧版 `devicectl` 安装回执提供兜底核验。
+
 ## [0.3.227] - 2027-01-01
 
 - 修复 iOS 未签名 IPA 清洗将词库内容和 ARM64 十六进制常量误判为设备 UDID 的问题。
