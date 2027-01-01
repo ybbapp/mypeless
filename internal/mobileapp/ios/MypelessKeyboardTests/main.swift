@@ -3055,9 +3055,9 @@ do {
     let embeddedKt = try String(contentsOf: androidRoot.appendingPathComponent("EmbeddedKeyboardController.kt"), encoding: .utf8)
 
     check(kbKt.contains("soundExecutor"))
-    check(kbKt.contains(".sortedBy { it.seq }"))
+    check(kbKt.contains("held.precedes(track)") && kbKt.contains("rolloverScratch.add(held)"))
     check(kbKt.contains("KeyKind.SHIFT"))
-    check(kbKt.contains("if (track.startKey.kind == KeyKind.BACKSPACE && pid == deletePointerId)"))
+    check(kbKt.contains("if (!inside && deleting && pid == deletePointerId)"))
     check(!kbKt.contains("Never retarget a character press onto a bottom-row switch key."))
     check(pinyinInputKt.contains("drainDecodeLoop"))
     check(pinyinInputKt.contains("acceptPrepared"))
