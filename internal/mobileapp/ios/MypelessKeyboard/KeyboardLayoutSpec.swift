@@ -980,9 +980,7 @@ enum ContextAssociationSpec {
 enum TypingMistouchSpec {
     static let fastTypingGuardWindow: TimeInterval = 0.18
     static let fastBottomSwitchRedirectWindow: TimeInterval = 0.070
-    static let dragOutCancelMinDistance: CGFloat = 58
-    static let dragOutCancelWidthMultiplier: CGFloat = 1.65
-    static let dragOutCancelSideMargin: CGFloat = 22.0
+
     static let retargetDeadbandMin: CGFloat = 8.0
     static let retargetDeadbandWidthMultiplier: CGFloat = 0.24
     static let retargetCenterAdvantage: CGFloat = 3.0
@@ -1060,14 +1058,8 @@ enum TypingMistouchSpec {
         keyWidth: CGFloat,
         gridBounds: CGRect
     ) -> Bool {
-        if currentPoint.y < -24 || currentPoint.y > gridBounds.height + 16 {
-            return true
-        }
-        if currentPoint.x < -dragOutCancelSideMargin || currentPoint.x > gridBounds.width + dragOutCancelSideMargin {
-            return true
-        }
-        let threshold = max(dragOutCancelMinDistance, keyWidth * dragOutCancelWidthMultiplier)
-        return hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) > threshold
+        currentPoint.y < -28 || currentPoint.y > gridBounds.height + 20 ||
+            currentPoint.x < -24 || currentPoint.x > gridBounds.width + 24
     }
 }
 
@@ -2361,5 +2353,312 @@ enum SyncedClipboardCapsuleSpec {
             compactTitles: compact,
             accessibilityLabel: a11y
         )
+    }
+}
+
+enum KeyPage: Equatable {
+    case letters
+    case numbers
+    case symbols
+    case numpad(InputFieldProfile.NumpadAccessory)
+
+    func rows(chinese: Bool) -> [[String]] {
+        switch self {
+        case .letters: return KeyboardLayoutSpec.letterRows
+        case .numbers: return KeyboardLayoutSpec.numberRows(chinese: chinese)
+        case .symbols: return KeyboardLayoutSpec.symbolRows(chinese: chinese)
+        case .numpad: return KeyboardLayoutSpec.numpadRows
+        }
+    }
+
+    var isNumpad: Bool {
+        if case .numpad = self { return true }
+        return false
+    }
+}
+
+enum KeyStroke: Equatable {
+    case type(String), compoundPunctuation, shift, page(KeyPage), phoneSymbols, delete, globe, language, space, enter
+
+    var showsPopup: Bool {
+        switch self {
+        case .type, .compoundPunctuation: return true
+        default: return false
+        }
+    }
+
+    var isRolloverEligible: Bool {
+        switch self {
+        case .type, .compoundPunctuation, .space: return true
+        default: return false
+        }
+    }
+}
+
+extension KeyPage {
+    func strokes(chinese: Bool, composing: Bool, secure: Bool, globe: Bool) -> [[KeyStroke]] {
+        let page = self
+        var layout = page.rows(chinese: chinese).map { $0.map { KeyStroke.type($0) } }
+        switch page {
+        case .numpad(let accessory):
+            var bottom = [KeyStroke]()
+            if globe { bottom.append(.globe) }
+            bottom.append(.page(.letters))
+            switch accessory {
+            case .letters: break
+            case .decimal: bottom.append(.type("."))
+            case .phoneSymbols: bottom.append(.phoneSymbols)
+            }
+            bottom += [.type("0"), .delete, .enter]
+            layout.append(bottom)
+        case .letters, .numbers, .symbols:
+            let row2Left: KeyStroke
+            if page == .letters {
+                // Keep clean Shift key in Chinese idle mode; only switch to "'" separator while composing pinyin.
+                row2Left = (chinese && composing) ? .type("'") : .shift
+            } else {
+                row2Left = .page(page == .numbers ? .symbols : .numbers)
+            }
+            layout[2].insert(row2Left, at: 0)
+            layout[2].append(.delete)
+            var bottom: [KeyStroke] = [.page(page == .letters ? .numbers : .letters)]
+            if globe { bottom.append(.globe) }
+            bottom += [.compoundPunctuation, .space]
+            if !secure { bottom.append(.language) }
+            bottom.append(.enter)
+            layout.append(bottom)
+        }
+
+        return layout
+    }
+
+    static func face(in bounds: CGRect) -> CGRect {
+        let compact = bounds.height < 51
+        let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
+        let dy: CGFloat = compact
+            ? max(2.4, min(3.6, bounds.height * 0.07))
+            : max(4.2, min(6.2, bounds.height / 11.8))
+        return bounds.insetBy(dx: dx, dy: dy)
+    }
+
+    func geometry(_ rows: [[KeyStroke]], size: CGSize, globe: Bool, secure: Bool) -> [[KeyRegion]] {
+        let page = self
+        let width = size.width
+        let rowH = size.height / 4
+        var result = [[KeyRegion]]()
+        for (index, row) in rows.enumerated() {
+            let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
+            var x = inset
+            var regions = [KeyRegion]()
+            for (col, cell) in row.enumerated() {
+                let w: CGFloat
+                if isNumpad {
+                    let third = width / 3
+                    let zero = row.count - 3
+                    if index < 3 || col == zero {
+                        w = third
+                    } else if col < zero {
+                        let first: CGFloat = globe ? 0.44 : 0.47
+                        w = zero == 2 ? third * (col == 0 ? first : 1 - first) : third / CGFloat(zero)
+                    } else {
+                        w = third * (col == zero + 1 ? 0.46 : 0.54)
+                    }
+                } else {
+                    switch cell {
+                    case .enter: w = width * (globe ? 0.21 : 0.22)
+                    case .language: w = width * 0.11
+                    case .compoundPunctuation: w = width * (globe ? 0.095 : 0.10)
+                    case .space: w = width * ((globe ? 0.355 : 0.42) + (secure ? 0.11 : 0))
+                    case .type("'") where page == .letters: w = width * 0.15
+                    case .globe: w = width * 0.105
+                    case .page where index == 3: w = width * (globe ? 0.125 : 0.15)
+                    case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
+                    default:
+                        w = index == 2
+                            ? width * 0.7 / CGFloat(max(1, row.count - 2))
+                            : (width - 2 * inset) / CGFloat(max(1, row.count))
+                    }
+                }
+                let finalW = (col == row.count - 1 && inset == 0) ? max(0, width - x) : w
+                let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: finalW, height: rowH)
+                regions.append(KeyRegion(frame: frame, key: cell))
+                x += finalW
+            }
+            result.append(regions)
+        }
+        return result
+    }
+}
+
+struct KeyRegion {
+    let frame: CGRect
+    let face: CGRect
+    var key: KeyStroke
+
+    init(frame: CGRect, key: KeyStroke) {
+        self.frame = frame
+        face = KeyPage.face(in: frame)
+        self.key = key
+    }
+}
+
+extension KeyPage {
+    func hit(_ point: CGPoint, in rows: [[KeyRegion]], mask: UInt32) -> (row: Int, col: Int)? {
+        hit(point, in: rows, mask: mask) { rows[$0][$1].face }
+    }
+
+    func hit(_ point: CGPoint, in rows: [[KeyRegion]], mask: UInt32,
+             face: (Int, Int) -> CGRect) -> (row: Int, col: Int)? {
+        guard rows.count == 4, let first = rows[0].first, first.frame.height > 0 else { return nil }
+        let r = Int(min(3, max(0, point.y / first.frame.height)))
+        let row = rows[r]
+        guard !row.isEmpty else { return nil }
+        let x = point.x
+        // These rows tile the width. Use half-open intervals and extend both end cells.
+        if self != .letters || r == 3 {
+            return (r, row.firstIndex { x < $0.frame.maxX } ?? row.count - 1)
+        }
+        if let col = row.indices.first(where: { face(r, $0).contains(point) }) { return (r, col) }
+        if r == 1 {
+            if x < face(r, 0).minX { return (1, 0) }
+            if x >= face(r, row.count - 1).maxX { return (1, row.count - 1) }
+        }
+        if r == 2 {
+            let left = face(r, 0)
+            let z = face(r, 1)
+            if x < left.minX { return (2, 0) }
+            if x >= face(r, row.count - 1).maxX { return (2, row.count - 1) }
+            if row[0].key == .type("'"), x < z.minX {
+                return (2, x < (left.maxX + z.minX) / 2 ? 0 : 1)
+            }
+            if x >= left.maxX && x < z.minX { return (2, 1) }
+            if x >= face(r, row.count - 2).maxX && x < face(r, row.count - 1).minX { return (2, row.count - 2) }
+        }
+        let adjusted = CGPoint(x: x, y: max(0, point.y + PinyinHitBiasSpec.thumbYOffset))
+        var winner = (0, 0)
+        var best = CGFloat.infinity
+        var nearest = CGFloat.infinity
+        for i in 0...2 {
+            for (j, region) in rows[i].enumerated() {
+                guard case .type(let text) = region.key else { continue }
+                let rect = face(i, j)
+                let raw = PinyinHitBiasSpec.distance(from: adjusted, to: rect)
+                let score = PinyinHitBiasSpec.effectiveGapDistance(fromAdjustedPoint: adjusted,
+                    toFaceFrame: rect, keyText: text, continuationMask: mask, applyPinyinBias: mask != 0)
+                if score < best || (score == best && raw < nearest) {
+                    best = score
+                    nearest = raw
+                    winner = (i, j)
+                }
+            }
+        }
+        return winner
+    }
+}
+
+struct KeyDownOrder: Comparable {
+    let time: TimeInterval
+    let shift: Bool
+    let point: CGPoint
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        if lhs.time != rhs.time { return lhs.time < rhs.time }
+        if lhs.shift != rhs.shift { return lhs.shift }
+        if lhs.point.y != rhs.point.y { return lhs.point.y < rhs.point.y }
+        return lhs.point.x < rhs.point.x
+    }
+}
+
+// Tiny batches: insertion sort needs no temporary array or auxiliary sort storage.
+func orderTouches<T>(_ batch: inout [T], by before: (T, T) -> Bool) {
+    for i in batch.indices {
+        var j = i
+        while j > 0 && before(batch[j], batch[j - 1]) {
+            batch.swapAt(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+struct KeyDownSnapshot {
+    let layoutVersion: UInt64
+    let page: KeyPage
+    let frozenKey: KeyStroke
+    let uppercase: Bool
+    let chinese: Bool
+    let mask: UInt32
+    let gap: Bool
+
+    var isLetter: Bool {
+        if case .type(let text) = frozenKey { return page == .letters && text != "'" }
+        return false
+    }
+
+    func shouldRecalibrate(page current: KeyPage, mask latest: UInt32) -> Bool {
+        gap && isLetter && page == current && mask != latest
+    }
+
+    var stopsDelete: Bool { frozenKey.showsPopup || frozenKey == .space }
+
+    func output(_ key: KeyStroke, swiped: Bool = false) -> KeyStroke {
+        if case .type(let text) = key, uppercase, page == .letters { return .type(text.uppercased()) }
+        if key == .compoundPunctuation {
+            return .type(swiped ? KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
+                                : KeyboardLayoutSpec.compoundPrimary(chinese: chinese))
+        }
+        return key
+    }
+}
+
+enum KeyboardShift {
+    case off, once, locked
+
+    func released(chord: Bool, doubleTap: Bool) -> Self {
+        if chord { return self == .locked ? .locked : .off }
+        if self == .once && doubleTap { return .locked }
+        return self == .off ? .once : .off
+    }
+}
+
+struct KeyPressCount {
+    private(set) var count = 0
+    mutating func change(_ pressed: Bool) {
+        count += pressed ? 1 : -1
+        precondition(count >= 0)
+    }
+}
+
+// Shared by the UIKit tracker and the deterministic event replay tests.
+struct KeyPressState {
+    let downSeq: UInt64
+    let snapshot: KeyDownSnapshot
+    let frozenStroke: KeyStroke
+    var usedAsChord = false
+    var committed = false
+    var replacement: KeyStroke?
+
+    init(seq: UInt64, snapshot: KeyDownSnapshot) {
+        downSeq = seq
+        self.snapshot = snapshot
+        frozenStroke = snapshot.output(snapshot.frozenKey)
+    }
+
+    mutating func holdShift(for key: KeyStroke, on page: KeyPage) -> Bool {
+        guard snapshot.frozenKey == .shift, page == .letters,
+              case .type(let text) = key, text != "'" else { return false }
+        usedAsChord = true
+        return true
+    }
+
+    func rollsOver(before seq: UInt64) -> Bool {
+        downSeq < seq && !committed && snapshot.frozenKey.isRolloverEligible
+    }
+
+    mutating func settle(swiped: Bool = false) -> KeyStroke? {
+        guard !committed else { return nil }
+        committed = true
+        if usedAsChord { return nil }
+        if let replacement { return snapshot.output(replacement) }
+        return swiped ? snapshot.output(snapshot.frozenKey, swiped: true) : frozenStroke
     }
 }

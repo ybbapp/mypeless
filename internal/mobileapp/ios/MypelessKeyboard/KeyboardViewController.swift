@@ -318,6 +318,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.isMultipleTouchEnabled = true
+        view.isExclusiveTouch = false
+        body.isMultipleTouchEnabled = true
+        body.isExclusiveTouch = false
         view.backgroundColor = .clear
         view.isOpaque = false
         body.backgroundColor = .clear

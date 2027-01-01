@@ -1994,7 +1994,7 @@ do {
     check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
         startPoint: CGPoint(x: 100, y: 100), currentPoint: CGPoint(x: 120, y: 108), keyWidth: 38, gridBounds: gridBounds
     ))
-    check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
+    check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
         startPoint: CGPoint(x: 100, y: 100), currentPoint: CGPoint(x: 175, y: 100), keyWidth: 38, gridBounds: gridBounds
     ))
     check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
@@ -3026,9 +3026,9 @@ do {
     let embeddedIosSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
 
     // iOS: press-order rollover snapshot including chorded Shift, touchDown delete, no drift swallow
-    check(gridSrc.contains(".sorted { $0.seq < $1.seq }"))
-    check(gridSrc.contains("case .type, .compoundPunctuation, .space, .shift: return true"))
-    check(gridSrc.contains("track.committed = true\n                track.deleteFiredDuringHold = true\n                commit(.delete)"))
+    check(gridSrc.contains("orderTouches(&rolloverScratch)"))
+    check(!KeyStroke.shift.isRolloverEligible)
+    check(gridSrc.contains("if track.stroke == .delete {\n                dispatch(track)"))
     check(!gridSrc.contains("Never allow a character touch to slide down onto"))
     check(gridSrc.contains("if elapsed <= KeyboardLayoutSpec.doubleSpaceThreshold"))
 
@@ -3498,7 +3498,7 @@ do {
         isOnInitialKey: false
     ))
 
-    // 36.3 Relaxed 22pt side drag-out cancel margin (symmetric with -24pt top)
+    // 36.3 24pt side drag-out cancel margin
     let gb = CGRect(x: 0, y: 0, width: 393, height: 240)
     check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
         startPoint: CGPoint(x: 10, y: 90), currentPoint: CGPoint(x: -18, y: 90), keyWidth: 39, gridBounds: gb
@@ -3510,10 +3510,10 @@ do {
         startPoint: CGPoint(x: 0, y: 90), currentPoint: CGPoint(x: -22, y: 90), keyWidth: 39, gridBounds: gb
     ))
     check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
-        startPoint: CGPoint(x: 0, y: 90), currentPoint: CGPoint(x: -23, y: 90), keyWidth: 39, gridBounds: gb
+        startPoint: CGPoint(x: 0, y: 90), currentPoint: CGPoint(x: -25, y: 90), keyWidth: 39, gridBounds: gb
     ))
     check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
-        startPoint: CGPoint(x: 393, y: 90), currentPoint: CGPoint(x: 416, y: 90), keyWidth: 39, gridBounds: gb
+        startPoint: CGPoint(x: 393, y: 90), currentPoint: CGPoint(x: 418, y: 90), keyWidth: 39, gridBounds: gb
     ))
 
     // 36.4 Outer-edge snapping (zero dead zone, preserves Home Indicator lower 22pt+)
@@ -3615,9 +3615,7 @@ do {
     let kvcSrc = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
     let embSrc = try String(contentsOf: iosRoot.appendingPathComponent("EmbeddedKeyboard.swift"), encoding: .utf8)
     check(leftFace.contains(CGPoint(x: 20.0, y: 90.0)))
-    check(gridSrc.contains("if faceRect.contains(CGPoint(x: clampedX, y: clampedY))"))
-    check(gridSrc.contains("inApostropheZGap"))
-    check(gridSrc.contains("composingInput = session.raw"))
+    check(gridSrc.contains("page.hit(point, in: regions, mask: nextPinyinMask)"))
     check(gridSrc.contains("upperRow2LetterCell"))
     check(kvcSrc.contains("class KeyboardBodyContainerView"))
     check(kvcSrc.contains("grid.snapLeftEdge"))
@@ -5294,3 +5292,193 @@ do {
     check(remoteSrc.contains("aiCandidateEnabled"))
 }
 print("Private LAN ✦ AI candidate (debounce/cancel/LRU/Slot #2/120ms mis-tap/self-learning) tests passed")
+
+// Scan the same geometry that assigns actual grid frames, including fractional cap edges.
+private func scanGrid(_ page: KeyPage, size: CGSize, secure: Bool, composing: Bool, globe: Bool) -> Int {
+    let keys = page.strokes(chinese: !secure, composing: composing, secure: secure, globe: globe)
+    let grid = page.geometry(keys, size: size, globe: globe, secure: secure)
+    let mask = secure ? 0 : PinyinHitBiasSpec.continuationMask(for: composing ? "sh" : "")
+    let bottom = grid[3]
+    if !page.isNumpad {
+        check(keys[3].contains(.language) == !secure)
+        let space = bottom.first { $0.key == .space }!
+        let fraction: CGFloat = globe ? 0.355 : 0.42
+        check(abs(space.frame.width / size.width - fraction - (secure ? 0.11 : 0)) < 1e-8)
+    }
+    var edge: CGFloat = 0
+    for region in bottom {
+        check(region.frame.minX == edge && region.frame.width > 0)
+        edge = region.frame.maxX
+    }
+    check(abs(edge - size.width) < 1e-8)
+    var count = 0
+    for y in 0..<Int(size.height) {
+        let r = Int(CGFloat(y) * 4 / size.height)
+        let row = grid[r]
+        var xs: [CGFloat] = [0.5, size.width - 0.5]
+        for (i, key) in row.enumerated() {
+            xs += [key.face.minX, key.face.maxX, key.face.midX]
+            if i > 0 { xs.append((row[i - 1].face.maxX + key.face.minX) / 2) }
+        }
+        for index in 0..<(Int(size.width) + xs.count) {
+            let x = index < xs.count ? xs[index] : CGFloat(index - xs.count)
+            let point = CGPoint(x: x, y: CGFloat(y))
+            guard let hit = page.hit(point, in: grid, mask: mask) else { fatalError("Hole at \(point)") }
+            count += 1
+            let key = grid[hit.row][hit.col].key
+            if let col = row.firstIndex(where: { $0.face.contains(point) }) {
+                check(hit.row == r && hit.col == col)
+            } else if page != .letters || r == 3 {
+                check(hit.row == r && row[hit.col].frame.contains(point))
+            } else if r == 1 && x < row[0].face.minX {
+                check(key == .type("a"))
+            } else if r == 1 && x >= row.last!.face.maxX {
+                check(key == .type("l"))
+            } else if r == 2 && x < row[0].face.minX {
+                check(key == (composing ? .type("'") : .shift))
+            } else if r == 2 && x >= row.last!.face.maxX {
+                check(key == .delete)
+            } else if r == 2 && x >= row[0].face.maxX && x < row[1].face.minX {
+                let mid = (row[0].face.maxX + row[1].face.minX) / 2
+                check(key == .type(composing && x < mid ? "'" : "z"))
+            } else if r == 2 && x >= row[row.count - 2].face.maxX && x < row.last!.face.minX {
+                check(key == .type("m"))
+            } else {
+                guard case .type = key, hit.row < 3 else { fatalError("Modifier stole \(point)") }
+            }
+        }
+    }
+    return count
+}
+
+do {
+    var count = 0
+    for width: CGFloat in [320, 375, 390, 430, 844] {
+        for mode: OneHandedMode in [.off, .left, .right] {
+            let size = KeyboardLayoutSpec.oneHandedFrames(containerWidth: width,
+                containerHeight: width > 500 ? 172 : 236, mode: mode, isCompactHeight: width > 500).grid.size
+            for secure in [false, true] {
+                for globe in [false, true] {
+                    for page: KeyPage in [.letters, .numbers, .symbols, .numpad(.letters), .numpad(.decimal), .numpad(.phoneSymbols)] {
+                        count += scanGrid(page, size: size, secure: secure, composing: false, globe: globe)
+                    }
+                    if !secure { count += scanGrid(.letters, size: size, secure: false, composing: true, globe: globe) }
+                }
+            }
+        }
+    }
+    print("Grid coverage passed: \(count) points, 0 holes or ownership errors")
+}
+
+private struct PressReplay {
+    var tracks = [KeyPressState]()
+    var output = ""
+    var shift = KeyboardShift.off
+    var page = KeyPage.letters
+    var deleting = false
+
+    mutating func down(_ key: KeyStroke) {
+        let seq = UInt64(tracks.count)
+        var chord = false
+        for i in tracks.indices where !tracks[i].committed {
+            if tracks[i].holdShift(for: key, on: page) { chord = true }
+        }
+        let snapshot = KeyDownSnapshot(layoutVersion: seq, page: page, frozenKey: key,
+            uppercase: chord || shift != .off, chinese: false, mask: 0, gap: false)
+        if snapshot.stopsDelete { deleting = false }
+        if key == .delete { deleting = true }
+        for i in tracks.indices where tracks[i].rollsOver(before: seq) { up(i) }
+        tracks.append(KeyPressState(seq: seq, snapshot: snapshot))
+    }
+
+    mutating func up(_ i: Int) {
+        guard !tracks[i].committed else { return }
+        let key = tracks[i].settle()
+        if tracks[i].snapshot.frozenKey == .shift {
+            shift = shift.released(chord: tracks[i].usedAsChord, doubleTap: false)
+        } else if case .type(let text) = key {
+            output += text
+            if shift == .once { shift = .off }
+        } else if key == .space {
+            output += " "
+            page = .letters
+        }
+    }
+}
+
+do {
+    let n = KeyDownOrder(time: 1, shift: false, point: CGPoint(x: 200, y: 120))
+    let i = KeyDownOrder(time: 2, shift: false, point: CGPoint(x: 250, y: 10))
+    let shift = KeyDownOrder(time: 2, shift: true, point: CGPoint(x: 10, y: 120))
+    let u = KeyDownOrder(time: 2, shift: false, point: CGPoint(x: 200, y: 10))
+    var batch = [i, u, shift, n]
+    orderTouches(&batch, by: <)
+    check(batch == [n, shift, u, i])
+    for word in ["ni", "nihao", "aa"] {
+        var replay = PressReplay()
+        for letter in word { replay.down(.type(String(letter))) }
+        for index in replay.tracks.indices.reversed() { replay.up(index) }
+        check(replay.output == word)
+        var ended = Array(replay.tracks.reversed())
+        orderTouches(&ended) { $0.downSeq < $1.downSeq }
+        check(ended.map(\.downSeq) == Array(0..<UInt64(word.count)))
+        check(ended[0].settle() == nil)
+    }
+    var chord = PressReplay()
+    chord.down(.shift)
+    chord.down(.type("a"))
+    chord.down(.type("b"))
+    chord.up(0)
+    chord.down(.type("c"))
+    chord.up(3)
+    chord.up(2)
+    chord.up(1)
+    check(chord.output == "ABc")
+    var tap = PressReplay()
+    tap.down(.shift)
+    tap.up(0)
+    tap.down(.type("a"))
+    tap.up(1)
+    check(tap.output == "A" && tap.shift == .off)
+    check(KeyboardShift.once.released(chord: false, doubleTap: true) == .locked)
+    check(KeyboardShift.locked.released(chord: true, doubleTap: false) == .locked)
+    var symbols = PressReplay()
+    symbols.page = .symbols
+    symbols.down(.space)
+    symbols.down(.type("#"))
+    check(symbols.page == .letters && symbols.tracks[1].snapshot.page == .symbols)
+    symbols.up(1)
+    check(symbols.output == " #")
+    var presses = KeyPressCount()
+    presses.change(true)
+    presses.change(true)
+    presses.change(false)
+    check(presses.count == 1)
+    presses.change(false)
+    check(presses.count == 0)
+    for key: KeyStroke in [.type("a"), .space] {
+        var repeatDelete = PressReplay()
+        repeatDelete.down(.delete)
+        check(repeatDelete.deleting)
+        repeatDelete.down(key)
+        check(!repeatDelete.deleting)
+    }
+    let bounds = CGRect(x: 0, y: 0, width: 390, height: 236)
+    for point in [CGPoint(x: 170, y: 125), CGPoint(x: -24, y: -28), CGPoint(x: 414, y: 256)] {
+        check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(startPoint: CGPoint(x: 100, y: 100),
+            currentPoint: point, keyWidth: 39, gridBounds: bounds))
+    }
+    let mask = PinyinHitBiasSpec.continuationMask(for: "n")
+    for gap in [true, false] {
+        let down = KeyDownSnapshot(layoutVersion: 1, page: .letters, frozenKey: .type("j"),
+            uppercase: false, chinese: true, mask: 0, gap: gap)
+        check(down.shouldRecalibrate(page: .letters, mask: mask) == gap)
+        check(!down.shouldRecalibrate(page: .symbols, mask: mask))
+        check(!down.shouldRecalibrate(page: .letters, mask: 0))
+        var press = KeyPressState(seq: 1, snapshot: down)
+        if down.shouldRecalibrate(page: .letters, mask: mask) { press.replacement = .type("i") }
+        check(press.settle() == .type(gap ? "i" : "j"))
+        check(press.frozenStroke == .type("j"))
+    }
+    print("Ordered rollover, chord Shift, frozen page, press counts and delete interruption passed")
+}
