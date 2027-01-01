@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## [0.3.226] - 2027-01-01
+
+- 修复 iOS 未签名 IPA 清洗时读取 Apple 描述文件标识符前缀的问题。
+
 ## [0.3.225] - 2027-01-01
 
 - 桌面端新增独立移动部署模块 `internal/mobiledeploy`，支持清洗并发布 GitHub 未签名 iOS IPA、用本机证书自动重签并按 Provisioning Profile 裁剪扩展、在锁屏保护下自动续签 7 天有效期，以及通过 `devicectl` / `adb` 定时静默安装到托管设备。
