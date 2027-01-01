@@ -8,11 +8,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/mobiledeploy"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
@@ -1804,5 +1806,236 @@ func renderPhoneDiscoverySection(
 				})
 			})
 		})
+	})
+}
+
+func (s *appState) refreshMobileDeploy() {
+	snapshot := s.opts.MobileDeploy.Snapshot()
+	s.deployState.Set(&snapshot)
+}
+
+type deployMessage func(string, ...any) string
+
+func deployExpiry(msg deployMessage, expiry time.Time) string {
+	left := time.Until(expiry)
+	switch {
+	case left <= 0:
+		return msg("expired")
+	case left < time.Hour:
+		return msg("lessHour")
+	case left < 24*time.Hour:
+		return msg("hours", int(left.Hours()))
+	default:
+		return msg("days", int(left.Hours()/24))
+	}
+}
+
+func deploySummary(msg deployMessage, devices []mobiledeploy.Device) string {
+	var expiry time.Time
+	needsLogin := false
+	for _, d := range devices {
+		if d.Platform != mobiledeploy.IOS || d.Role == "watch" || !d.Online {
+			continue
+		}
+		if len(d.Candidates) == 0 {
+			needsLogin = true
+			continue
+		}
+		if d.Binding == nil && len(d.Candidates) > 1 {
+			return msg("choose")
+		}
+		for _, c := range d.Candidates {
+			if d.Binding != nil && c.Binding != *d.Binding {
+				continue
+			}
+			if expiry.IsZero() || c.EarliestExpiry.Before(expiry) {
+				expiry = c.EarliestExpiry
+			}
+		}
+	}
+	if needsLogin {
+		return msg("login")
+	}
+	if expiry.IsZero() {
+		return msg("unknown")
+	}
+	return msg("signing", deployExpiry(msg, expiry))
+}
+
+func renderMobileDeployPanel(s *appState, lang domain.Language) {
+	svc := s.opts.MobileDeploy
+	msg := func(key string, args ...any) string {
+		return t(s.tr, lang, "mobileDeploy."+strings.TrimPrefix(key, "mobileDeploy."), args...)
+	}
+	expanded := mygoui.NewSignal(false)
+	pending := mygoui.NewSignal(false)
+	busy := func() bool { return pending.Get() || s.deployState.Get().Busy }
+	perform := func(action func() error) {
+		if pending.Peek() {
+			return
+		}
+		pending.Set(true)
+		go func() {
+			err := action()
+			s.post(func() {
+				pending.Set(false)
+				s.refreshMobileDeploy()
+				if err != nil {
+					key := err.Error()
+					if !strings.HasPrefix(key, "mobileDeploy.") {
+						key = "failed"
+					}
+					s.toastError(msg(key))
+				}
+			})
+		}()
+	}
+	// The service owns accepted jobs, even when the settings window closes.
+	jobCtx := context.WithoutCancel(s.ctx)
+	mygoui.Column().Style(cardStyle, style.Gap(10)).Children(func() {
+		mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+			mygoui.Column().Style(style.Grow(1)).Children(func() {
+				mygoui.Text(msg("title"))
+				mygoui.Text(func() string { return deploySummary(msg, s.deployState.Get().Devices) }).Style(mutedTextStyle)
+			})
+			mygoui.Button(msg("refresh")).Disabled(busy).OnClick(func() { perform(func() error { return svc.Discover(jobCtx) }) })
+			mygoui.DynamicOn(expanded.Get, func(open bool) {
+				key := "expand"
+				if open {
+					key = "collapse"
+				}
+				mygoui.Button(msg(key)).OnClick(func() { expanded.Set(!open) })
+			})
+		})
+		mygoui.Show(func() bool { return s.deployState.Get().ErrorKey != "" }, func() {
+			mygoui.Text(func() string { return msg(s.deployState.Get().ErrorKey) })
+		})
+		mygoui.Show(expanded.Get, func() {
+			mygoui.DynamicOn(s.deployState.Get, func(snapshot *mobiledeploy.Snapshot) {
+				if len(snapshot.Devices) == 0 {
+					mygoui.Text(msg("empty")).Style(mutedTextStyle)
+				}
+				for _, device := range snapshot.Devices {
+					renderDeployDevice(svc, msg, device, pending, perform)
+				}
+			})
+			mygoui.DynamicOn(func() mobiledeploy.ScheduleConfig { return s.deployState.Get().Schedule }, func(cfg mobiledeploy.ScheduleConfig) {
+				renderDeploySchedule(svc, msg, cfg, pending, perform)
+			})
+			targets := func() []string {
+				var ids []string
+				for _, d := range s.deployState.Get().Devices {
+					if d.Managed {
+						ids = append(ids, d.Platform+":"+d.ID)
+					}
+				}
+				return ids
+			}
+			mygoui.PrimaryButton(msg("run")).Disabled(func() bool { return busy() || len(targets()) == 0 }).OnClick(func() {
+				ids := targets()
+				perform(func() error { return svc.RunNow(jobCtx, ids) })
+			})
+			mygoui.Show(busy, func() { mygoui.Text(msg("busy")).Style(mutedTextStyle) })
+		})
+	})
+}
+
+func deploySwitch(label string, value bool, disabled func() bool, change func(bool)) {
+	sig := mygoui.NewSignal(value)
+	mygoui.Switch(sig, label).Label(label).Disabled(disabled)
+	watchChange(disabled, func(blocked bool) {
+		if !blocked {
+			sig.Set(value)
+		}
+	})
+	watchChange(sig.Get, func(on bool) {
+		if on != value {
+			change(on)
+		}
+	})
+}
+
+func renderDeployDevice(svc mobiledeploy.Service, msg deployMessage, d mobiledeploy.Device, pending *mygoui.Signal[bool], perform func(func() error)) {
+	id := d.ID[max(0, len(d.ID)-4):]
+	state := "disconnected"
+	if d.Online {
+		state = "online"
+	}
+	version := d.Installed.Version
+	if version == "" && d.Installed.Build > 0 {
+		version = strconv.Itoa(d.Installed.Build)
+	}
+	if version == "" {
+		version = msg("unknownVersion")
+	}
+	mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+		mygoui.Column().Style(style.Grow(1)).Children(func() {
+			mygoui.Text(d.Name)
+			mygoui.Text(msg("details", msg(d.Platform), id, msg(state), version)).Style(mutedTextStyle)
+			if expiry := d.Installed.EffectiveExpiry; !expiry.IsZero() {
+				mygoui.Text(msg("installedExpiry", deployExpiry(msg, expiry))).Style(mutedTextStyle)
+			}
+		})
+		deploySwitch(msg("manage", id), d.Managed, func() bool { return pending.Get() || !d.Managed && !d.Online }, func(on bool) {
+			perform(func() error {
+				if on && d.Platform == mobiledeploy.IOS && d.Role != "watch" && d.Binding == nil && len(d.Candidates) == 1 {
+					if err := svc.BindIdentity(d.Platform, d.ID, &d.Candidates[0].Binding); err != nil {
+						return err
+					}
+				}
+				return svc.SetManaged(d.Platform, d.ID, on)
+			})
+		})
+	})
+	if d.Platform == mobiledeploy.IOS && d.Role != "watch" && d.Online {
+		if len(d.Candidates) == 0 {
+			mygoui.Text(msg("login")).Style(mutedTextStyle)
+		}
+		for _, c := range d.Candidates {
+			b := c.Binding
+			if d.Binding != nil && *d.Binding == b || d.Binding == nil && len(d.Candidates) == 1 && !d.Managed {
+				continue
+			}
+			label := msg("bind", b.TeamID, b.CertSHA1[max(0, len(b.CertSHA1)-4):], b.BaseBundleID)
+			mygoui.Button(label).Disabled(pending.Get).OnClick(func() {
+				perform(func() error { return svc.BindIdentity(d.Platform, d.ID, &b) })
+			})
+		}
+	}
+	switch d.Status {
+	case "checking", "downloading", "waitingUnlock", "verified", "installed", "updatedWithoutRenewal":
+		mygoui.Text(msg(d.Status))
+	}
+	if d.ErrorKey != "" {
+		mygoui.Text(msg(d.ErrorKey))
+	}
+}
+
+func renderDeploySchedule(svc mobiledeploy.Service, msg deployMessage, cfg mobiledeploy.ScheduleConfig, pending *mygoui.Signal[bool], perform func(func() error)) {
+	save := func(next mobiledeploy.ScheduleConfig) { perform(func() error { return svc.SetSchedule(next) }) }
+	deploySwitch(msg("schedule"), cfg.Enabled, pending.Get, func(on bool) {
+		next := cfg
+		next.Enabled = on
+		save(next)
+	})
+	if !cfg.Enabled {
+		return
+	}
+	start, end, zone := mygoui.NewSignal(cfg.Start), mygoui.NewSignal(cfg.End), mygoui.NewSignal(cfg.Zone)
+	mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+		mygoui.TextInput(start).Label(msg("start")).Style(style.Width(76))
+		mygoui.Text(msg("to"))
+		mygoui.TextInput(end).Label(msg("end")).Style(style.Width(76))
+		mygoui.TextInput(zone).Label(msg("zone")).Style(style.Grow(1))
+		mygoui.Button(msg("save")).Disabled(pending.Get).OnClick(func() {
+			next := cfg
+			next.Start, next.End, next.Zone = start.Peek(), end.Peek(), zone.Peek()
+			save(next)
+		})
+	})
+	deploySwitch(msg("holidays"), cfg.SkipSGHolidays, pending.Get, func(on bool) {
+		next := cfg
+		next.SkipSGHolidays = on
+		save(next)
 	})
 }
