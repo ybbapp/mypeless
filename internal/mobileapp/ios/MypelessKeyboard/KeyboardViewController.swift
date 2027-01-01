@@ -184,6 +184,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var revertToRawState: RevertToRawState?
     private var revertExpiryTimer: Timer?
     private var textPolishActive = false
+    private var polishNoticeTimer: Timer?
 
     // Unified v3 UI structure
     private let topStrip = TopStripView()
@@ -353,8 +354,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         grid.controller = self
         grid.popupOverlay = popupOverlay
-        grid.send = { [weak self] event in self?.handle(event) }
+        grid.send = { [weak self] event in
+            self?.handleCancelTextPolish()
+            self?.handle(event)
+        }
         grid.onCharacterTyped = { [weak self] in
+            self?.handleCancelTextPolish()
             self?.dismissClipboardOnTyping()
             self?.dismissRevertToRaw()
         }
@@ -362,6 +367,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.onTrackpadChanged = { [weak self] active in self?.handleTrackpadChanged(active) }
         grid.onMoveCursor = { [weak self] dir in self?.moveCursor(by: dir) ?? false }
 
+        topStrip.onCancelTextPolish = { [weak self] in self?.handleCancelTextPolish() }
         topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
         topStrip.onToggleDrawerHosts = { [weak self] in self?.toggleDrawerHostsPage() }
         topStrip.onOpenSettings = { [weak self] in self?.openSettingsPage() }
@@ -538,7 +544,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         needsVoiceArm = false
         let hasLiveProcessing = phase == .processing && hasFullAccess && !secure &&
             (proxyRequestID != nil || hostBridgeSessionID != nil || submission != nil)
-        showingVoice = hasLiveProcessing
+        topStrip.polishingMotionSuspended = false
+        showingVoice = hasLiveProcessing && !textPolishActive
         drawerOpen = false
         candidateExpanded = false
         expandedFetched = false
@@ -645,6 +652,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewWillDisappear(_ animated: Bool) {
         visible = false
+        topStrip.polishingMotionSuspended = true
+        polishNoticeTimer?.invalidate()
+        polishNoticeTimer = nil
         appearGeneration += 1
         topStrip.dismissPolishStylePicker()
         if session.composing && !secure && !showingVoice && session.enabled {
@@ -742,6 +752,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func handleHostDidEnterBackground() {
+        topStrip.polishingMotionSuspended = true
         aiPredict.handleBackgroundOrSecure()
         cancelAIProxyRequest()
         flushUserLexiconAsync()
@@ -765,6 +776,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     @objc private func handleHostDidBecomeActive() {
         guard visible else { return }
+        topStrip.polishingMotionSuspended = polishNoticeTimer != nil
         selfEditUntil = max(selfEditUntil, ProcessInfo.processInfo.systemUptime + 0.35)
         if !session.composing && !secure && !showingVoice && phase == .idle {
             _ = restoreSuspendedComposingIfValid(clearZombieOnMismatch: true)
@@ -1790,7 +1802,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // Reads trailing Han context before cursor (up to 4 chars) to surface contextual associations
     // when the user repositions the cursor behind an existing Chinese word or finishes editing.
     private func syncContextAssociation(allowDuringSelfEdit: Bool = false) {
-        guard visible, session.enabled, !session.composing, !secure, !showingVoice, !drawerOpen, !grid.isTrackpadActive else {
+        guard visible, session.enabled, !session.composing, !secure, !showingVoice, !textPolishActive, !drawerOpen, !grid.isTrackpadActive else {
             return
         }
         if textDocumentProxy.selectedText?.isEmpty == false {
@@ -2071,6 +2083,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // MARK: - Spacebar Trackpad
 
     private func handleTrackpadChanged(_ active: Bool) {
+        if active { handleCancelTextPolish() }
         if active {
             if candidateExpanded { setCandidateExpanded(false, animated: false) }
             if drawerOpen { setDrawerOpen(false) }
@@ -2136,20 +2149,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             topStrip.setMode(.voice)
             return
         }
+        if textPolishActive && phase == .processing && !drawerOpen {
+            updateTextPolishStrip()
+            topStrip.setMode(.textPolishing)
+            return
+        }
+        if polishNoticeTimer != nil {
+            topStrip.setMode(.textPolishing)
+            return
+        }
         if candidateExpanded {
             topStrip.setMode(.candidateExpanded)
             return
         }
         if session.enabled && session.composing {
             topStrip.setMode(.composing)
-            return
-        }
-        if session.enabled && (!session.displayCandidates.isEmpty || (decoding != nil && !session.previous.isEmpty)) && !drawerOpen {
-            topStrip.setMode(.association)
-            return
-        }
-        if !session.enabled && topStrip.englishSuggestions.hasSuggestions && !drawerOpen {
-            topStrip.setMode(.englishSuggestions)
             return
         }
         if let revert = revertToRawState, !drawerOpen {
@@ -2159,6 +2173,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 sameText: revert.isSameText
             )
             topStrip.setMode(.idle)
+            return
+        }
+        if session.enabled && (!session.displayCandidates.isEmpty || (decoding != nil && !session.previous.isEmpty)) && !drawerOpen {
+            topStrip.setMode(.association)
+            return
+        }
+        if !session.enabled && topStrip.englishSuggestions.hasSuggestions && !drawerOpen {
+            topStrip.setMode(.englishSuggestions)
             return
         }
         if let offer = activeSyncedClipOffer(), !drawerOpen {
@@ -3139,16 +3161,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 guard seq >= self.lastProxySeq else { return }
                 self.lastProxySeq = seq
                 let kind = state["type"] as? String ?? ""
-                if kind == "ack" {
+                if kind == "ack" || kind == "event" {
                     self.proxyAcked = true
                     self.proxyPingTimer?.invalidate()
                     self.proxyPingTimer = nil
-                    return
-                }
-                if kind == "event" {
-                    self.proxyAcked = true
-                    self.proxyPingTimer?.invalidate()
-                    self.proxyPingTimer = nil
+                    if self.textPolishActive {
+                        self.scheduleProxyWaitTimeout(id: activeID, expectedGeneration: self.generation)
+                    }
+                    if kind == "ack" { return }
                     let phaseName = state["phase"] as? String ?? ""
                     let raw = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                     let model = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -3351,12 +3371,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func resumePreservedProcessingIfNeeded() {
-        showingVoice = true
+        showingVoice = !textPolishActive
         let now = Date().timeIntervalSince1970
         let elapsed = processingStartedAt > 0 ? max(0, now - processingStartedAt) : 0
         let remaining = max(5.0, 45.0 - elapsed)
         if let pid = proxyRequestID {
-            if proxyAcked {
+            if proxyAcked || textPolishActive {
                 scheduleProxyWaitTimeout(id: pid, expectedGeneration: generation)
             }
             handleProxyResponseNotification()
@@ -3401,7 +3421,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         pendingTextPolishStyle = savedPolishStyle
         processingStartedAt = startedAt
         phase = .processing
-        showingVoice = true
+        showingVoice = !isTextPolish
         inlineTracker.reset()
         voicePopQueue.reset()
         let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -3441,7 +3461,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 case .delta(let chunk):
                     if isTextPolish {
                         self.textPolishPreview += chunk
-                        self.render()
+                        self.updateTextPolishStrip()
                     } else {
                         self.voicePopQueue.appendPolishDelta(chunk, now: now)
                         self.driveVoicePopStep()
@@ -3460,35 +3480,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     return
                 }
                 if isTextPolish {
-                    let src = savedSourceText
-                    if let ctx = savedOrigin, ctx == self.fingerprint, let src, src == self.polishSource {
-                        let proxy = self.textDocumentProxy
-                        let hasSelection = proxy.selectedText?.isEmpty == false
-                        if hasSelection || result.text != src {
-                            self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
-                            if !hasSelection {
-                                for _ in src { proxy.deleteBackward() }
-                            }
-                            proxy.insertText(result.text)
-                        }
-                        let originalDraft = savedRawSourceText ?? src
-                        self.armRevertToRaw(
-                            finalText: result.text,
-                            rawText: originalDraft,
-                            aiModel: result.aiModel,
-                            polished: result.text != originalDraft,
-                            appliedStyle: savedPolishStyle,
-                            allowSameText: true
-                        )
-                        self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
-                    } else {
-                        // Show completed polish result in recovery bar so it is never lost across dismissals.
-                        self.pending = result.text
-                        self.pendingMeta = (src, result.aiModel, src != nil && result.text != src)
-                        self.showingVoice = true
-                        self.phase = .idle
-                        self.render()
-                    }
+                    self.completeTextPolish(result, context: savedOrigin)
                 } else {
                     let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)
                     let model = result.aiModel ?? (self.voicePopQueue.aiModel.isEmpty ? nil : self.voicePopQueue.aiModel)
@@ -3651,6 +3643,23 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.setPolishVisible(hasContext, animated: visible)
     }
 
+    private func prepareForTextPolish() -> Bool {
+        guard visible, view.window != nil, !secure, !session.composing, queued.isEmpty else { return false }
+        guard sameDocument else {
+            resetTyping(newField: true, clearProxyMarkedText: false)
+            return false
+        }
+        cancelTyping()
+        aiPredict.cancel()
+        cancelAIProxyRequest()
+        _ = session.send(.reset)
+        topStrip.englishSuggestions.cancel()
+        if candidateExpanded { setCandidateExpanded(false, animated: false) }
+        if drawerOpen { setDrawerOpen(false) }
+        rememberDocument()
+        return true
+    }
+
     private func prepareVoice() -> Bool {
         guard !secure, visible, view.window != nil else { return false }
         if !sameDocument { resetTyping(newField: true, clearProxyMarkedText: false); return false }
@@ -3810,7 +3819,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func render(_ message: String? = nil) {
-        showingVoice = showingVoice || phase != .idle || pending != nil
+        showingVoice = pending != nil || (!textPolishActive && (showingVoice || phase != .idle))
         if showingVoice {
             if candidateExpanded { setCandidateExpanded(false, animated: false) }
             grid.suspend()
@@ -3819,6 +3828,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         voiceDeck.isHidden = !showingVoice || drawerOpen
         drawerPanel.isHidden = !drawerOpen
         candidateGrid.isHidden = !candidateExpanded || showingVoice || drawerOpen
+        if textPolishActive && pending == nil {
+            syncTopStripMode()
+            updatePolish()
+            return
+        }
         layoutOneHanded()
 
         let message = message ?? feedbackMessage
@@ -4045,10 +4059,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         // and streams live AI polish draft during polishing while keeping host setMarkedText flicker-free!)
         let activeCaptionText: String
         let activeCaptionTone: VoiceDeckView.RecoveryTone
-        if textPolishActive && !textPolishPreview.isEmpty {
-            activeCaptionText = textPolishPreview
-            activeCaptionTone = .preview
-        } else if phase == .processing && voicePopQueue.stage == .polishing && !voicePopQueue.polishedDraft.isEmpty {
+        if phase == .processing && voicePopQueue.stage == .polishing && !voicePopQueue.polishedDraft.isEmpty {
             activeCaptionText = voicePopQueue.polishedDraft
             activeCaptionTone = .preview
         } else {
@@ -4572,6 +4583,84 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
+    private func updateTextPolishStrip() {
+        topStrip.updateTextPolishing(status: pendingTextPolishStyle.label + "润色中…", preview: textPolishPreview)
+    }
+
+    private func handleCancelTextPolish() {
+        guard textPolishActive || polishNoticeTimer != nil else { return }
+        cancelTextPolish(clearProxy: true)
+        syncTopStripMode()
+        updatePolish()
+    }
+
+    private func cancelTextPolish(clearProxy: Bool) {
+        polishNoticeTimer?.invalidate()
+        polishNoticeTimer = nil
+        topStrip.polishingMotionSuspended = !visible
+        guard textPolishActive else { return }
+        generation += 1
+        submission?.cancel()
+        submission = nil
+        if clearProxy { cancelActiveProxyRequest() }
+        clearPersistedProcessingTask()
+        invalidateVoiceTimers()
+        textPolishActive = false
+        textPolishPreview = ""
+        pendingTextPolishSource = nil
+        pendingTextPolishRawText = nil
+        pendingTextPolishStyle = .natural
+        processingStartedAt = 0
+        phase = .idle
+        showingVoice = false
+        voicePopQueue.reset()
+        cachedPolishHasContext = nil
+    }
+
+    private func showPolishNotice(_ message: String) {
+        cancelTextPolish(clearProxy: true)
+        guard visible else { return }
+        topStrip.polishingMotionSuspended = true
+        topStrip.updateTextPolishing(status: message, preview: nil)
+        polishNoticeTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: false) { [weak self] _ in
+            self?.handleCancelTextPolish()
+        }
+        syncTopStripMode()
+    }
+
+    private func completeTextPolish(_ result: IMEStreamResult, context: String?) {
+        let source = pendingTextPolishSource
+        let raw = pendingTextPolishRawText ?? source
+        let style = pendingTextPolishStyle
+        cancelTextPolish(clearProxy: true)
+        let proxy = textDocumentProxy
+        let hasSelection = proxy.selectedText?.isEmpty == false
+        // A previous result may span multiple lines or cover only the suffix of a line.
+        let current = hasSelection ? proxy.selectedText : proxy.documentContextBeforeInput
+        guard let context, context == fingerprint, let source, !source.isEmpty,
+              hasSelection ? current == source : current?.hasSuffix(source) == true else {
+            pending = result.text
+            pendingMeta = (raw, result.aiModel, raw != nil && result.text != raw)
+            render()
+            return
+        }
+        if hasSelection || result.text != source {
+            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
+            if !hasSelection {
+                for _ in source { proxy.deleteBackward() }
+            }
+            proxy.insertText(result.text)
+        }
+        let original = raw ?? source
+        armRevertToRaw(finalText: result.text, rawText: original, aiModel: result.aiModel,
+                       polished: result.text != original, appliedStyle: style, allowSameText: true)
+        topStrip.englishSuggestions.cancel()
+        rememberDocument()
+        grid.syncAutoCapitalization()
+        syncTopStripMode()
+        updatePolish()
+    }
+
     @objc private func polish() {
         polish(style: .natural)
     }
@@ -4579,10 +4668,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func polish(style: PolishStyle) {
         topStrip.dismissPolishStylePicker()
         dismissRevertToRaw(syncStrip: false)
-        guard phase == .idle, pending == nil, canUseAIPolish, hasFullAccess, prepareVoice() else { return }
+        guard phase == .idle, pending == nil, canUseAIPolish, hasFullAccess, prepareForTextPolish() else { return }
         generation += 1
         guard let text = polishSource, !text.isEmpty, fingerprint != nil else {
-            fail("请将光标移到文字末尾")
+            showPolishNotice("请将光标移到文字末尾")
             return
         }
         liveText = ""
@@ -4611,10 +4700,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let rawText = state.rawText
         let previousFinalText = state.finalText
         dismissRevertToRaw(syncStrip: false)
-        guard prepareVoice() else { return }
+        guard prepareForTextPolish() else { return }
         generation += 1
         guard fingerprint != nil else {
-            fail("请将光标移到文字末尾")
+            showPolishNotice("请将光标移到文字末尾")
             return
         }
         liveText = ""
@@ -4649,7 +4738,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             driveVoicePopStep(forceInlineSync: true)
             render()
         }
-        var polishDraft = ""
         let handleTelemetry: (IMEStreamTelemetry) -> Void = { [weak self] patch in
             guard let self, self.generation == current else { return }
             self.liveTelemetryPatch.merge(patch)
@@ -4678,9 +4766,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
             case .delta(let chunk):
                 if isTextPolish {
-                    polishDraft += chunk
-                    self.textPolishPreview = polishDraft
-                    self.render()
+                    self.textPolishPreview += chunk
+                    self.updateTextPolishStrip()
                 } else {
                     self.voicePopQueue.appendPolishDelta(chunk, now: now)
                     self.driveVoicePopStep()
@@ -4706,30 +4793,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
             guard self.hasFullAccess, !self.secure else { self.reject(); return }
             guard let result, !result.text.isEmpty else { self.fail("请检查电脑连接"); return }
-            if let text {
-                guard let context, context == self.fingerprint, text == self.polishSource else {
-                    self.fail("光标已变，未替换")
-                    return
-                }
-                let proxy = self.textDocumentProxy
-                let hasSelection = proxy.selectedText?.isEmpty == false
-                if hasSelection || result.text != text {
-                    self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
-                    if !hasSelection {
-                        for _ in text { proxy.deleteBackward() }
-                    }
-                    proxy.insertText(result.text)
-                }
-                let originalDraft = requestText ?? text
-                self.armRevertToRaw(
-                    finalText: result.text,
-                    rawText: originalDraft,
-                    aiModel: result.aiModel,
-                    polished: result.text != originalDraft,
-                    appliedStyle: polishStyle,
-                    allowSameText: true
-                )
-                self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
+            if isTextPolish {
+                self.completeTextPolish(result, context: context)
             } else {
                 let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)
                 let model = result.aiModel ?? (self.voicePopQueue.aiModel.isEmpty ? nil : self.voicePopQueue.aiModel)
@@ -4807,6 +4872,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func fail(_ reason: String) {
+        if textPolishActive {
+            forceNextRouteRefresh = true
+            showPolishNotice(reason.contains("超时") ? "润色超时，请重试" : reason)
+            return
+        }
         if voiceTapAtUptime > 0 {
             let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - voiceTapAtUptime) * 1000)
             NSLog("[MypelessMicTiming] scenario=fromIME event=rollback elapsed=%dms", elapsedMs)

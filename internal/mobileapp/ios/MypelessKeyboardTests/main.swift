@@ -1602,6 +1602,7 @@ do {
     // 14.2 High-frequency multi-hop burst with out-of-order delayed completions
     var pendingCompletions = [() -> Void]()
     let burst: [TopStripMode] = [
+        .voice, .idle, .textPolishing, .idle,
         .composing, .association, .composing, .idle,
         .englishSuggestions, .idle, .composing, .idle, .association, .idle
     ]
@@ -1669,7 +1670,7 @@ do {
 
     // 14.5 Quick voice button appears ONLY in .association & .englishSuggestions (never .composing)
     let allModes: [TopStripMode] = [
-        .hidden, .trackpad, .voice, .drawer, .candidateExpanded,
+        .hidden, .trackpad, .voice, .textPolishing, .drawer, .candidateExpanded,
         .composing, .association, .englishSuggestions, .clipboard, .autofill, .idle
     ]
     for m in allModes {
@@ -3113,7 +3114,7 @@ do {
     // Android IMECompute: HTTP Keep-Alive (skip disconnect on normal completion, still disconnect on error/cancel)
     let imeComputeKt = try String(contentsOf: androidRoot.appendingPathComponent("IMECompute.kt"), encoding: .utf8)
     let keepAliveFlags = imeComputeKt.components(separatedBy: "var keepAlive = false").count - 1
-    check(keepAliveFlags == 3)
+    check(keepAliveFlags == 4) // verify, predictIMECandidate, requestJson, requestStream
     check(imeComputeKt.contains("if (!keepAlive) {"))
     check(imeComputeKt.contains("if (!keepAlive || cancelHandle?.cancelled == true) {"))
     check(imeComputeKt.contains("probe.inputStream?.close()"))
@@ -4399,6 +4400,61 @@ do {
     check(kvcSrc.contains("repolishFromRevert(style:"))
 }
 print("OOV recall, composing suspend/resume, Jetsam guards and PolishStyle tests passed")
+
+do {
+    check(TopStripStateMachine.visibleSlots(for: .textPolishing) == [.textPolishing])
+    let modes: [TopStripMode] = [.idle, .clipboard, .autofill, .textPolishing, .voice]
+    for mode in modes {
+        for embedded in [false, true] {
+            for picker in [false, true] {
+                for revert in [false, true] {
+                    let overlay = mode.standaloneOverlay(embedded: embedded, picker: picker, revert: revert)
+                    let idle = mode == .idle || mode == .clipboard || mode == .autofill
+                    check(overlay == (!embedded && ((picker && idle) || (revert && mode == .idle))))
+                    let anchor = mode.effectiveAnchorState(overlay: overlay)
+                    check(anchor.showLeft == (idle && !overlay))
+                    check(anchor.showRight == (idle && !overlay))
+                    check(!anchor.leftFlat && !anchor.rightCircular && !anchor.isComposing)
+                }
+            }
+        }
+    }
+    for width: CGFloat in [320, 375, 390, 393, 430, 568, 667, 844, 1024] {
+        for height: CGFloat in [34, 36, 38, 44, 46] {
+            let size = TopStripButtonGeometry.compute(stripWidth: width, totalHeight: height, topInset: 0,
+                                                      isIdleFamily: true, polishVisible: true).btnSize
+            for kind in [TopStripPolishBarGeometry.Kind.picker, .revert, .processing] {
+                let bar = TopStripPolishBarGeometry(kind: kind, width: width, height: height, btnSize: size)
+                check(bar.close.maxX == width - 10 && bar.close.width == size && bar.close.height == size)
+                check(abs(bar.close.minX - bar.track.maxX - 6) < 0.001)
+                check(bar.track.height == size && bar.track.midY == height / 2 && bar.track.width > 0)
+                if kind == .revert {
+                    check(bar.raw.minX == 10 && bar.raw.width >= 58 && bar.raw.width <= 66)
+                    check(abs(bar.track.minX - bar.raw.maxX - 6) < 0.001)
+                } else {
+                    check(bar.track.minX == 10 && bar.spark.width == 22)
+                }
+                if kind == .processing {
+                    check(bar.segments.isEmpty && bar.label.minX > bar.spark.maxX)
+                    check(bar.label.width >= 7 * 13 && bar.label.maxX <= bar.track.width)
+                    continue
+                }
+                check(bar.segments.count == (kind == .picker ? 4 : 3))
+                var cursor: CGFloat = kind == .picker ? bar.spark.maxX : 3
+                for (index, frame) in bar.segments.enumerated() {
+                    check(abs(frame.minX - cursor) < 0.001)
+                    check(frame.minY == 3 && frame.maxY == size - 3 && frame.height >= 16)
+                    let structured = index == bar.segments.count - 2
+                    check(frame.width >= (structured ? 3 : 2) * 12.5 + 6)
+                    check(abs(frame.width / bar.segments[0].width - (structured ? 1.28 : 1)) < 0.001)
+                    cursor = frame.maxX + 2.5
+                }
+                check(abs(bar.segments.last!.maxX - bar.track.width + 3) < 0.001)
+            }
+        }
+    }
+}
+print("Inline polish slots, overlay anchors and segmented bar geometry tests passed")
 
 // MARK: - 41. TopStripButtonGeometry Coordinate Invariants & Explicit Same-Text Polish Bar
 

@@ -422,6 +422,7 @@ enum TopStripMode: Equatable, Sendable {
     case hidden
     case trackpad
     case voice
+    case textPolishing
     case drawer
     case candidateExpanded
     case composing
@@ -436,9 +437,68 @@ enum TopStripMode: Equatable, Sendable {
     }
 }
 
+extension TopStripMode {
+    func standaloneOverlay(embedded: Bool, picker: Bool, revert: Bool) -> Bool {
+        guard !embedded else { return false }
+        return (picker && (self == .idle || self == .clipboard || self == .autofill)) || (revert && self == .idle)
+    }
+
+    func effectiveAnchorState(overlay: Bool) -> (showLeft: Bool, leftFlat: Bool, showRight: Bool, rightCircular: Bool, isComposing: Bool) {
+        if overlay { return (false, false, false, false, false) }
+        switch self {
+        case .idle, .clipboard, .autofill:
+            return (true, false, true, false, false)
+        case .association, .englishSuggestions:
+            return (true, true, true, true, false)
+        case .composing, .candidateExpanded:
+            return (false, true, false, true, true)
+        case .hidden, .trackpad, .voice, .drawer, .textPolishing:
+            return (false, false, false, false, false)
+        }
+    }
+}
+
+struct TopStripPolishBarGeometry {
+    enum Kind { case picker, revert, processing }
+
+    // Content frames are local to the track.
+    let raw: CGRect
+    let track: CGRect
+    let close: CGRect
+    let spark: CGRect
+    let label: CGRect
+    let segments: [CGRect]
+
+    init(kind: Kind, width: CGFloat, height: CGFloat, btnSize: CGFloat) {
+        let pad = TopStripButtonGeometry.horizontalPadding
+        let y = (height - btnSize) / 2
+        close = CGRect(x: max(pad, width - pad - btnSize), y: y, width: btnSize, height: btnSize)
+        let rawWidth = min(66, max(58, width * 0.17))
+        raw = kind == .revert ? CGRect(x: pad, y: y, width: rawWidth, height: btnSize) : .zero
+        let x = kind == .revert ? raw.maxX + 6 : pad
+        track = CGRect(x: x, y: y, width: max(0, close.minX - 6 - x), height: btnSize)
+        spark = kind == .revert ? .zero : CGRect(x: kind == .picker ? 3 : 7, y: 0, width: 22, height: btnSize)
+        label = kind == .processing ? CGRect(x: 33, y: 0, width: max(0, track.width - 43), height: btnSize) : .zero
+        if kind == .processing {
+            segments = []
+            return
+        }
+        let weights: [CGFloat] = kind == .picker ? [1, 1, 1.28, 1] : [1, 1.28, 1]
+        var cursor = kind == .picker ? spark.maxX : 3
+        let gaps = CGFloat(weights.count - 1) * 2.5
+        let unit = max(0, track.width - cursor - 3 - gaps) / weights.reduce(0, +)
+        segments = weights.map { weight in
+            let frame = CGRect(x: cursor, y: 3, width: weight * unit, height: max(0, btnSize - 6))
+            cursor = frame.maxX + 2.5
+            return frame
+        }
+    }
+}
+
 enum TopStripSlot: Hashable, CaseIterable, Sendable {
     case trackpad
     case voice
+    case textPolishing
     case drawer
     case candidate
     case english
@@ -473,6 +533,8 @@ struct TopStripStateMachine: Equatable, Sendable {
             return []
         case .trackpad:
             return [.trackpad]
+        case .textPolishing:
+            return [.textPolishing]
         case .voice:
             return [.voice]
         case .drawer:
