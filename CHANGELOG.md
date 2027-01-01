@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.3.225] - 2027-01-01
+
+- 桌面端新增独立移动部署模块 `internal/mobiledeploy`，支持清洗并发布 GitHub 未签名 iOS IPA、用本机证书自动重签并按 Provisioning Profile 裁剪扩展、在锁屏保护下自动续签 7 天有效期，以及通过 `devicectl` / `adb` 定时静默安装到托管设备。
+- iOS 和 Android 支持从系统分享菜单发送内容，分别通过 `MypelessShare.appex` 和 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 接收分享，电脑端通过 `share-focus-v1` 严格按焦点投递。
+- macOS 新增纯 purego 显示器控制 `internal/displayctrl`，支持定向开关、仅剩一块屏幕时调暗以防锁死、原生 / DDC / 软件亮度、锁定 ColorSync ICC 描述文件、HiDPI 分辨率变更 15 秒自动回滚，以及 BetterDisplay 风格的精简卡片和托盘恢复入口。
+- 修复 macOS 自动多麦在尝试唤醒非默认的连续互通 iPhone 麦克风时，按下快捷键会阻塞 2–10 秒的问题。
+
 ## [0.3.224] - 2027-01-01
 
 - iOS 和 Android 键盘将按键热区延伸到键间空隙和键盘边缘，减少漏按。
