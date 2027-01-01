@@ -562,3 +562,31 @@ internal class ChevronSmallDrawable(
         canvas.drawPath(path, paint)
     }
 }
+
+internal class UndoArrowDrawable(color: Int, density: Float) :
+    VectorGlyphDrawable((16 * density).roundToInt()) {
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.STROKE
+        strokeWidth = 1.65f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val arrow = Path().apply {
+        moveTo(6f, 2.5f)
+        lineTo(2f, 6.5f)
+        lineTo(6f, 10.5f)
+        moveTo(2f, 6.5f)
+        lineTo(9f, 6.5f)
+        quadTo(14f, 6.5f, 14f, 12.8f)
+    }
+
+    override fun draw(canvas: Canvas) {
+        canvas.save()
+        canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+        canvas.scale(bounds.width() / 16f, bounds.height() / 16f)
+        stroke.alpha = currentAlpha
+        canvas.drawPath(arrow, stroke)
+        canvas.restore()
+    }
+}
