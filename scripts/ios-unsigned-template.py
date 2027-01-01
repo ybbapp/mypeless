@@ -116,9 +116,10 @@ def baseline(source):
         name = item.filename.lower()
         if name.endswith(('.mobileprovision', '.provisionprofile')):
             p = profile(source.read(item))
-            check(p['TeamIdentifier'] and p['AppIdentifierPrefix'] and p['UUID'], 'profile baseline')
+            prefixes = p.get('ApplicationIdentifierPrefix') or p.get('AppIdentifierPrefix')
+            check(p['TeamIdentifier'] and prefixes and p['UUID'], 'profile baseline')
             profiles.add(name)
-            values.update(v.rstrip('.') for v in p['TeamIdentifier'] + p['AppIdentifierPrefix'])
+            values.update(v.rstrip('.') for v in p['TeamIdentifier'] + prefixes)
             values.update([p['UUID'], p['UUID'].replace('-', ''), p.get('TeamName', '')])
             for device in p.get('ProvisionedDevices', []):
                 compact = device.replace('-', '')
@@ -182,7 +183,8 @@ def scan_fields(value, scan):
 
 def normalize(info, component, base):
     for key in list(info):
-        if key.endswith('AppGroup') or key in ('TeamIdentifier', 'AppIdentifierPrefix', 'ProvisionedDevices'):
+        if key.endswith('AppGroup') or key in (
+                'TeamIdentifier', 'ApplicationIdentifierPrefix', 'AppIdentifierPrefix', 'ProvisionedDevices'):
             del info[key]
     if component:
         info['CFBundleIdentifier'] = base + PARTS[component][1]

@@ -31,13 +31,14 @@ def fixture(path, binary=SIGNED):
                                ('PlugIns/MypelessLiveActivity.appex/', '.liveactivity')]:
             info = dict(CFBundleIdentifier=PRIVATE + suffix, CFBundleExecutable='App',
                         CFBundleShortVersionString='1.2.3', CFBundleVersion='42',
-                        IMEAppGroup='group.' + PRIVATE, ShareAppGroup='group.private.share')
+                        IMEAppGroup='group.' + PRIVATE, ShareAppGroup='group.private.share',
+                        ApplicationIdentifierPrefix=['PREFIX1234'], AppIdentifierPrefix=['PREFIX1234'])
             if not folder:
                 info['CFBundleURLTypes'] = [dict(CFBundleURLName=PRIVATE, CFBundleURLSchemes=['mypeless-remote', 'mypeless'])]
             if folder.startswith('Watch'):
                 info['WKCompanionAppBundleIdentifier'] = PRIVATE
             profile = dict(TeamIdentifier=[TEAM], TeamName='Private Owner', UUID='profile-id' + suffix,
-                           AppIdentifierPrefix=['PREFIX1234'], ProvisionedDevices=[DEVICE])
+                           ApplicationIdentifierPrefix=['PREFIX1234'], ProvisionedDevices=[DEVICE])
             z.writestr(ROOT + folder + 'Info.plist', plistlib.dumps(info))
             z.writestr(ROOT + folder + 'App', binary)
             z.writestr(ROOT + folder + 'embedded.mobileprovision', plistlib.dumps(profile))
@@ -85,6 +86,9 @@ class Template(unittest.TestCase):
         self.invoke('--verify-only')
         with zipfile.ZipFile(self.output) as z:
             self.assertFalse(z.comment)
+            info = plistlib.loads(z.read(ROOT + 'Info.plist'))
+            self.assertNotIn('ApplicationIdentifierPrefix', info)
+            self.assertNotIn('AppIdentifierPrefix', info)
             self.assertEqual(z.read(ROOT + KEYBOARD + 'App'), THIN)
             self.assertEqual(z.read(ROOT + KEYBOARD + 'base-en.pack'), b'base-en.pack')
             self.assertEqual(plistlib.loads(z.read(ROOT + 'Watch/MypelessWatch.app/Info.plist'))['WKCompanionAppBundleIdentifier'],
