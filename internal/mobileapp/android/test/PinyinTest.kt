@@ -916,6 +916,8 @@ private fun testLayoutSpec() {
 
     // Zero-silent-drop bottom-row switch guard & hit-precision unit tests
     testKeyboardHitPrecision()
+    testTouchGrid()
+    testConcurrentTouches()
 }
 
 private fun testKeyboardHitPrecision() {
@@ -977,8 +979,8 @@ private fun testKeyboardHitPrecision() {
     check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = 70L, composing = true, y = switchVisualTop - 5f, visualTop = switchVisualTop))
     check(!IMEKeyboardLayoutSpec.shouldRedirectFastTypingSwitchToRow2(elapsedSinceLetterMs = -1L, composing = true, y = switchVisualTop - 5f, visualTop = switchVisualTop))
 
-    // 3. Character-key ACTION_MOVE hysteresis / deadband + 22dp side cancel
-    check(IMEKeyboardLayoutSpec.CHAR_CANCEL_SIDE_DP == 22f)
+    // 3. Character-key ACTION_MOVE hysteresis / deadband + 24dp side cancel
+    check(IMEKeyboardLayoutSpec.CHAR_CANCEL_SIDE_DP == 24f)
     val density = 3f
     val keyW = 34f * density // deadband = max(8dp, 34dp * 0.24 = 8.16dp) = 24.48px
     // Small micro-roll within deadband (4dp) stays locked even if next key is much closer
@@ -4240,4 +4242,208 @@ private fun testAIPredictControllerAndSlot2AntiFlicker() {
     }
 
     println("AIPredictController, Slot #2 anti-flicker & 120ms mis-tap guard tests passed")
+}
+
+private fun testTouchGrid() {
+    var points = 0L
+    var layouts = 0
+    for (width in listOf(320, 360, 412, 800)) {
+        val landscape = width == 800
+        val height = IMELayoutSpec.bodyDp(landscape)
+        val rowH = IMELayoutSpec.keyRowDp(landscape).toFloat()
+        for (mode in OneHandedMode.entries) {
+            val span = IMELayoutSpec.computeOneHandedSpan(width.toFloat(), mode, 1f)
+            for (page in KeyboardPage.entries) for (secure in listOf(false, true)) {
+                val letters = page == KeyboardPage.LETTERS
+                val rows = when (page) {
+                    KeyboardPage.LETTERS -> IMEKeyboardLayoutSpec.lettersRows()
+                    KeyboardPage.NUMBERS -> IMEKeyboardLayoutSpec.numbersRows(!secure)
+                    KeyboardPage.SYMBOLS -> IMEKeyboardLayoutSpec.symbolsRows(!secure)
+                    KeyboardPage.NUMPAD -> emptyList()
+                }
+                for (composing in listOf(false, true)) {
+                    if (composing && (!letters || secure)) continue
+                    val grid = TouchGrid(span, rowH, 1f, IMELayoutSpec.keyVerticalInsetDp(landscape), page)
+                    var slots = 0
+                    for (row in 0..3) {
+                        val weights = when {
+                            page == KeyboardPage.NUMPAD -> listOf(1.25f, 1.25f, 1.25f, 1.15f)
+                            row == 3 && secure -> listOf(1.42f, 1.05f, 5.63f, 1.90f)
+                            row == 3 -> listOf(1.42f, 1.05f, 4.35f, 1.28f, 1.90f)
+                            row == 2 -> {
+                                val weight = when (rows[row].size) {
+                                    5 -> 1.4f
+                                    9 -> 0.78f
+                                    else -> 1f
+                                }
+                                listOf(1.48f) + rows[row].map { weight } + 1.48f
+                            }
+                            else -> rows[row].map { 1f }
+                        }
+                        val tokens = when {
+                            !letters || row == 3 -> List(weights.size) { null }
+                            row == 2 -> listOf(if (composing) '\'' else null) + rows[row].map { it.single() } + null
+                            else -> rows[row].map { it.single() }
+                        }
+                        grid.addRow(row, weights, tokens, slots)
+                        slots += weights.size
+                    }
+                    layouts++
+                    val mask = if (composing) PinyinContinuationSpec.validContinuationMask("n") else 0
+                    fun verify(x: Float, y: Float) {
+                        points++
+                        val hit = grid.hit(x, y) { mask }
+                        check(hit.slot in 0 until slots)
+                        val row = (y / rowH).toInt().coerceIn(0, 3)
+                        val cells = grid.rows[row]
+                        val face = cells.firstOrNull { it.contains(x, y) }
+                        if (face != null) check(hit === face)
+                        if (!letters || row == 3) {
+                            check(hit in cells)
+                            return
+                        }
+                        val left = cells.first()
+                        val right = cells.last()
+                        when {
+                            row == 1 && x < left.left -> check(hit.token == 'a')
+                            row == 1 && x >= right.right -> check(hit.token == 'l')
+                            row == 2 && x < left.left -> check(hit === left)
+                            row == 2 && x >= right.right -> check(hit === right)
+                            row == 2 && x >= left.right && x < cells[1].left -> {
+                                val apostrophe = composing && x < (left.right + cells[1].left) / 2
+                                check(hit.token == if (apostrophe) '\'' else 'z')
+                            }
+                            row == 2 && x >= cells[cells.lastIndex - 1].right && x < right.left -> check(hit.token == 'm')
+                            face == null -> check(hit.token != null) { "function in gap at $x,$y" }
+                        }
+                    }
+                    if (letters && width == 360 && mode == OneHandedMode.NORMAL) {
+                        for (y in listOf(61f, 119f)) {
+                            check(grid.hit(1f, y) { mask }.token == 'a')
+                            check(grid.hit(359f, y) { mask }.token == 'l')
+                        }
+                    }
+                    for (y in 0 until height) for (x in span.contentLeftPx.toInt() until span.contentRightPx.toInt()) {
+                        verify(x.toFloat(), y.toFloat())
+                    }
+                    for (row in grid.rows) for ((a, b) in row.zipWithNext()) {
+                        for (x in listOf(a.right, (a.right + b.left) / 2, b.left)) {
+                            for (y in 0 until height) verify(x, y.toFloat())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println("Touch grid passed: $layouts layouts, $points points")
+}
+
+private fun testConcurrentTouches() {
+    fun press(value: String, kind: KeyKind = KeyKind.CHAR) = KeyPress().apply {
+        begin(1, KeySnapshot(kind, value, value, 0, 0, KeyboardPage.LETTERS))
+    }
+    val held = mutableListOf<KeyPress>()
+    val output = StringBuilder()
+    fun commit(key: KeyPress) {
+        key.settle()?.let { output.append(it.value) }
+    }
+    fun down(key: KeyPress) {
+        for (other in held) if (other.precedes(key)) commit(other)
+        held.add(key)
+    }
+    fun up(key: KeyPress) {
+        held.remove(key)
+        commit(key)
+    }
+    for (word in listOf("ni", "niha")) {
+        output.clear()
+        word.forEach { down(press(it.toString())) }
+        while (held.isNotEmpty()) up(held.last())
+        check(output.toString() == word)
+    }
+    output.clear()
+    val shift = press("Shift", KeyKind.SHIFT)
+    down(shift)
+    down(press("a"))
+    down(press("b"))
+    up(shift)
+    check(shift.usedAsChord)
+    down(press("c"))
+    while (held.isNotEmpty()) up(held.last())
+    check(output.toString() == "ABc")
+    val modifiers = ShiftState()
+    check(press("Shift", KeyKind.SHIFT).settle()?.kind == KeyKind.SHIFT)
+    modifiers.tap(100)
+    check(modifiers.shift && !modifiers.locked)
+    modifiers.tap(499)
+    check(modifiers.locked)
+    modifiers.tap(600)
+    check(!modifiers.shift && !modifiers.locked)
+    modifiers.tap(1000)
+    modifiers.tap(1400)
+    check(!modifiers.locked)
+    val switch = press("123", KeyKind.PAGE_NUMBERS)
+    val pending = press("q")
+    check(switch.precedes(pending) && switch.settle()?.kind == KeyKind.PAGE_NUMBERS)
+    val rebuilt = pending.down.copy(page = KeyboardPage.NUMBERS, value = "1")
+    check(pending.layoutVersion == 1L && rebuilt.page != pending.down.page)
+    check(!pending.canCalibrate(rebuilt.page, false, "", "n"))
+    check(!pending.canCalibrate(KeyboardPage.LETTERS, true, "", "n"))
+    check(!pending.canCalibrate(KeyboardPage.LETTERS, false, "n", "n"))
+    check(pending.canCalibrate(KeyboardPage.LETTERS, false, "", "n"))
+    check(pending.settle()?.value == "q" && pending.settle() == null)
+    val counts = PressedCounts()
+    counts.move(null, 8)
+    counts.move(null, 8)
+    check(counts[8] == 2)
+    counts.move(8, null)
+    check(counts[8] == 1)
+    counts.move(8, 3)
+    check(counts[8] == 0 && counts[3] == 1)
+    counts.clear()
+    check(counts[3] == 0)
+    val repeat = DeleteRepeat()
+    for (key in listOf(press("a"), press(" ", KeyKind.SPACE))) {
+        repeat.start(5)
+        check(!repeat.interrupt(shift.down) && repeat.pointerId == 5)
+        check(repeat.interrupt(key.down) && repeat.pointerId == -1)
+        check(!repeat.interrupt(key.down) && repeat.pointerId == -1)
+    }
+    for (x in -24..384) check(insideTypingBounds(x.toFloat(), x * 0.65f, 360, 248, 1f))
+    check(insideTypingBounds(-24f, -28f, 360, 248, 1f))
+    check(insideTypingBounds(384f, 268f, 360, 248, 1f))
+    check(!insideTypingBounds(385f, 100f, 360, 248, 1f))
+    check(!insideTypingBounds(200f, -29f, 360, 248, 1f))
+
+    fun insideShift(x: Float) = insideControlBounds(x, 150f, 0f, 120f, 52f, 180f, 1f)
+    check(insideShift(72f) && !insideShift(72.1f) && insideShift(50f))
+
+    val pointers = PointerPartition()
+    fun touch(id: Int, y: Float) {
+        val snap = IMELayoutSpec.shouldSnapBottomChinTouch(false, 18, 296f, y, 1f)
+        pointers.begin(id, snap || (y >= 48 && y < 296))
+    }
+    touch(7, 120f)
+    touch(31, 308f)
+    check(pointers.owned == setOf(7, 31))
+    pointers.end(7)
+    touch(7, 20f)
+    check(pointers.includes(31, true) && pointers.includes(7, false))
+    touch(2, 309f)
+    touch(4, 0f)
+    val ids = listOf(31, 7, 2, 4)
+    check(ids.filter { pointers.includes(it, false) } == listOf(7, 2, 4))
+    check(ids.filter { pointers.includes(it, true) } == listOf(31))
+    fun route(changed: Int, keyboard: Boolean): Pair<Int, Int>? {
+        pointers.route(ids.size, changed, keyboard, ids::get) { count, index -> return count to index }
+        return null
+    }
+    check(route(0, false) == null && route(0, true) == (1 to 0))
+    check(route(3, true) == null && route(3, false) == (3 to 2))
+    check(route(-1, true) == (1 to 0) && route(-1, false) == (3 to 0))
+    pointers.begin(2, true)
+    check(route(2, true) == (2 to 1) && route(2, false) == null)
+    check(route(3, false) == (2 to 1))
+    pointers.clear()
+    check(pointers.bits == 0 && pointers.owned.isEmpty())
 }

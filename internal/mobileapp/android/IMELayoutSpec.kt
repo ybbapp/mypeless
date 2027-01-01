@@ -528,7 +528,7 @@ internal object IMEKeyboardLayoutSpec {
     const val CHAR_RETARGET_DEADBAND_MIN_DP = 8f
     const val CHAR_RETARGET_DEADBAND_WIDTH_RATIO = 0.24f
     const val CHAR_RETARGET_CENTER_ADVANTAGE_DP = 3f
-    const val CHAR_CANCEL_SIDE_DP = 22f
+    const val CHAR_CANCEL_SIDE_DP = 24f
     const val THUMB_Y_BIAS_DP = -2.0f
     const val PINYIN_GAP_BIAS_DP = 4.5f
 
@@ -944,4 +944,278 @@ internal object PinyinContinuationSpec {
         if (lower !in 'a'..'z') return false
         return (validContinuationMask(rawInput) and (1 shl (lower - 'a'))) != 0
     }
+}
+
+internal enum class KeyboardPage {
+    LETTERS,
+    NUMBERS,
+    SYMBOLS,
+    NUMPAD
+}
+
+internal enum class KeyKind {
+    CHAR,
+    COMPOUND_PUNCT,
+    SHIFT,
+    APOSTROPHE,
+    BACKSPACE,
+    PAGE_NUMBERS,
+    PAGE_LETTERS,
+    PAGE_SYMBOLS,
+    LANG_TOGGLE,
+    SPACE,
+    RETURN,
+    ONE_HAND_EXPAND,
+    ONE_HAND_FLIP
+}
+
+internal data class KeySnapshot(
+    val kind: KeyKind, val value: String, val label: String, val row: Int, val col: Int,
+    val page: KeyboardPage, val secondaryLabel: String = ""
+) {
+    val isChar = kind == KeyKind.CHAR || kind == KeyKind.APOSTROPHE
+    val stopsDelete = isChar || kind == KeyKind.COMPOUND_PUNCT || kind == KeyKind.SPACE
+    val letter = page == KeyboardPage.LETTERS && kind == KeyKind.CHAR && value.singleOrNull()?.isLetter() == true
+    // Built with the key, so a held Shift needs no String or snapshot allocation on DOWN.
+    private val uppercase = if (letter && value[0].isLowerCase()) {
+        copy(value = value.uppercase(), label = label.uppercase())
+    } else null
+
+    fun chord(): KeySnapshot = uppercase ?: this
+}
+
+internal class ShiftState {
+    var shift = false
+    var locked = false
+    private var lastTap: Long? = null
+
+    fun reset() {
+        shift = false
+        locked = false
+        lastTap = null
+    }
+
+    fun tap(now: Long) {
+        val previous = lastTap
+        locked = shift && !locked && previous != null && now - previous in 0L until 400L
+        shift = locked || !shift
+        lastTap = now
+    }
+}
+
+internal open class KeyPress {
+    var layoutVersion = 0L
+        private set
+    lateinit var down: KeySnapshot
+        private set
+    lateinit var selected: KeySnapshot
+    var committed = false
+    var usedAsChord = false
+    var chorded = false
+
+    fun begin(version: Long, snapshot: KeySnapshot) {
+        layoutVersion = version
+        down = snapshot
+        selected = snapshot
+        committed = false
+        usedAsChord = false
+        chorded = false
+    }
+
+    fun canCalibrate(page: KeyboardPage, onFace: Boolean, oldRaw: String, newRaw: String): Boolean =
+        down.letter && !onFace && down.page == page && oldRaw != newRaw
+
+    fun precedes(next: KeyPress): Boolean {
+        if (committed) return false
+        if (down.kind == KeyKind.SHIFT) {
+            if (next.down.letter) {
+                usedAsChord = true
+                next.chorded = true
+                next.selected = next.down.chord()
+            }
+            return false
+        }
+        return down.kind != KeyKind.LANG_TOGGLE
+    }
+
+    fun settle(): KeySnapshot? {
+        if (committed || usedAsChord) return null
+        committed = true
+        return selected
+    }
+}
+
+internal class DeleteRepeat {
+    var pointerId = -1
+        private set
+
+    fun start(id: Int) { pointerId = id }
+    fun stop() { pointerId = -1 }
+    fun interrupt(key: KeySnapshot): Boolean {
+        if (pointerId < 0 || !key.stopsDelete) return false
+        stop()
+        return true
+    }
+}
+
+internal class PressedCounts {
+    private val counts = IntArray(64)
+    fun move(from: Int?, to: Int?) {
+        if (from != null) counts[from]--
+        if (to != null) counts[to]++
+    }
+    operator fun get(slot: Int) = counts[slot]
+    fun clear() = counts.fill(0)
+}
+
+internal fun insideTypingBounds(x: Float, y: Float, width: Int, height: Int, density: Float): Boolean {
+    val side = IMEKeyboardLayoutSpec.CHAR_CANCEL_SIDE_DP * density
+    return x >= -side && x <= width + side && y >= -28f * density && y <= height + 20f * density
+}
+
+internal fun insideControlBounds(
+    x: Float, y: Float, left: Float, top: Float, right: Float, bottom: Float, density: Float
+): Boolean {
+    val slop = 20f * density
+    return x >= left - slop && x <= right + slop && y >= top - slop && y <= bottom + slop
+}
+
+internal class TouchCell(
+    val slot: Int, val token: Char?,
+    val left: Float, val top: Float, val right: Float, val bottom: Float,
+    val hitLeft: Float, val hitRight: Float
+) {
+    fun contains(x: Float, y: Float) = x >= left && x < right && y >= top && y < bottom
+}
+
+internal class TouchGrid(
+    val span: OneHandedSpan, val rowHeight: Float, private val density: Float,
+    private val verticalInset: Float, private val page: KeyboardPage
+) {
+    private val letters = page == KeyboardPage.LETTERS
+    val rows = Array(4) { ArrayList<TouchCell>(10) }
+
+    fun addRow(row: Int, weights: List<Float>, tokens: List<Char?>, firstSlot: Int) {
+        val indent = if (letters && row == 1) span.contentWidthPx * 0.05f else 0f
+        val inset = density * if (span.active) 2f else 2.5f
+        val usable = (span.contentWidthPx - 2 * indent - 6 * density).coerceAtLeast(1f)
+        val total = weights.sumOf { it.toDouble() }.toFloat()
+        val expand = row == 2 && page != KeyboardPage.NUMPAD
+        val expandLeft = expand && IMEKeyboardLayoutSpec.shouldExpandRow2LeftLetter(
+            leftIsControl = true, leftIsApostrophe = tokens.first() == '\''
+        )
+        var x = span.contentLeftPx + indent + 3 * density
+        var hitLeft = span.contentLeftPx
+        for (i in weights.indices) {
+            val end = x + usable * (weights[i] / total)
+            val hitRight = when {
+                i == weights.lastIndex -> span.contentRightPx
+                expandLeft && i == 0 -> end - 3 * density
+                expand && i == weights.lastIndex - 1 -> end + 3 * density
+                else -> end
+            }
+            rows[row].add(TouchCell(firstSlot + i, tokens[i],
+                x + inset, row * rowHeight + verticalInset, end - inset, (row + 1) * rowHeight - verticalInset,
+                hitLeft, hitRight))
+            hitLeft = hitRight
+            x = end
+        }
+    }
+
+    // Four half-open bands cover the body, including the bottom padding.
+    inline fun hit(x: Float, y: Float, mask: () -> Int): TouchCell {
+        val row = when {
+            y < rowHeight -> 0
+            y < 2 * rowHeight -> 1
+            y < 3 * rowHeight -> 2
+            else -> 3
+        }
+        val cells = rows[row]
+        for (i in cells.indices) if (cells[i].contains(x, y)) return cells[i]
+        if (!letters || row == 3) {
+            for (i in cells.indices) if (x < cells[i].hitRight) return cells[i]
+            return cells.last()
+        }
+        val first = cells.first()
+        val last = cells.last()
+        if (row == 1 || row == 2) {
+            if (x < first.left) return first
+            if (x >= last.right) return last
+        }
+        if (row == 2) {
+            val z = cells[1]
+            val m = cells[cells.lastIndex - 1]
+            if (first.token != null && x < (first.right + z.left) / 2) return first
+            if (x >= first.right && x < z.left) return z
+            if (x >= m.right && x < last.left) return m
+        }
+        return nearestLetter(x, y, mask())
+    }
+
+    fun nearestLetter(x: Float, y: Float, mask: Int): TouchCell {
+        val adjusted = y + IMEKeyboardLayoutSpec.THUMB_Y_BIAS_DP * density
+        var best = rows[0][0]
+        var distance = Float.MAX_VALUE
+        var center = Float.MAX_VALUE
+        for (row in 0..2) {
+            val cells = rows[row]
+            for (i in cells.indices) {
+                val cell = cells[i]
+                val token = cell.token ?: continue
+                if (!token.isLetter()) continue
+                val raw = IMEKeyboardLayoutSpec.distanceToRect(x, adjusted, cell.left, cell.top, cell.right, cell.bottom)
+                val score = IMEKeyboardLayoutSpec.effectiveGapDistance(raw, token, mask != 0, mask, density)
+                val dx = x - (cell.left + cell.right) / 2
+                val dy = adjusted - (cell.top + cell.bottom) / 2
+                val squared = dx * dx + dy * dy
+                if (score < distance - 0.001f || (kotlin.math.abs(score - distance) <= 0.001f && squared < center)) {
+                    best = cell
+                    distance = score
+                    center = squared
+                }
+            }
+        }
+        return best
+    }
+}
+
+// MotionEvent ids are stable across index changes and occupy bits 0..31.
+internal class PointerPartition(val owned: MutableSet<Int> = mutableSetOf()) {
+    var bits = 0
+        private set
+
+    fun begin(id: Int, inside: Boolean) {
+        if (inside) {
+            owned.add(id)
+            bits = bits or (1 shl id)
+        }
+    }
+
+    fun end(id: Int) {
+        owned.remove(id)
+        bits = bits and (1 shl id).inv()
+    }
+
+    fun clear() {
+        owned.clear()
+        bits = 0
+    }
+
+    // On a pointer transition only its owner receives the action. MOVE/CANCEL reach both.
+    inline fun route(
+        size: Int, changedIndex: Int, keyboard: Boolean, idAt: (Int) -> Int,
+        deliver: (count: Int, actionIndex: Int) -> Unit
+    ) {
+        if (changedIndex >= 0 && !includes(idAt(changedIndex), keyboard)) return
+        var count = 0
+        var index = 0
+        for (i in 0 until size) {
+            if (!includes(idAt(i), keyboard)) continue
+            if (i == changedIndex) index = count
+            count++
+        }
+        if (count != 0) deliver(count, index)
+    }
+
+    fun includes(id: Int, keyboard: Boolean) = ((bits and (1 shl id)) != 0) == keyboard
 }

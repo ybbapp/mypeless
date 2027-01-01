@@ -486,97 +486,58 @@ class MypelessIME : InputMethodService() {
         val root = object : FrameLayout(this@MypelessIME) {
             private val rootLoc = IntArray(2)
             private val surfaceLoc = IntArray(2)
-            private var chinSnapActive = false
-            private var chinSnapPointerId = -1
+            private val surfacePointers = PointerPartition()
+            private val snappedBottomPointerIds = mutableSetOf<Int>()
+            private val splitter = TouchSplitter()
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (!::keyboard.isInitialized) return super.dispatchTouchEvent(ev)
                 val action = ev.actionMasked
+                val index = ev.actionIndex
+                val id = ev.getPointerId(index)
                 if (action == MotionEvent.ACTION_DOWN) {
-                    chinSnapActive = false
-                    chinSnapPointerId = -1
-                    if (::keyboard.isInitialized &&
-                        keyboard.bodyMode == BodyMode.TYPING &&
-                        keyboard.surface.visibility == View.VISIBLE &&
-                        keyboard.surface.width > 0 &&
-                        keyboard.surface.height > 0 &&
-                        ev.x >= keyboard.left && ev.x < keyboard.right &&
-                        IMELayoutSpec.shouldSnapBottomChinTouch(
-                            isLandscape = keyboard.landscape,
-                            paddingBottomPx = paddingBottom,
-                            keyboardBottomPx = keyboard.bottom.toFloat(),
-                            touchY = ev.y,
-                            density = resources.displayMetrics.density
-                        )
-                    ) {
-                        chinSnapActive = true
-                        chinSnapPointerId = ev.getPointerId(0)
-                        return forwardToSurface(ev, clampInitialDownY = true)
-                    }
-                } else if (chinSnapActive) {
-                    val handled = if (::keyboard.isInitialized && keyboard.surface.width > 0 && keyboard.surface.height > 0) {
-                        forwardToSurface(ev, clampInitialDownY = false)
-                    } else {
-                        super.dispatchTouchEvent(ev)
-                    }
-                    if (action == MotionEvent.ACTION_POINTER_UP && ev.getPointerId(ev.actionIndex) == chinSnapPointerId) {
-                        chinSnapPointerId = -1
-                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                        chinSnapActive = false
-                        chinSnapPointerId = -1
-                    }
-                    return handled
+                    surfacePointers.clear()
+                    snappedBottomPointerIds.clear()
                 }
-                return super.dispatchTouchEvent(ev)
-            }
-
-            private fun forwardToSurface(ev: MotionEvent, clampInitialDownY: Boolean): Boolean {
                 val surface = keyboard.surface
                 getLocationInWindow(rootLoc)
                 surface.getLocationInWindow(surfaceLoc)
-                val offsetX = (surfaceLoc[0] - rootLoc[0]).toFloat()
-                val offsetY = (surfaceLoc[1] - rootLoc[1]).toFloat()
-                val surfaceMaxY = (surface.height - 1f).coerceAtLeast(0f)
-                val count = ev.pointerCount
-                val remapped = if (count == 1) {
-                    val copy = MotionEvent.obtain(ev)
-                    val targetDy = if (clampInitialDownY) surfaceMaxY - ev.y else -offsetY
-                    copy.offsetLocation(-offsetX, targetDy)
-                    copy
-                } else {
-                    val props = Array(count) { i ->
-                        MotionEvent.PointerProperties().also { ev.getPointerProperties(i, it) }
-                    }
-                    val coords = Array(count) { i ->
-                        MotionEvent.PointerCoords().also {
-                            ev.getPointerCoords(i, it)
-                            it.x -= offsetX
-                            it.y -= offsetY
-                            if (clampInitialDownY && props[i].id == chinSnapPointerId) {
-                                it.y = surfaceMaxY
-                            }
+                val left = (surfaceLoc[0] - rootLoc[0]).toFloat()
+                val top = (surfaceLoc[1] - rootLoc[1]).toFloat()
+                val bottom = top + surface.height
+                if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) &&
+                    keyboard.bodyMode == BodyMode.TYPING && surface.isShown && surface.height > 0 &&
+                    ev.getX(index) >= left && ev.getX(index) < left + surface.width
+                ) {
+                    val y = ev.getY(index)
+                    val snap = IMELayoutSpec.shouldSnapBottomChinTouch(keyboard.landscape, paddingBottom,
+                        keyboard.bottom.toFloat(), y, resources.displayMetrics.density)
+                    if (snap) snappedBottomPointerIds.add(id)
+                    surfacePointers.begin(id, snap || (y >= top && y < bottom))
+                }
+                if (surfacePointers.bits == 0) return super.dispatchTouchEvent(ev)
+                try {
+                    splitter.dispatch(ev, surfacePointers, true, snappedBottomPointerIds, bottom - 1f) { part ->
+                        part.offsetLocation(-left, -top)
+                        try {
+                            surface.dispatchTouchEvent(part)
+                        } finally {
+                            part.offsetLocation(left, top)
                         }
                     }
-                    MotionEvent.obtain(
-                        ev.downTime,
-                        ev.eventTime,
-                        ev.action,
-                        count,
-                        props,
-                        coords,
-                        ev.metaState,
-                        ev.buttonState,
-                        ev.xPrecision,
-                        ev.yPrecision,
-                        ev.deviceId,
-                        ev.edgeFlags,
-                        ev.source,
-                        ev.flags
-                    )
-                }
-                return try {
-                    surface.dispatchTouchEvent(remapped)
+                    splitter.dispatch(ev, surfacePointers, false) { super.dispatchTouchEvent(it) }
+                    return true
                 } finally {
-                    remapped.recycle()
+                    when (action) {
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            surfacePointers.end(id)
+                            snappedBottomPointerIds.remove(id)
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            surfacePointers.clear()
+                            snappedBottomPointerIds.clear()
+                        }
+                    }
                 }
             }
         }.apply {

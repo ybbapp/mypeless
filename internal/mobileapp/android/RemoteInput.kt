@@ -1504,10 +1504,12 @@ class RemoteInput : MyGoPlugin {
             return callback.dispatchKeyEvent(event)
         }
 
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-            if (!tracking && !threeTracking && embeddedKeyboard.ownsTouch(event)) {
-                return callback.dispatchTouchEvent(event)
-            }
+        private val remoteTouch = ::dispatchRemoteTouch
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+            embeddedKeyboard.dispatchPointers(event, remoteTouch)
+
+        private fun dispatchRemoteTouch(event: MotionEvent): Boolean {
             val action = event.actionMasked
             val activeCount = when (action) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0
