@@ -63,6 +63,7 @@ class MypelessIME : InputMethodService() {
         }
         override fun imeReplaceTrailingSpaceWithPeriod(): Boolean = input.replaceTrailingSpaceWithPeriod()
         override fun imeBackspace() {
+            cancelInlineTextPolish()
             aiPredict.cancel()
             cachedPolishHasContext = null
             input.backspace()
@@ -332,7 +333,6 @@ class MypelessIME : InputMethodService() {
     private var pendingPolishStyle = PolishStyle.NATURAL
     private var lastRevertPolishStyle = PolishStyle.NATURAL
     private var polishRawSource = ""
-    private var autoApplyRepolish = false
     private var voiceDetachReason = ""
     private var voiceStageStartedAtMs = 0L
     private var voicePopScheduled = false
@@ -711,6 +711,7 @@ class MypelessIME : InputMethodService() {
             topStrip.candidateBar.onPreeditCursorTap = { displayOffset ->
                 onPreeditCursorTap(displayOffset)
             }
+            topStrip.onCancelTextPolish = { cancelInlineTextPolish() }
             topStrip.onPolishWithStyle = { style -> triggerPolish(style) }
             topStrip.onRepolishWithStyle = { style -> repolishFromRevert(style) }
         }
@@ -1247,6 +1248,7 @@ class MypelessIME : InputMethodService() {
         voiceInlineDetached = false
         voiceSharedMic = false
         voicePolishMode = false
+        polishRawSource = ""
         voiceDetachReason = ""
         voiceStageStartedAtMs = 0L
         lastVoicePanelSignature = ""
@@ -1792,6 +1794,7 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun onUserTypingKey() {
+        cancelInlineTextPolish()
         dismissVoiceRevertOffer(refresh = false)
         cachedPolishHasContext = true
         if (!input.session.composing) {
@@ -1993,15 +1996,26 @@ class MypelessIME : InputMethodService() {
         }
     }
 
+    private fun cancelInlineTextPolish() {
+        if (!voicePolishMode || !busy) return
+        clearSession()
+        refreshTopStrip()
+    }
+
+    private fun failTextPolish(message: String) {
+        clearSession()
+        refreshTopStrip()
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
     internal fun cancelVoiceAndReturn() {
+        if (voicePolishMode && busy) return cancelInlineTextPolish()
         returnToTyping()
     }
 
     internal fun returnToTyping() {
         if (input.session.voice) input.cancel()
         clearSession()
-        autoApplyRepolish = false
-        polishRawSource = ""
         candidateExpanded = false
         drawerVisible = false
         drawerSubPage = DrawerSubPage.GRID
@@ -2047,7 +2061,7 @@ class MypelessIME : InputMethodService() {
             )
         ) {
             dismissVoiceRevertOffer(refresh = false)
-            voice("光标或文字已改变，无法直接切换润色方向")
+            failTextPolish("光标或文字已改变，无法直接切换润色方向")
             return
         }
         dismissVoiceRevertOffer(refresh = false)
@@ -2311,6 +2325,14 @@ class MypelessIME : InputMethodService() {
                 onStop = { stop() },
                 onSkipPolish = { skipPolish() },
                 onHost = { openDrawer(DrawerSubPage.HOSTS) }
+            )
+            return
+        }
+
+        if (voicePolishMode && busy) {
+            keyboard.topStrip.showTextPolishing(
+                polishStyleLabel(pendingPolishStyle) + "润色中…",
+                voiceQueue.targetText
             )
             return
         }
@@ -2990,6 +3012,7 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun renderVoicePanel() {
+        if (voicePolishMode && busy) return refreshTopStrip()
         if (!::keyboard.isInitialized) return
         drawerVisible = false
         candidateExpanded = false
@@ -3184,7 +3207,11 @@ class MypelessIME : InputMethodService() {
         overrideConnection: InputConnection? = null
     ) {
         if (busy) return
-        input.voice { startVoice(polish, polishStyle, overrideRawText, overrideReplaceTarget, overrideConnection) }
+        if (polish) {
+            startVoice(true, polishStyle, overrideRawText, overrideReplaceTarget, overrideConnection)
+        } else {
+            input.voice { startVoice(false) }
+        }
     }
 
     private fun startVoice(
@@ -3195,12 +3222,16 @@ class MypelessIME : InputMethodService() {
         overrideConnection: InputConnection? = null
     ) {
         if (busy) return
-        val editor = currentInputEditorInfo ?: return
-        if (password(editor)) return voice("密码框不支持远程输入")
-        val connection = overrideConnection ?: currentInputConnection ?: return
+        fun fail(message: String) {
+            if (polish) failTextPolish(message) else voice(message)
+        }
+        val editor = currentInputEditorInfo ?: return fail("输入框已失效")
+        if (password(editor)) return fail("密码框不支持远程输入")
+        val connection = overrideConnection ?: currentInputConnection ?: return fail("输入框已失效")
         val proxyReady = HostComputeBridge.isProxyReady()
         val route = activeRoute ?: target()
         if (route == null && !proxyReady) {
+            if (polish) return failTextPolish("请先选择在线电脑")
             if (pending > 0) {
                 voice("正在连接电脑…")
                 val waitTicket = generation
@@ -3226,17 +3257,13 @@ class MypelessIME : InputMethodService() {
             before = overrideReplaceTarget
             polishRawSource = overrideRawText
             replace = true
-            autoApplyRepolish = true
-        } else {
-            autoApplyRepolish = false
-            if (result.isEmpty()) {
-                source = connection
-                selected = selection.isNotEmpty()
-                before = if (selected) selection else connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty()
-                replace = polish || selected
-                if (polish && before.isBlank()) return voice("请选中文字或把光标放在文字末尾")
-                polishRawSource = if (polish) before else ""
-            }
+        } else if (result.isEmpty()) {
+            source = connection
+            selected = selection.isNotEmpty()
+            before = if (selected) selection else connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty()
+            replace = polish || selected
+            if (polish && before.isBlank()) return failTextPolish("请选中文字或把光标放在文字末尾")
+            polishRawSource = if (polish) before else ""
         }
 
         val inputText = overrideRawText ?: result.ifEmpty { before }
@@ -3266,11 +3293,11 @@ class MypelessIME : InputMethodService() {
         voiceCancelHandle = cancelHandle
 
         if (polish) {
-            voiceQueue.startDirectPolish(inputText)
+            voiceQueue.startDirectPolish("")
         } else {
             voiceQueue.startConnecting()
+            startVoiceTimer()
         }
-        startVoiceTimer()
         lastVoicePanelSignature = ""
         renderVoicePanel()
 
@@ -3280,6 +3307,10 @@ class MypelessIME : InputMethodService() {
             update {
                 val prevPhase = voiceQueue.phase
                 val immediateChanged = voiceQueue.onStreamEvent(event)
+                if (polish) {
+                    refreshTopStrip()
+                    return@update
+                }
                 if (event is VoiceStreamEvent.PhaseTranscribing || event is VoiceStreamEvent.PhasePolishing) {
                     if (prevPhase != voiceQueue.phase) {
                         voiceStageStartedAtMs = SystemClock.uptimeMillis()
@@ -3365,6 +3396,8 @@ class MypelessIME : InputMethodService() {
                 val finalRes = response.getOrNull()
                 if (finalRes != null && finalRes.text.isNotBlank()) {
                     handleVoiceCompletion(finalRes)
+                } else if (polish) {
+                    failTextPolish("润色失败，请检查电脑连接或 AI 设置")
                 } else {
                     if (voiceTapElapsedMs > 0L) {
                         val elapsedMs = android.os.SystemClock.elapsedRealtime() - voiceTapElapsedMs
@@ -3379,7 +3412,6 @@ class MypelessIME : InputMethodService() {
                     voice(
                         when {
                             permissionNeeded -> "请在权限中允许 Mypeless 使用麦克风"
-                            polish -> "润色失败，请检查电脑的 AI 设置"
                             else -> "识别失败，请检查麦克风或电脑连接"
                         }
                     )
@@ -3441,63 +3473,9 @@ class MypelessIME : InputMethodService() {
             }
         }
 
-        // In-place re-polish from post-polish revert bar: verify editor still matches previous polished text.
-        if (voicePolishMode && autoApplyRepolish && replace) {
-            val ic = currentInputConnection
-            val sel = ic?.let { runCatching { it.getSelectedText(0)?.toString() }.getOrNull() }.orEmpty()
-            val curBefore = ic?.let { runCatching { it.getTextBeforeCursor(before.length, 0)?.toString() }.getOrNull() }.orEmpty()
-            if (ic != null && ic === source && !currentProfile.secure && sel.isEmpty() &&
-                before.isNotEmpty() && curBefore.endsWith(before)
-            ) {
-                val now = SystemClock.uptimeMillis()
-                val replaced = if (finalText == before) {
-                    true
-                } else {
-                    selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
-                    runCatching {
-                        ic.beginBatchEdit()
-                        try {
-                            if (!ic.deleteSurroundingText(before.length, 0)) {
-                                false
-                            } else if (!ic.commitText(finalText, 1)) {
-                                ic.commitText(before, 1)
-                                false
-                            } else {
-                                true
-                            }
-                        } finally {
-                            ic.endBatchEdit()
-                        }
-                    }.getOrDefault(false)
-                }
-                if (replaced) {
-                    val offer = createTextPolishRevertOffer(
-                        finalText = finalText,
-                        rawText = polishRawSource.ifEmpty { rawText },
-                        aiModel = aiModel,
-                        nowMs = now,
-                        connectionToken = System.identityHashCode(ic)
-                    )
-                    val appliedStyle = pendingPolishStyle
-                    resetComposingTracking()
-                    returnToTyping()
-                    if (offer != null) {
-                        voiceRevertOffer = offer
-                        lastRevertPolishStyle = appliedStyle
-                        main.removeCallbacks(voiceRevertExpiryRunnable)
-                        main.postDelayed(voiceRevertExpiryRunnable, VoiceRevertPolicy.TTL_MS)
-                        refreshTopStrip()
-                    }
-                    return
-                }
-            }
-            // Safety fallback: editor changed while re-polishing; never overwrite user edits.
-            autoApplyRepolish = false
-        }
-
-        // Detached / Selection-conflict / Direct Polish -> Clean Recovery Bar (插入 + 复制 + 放弃)
         result = finalText
         voiceQueue.markRecovery(finalText)
+        if (voicePolishMode && replace) return insertRecoveryResult()
         lastVoicePanelSignature = ""
         renderVoicePanel()
     }
@@ -3520,7 +3498,10 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun insertRecoveryResult() {
-        val connection = currentInputConnection ?: return
+        val connection = currentInputConnection ?: run {
+            if (voicePolishMode) voice("输入框已失效，可点击复制")
+            return
+        }
         if (currentProfile.secure) return voice("密码框不支持远程输入")
 
         if (voicePolishMode && replace) {
@@ -3559,14 +3540,14 @@ class MypelessIME : InputMethodService() {
                 connectionToken = System.identityHashCode(connection)
             )
             val appliedStyle = pendingPolishStyle
-            returnToTyping()
+            if (voiceVisible) returnToTyping() else clearSession()
             if (offer != null) {
                 voiceRevertOffer = offer
                 lastRevertPolishStyle = appliedStyle
                 main.removeCallbacks(voiceRevertExpiryRunnable)
                 main.postDelayed(voiceRevertExpiryRunnable, VoiceRevertPolicy.TTL_MS)
-                refreshTopStrip()
             }
+            refreshTopStrip()
             return
         }
 

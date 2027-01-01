@@ -98,6 +98,8 @@ internal class IMEKeyboard(
 
     // Indigo AI Polish & active host-picker tokens
     val indigo = Color.parseColor(if (dark) "#818CF8" else "#4F46E5")
+    val segmentedTrackBg = Color.parseColor(if (dark) "#18FFFFFF" else "#120F172A")
+    val segmentedSelectedBg = Color.parseColor(if (dark) "#252E44" else "#FFFFFF")
     val indigoBg = Color.parseColor(if (dark) "#1B2036" else "#EAEFFE")
     val indigoBorder = Color.parseColor(if (dark) "#4D818CF8" else "#3D4F46E5")
     val indigoInk = Color.parseColor(if (dark) "#A5B4FC" else "#4338CA")
@@ -355,7 +357,7 @@ internal class IMEKeyboard(
 
     fun flatRipple(
         fill: Int = Color.TRANSPARENT,
-        radiusDp: Int = 10,
+        radiusDp: Number = 10,
         hInsetDp: Float = 2f,
         vInsetDp: Float = 4f,
         border: Int = Color.TRANSPARENT,
@@ -1334,6 +1336,13 @@ internal class KeyboardSurface(
                 if (trackpadActive) return true // Ignore secondary fingers while gliding cursor
                 val rawHit = hitTest(x, y) ?: return true
                 val key = resolveFastTypingSwitchKey(rawHit, x, y, downNowMs)
+
+                // Cancel before key-up so an in-flight rewrite cannot win the race with typing.
+                if (key.isChar || key.kind == KeyKind.COMPOUND_PUNCT ||
+                    key.kind == KeyKind.SPACE || key.kind == KeyKind.BACKSPACE
+                ) {
+                    keyboard.topStrip.onCancelTextPolish?.invoke()
+                }
 
                 // Two-finger Rollover: snapshot and commit held char/punct/space/Shift keys in press order (seq)
                 // so fast alternating thumbs and chorded Shift+letter never drop or reorder keys.

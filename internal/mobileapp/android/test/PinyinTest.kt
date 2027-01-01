@@ -3412,8 +3412,14 @@ private fun testPolishStyleContract() {
         check("setOnLongClickListener" in stripSrc)
         check("if (embeddedMode) return@setOnLongClickListener false" in stripSrc)
         check("Slot.POLISH_PICKER" in stripSrc)
+        check("Slot.TEXT_POLISHING -> textPolishingBar" in stripSrc)
+        check("Slot.REVERT_BAR -> revertActionBar" in stripSrc)
+        check("PolishStyle.STRUCTURED) 1.28f else 1f" in stripSrc)
+        for ((style, label) in mapOf("CONCISE" to "精简", "STRUCTURED" to "结构化", "RICH" to "丰富")) {
+            check("PolishStyle.$style -> \"$label\"" in stripSrc)
+        }
         check("revertStyle: String = \"\"" in stripSrc)
-        for (lbl in listOf("\"自然\"", "\"精简\"", "\"结构化\"", "\"丰富\"", "\"用原稿\"")) {
+        for (lbl in listOf("\"自然\"", "\"精简\"", "\"结构化\"", "\"丰富\"", "\"原稿\"")) {
             check(lbl in stripSrc) { "TopStrip.kt missing label $lbl" }
         }
 
@@ -3422,6 +3428,16 @@ private fun testPolishStyleContract() {
         check("internal fun repolishFromRevert(style: String)" in imeSrc)
         check("route.polishStream(inputText, app, phone, cancelHandle, onStreamEvent, normalizedStyle)" in imeSrc)
     }
+
+    // Keep the style prompt visible until the first streamed chunk.
+    val inline = VoicePopQueue()
+    inline.startDirectPolish("")
+    check(inline.targetText.isEmpty() && !inline.canSkipPolish)
+    inline.onStreamEvent(VoiceStreamEvent.Delta("精简"))
+    inline.onStreamEvent(VoiceStreamEvent.Delta("结果"))
+    check(inline.targetText == "精简结果")
+    inline.reset()
+    check(inline.targetText.isEmpty() && !inline.hasPending)
 
     // 3. Re-polish safety guard via VoiceRevertPolicy (never overwrite user-edited text or wrong connection)
     val offer = VoiceRevertPolicy.create(
