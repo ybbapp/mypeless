@@ -151,6 +151,20 @@ class Template(unittest.TestCase):
                 if name.endswith('.dylib'):
                     self.assertIn('LC_CODE_SIGNATURE', error)
 
+    def test_generic_udid_pattern(self):
+        clean = self.output.read_bytes()
+        with zipfile.ZipFile(self.output, 'a') as z:
+            z.writestr(ROOT + KEYBOARD + 'dictionary-sample', b'decdecdecadedecadedecade')
+            z.writestr(ROOT + 'constant-sample', bytes.fromhex('aa') + b'0123456789abcdef01234567')
+        self.invoke('--verify-only')
+
+        for device in (DEVICE.replace('-', ''), '87654321-FEDCBA0987654321'):
+            with self.subTest(device=device):
+                self.output.write_bytes(clean)
+                with zipfile.ZipFile(self.output, 'a') as z:
+                    z.writestr(ROOT + 'device-sample', device.encode())
+                self.assertIn('private marker', self.invoke('--verify-only', fail=True))
+
     def test_manifest(self):
         # Public RFC 8032 test vector 1, unrelated to release credentials.
         seed = bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')

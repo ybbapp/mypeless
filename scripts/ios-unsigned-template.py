@@ -155,7 +155,7 @@ def baseline(source):
 def scanner(values):
     needles = {unicodedata.normalize(form, v).encode(enc) for v in values
                for form in ('NFC', 'NFD') for enc in ('utf8', 'utf-16le', 'utf-16be')}
-    pattern = re.compile(rb'(?<![a-f0-9])[a-f0-9]{8}-?[a-f0-9]{16}(?![a-f0-9])|com\.ybbapp\.mypeless\.[a-z0-9]+\.remote')
+    pattern = re.compile(rb'(?<![a-f0-9])[a-f0-9]{8}-[a-f0-9]{16}(?![a-f0-9])|com\.ybbapp\.mypeless\.[a-z0-9]+\.remote')
 
     def scan(data):
         lower = data.lower()
