@@ -17,6 +17,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/mobiledeploy"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -344,6 +345,7 @@ type MainViewOptions struct {
 	MicMonitor            MicLevelMonitor
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
+	MobileDeploy          mobiledeploy.Service
 	PairNotifier          *PairNotifier
 	IsWindowVisible       func() bool
 	Omni                  OmniService
@@ -422,6 +424,7 @@ type appState struct {
 	audioDevsLoaded *mygoui.Signal[bool]
 	audioQuery      atomic.Uint64
 
+	deployState      *mygoui.Signal[*mobiledeploy.Snapshot]
 	phoneState       *mygoui.Signal[domain.PhoneMicState]
 	phoneDevices     *mygoui.Signal[[]phonemic.Device]
 	phoneBusy        *mygoui.Signal[bool]
@@ -756,6 +759,24 @@ func (s *appState) mount() {
 	})
 
 	s.watchPhoneMic()
+	if svc := s.opts.MobileDeploy; svc != nil {
+		events := svc.Watch(s.ctx)
+		initial := svc.Snapshot()
+		s.deployState = mygoui.NewSignal(&initial)
+		go func() {
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case _, ok := <-events:
+					if !ok {
+						return
+					}
+					s.post(s.refreshMobileDeploy)
+				}
+			}
+		}()
+	}
 	if s.opts.PairNotifier != nil {
 		s.pairNotifier = s.opts.PairNotifier
 		unsubPair = s.pairNotifier.Subscribe(

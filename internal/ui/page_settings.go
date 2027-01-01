@@ -101,6 +101,9 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 						if s.opts.PhoneMic != nil {
 							renderPhoneMicSection(s, lang, qrExpanded)
 						}
+						if s.opts.MobileDeploy != nil {
+							renderMobileDeployPanel(s, lang)
+						}
 						renderSyncCard(s, lang)
 						renderLANPairingCard(s, lang)
 						renderAdvancedSystemServicesSection(s, lang)

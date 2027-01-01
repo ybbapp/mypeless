@@ -337,12 +337,21 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 	})
 	updateMgr.Start(ctx)
+	mobileDeploy, deployErr := newMobileDeploy()
+	if deployErr != nil {
+		log.Printf("mobile updates unavailable: %v", deployErr)
+	} else if mobileDeploy != nil {
+		mobileDeploy.Start(ctx)
+	}
 	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic, trials)
 	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
 		server.Stop()
 		defer server.Close()
+		if mobileDeploy != nil {
+			mobileDeploy.Close()
+		}
 		phoneMic.Close()
 		stopErr := ctrl.Stop(context.Background())
 		_ = codexPool.Close()
@@ -598,6 +607,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
+		MobileDeploy:       mobileDeploy,
 		PairNotifier:       pairNotifier,
 		IsWindowVisible: func() bool {
 			w := mainWindowRef.Load()
