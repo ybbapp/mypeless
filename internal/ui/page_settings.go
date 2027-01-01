@@ -45,6 +45,8 @@ func renderMigrationNoticeBanner(s *appState, lang domain.Language) {
 	})
 }
 
+const systemTabDisplays = 3
+
 func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	if page == PagePolish {
@@ -67,7 +69,11 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 		}
 		if page == PageSystem {
 			tab = s.settingsTab
-			mygoui.Tabs(tab, label("nav.general"), label("nav.sync"), label("nav.permissions")).Style(style.Padding(8, 24))
+			if s.opts.DisplayCtrl != nil {
+				mygoui.Tabs(tab, label("nav.general"), label("nav.sync"), label("nav.permissions"), label("displayCtrl.tab")).Style(style.Padding(8, 24))
+			} else {
+				mygoui.Tabs(tab, label("nav.general"), label("nav.sync"), label("nav.permissions")).Style(style.Padding(8, 24))
+			}
 		}
 		if page == PageHistory {
 			mygoui.Tabs(tab, label("nav.records"), label("nav.harnessHistory"), label("usage.title")).Style(style.Padding(8, 24))
@@ -83,6 +89,12 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 			}
 			mygoui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 				mygoui.Column().Style(style.Width(style.Fill), style.Padding(20, 24, 84, 24), style.Gap(16)).Children(func() {
+					if page == PageSystem && index == systemTabDisplays {
+						if s.opts.DisplayCtrl != nil {
+							renderDisplaysPage(s, lang)
+						}
+						return
+					}
 					if page == PageSystem && index == 1 {
 						mygoui.Show(func() bool { return s.snap.Get().Sync.EndpointPending }, func() {
 							mygoui.Text(func() string {

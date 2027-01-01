@@ -343,9 +343,29 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	} else if mobileDeploy != nil {
 		mobileDeploy.Start(ctx)
 	}
+	displayCtrl := newDisplayControl()
+	if displayCtrl != nil {
+		if err := displayCtrl.Start(ctx); err != nil {
+			log.Printf("display control unavailable: %v", err)
+			displayCtrl = nil
+		}
+	}
+	closeDisplayOnEarlyReturn := displayCtrl != nil
+	defer func() {
+		if closeDisplayOnEarlyReturn && displayCtrl != nil {
+			if err := displayCtrl.Close(); err != nil {
+				log.Printf("restore display control on early exit: %v", err)
+			}
+		}
+	}()
 	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic, trials)
 	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
+		if displayCtrl != nil {
+			if err := displayCtrl.Close(); err != nil {
+				log.Printf("restore display control on quit: %v", err)
+			}
+		}
 		cancel()
 		server.Stop()
 		defer server.Close()
@@ -529,6 +549,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}
 	}
 	closeOmniOnEarlyReturn = false
+	closeDisplayOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
 		micMonitor.Stop()
@@ -563,6 +584,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	var uiCtrl domain.Controller = ctrl
 	if userDicts != nil {
 		uiCtrl = desktopUIController{Controller: ctrl, userDicts: userDicts}
+	}
+	var displayCtrlUI ui.DisplayControlService
+	if displayCtrl != nil {
+		displayCtrlUI = displayCtrl
 	}
 	opts := ui.MainWindowOptions(uiCtrl, tr, ui.MainViewOptions{
 		AgentPresenter:       presenter,
@@ -608,6 +633,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
 		MobileDeploy:       mobileDeploy,
+		DisplayCtrl:        displayCtrlUI,
 		PairNotifier:       pairNotifier,
 		IsWindowVisible: func() bool {
 			w := mainWindowRef.Load()
@@ -682,15 +708,30 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			}()
 		},
 	})
+	var onOpenDisplays, onRestoreDisplays func()
+	if displayCtrl != nil {
+		onOpenDisplays = openPage(ui.PageDisplays)
+		onRestoreDisplays = func() {
+			go func() {
+				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer restoreCancel()
+				if err := displayCtrl.RestoreAll(restoreCtx); err != nil {
+					log.Printf("restore all displays from tray: %v", err)
+				}
+			}()
+		}
+	}
 	if _, err := ui.SetupTray(app, ctrl, tr, ui.TrayActions{
-		Agent:            presenter,
-		Updater:          updateMgr,
-		UpdateFeed:       updateFeed,
-		OnOpenMainWindow: showMain,
-		OnHideMainWindow: window.Hide,
-		OnOpenHistory:    openPage(ui.PageHistory),
-		OnOpenSettings:   openPage(ui.PageSettings),
-		OnQuit:           app.Quit,
+		Agent:             presenter,
+		Updater:           updateMgr,
+		UpdateFeed:        updateFeed,
+		OnOpenMainWindow:  showMain,
+		OnHideMainWindow:  window.Hide,
+		OnOpenHistory:     openPage(ui.PageHistory),
+		OnOpenSettings:    openPage(ui.PageSettings),
+		OnOpenDisplays:    onOpenDisplays,
+		OnRestoreDisplays: onRestoreDisplays,
+		OnQuit:            app.Quit,
 	}); err != nil {
 		return fmt.Errorf("set up menu bar: %w", err)
 	}

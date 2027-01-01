@@ -15,6 +15,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/codexrpc"
+	"github.com/ybbapp/mypeless/internal/displayctrl"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/mobiledeploy"
@@ -105,6 +106,7 @@ const (
 	PagePhonePairing Page = "phone_pairing"
 	PageAgent        Page = "agent"
 	PageSystem       Page = "system"
+	PageDisplays     Page = "displays"
 )
 
 // Navigator allows external callers (such as the system tray) to switch
@@ -321,6 +323,26 @@ func (a *agentCLIAdapter) MaintenanceHistory() []agentcli.MaintenanceRecord {
 	return a.runner.History()
 }
 
+// DisplayControlService exposes local display topology, brightness, mode
+// switching, color profile locking, and recovery operations to the desktop UI.
+type DisplayControlService interface {
+	Snapshot() displayctrl.Snapshot
+	Watch(ctx context.Context) <-chan struct{}
+	Refresh(ctx context.Context) error
+	SetEnabled(ctx context.Context, id string, on bool) error
+	SetBrightness(ctx context.Context, id string, v float32) error
+	SetDimToZero(ctx context.Context, id string, dim bool) error
+	SwitchMode(ctx context.Context, id string, modeID int32) (displayctrl.PendingModeSwitch, error)
+	ConfirmModeSwitch(opID string) error
+	RevertModeSwitch(opID string) error
+	SetProfile(ctx context.Context, id, raw string) error
+	RestoreFactoryProfile(ctx context.Context, id string) error
+	SetProfileLocked(ctx context.Context, id string, locked bool) error
+	RestoreAll(ctx context.Context) error
+}
+
+var _ DisplayControlService = (*displayctrl.Service)(nil)
+
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
@@ -346,6 +368,7 @@ type MainViewOptions struct {
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
 	MobileDeploy          mobiledeploy.Service
+	DisplayCtrl           DisplayControlService
 	PairNotifier          *PairNotifier
 	IsWindowVisible       func() bool
 	Omni                  OmniService
@@ -425,6 +448,8 @@ type appState struct {
 	audioQuery      atomic.Uint64
 
 	deployState      *mygoui.Signal[*mobiledeploy.Snapshot]
+	displaySnap      *mygoui.Signal[displayctrl.Snapshot]
+	displayBusy      *mygoui.Signal[bool]
 	phoneState       *mygoui.Signal[domain.PhoneMicState]
 	phoneDevices     *mygoui.Signal[[]phonemic.Device]
 	phoneBusy        *mygoui.Signal[bool]
@@ -495,8 +520,13 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		startSoundTarget = "polish"
 	} else if startPage == PagePhonePairing {
 		startPage = PageSystem
-		startSettingsTab = 1
 		startSoundTarget = "phoneMic"
+		startSettingsTab = 1
+	} else if startPage == PageDisplays {
+		startPage = PageSystem
+		if opts.DisplayCtrl != nil {
+			startSettingsTab = systemTabDisplays
+		}
 	}
 
 	if opts.Trial == nil {
@@ -520,6 +550,11 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		initialUpdate = opts.UpdateFeed.Snapshot()
 	} else if opts.Updater != nil {
 		initialUpdate = opts.Updater.Snapshot()
+	}
+
+	initialDisplaySnap := displayctrl.Snapshot{}
+	if opts.DisplayCtrl != nil {
+		initialDisplaySnap = opts.DisplayCtrl.Snapshot()
 	}
 
 	_, hasPeerSync := peerSync(ctrl)
@@ -578,6 +613,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioScanFailed:     mygoui.NewSignal(false),
 		audioDevsLoaded:     mygoui.NewSignal(false),
+		displaySnap:         mygoui.NewSignalFunc(initialDisplaySnap, func(a, b displayctrl.Snapshot) bool { return false }),
+		displayBusy:         mygoui.NewSignal(false),
 		phoneState:          mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
 		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
 		phoneBusy:           mygoui.NewSignal(false),
@@ -660,6 +697,13 @@ func (s *appState) mount() {
 			s.page.Set(PageSystem)
 			return
 		}
+		if p == PageDisplays {
+			if s.opts.DisplayCtrl != nil {
+				s.settingsTab.Set(systemTabDisplays)
+			}
+			s.page.Set(PageSystem)
+			return
+		}
 		if p == PageSystem && s.settingsTab.Peek() == 1 {
 			s.dismissPairBanner()
 		}
@@ -707,6 +751,10 @@ func (s *appState) mount() {
 				}
 				if p == PagePhonePairing {
 					s.openPhonePairing()
+					return
+				}
+				if p == PageDisplays {
+					s.openDisplays()
 					return
 				}
 				s.page.Set(p)
@@ -773,6 +821,25 @@ func (s *appState) mount() {
 						return
 					}
 					s.post(s.refreshMobileDeploy)
+				}
+			}
+		}()
+	}
+	if svc := s.opts.DisplayCtrl; svc != nil {
+		events := svc.Watch(s.ctx)
+		go func() {
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case _, ok := <-events:
+					if !ok {
+						return
+					}
+					snap := svc.Snapshot()
+					s.post(func() {
+						s.displaySnap.Set(snap)
+					})
 				}
 			}
 		}()
@@ -1567,6 +1634,13 @@ func (s *appState) vocabCorrectionCount() int {
 
 func (s *appState) openSystem(tab int) {
 	s.settingsTab.Set(tab)
+	s.page.Set(PageSystem)
+}
+
+func (s *appState) openDisplays() {
+	if s.opts.DisplayCtrl != nil {
+		s.settingsTab.Set(systemTabDisplays)
+	}
 	s.page.Set(PageSystem)
 }
 
