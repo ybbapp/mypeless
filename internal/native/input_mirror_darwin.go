@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package native
 
@@ -63,20 +63,25 @@ var loadSessionAPI = sync.OnceValues(func() (*sessionAPI, error) {
 })
 
 func isSessionScreenLockedWith(api *macAPI, sAPI *sessionAPI) bool {
+	locked, _, _ := cgLocked(api, sAPI)
+	return locked
+}
+
+func cgLocked(api *macAPI, sAPI *sessionAPI) (bool, bool, bool) {
 	if sAPI == nil || sAPI.copyCurrentDictionary == nil || api == nil || api.release == nil {
-		return false
+		return false, false, false
 	}
 	defer autoreleasePool()()
 	dict := sAPI.copyCurrentDictionary()
 	if dict == 0 {
-		return false
+		return false, false, false
 	}
 	defer api.release(dict)
 	val := send[objc.ID](objc.ID(dict), "objectForKey:", nsString("CGSSessionScreenIsLocked"))
 	if val == 0 {
-		return false
+		return false, false, true
 	}
-	return send[bool](val, "boolValue")
+	return send[bool](val, "boolValue"), true, true
 }
 
 func isSessionScreenLocked(api *macAPI) bool {

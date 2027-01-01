@@ -1,0 +1,57 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		1001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/App.swift; sourceTree = "<group>"; };
+		1002 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ProvisionBootstrap.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1003 = { isa = PBXBuildFile; fileRef = 1001; };
+		1004 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (1003,); runOnlyForDeploymentPostprocessing = 0; };
+		1005 = { isa = PBXGroup; children = (1001, 1002,); sourceTree = "<group>"; };
+		1006 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = __TEAM_ID__;
+				INFOPLIST_FILE = Sources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "__BUNDLE_ID__";
+				PRODUCT_NAME = ProvisionBootstrap;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1007 = { isa = XCConfigurationList; buildConfigurations = (1006,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		1008 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; }; name = Debug; };
+		1009 = { isa = XCConfigurationList; buildConfigurations = (1008,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		1010 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1007;
+			buildPhases = (1004,);
+			buildRules = ();
+			dependencies = ();
+			name = ProvisionBootstrap;
+			productName = ProvisionBootstrap;
+			productReference = 1002;
+			productType = "com.apple.product-type.application";
+		};
+		1011 = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1600;
+				TargetAttributes = { 1010 = { DevelopmentTeam = __TEAM_ID__; ProvisioningStyle = Automatic; }; };
+			};
+			buildConfigurationList = 1009;
+			compatibilityVersion = "Xcode 14.0";
+			mainGroup = 1005;
+			productRefGroup = 1005;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (1010,);
+		};
+	};
+	rootObject = 1011;
+}
