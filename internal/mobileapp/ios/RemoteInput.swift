@@ -396,11 +396,18 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     override init() {
         super.init()
         ReturnAppSourceCapture.installIfNeeded()
-        for event in [IMEStore.captureBegin, IMEStore.captureEnd] {
+        shareInbox.report = { id, failure in
+            PluginHost.emit("remoteinput", "system-share-error", ["batchId": id, "code": failure.rawValue])
+        }
+        for event in [IMEStore.captureBegin, IMEStore.captureEnd, ShareInbox.notification] {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                 Unmanaged.passUnretained(self).toOpaque(), { _, observer, name, _, _ in
                     guard let observer, let name else { return }
                     let remote = Unmanaged<RemoteInput>.fromOpaque(observer).takeUnretainedValue()
+                    if name.rawValue == ShareInbox.notification {
+                        remote.scanShares()
+                        return
+                    }
                     let active = name.rawValue == IMEStore.captureBegin
                     DispatchQueue.main.async { [weak remote] in remote?.keyboardCapture(active) }
                 }, event, nil, .deliverImmediately)
@@ -424,7 +431,21 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         LiveActivityManager.shared.endImmediately()
     }
 
+    private let shareQueue = DispatchQueue(label: "remoteinput.share")
+    private let shareInbox = ShareInbox()
+
+    private func scanShares() {
+        shareQueue.async { [shareInbox] in
+            guard let snapshot = try? shareInbox.consume(), let root = snapshot["root"] as? String,
+                  let batches = snapshot["batches"] as? [Any] else { return }
+            for batch in batches {
+                PluginHost.emit("remoteinput", "system-share", ["root": root, "batch": batch])
+            }
+        }
+    }
+
     @objc private func becameActive() {
+        scanShares()
         backgrounded = false
         startOrientationMonitoring()
         syncProximityMonitoring()
@@ -1410,6 +1431,24 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "consumePendingShare", "markShareAttempt", "finishPendingShare":
+                shareQueue.async { [shareInbox] in
+                    do {
+                        if method == "consumePendingShare" {
+                            reply(.success(try shareInbox.consume()))
+                            return
+                        }
+                        let id = args["batchId"] as? String ?? ""
+                        if method == "markShareAttempt" {
+                            try shareInbox.mark(id)
+                        } else {
+                            try shareInbox.finish(id, outcome: args["outcome"] as? String ?? "")
+                        }
+                        reply(.success(["ok": true]))
+                    } catch {
+                        reply(.failure(PluginFailure((error as? ShareInbox.Failure)?.rawValue ?? "unreadable")))
+                    }
+                }
             case "screenVideoCapabilities":
                 // Conservative: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) alone does not verify
                 // 10-bit IOSurface zero-copy compatibility; keep Main10 off to avoid Mac encoder rebuild & NV12 fallback.
@@ -1890,6 +1929,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func observe() {
+        scanShares()
         checkBridge()
         DispatchQueue.main.async { [weak self] in
             self?.startOrientationMonitoring()

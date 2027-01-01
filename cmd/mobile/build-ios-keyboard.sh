@@ -258,6 +258,8 @@ ln -s "$PWD/cmd/mobile/main.go" "$work/entry.go"
 live_activity_profile="${LIVE_ACTIVITY_PROFILE:-}"
 ios_bundle_resolve "$channel"
 host_id_preview="$IOS_RESOLVED_BUNDLE_ID"
+source cmd/mobile/ios-share.sh
+share_resolve
 echo "Using iOS host Bundle ID: $host_id_preview ($IOS_RESOLVED_BUNDLE_ID_REASON)"
 live_activity_bundle_id="${host_id_preview}.liveactivity"
 if [[ "$include_live_activity" == "1" ]]; then
@@ -279,7 +281,7 @@ if [[ "$include_live_activity" == "1" ]]; then
 fi
 # shellcheck source=scripts/build-env.sh
 source scripts/build-env.sh
-meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" "$host_id_preview" <<'PY'
+meta=$(python3 - "$work" "$host_profile" "$keyboard_profile" "$channel" "$include_live_activity" "$live_activity_profile" "$host_id_preview" "$share_profile" <<'PY'
 import json, os, pathlib, plistlib, sys
 work = pathlib.Path(sys.argv[1])
 channel = sys.argv[4]
@@ -304,6 +306,8 @@ config['ios']['provisioningProfile'] = sys.argv[2]
 extensions = [{'path': 'MypelessKeyboard.appex', 'provisioningProfile': sys.argv[3]}]
 if include_live:
     extensions.append({'path': 'MypelessLiveActivity.appex', 'provisioningProfile': live_profile})
+if sys.argv[8]:
+    extensions.append({'path': 'MypelessShare.appex', 'provisioningProfile': sys.argv[8]})
 config['ios']['extensions'] = extensions
 (work / 'mygo.json').write_text(json.dumps(config, ensure_ascii=False))
 info = plistlib.loads(pathlib.Path('internal/mobileapp/ios/MypelessKeyboard/Info.plist').read_bytes())
@@ -330,6 +334,7 @@ PY
 )
 IFS=$'\t' read -r host_bundle_id app_version app_build_number <<< "$meta"
 watch_bundle_id="${host_bundle_id}.watchkitapp"
+if [[ -n "$share_profile" ]]; then share_prepare; fi
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
@@ -591,7 +596,8 @@ app=("$work"/unpacked/Payload/*.app)
 [[ -x "${app[0]}/PlugIns/MypelessKeyboard.appex/MypelessKeyboard" ]] || { echo "Missing embedded keyboard" >&2; exit 1; }
 codesign -d --extract-certificates="$work/cert" "${app[0]}"
 identity=$(shasum -a 1 "$work/cert0" | awk '{print $1}')
-# Re-sign strictly inside-out: Watch -> Keyboard .appex -> Host iOS .app.
+# Sign nested components before the host. Each extension has its own profile.
+if [[ -n "$share_profile" ]]; then share_sign "${app[0]}"; fi
 if [[ "$include_watch" == "1" ]]; then
     watch_app="${app[0]}/Watch/MypelessWatch.app"
     mkdir -p "${app[0]}/Watch"
@@ -690,7 +696,7 @@ echo "IME storage: ${ime_group:-shared Keychain (48 KiB)}"
 for bundle in "$keyboard" "${app[0]}"; do
     codesign -d --entitlements - --xml "$bundle" > "$work/entitlements.plist"
     security cms -D -i "$bundle/embedded.mobileprovision" > "$work/profile.plist"
-    python3 - "$work/entitlements.plist" "$work/profile.plist" "$channel" "$ime_group" "$bundle/Info.plist" "$host_bundle_id" <<'PY'
+    python3 - "$work/entitlements.plist" "$work/profile.plist" "$channel" "$ime_group" "$bundle/Info.plist" "$host_bundle_id" "$share_group" <<'PY'
 import pathlib, plistlib, sys
 path = pathlib.Path(sys.argv[1])
 channel = sys.argv[3]
@@ -700,7 +706,10 @@ prefix = app.split('.')[0]
 group_id, info_path, host = sys.argv[4:7]
 info_path = pathlib.Path(info_path)
 info = plistlib.loads(info_path.read_bytes())
-expected = host + ('.keyboard' if info_path.parent.suffix == '.appex' else '')
+keyboard = info_path.parent.name == 'MypelessKeyboard.appex'
+if not keyboard and info_path.parent.suffix != '.app':
+    sys.exit('Unexpected bundle in IME signing loop')
+expected = host + ('.keyboard' if keyboard else '')
 is_beta = host.endswith('.beta')
 if is_beta != (channel == 'beta') or app != prefix + '.' + expected or info['CFBundleIdentifier'] != expected:
     sys.exit('Host/keyboard channel or bundle ID mismatch: ' + app)
@@ -715,11 +724,20 @@ identifier = profile['application-identifier']
 if identifier != app and not (identifier.endswith('*') and app.startswith(identifier[:-1])):
     sys.exit('Profile does not authorize ' + app)
 key = 'com.apple.security.application-groups'
-if group_id:
-    groups = list(dict.fromkeys(ent.get(key, []) + [group_id]))
-    if not all(g in profile.get(key, []) for g in groups):
-        sys.exit('Profile does not authorize required App Groups')
+share = '' if keyboard else sys.argv[7]
+if share:
+    info['ShareAppGroup'] = share
+else:
+    info.pop('ShareAppGroup', None)
+groups = [g for g in ent.get(key, []) if g not in ('group.com.ybbapp.mypeless.ime', 'group.com.ybbapp.mypeless.ime.beta')]
+groups = list(dict.fromkeys(groups + [g for g in (group_id, share) if g]))
+if not all(g in profile.get(key, []) for g in groups):
+    sys.exit('Profile does not authorize required App Groups')
+if groups:
     ent[key] = groups
+else:
+    ent.pop(key, None)
+if group_id:
     info['IMEAppGroup'] = group_id
 else:
     info.pop('IMEAppGroup', None)
@@ -743,6 +761,8 @@ for key in ('application-identifier', 'keychain-access-groups', 'com.apple.secur
         sys.exit('Signed entitlement mismatch: ' + key)
 PY
 done
+codesign --verify --strict "$keyboard"
+share_verify "${app[0]}"
 codesign --verify --strict --deep "${app[0]}"
 if [[ "$include_live_activity" == "1" ]]; then
     codesign --verify --strict --deep "${app[0]}/PlugIns/MypelessLiveActivity.appex"
