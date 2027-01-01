@@ -532,6 +532,11 @@ if [[ "$include_watch" == "1" ]]; then
         SYMROOT="$watch_derived/build" \
         OBJROOT="$watch_derived/obj" \
         CODE_SIGNING_ALLOWED=NO \
+        STRIP_INSTALLED_PRODUCT=YES \
+        DEPLOYMENT_POSTPROCESSING=YES \
+        STRIP_STYLE=non-global \
+        COPY_PHASE_STRIP=YES \
+        DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
         PRODUCT_BUNDLE_IDENTIFIER="$watch_bundle_id" \
         MYPELESS_COMPANION_BUNDLE_ID="$host_bundle_id" \
         MARKETING_VERSION="$app_version" \
@@ -585,10 +590,12 @@ if not {'watch', 'marketing'}.issubset(multisized_idioms):
     sys.exit(f'MypelessWatch.app Assets.car missing expected MultiSized Image idioms: {multisized_idioms!r}')
 PY
 fi
+neutral_bundle_id=com.ybbapp.mypeless.remote
 if [[ "$channel" == "beta" ]]; then
+    neutral_bundle_id=com.ybbapp.mypeless.remote.beta
     export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com -X github.com/ybbapp/mypeless/internal/mobileapp.mobileChannel=beta -X github.com/ybbapp/mypeless/internal/buildinfo.Channel=beta"
 fi
-export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
+export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0 -X github.com/egoist/mygo.packageIdentifier=${neutral_bundle_id}"
 go tool mygo build -platform ios "$work"
 ipa=("$work"/out/ios-arm64/*.ipa)
 ditto -x -k "${ipa[0]}" "$work/unpacked"
@@ -603,6 +610,7 @@ if [[ "$include_watch" == "1" ]]; then
     mkdir -p "${app[0]}/Watch"
     rm -rf "$watch_app"
     ditto --norsrc "$watch_built" "$watch_app"
+    xcrun strip -x "$watch_app/MypelessWatch"
     cp "$watch_profile" "$watch_app/embedded.mobileprovision"
     xattr -cr "$watch_app" 2>/dev/null || true
     security cms -D -i "$watch_profile" > "$work/watch-profile.plist"
