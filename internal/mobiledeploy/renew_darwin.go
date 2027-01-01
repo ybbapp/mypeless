@@ -81,7 +81,7 @@ func refresh(ctx context.Context, j Job, name string) error {
 		guarded, cancel := context.WithCancel(ctx)
 		defer cancel()
 		defer native.WatchSessionInterrupt(cancel)()
-		_, e := process(guarded, check, "/usr/bin/xcodebuild", append(args, "build")...)
+		_, e := process(guarded, check, xcodebuild, append(args, "build")...)
 		if guarded.Err() != nil {
 			return ErrLocked
 		}
