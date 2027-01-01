@@ -65,6 +65,8 @@ Environment variables:
   BUILD_TIME                Optional explicit build timestamp (default: YYMMDD-HHMM in debug)
   BUILD_TIME_FORMAT         Optional date(1) format (default: %y%m%d-%H%M)
   INCLUDE_WATCH             1 (default) or 0
+  INCLUDE_SHARE             auto (default), 0 or 1 for local builds
+  SHARE_PROFILE             Optional explicit .share mobileprovision path
   ALLOW_PROVISIONING_UPDATES 0 (default) or 1
   IOS_BUNDLE_ID             Optional explicit host Bundle ID (locks ID; disables auto-scoping)
   IOS_TEAM_SCOPED_BUNDLE_ID 1 to force com.ybbapp.mypeless.<team>.remote; 0 to disable free-team auto-scoping
@@ -683,6 +685,8 @@ else
         exit 1
     fi
     echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
+    export SHARE_DEVICE_UDID="$device_udid"
+    export INCLUDE_SHARE="${INCLUDE_SHARE:-auto}"
     ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/${slug}-${version}-keyboard.ipa"
     if [[ "$include_watch" == "1" ]]; then
         watch_bundle_id="${bundle_id}.watchkitapp"
