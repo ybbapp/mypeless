@@ -105,10 +105,14 @@ final class TopStripView: UIView {
     }
 
     private final class CapsuleSegmentButton: UIButton {
+        var restingFill: UIColor = .clear {
+            didSet { if !isHighlighted { backgroundColor = restingFill } }
+        }
+
         override var isHighlighted: Bool {
             didSet {
                 guard oldValue != isHighlighted else { return }
-                backgroundColor = isHighlighted ? Palette.capsulePressed : .clear
+                backgroundColor = isHighlighted ? Palette.capsulePressed : restingFill
             }
         }
     }
@@ -356,6 +360,7 @@ final class TopStripView: UIView {
     var onOpenSettings: (() -> Void)?
     var onStartVoice: (() -> Void)?
     var onPolish: (() -> Void)?
+    var onCancelTextPolish: (() -> Void)?
     var onPolishWithStyle: ((PolishStyle) -> Void)?
     var onRepolishWithStyle: ((PolishStyle) -> Void)?
     var onExitVoice: (() -> Void)?
@@ -443,17 +448,22 @@ final class TopStripView: UIView {
     // Standalone compact inline AI polish direction picker & post-polish multi-action bar (never shown in embeddedMode)
     private let polishStyleBar = UIView()
     private var polishStyleButtons = [(style: PolishStyle, button: CapsuleSegmentButton)]()
-    private let polishStyleDivider = UIView()
-    private let polishStyleCloseButton = CapsuleSegmentButton(type: .custom)
+    private let pickerSpark = UIImageView()
+    private let textPolishingContainer = UIView()
+    private let polishingTrack = UIView()
+    private let polishingSpark = UIImageView()
+    private let polishingLabel = UILabel()
+    private let shimmer = CAGradientLayer()
+    private let cancelPolishButton = ElevatedPillButton(type: .custom)
+    private let polishStyleCloseButton = ElevatedPillButton(type: .custom)
     private let polishStyleCloseIcon = UIImageView()
     private var polishStylePickerVisible = false
     private var suppressNextPolishTap = false
 
     private let revertActionBar = UIView()
-    private let revertActionRawButton = CapsuleSegmentButton(type: .custom)
+    private let revertActionRawButton = ElevatedPillButton(type: .custom)
     private var revertStyleButtons = [(style: PolishStyle, button: CapsuleSegmentButton)]()
-    private let revertActionDivider = UIView()
-    private let revertActionCloseButton = CapsuleSegmentButton(type: .custom)
+    private let revertActionCloseButton = ElevatedPillButton(type: .custom)
     private let revertActionCloseIcon = UIImageView()
 
     // English suggestions wrapper (left anchor is owned persistently by TopStripView)
@@ -481,6 +491,7 @@ final class TopStripView: UIView {
         setupDrawerBar()
         setupEnglishContainer()
         setupVoiceBar()
+        setupTextPolishing()
 
         addSubview(candidateBar)
         candidateBar.isHidden = true
@@ -496,6 +507,73 @@ final class TopStripView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func setupTextPolishing() {
+        textPolishingContainer.isHidden = true
+        addSubview(textPolishingContainer)
+        textPolishingContainer.addSubview(polishingTrack)
+        polishingTrack.backgroundColor = Palette.indigoSoft
+        polishingTrack.layer.cornerCurve = .continuous
+        polishingTrack.layer.borderWidth = 0.5
+        polishingTrack.clipsToBounds = true
+        shimmer.colors = [UIColor.clear.cgColor, UIColor.systemIndigo.withAlphaComponent(0.22).cgColor,
+                          UIColor.white.withAlphaComponent(0.55).cgColor, UIColor.clear.cgColor]
+        shimmer.startPoint = CGPoint(x: 0, y: 0.5)
+        shimmer.endPoint = CGPoint(x: 1, y: 0.5)
+        polishingTrack.layer.addSublayer(shimmer)
+        polishingSpark.contentMode = .center
+        polishingTrack.addSubview(polishingSpark)
+        polishingLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        polishingLabel.lineBreakMode = .byTruncatingHead
+        polishingTrack.addSubview(polishingLabel)
+        cancelPolishButton.accessibilityLabel = "取消文本润色"
+        cancelPolishButton.tintColor = Palette.secondary
+        let config = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        cancelPolishButton.setImage(UIImage(systemName: "xmark", withConfiguration: config), for: .normal)
+        cancelPolishButton.addAction(UIAction { [weak self] _ in self?.onCancelTextPolish?() }, for: .touchUpInside)
+        textPolishingContainer.addSubview(cancelPolishButton)
+        updatePolishStyleBarAppearance()
+        NotificationCenter.default.addObserver(self, selector: #selector(updatePolishingMotion),
+                                               name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+    }
+
+    func updateTextPolishing(status: String, preview: String?) {
+        let tail = String((preview ?? "").suffix(100)).replacingOccurrences(of: "\n", with: " ")
+        polishingLabel.text = tail.isEmpty ? status : tail
+        polishingLabel.textColor = tail.isEmpty ? Palette.indigoIcon : Palette.primary
+    }
+
+    private var sweepWidth: CGFloat = 0
+    var polishingMotionSuspended = false { didSet { updatePolishingMotion() } }
+
+    @objc private func updatePolishingMotion() {
+        let width = polishingTrack.bounds.width
+        guard mode == .textPolishing, window != nil, !polishingMotionSuspended,
+              !UIAccessibility.isReduceMotionEnabled, width > 0 else {
+            shimmer.isHidden = true
+            shimmer.removeAnimation(forKey: "sweep")
+            polishingSpark.layer.removeAnimation(forKey: "pulse")
+            return
+        }
+        guard sweepWidth != width || shimmer.animation(forKey: "sweep") == nil else { return }
+        sweepWidth = width
+        shimmer.isHidden = false
+        let sweep = CABasicAnimation(keyPath: "transform.translation.x")
+        sweep.fromValue = -width
+        sweep.toValue = width
+        sweep.duration = 1.4
+        sweep.repeatCount = .infinity
+        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        shimmer.add(sweep, forKey: "sweep")
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 1
+        pulse.toValue = 1.13
+        pulse.duration = 1.1
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        polishingSpark.layer.add(pulse, forKey: "pulse")
+    }
 
     private func setupTrackpad() {
         trackpadLabel.text = "← 滑动移动光标 →"
@@ -580,12 +658,8 @@ final class TopStripView: UIView {
 
     private func setupPolishStyleBar() {
         polishStyleBar.isHidden = true
-        polishStyleBar.clipsToBounds = true
-        polishStyleBar.backgroundColor = Palette.capsuleSurface
-        polishStyleBar.layer.cornerRadius = 11
+        polishStyleBar.backgroundColor = Palette.segmentedTrackFill
         polishStyleBar.layer.cornerCurve = .continuous
-        polishStyleBar.layer.borderWidth = 0.5
-        polishStyleBar.layer.borderColor = Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor
         idleContainer.addSubview(polishStyleBar)
 
         polishStyleButtons.removeAll()
@@ -610,15 +684,15 @@ final class TopStripView: UIView {
             polishStyleButtons.append((style, btn))
         }
 
-        polishStyleDivider.backgroundColor = Palette.divider
-        polishStyleDivider.isUserInteractionEnabled = false
-        polishStyleBar.addSubview(polishStyleDivider)
+        pickerSpark.contentMode = .center
+        polishStyleBar.addSubview(pickerSpark)
 
         polishStyleCloseButton.accessibilityLabel = "取消润色方向选择"
         polishStyleCloseButton.addAction(UIAction { [weak self] _ in
             self?.dismissPolishStylePicker()
         }, for: .touchUpInside)
-        polishStyleBar.addSubview(polishStyleCloseButton)
+        polishStyleCloseButton.isHidden = true
+        idleContainer.addSubview(polishStyleCloseButton)
 
         polishStyleCloseIcon.tintColor = Palette.secondary
         polishStyleCloseIcon.contentMode = .center
@@ -629,20 +703,12 @@ final class TopStripView: UIView {
 
     private func setupRevertActionBar() {
         revertActionBar.isHidden = true
-        revertActionBar.clipsToBounds = true
-        revertActionBar.backgroundColor = Palette.capsuleSurface
-        revertActionBar.layer.cornerRadius = 11
+        revertActionBar.backgroundColor = Palette.segmentedTrackFill
         revertActionBar.layer.cornerCurve = .continuous
-        revertActionBar.layer.borderWidth = 0.5
-        revertActionBar.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
         idleContainer.addSubview(revertActionBar)
 
-        revertActionRawButton.setTitle("用原稿", for: .normal)
-        revertActionRawButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        revertActionRawButton.setTitleColor(Palette.primary, for: .normal)
-        revertActionRawButton.layer.cornerRadius = 8
-        revertActionRawButton.layer.cornerCurve = .continuous
-        revertActionRawButton.accessibilityLabel = "已润色，轻点换用原稿"
+        revertActionRawButton.isHidden = true
+        revertActionRawButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
         revertActionRawButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             if self.revertSameText {
@@ -651,7 +717,7 @@ final class TopStripView: UIView {
                 self.onRevertToRaw?()
             }
         }, for: .touchUpInside)
-        revertActionBar.addSubview(revertActionRawButton)
+        idleContainer.addSubview(revertActionRawButton)
 
         revertStyleButtons.removeAll()
         let extraStyles: [PolishStyle] = [.concise, .structured, .rich]
@@ -671,15 +737,12 @@ final class TopStripView: UIView {
             revertStyleButtons.append((style, btn))
         }
 
-        revertActionDivider.backgroundColor = Palette.divider
-        revertActionDivider.isUserInteractionEnabled = false
-        revertActionBar.addSubview(revertActionDivider)
-
         revertActionCloseButton.accessibilityLabel = "关闭润色操作条"
         revertActionCloseButton.addAction(UIAction { [weak self] _ in
             self?.onDismissRevertToRaw?()
         }, for: .touchUpInside)
-        revertActionBar.addSubview(revertActionCloseButton)
+        revertActionCloseButton.isHidden = true
+        idleContainer.addSubview(revertActionCloseButton)
 
         revertActionCloseIcon.tintColor = Palette.secondary
         revertActionCloseIcon.contentMode = .center
@@ -695,7 +758,6 @@ final class TopStripView: UIView {
         suppressNextPolishTap = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         polishStylePickerVisible = true
-        syncAuxiliaryVisibility(for: mode)
         syncStandaloneFullStripAnchorVisibility(for: mode)
         setNeedsLayout()
     }
@@ -705,76 +767,81 @@ final class TopStripView: UIView {
         guard polishStylePickerVisible else { return }
         polishStylePickerVisible = false
         polishStyleBar.isHidden = true
-        syncAuxiliaryVisibility(for: mode)
         syncStandaloneFullStripAnchorVisibility(for: mode)
         setNeedsLayout()
     }
 
     private var isStandaloneOverlayBarActive: Bool {
-        guard !embeddedMode else { return false }
-        if polishStylePickerVisible && (mode == .idle || mode == .clipboard || mode == .autofill) {
-            return true
-        }
-        if revertToRawVisible && mode == .idle {
-            return true
-        }
-        return false
+        mode.standaloneOverlay(embedded: embeddedMode, picker: polishStylePickerVisible, revert: revertToRawVisible)
     }
 
+    private var lastOverlayActive = false
+
     private func syncStandaloneFullStripAnchorVisibility(for current: Mode) {
+        syncAuxiliaryVisibility(for: current)
         let overlay = isStandaloneOverlayBarActive
-        let anchor = anchorState(for: current)
-        if overlay {
-            drawerButton.isHidden = true
-            drawerButton.isUserInteractionEnabled = false
-            drawerAnchorDivider.isHidden = true
-            voiceButton.isHidden = true
-            voiceButton.isUserInteractionEnabled = false
-            voiceLeadingDivider.isHidden = true
-            polishButton.isHidden = true
-            polishButton.isUserInteractionEnabled = false
-        } else {
-            drawerButton.isHidden = !anchor.showLeft
-            drawerButton.isUserInteractionEnabled = anchor.showLeft
-            drawerAnchorDivider.isHidden = !(anchor.showLeft && anchor.leftFlat)
-            voiceButton.isHidden = !anchor.showRight
-            voiceButton.isUserInteractionEnabled = anchor.showRight
-            voiceLeadingDivider.isHidden = !(anchor.showRight && anchor.rightCircular)
-            polishButton.isHidden = !polishVisible
-            polishButton.isUserInteractionEnabled = polishVisible
-            if polishVisible && polishButton.alpha < 0.99 {
-                polishButton.alpha = 1
-                polishButton.transform = .identity
-            }
+        if lastOverlayActive != overlay {
+            lastOverlayActive = overlay
+            morphAnimator?.stopAnimation(true)
+            morphAnimator = nil
+            morphGeneration &+= 1
+        }
+        let anchor = effectiveAnchorState(for: current)
+        drawerButton.isHidden = !anchor.showLeft
+        drawerButton.isUserInteractionEnabled = anchor.showLeft
+        drawerAnchorDivider.isHidden = !(anchor.showLeft && anchor.leftFlat)
+        voiceButton.isHidden = !anchor.showRight
+        voiceButton.isUserInteractionEnabled = anchor.showRight
+        voiceLeadingDivider.isHidden = !(anchor.showRight && anchor.rightCircular)
+        if anchor.showLeft && !anchor.leftFlat {
+            drawerButton.alpha = 1
+            drawerButton.transform = .identity
+            voiceButton.alpha = voiceEnabled ? 1 : 0.38
+            voiceButton.transform = .identity
+            voiceTitleLabel.isHidden = shouldVoiceBeCompactForIdle()
+            voiceTitleLabel.alpha = voiceTitleLabel.isHidden ? 0 : 1
+        }
+        polishButton.isHidden = overlay || !polishVisible
+        polishButton.isUserInteractionEnabled = !overlay
+        if !polishButton.isHidden {
+            polishButton.layer.removeAllAnimations()
+            polishButton.alpha = 1
+            polishButton.transform = .identity
         }
     }
 
     private func updatePolishStyleBarAppearance() {
-        polishStyleBar.layer.borderColor = Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor
-        revertActionBar.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
-        if revertSameText {
-            revertActionRawButton.setTitle("已润色", for: .normal)
-            revertActionRawButton.setTitleColor(Palette.secondary, for: .normal)
-            revertActionRawButton.accessibilityLabel = "润色结果与原文相同，轻点关闭"
-        } else {
-            revertActionRawButton.setTitle("用原稿", for: .normal)
-            revertActionRawButton.setTitleColor(Palette.primary, for: .normal)
-            revertActionRawButton.accessibilityLabel = "已润色，轻点换用原稿"
+        let border = Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor
+        polishingTrack.layer.borderColor = border
+        let color = Palette.indigoIcon.resolvedColor(with: traitCollection)
+        pickerSpark.image = MypelessGlyphs.spark(size: 15, color: color)
+        polishingSpark.image = MypelessGlyphs.spark(size: 16, color: color)
+        shimmer.opacity = traitCollection.userInterfaceStyle == .dark ? 0.28 : 0.45
+        let tint = revertSameText ? Palette.secondary : Palette.primary
+        let config = UIImage.SymbolConfiguration(pointSize: revertSameText ? 10.5 : 11, weight: .semibold)
+        revertActionRawButton.setImage(UIImage(systemName: revertSameText ? "checkmark" : "arrow.uturn.backward", withConfiguration: config), for: .normal)
+        revertActionRawButton.tintColor = tint
+        revertActionRawButton.setTitle(revertSameText ? " 已最优" : " 原稿", for: .normal)
+        revertActionRawButton.setTitleColor(tint, for: .normal)
+        revertActionRawButton.normalFill = revertSameText ? Palette.segmentedTrackFill : Palette.surface
+        revertActionRawButton.defaultBorderColor = revertSameText ? .clear : Palette.border
+        revertActionRawButton.accessibilityLabel = revertSameText ? "润色结果与原文相同，轻点关闭" : "已润色，轻点换用原稿"
+
+        func styleSegment(_ button: CapsuleSegmentButton, selected: Bool, normal: UIColor) {
+            button.restingFill = selected ? Palette.segmentedSelectedFill : .clear
+            button.layer.borderWidth = selected ? 0.5 : 0
+            button.layer.borderColor = border
+            button.layer.shadowOpacity = selected ? 0.09 : 0
+            button.layer.shadowRadius = 2
+            button.layer.shadowOffset = CGSize(width: 0, height: 1)
+            button.setTitleColor(selected ? Palette.indigoIcon : normal, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
         }
-        for (style, btn) in polishStyleButtons {
-            let isNatural = style == .natural
-            btn.backgroundColor = isNatural ? Palette.indigoSoft : .clear
-            btn.layer.borderWidth = isNatural ? 0.5 : 0
-            btn.layer.borderColor = isNatural ? Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor : nil
-            btn.setTitleColor(isNatural ? Palette.indigoIcon : Palette.primary, for: .normal)
+        for (style, button) in polishStyleButtons {
+            styleSegment(button, selected: style == .natural, normal: Palette.primary)
         }
-        for (style, btn) in revertStyleButtons {
-            let active = style == lastAppliedPolishStyle
-            btn.backgroundColor = active ? Palette.indigoSoft : .clear
-            btn.layer.borderWidth = active ? 0.5 : 0
-            btn.layer.borderColor = active ? Palette.indigoSoftBorder.resolvedColor(with: traitCollection).cgColor : nil
-            btn.setTitleColor(active ? Palette.indigoIcon : Palette.primary, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: active ? .semibold : .medium)
+        for (style, button) in revertStyleButtons {
+            styleSegment(button, selected: style == lastAppliedPolishStyle, normal: Palette.primary.withAlphaComponent(0.85))
         }
     }
 
@@ -976,6 +1043,7 @@ final class TopStripView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        updatePolishingMotion()
         if window != nil {
             updateVoiceArmedAnimation()
         }
@@ -1006,7 +1074,7 @@ final class TopStripView: UIView {
             ? "返回工具栏"
             : defaultDrawerLabel
         lastGlyphKey = nil
-        syncAuxiliaryVisibility(for: mode)
+        syncStandaloneFullStripAnchorVisibility(for: mode)
         setNeedsLayout()
     }
 
@@ -1126,8 +1194,12 @@ final class TopStripView: UIView {
         }
         let tx = stateMachine.beginPolishTransition(
             visible: visible,
-            animated: animated && !UIAccessibility.isReduceMotionEnabled
+            animated: animated && !UIAccessibility.isReduceMotionEnabled && !isStandaloneOverlayBarActive
         )
+        if isStandaloneOverlayBarActive {
+            polishButton.isHidden = true
+            return
+        }
         if visible {
             polishButton.isHidden = false
             if polishButton.alpha < 0.05 {
@@ -1275,7 +1347,6 @@ final class TopStripView: UIView {
             let showLegacy = embeddedMode && mode == .idle && revertToRawVisible
             let showActionBar = !embeddedMode && mode == .idle && revertToRawVisible && !polishStylePickerVisible
             if revertCapsule.isHidden == showLegacy || revertActionBar.isHidden == showActionBar {
-                syncAuxiliaryVisibility(for: mode)
                 syncStandaloneFullStripAnchorVisibility(for: mode)
                 setNeedsLayout()
             }
@@ -1342,6 +1413,7 @@ final class TopStripView: UIView {
     private func slotViews() -> [(TopStripSlot, UIView)] {
         [
             (.trackpad, trackpadLabel),
+            (.textPolishing, textPolishingContainer),
             (.voice, voiceContainer),
             (.drawer, drawerContainer),
             (.candidate, candidateBar),
@@ -1366,6 +1438,8 @@ final class TopStripView: UIView {
         }
         if let healed = stateMachine.reconcileIfNeeded(stripHidden: isHidden, observations: observations) {
             applyTransition(healed, slots: slots)
+        } else if isStandaloneOverlayBarActive {
+            syncStandaloneFullStripAnchorVisibility(for: mode)
         } else {
             syncAuxiliaryVisibility(for: mode)
         }
@@ -1375,7 +1449,7 @@ final class TopStripView: UIView {
             polishButton.alpha = stateMachine.polishVisible ? 1 : 0
             setNeedsLayout()
         }
-        let anchor = anchorState(for: mode)
+        let anchor = effectiveAnchorState(for: mode)
         if !isStandaloneOverlayBarActive && morphAnimator == nil && anchor.showRight && !anchor.rightCircular && !shouldVoiceBeCompactForIdle() {
             if voiceTitleLabel.isHidden || voiceTitleLabel.alpha < 0.99 {
                 voiceTitleAnimToken &+= 1
@@ -1394,10 +1468,8 @@ final class TopStripView: UIView {
 
         let showStylePicker = !embeddedMode && polishStylePickerVisible &&
             (current == .idle || current == .clipboard || current == .autofill)
+        polishStyleCloseButton.isHidden = !showStylePicker
         polishStyleBar.isHidden = !showStylePicker
-        if showStylePicker {
-            updatePolishStyleBarAppearance()
-        }
 
         let showClip = !showStylePicker && current == .clipboard && clipDisplay != .none
         if clipCapsule.isHidden == showClip || (showClip && clipCapsule.alpha < 0.99) {
@@ -1415,23 +1487,13 @@ final class TopStripView: UIView {
             revertCapsule.alpha = 1
         }
         let showActionRevert = !embeddedMode && !showStylePicker && current == .idle && revertToRawVisible
+        revertActionRawButton.isHidden = !showActionRevert
+        revertActionCloseButton.isHidden = !showActionRevert
         revertActionBar.isHidden = !showActionRevert
-        if showActionRevert {
-            updatePolishStyleBarAppearance()
-        }
     }
 
-    private func anchorState(for m: Mode) -> (showLeft: Bool, leftFlat: Bool, showRight: Bool, rightCircular: Bool, isComposing: Bool) {
-        switch m {
-        case .idle, .clipboard, .autofill:
-            return (true, false, true, false, false)
-        case .association, .englishSuggestions:
-            return (true, true, true, true, false)
-        case .composing, .candidateExpanded:
-            return (false, true, false, true, true)
-        case .hidden, .trackpad, .voice, .drawer:
-            return (false, false, false, false, false)
-        }
+    private func effectiveAnchorState(for m: Mode) -> (showLeft: Bool, leftFlat: Bool, showRight: Bool, rightCircular: Bool, isComposing: Bool) {
+        m.effectiveAnchorState(overlay: isStandaloneOverlayBarActive)
     }
 
     private func applyMode(_ next: Mode, animated: Bool) {
@@ -1477,11 +1539,12 @@ final class TopStripView: UIView {
         previousMode: Mode? = nil
     ) {
         let targetMode = mode
+        updatePolishingMotion()
         if targetMode != .idle && targetMode != .clipboard && targetMode != .autofill {
             polishStylePickerVisible = false
             suppressNextPolishTap = false
         }
-        let targetAnchor = anchorState(for: targetMode)
+        let targetAnchor = effectiveAnchorState(for: targetMode)
         let defaultDrawerLabel = embeddedMode ? "快捷功能" : "快捷功能与主机切换"
         drawerButton.accessibilityLabel = (targetMode == .association || targetMode == .englishSuggestions)
             ? "返回工具栏"
@@ -1490,6 +1553,11 @@ final class TopStripView: UIView {
         morphAnimator?.stopAnimation(true)
         morphAnimator = nil
         morphGeneration &+= 1
+        if isStandaloneOverlayBarActive || lastOverlayActive {
+            syncStandaloneFullStripAnchorVisibility(for: targetMode)
+        } else {
+            syncAuxiliaryVisibility(for: targetMode)
+        }
         let mGen = morphGeneration
         voiceTitleAnimToken &+= 1
         let titleToken = voiceTitleAnimToken
@@ -1510,7 +1578,6 @@ final class TopStripView: UIView {
             return
         }
         isHidden = false
-        syncAuxiliaryVisibility(for: targetMode)
 
         setNeedsLayout()
         if tx.animated {
@@ -1547,10 +1614,10 @@ final class TopStripView: UIView {
 
         // Smooth single-anchor morphing for left drawerButton (+ statusDot) and right voiceButton.
         // Strictly decoupled from CandidateBar chip/preedit updates (which remain performWithoutAnimation).
-        let shouldMorph = morphAnimated && previousMode != nil && previousMode != targetMode &&
-            (anchorState(for: previousMode!).showLeft || targetAnchor.showLeft ||
-             anchorState(for: previousMode!).showRight || targetAnchor.showRight ||
-             targetAnchor.isComposing || anchorState(for: previousMode!).isComposing)
+        let shouldMorph = !isStandaloneOverlayBarActive && targetMode != .textPolishing && morphAnimated && previousMode != nil && previousMode != targetMode &&
+            (effectiveAnchorState(for: previousMode!).showLeft || targetAnchor.showLeft ||
+             effectiveAnchorState(for: previousMode!).showRight || targetAnchor.showRight ||
+             targetAnchor.isComposing || effectiveAnchorState(for: previousMode!).isComposing)
 
         let applyAnchorVisuals = {
             let leftVisible = targetAnchor.showLeft
@@ -1569,7 +1636,7 @@ final class TopStripView: UIView {
         }
 
         let voiceShowTitle = targetAnchor.showRight && !targetAnchor.rightCircular && !self.shouldVoiceBeCompactForIdle()
-        let prevAnchor = previousMode.map { anchorState(for: $0) }
+        let prevAnchor = previousMode.map { effectiveAnchorState(for: $0) }
         let enteringOrLeavingComposing = targetAnchor.isComposing || (prevAnchor?.isComposing == true)
 
         if shouldMorph {
@@ -1631,7 +1698,7 @@ final class TopStripView: UIView {
             animator.addCompletion { [weak self] _ in
                 guard let self, self.morphGeneration == mGen else { return }
                 self.morphAnimator = nil
-                let finalAnchor = self.anchorState(for: self.mode)
+                let finalAnchor = self.effectiveAnchorState(for: self.mode)
                 self.drawerButton.isHidden = !finalAnchor.showLeft
                 self.drawerAnchorDivider.isHidden = !(finalAnchor.showLeft && finalAnchor.leftFlat)
                 self.voiceButton.isHidden = !finalAnchor.showRight
@@ -1789,6 +1856,7 @@ final class TopStripView: UIView {
         idleContainer.frame = contentRect
         drawerContainer.frame = contentRect
         voiceContainer.frame = contentRect
+        textPolishingContainer.frame = contentRect
 
         // Persistent Right Morphing Voice Pill metrics (computed before placing so all anchors share TopStripButtonGeometry)
         let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
@@ -1879,65 +1947,36 @@ final class TopStripView: UIView {
             revertCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
 
-        // Full-width standalone polish direction picker bar & post-polish multi-action bar
-        let barW = max(0, w - padX * 2)
-        let capH: CGFloat = min(36, h - 8)
-        let capY = (h - capH) / 2
-        let closeW: CGFloat = compact ? 30 : 34
-        let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
-        if !polishStyleBar.isHidden && barW >= 180 {
-            polishStyleBar.frame = CGRect(x: padX, y: capY, width: barW, height: capH)
-            polishStyleBar.layer.cornerRadius = pillSquircleRadius
-            let innerPad: CGFloat = 4
-            let btnGap: CGFloat = 4
-            let itemsW = max(0, barW - closeW - hairline - innerPad * 2)
-            let count = max(1, polishStyleButtons.count)
-            let btnH = max(20, capH - 6)
-            let btnY = (capH - btnH) / 2
-            let btnW = (itemsW - btnGap * CGFloat(count - 1)) / CGFloat(count)
-            var x = innerPad
-            for (style, btn) in polishStyleButtons {
-                btn.frame = CGRect(x: x, y: btnY, width: max(20, btnW), height: btnH)
-                btn.titleLabel?.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: style == .natural ? .semibold : .medium)
-                x += btnW + btnGap
+        func layoutBar(_ kind: TopStripPolishBarGeometry.Kind, track: UIView, close: ElevatedPillButton,
+                       buttons: [(style: PolishStyle, button: CapsuleSegmentButton)]) -> TopStripPolishBarGeometry {
+            let frames = TopStripPolishBarGeometry(kind: kind, width: w, height: h, btnSize: btnSize)
+            track.frame = frames.track
+            track.layer.cornerRadius = pillSquircleRadius
+            close.frame = frames.close
+            close.squircleRadius = iconSquircleRadius
+            for (item, frame) in zip(buttons, frames.segments) {
+                item.button.frame = frame
+                item.button.layer.cornerRadius = max(7, pillSquircleRadius - 3)
             }
-            let divH = max(8, capH - 14)
-            let divX = barW - closeW - hairline
-            polishStyleDivider.frame = CGRect(x: divX, y: (capH - divH) / 2, width: hairline, height: divH)
-            polishStyleCloseButton.frame = CGRect(x: divX + hairline, y: 0, width: closeW, height: capH)
-            polishStyleCloseIcon.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
+            return frames
+        }
+        if !polishStyleBar.isHidden {
+            let frames = layoutBar(.picker, track: polishStyleBar, close: polishStyleCloseButton, buttons: polishStyleButtons)
+            pickerSpark.frame = frames.spark
             polishStyleCloseIcon.frame = polishStyleCloseButton.bounds
         }
-        if !revertActionBar.isHidden && barW >= 180 {
-            revertActionBar.frame = CGRect(x: padX, y: capY, width: barW, height: capH)
-            revertActionBar.layer.cornerRadius = pillSquircleRadius
-            let innerPad: CGFloat = 4
-            let btnGap: CGFloat = 4
-            let itemsW = max(0, barW - closeW - hairline - innerPad * 2)
-            let btnH = max(20, capH - 6)
-            let btnY = (capH - btnH) / 2
-            let totalBtns = 1 + revertStyleButtons.count
-            let availW = itemsW - btnGap * CGFloat(totalBtns - 1)
-            let rawW = floor(availW * 0.28)
-            let styleW = max(20, (availW - rawW) / CGFloat(max(1, revertStyleButtons.count)))
-            var x = innerPad
-            revertActionRawButton.frame = CGRect(x: x, y: btnY, width: rawW, height: btnH)
-            revertActionRawButton.titleLabel?.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: .semibold)
-            x += rawW + btnGap
-            for (style, btn) in revertStyleButtons {
-                btn.frame = CGRect(x: x, y: btnY, width: styleW, height: btnH)
-                btn.titleLabel?.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: style == lastAppliedPolishStyle ? .semibold : .medium)
-                x += styleW + btnGap
-            }
-            let divH = max(8, capH - 14)
-            let divX = barW - closeW - hairline
-            revertActionDivider.frame = CGRect(x: divX, y: (capH - divH) / 2, width: hairline, height: divH)
-            revertActionCloseButton.frame = CGRect(x: divX + hairline, y: 0, width: closeW, height: capH)
-            revertActionCloseIcon.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
+        if !revertActionBar.isHidden {
+            let frames = layoutBar(.revert, track: revertActionBar, close: revertActionCloseButton, buttons: revertStyleButtons)
+            revertActionRawButton.frame = frames.raw
+            revertActionRawButton.squircleRadius = pillSquircleRadius
             revertActionCloseIcon.frame = revertActionCloseButton.bounds
         }
-        if isStandaloneOverlayBarActive {
-            syncStandaloneFullStripAnchorVisibility(for: mode)
+        if !textPolishingContainer.isHidden {
+            let frames = layoutBar(.processing, track: polishingTrack, close: cancelPolishButton, buttons: [])
+            polishingSpark.frame = frames.spark
+            polishingLabel.frame = frames.label
+            shimmer.frame = polishingTrack.bounds
+            updatePolishingMotion()
         }
 
         // 2. Drawer header strip: [⌃]  [💻 Host · 在线 ● ▾]  [⚙]

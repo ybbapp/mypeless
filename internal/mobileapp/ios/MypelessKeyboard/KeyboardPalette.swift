@@ -85,6 +85,11 @@ enum Palette {
     static let mintText = adaptive(0x0f766e, 0xecfefa)
 
     // Mypeless Indigo signature tokens (AI Polish & Active Host switcher)
+    static let segmentedTrackFill = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.065),
+        dark: UIColor(white: 1, alpha: 0.09)
+    )
+    static let segmentedSelectedFill = adaptive(0xffffff, 0x2a3348)
     static let indigoSoft = adaptiveColor(
         light: UIColor(red: 0.92, green: 0.94, blue: 1.0, alpha: 0.88),
         dark: UIColor(red: 0.14, green: 0.17, blue: 0.32, alpha: 0.72)
