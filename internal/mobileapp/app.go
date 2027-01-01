@@ -33,6 +33,7 @@ func SupportedLanguages() []string {
 }
 
 type app struct {
+	shares                                 shareInbox
 	packJobs                               chan packJob
 	packStatus                             string
 	dictStatus                             imeDictStatus
@@ -326,14 +327,16 @@ func Open() {
 	if watchReady {
 		remote.syncWatch()
 	}
-	if len(remote.recent) > 0 {
-		initial := remote.preferredHostLink()
-		if initial == "" {
-			initial = remote.recent[0]
+	offShares := remote.listenShares(func() {
+		if len(remote.recent) > 0 {
+			initial := remote.preferredHostLink()
+			if initial == "" {
+				initial = remote.recent[0]
+			}
+			remote.link.Set(initial)
+			remote.pair()
 		}
-		remote.link.Set(initial)
-		remote.pair()
-	}
+	})
 	plugin := mygo.Native("remoteinput")
 	if runtime.GOOS == "ios" {
 		remote.liveActivityFn = func(method string, payload map[string]any) {
@@ -409,7 +412,9 @@ func Open() {
 			IsTablet    bool   `json:"isTablet"`
 		}
 		if json.Unmarshal(raw, &payload) == nil {
-			remote.handleDeviceOrientation(payload.Orientation, payload.IsTablet)
+			if !remote.shareVisible() {
+				remote.handleDeviceOrientation(payload.Orientation, payload.IsTablet)
+			}
 		}
 	})
 	offInstallPerm := plugin.On("installPermissionResult", func(raw []byte) {
@@ -452,7 +457,7 @@ func Open() {
 			DY     float64 `json:"dy"`
 			Tap    bool    `json:"tap"`
 		}
-		if json.Unmarshal(raw, &gesture) == nil {
+		if !remote.shareVisible() && json.Unmarshal(raw, &gesture) == nil {
 			remote.handleTwoFingerGesture(remote.now(), gesture.Phase, gesture.CX, gesture.CY, gesture.Spread, gesture.DX, gesture.DY, gesture.Tap)
 		}
 	})
@@ -462,7 +467,7 @@ func Open() {
 			DX    float64 `json:"dx"`
 			DY    float64 `json:"dy"`
 		}
-		if json.Unmarshal(raw, &gesture) == nil && (gesture.Phase == "end" || !remote.desktop.blockScroll(remote.now())) {
+		if !remote.shareVisible() && json.Unmarshal(raw, &gesture) == nil && (gesture.Phase == "end" || !remote.desktop.blockScroll(remote.now())) {
 			remote.threeFingers(remote.now(), gesture.Phase, point{gesture.DX, gesture.DY})
 		}
 	})
@@ -470,7 +475,7 @@ func Open() {
 		var payload struct {
 			Action string `json:"action"`
 		}
-		if json.Unmarshal(raw, &payload) == nil {
+		if !remote.shareVisible() && json.Unmarshal(raw, &payload) == nil {
 			remote.handleVolumeKey(payload.Action)
 		}
 	})
@@ -496,7 +501,9 @@ func Open() {
 		remote.handleBuiltinKeyboardMetrics(raw)
 	})
 	offBuiltinKbdEvent := plugin.On("builtinKeyboardEvent", func(raw []byte) {
-		remote.handleBuiltinKeyboardEvent(raw)
+		if !remote.shareVisible() {
+			remote.handleBuiltinKeyboardEvent(raw)
+		}
 	})
 	onHide := remote.handleHide
 	remote.window.OnHide(onHide)
@@ -504,10 +511,11 @@ func Open() {
 	if runtime.GOOS != "ios" {
 		mygo.App.OnDidResignActive(onHide)
 	} else {
-		mygo.App.OnDidResignActive(remote.releaseModifiers)
+		mygo.App.OnDidResignActive(func() { remote.interruptShare(); remote.releaseModifiers() })
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
+		remote.pullShares()
 		remote.handleWindowFocus()
 		remote.syncModifierLease(false)
 		remote.syncVolumeControl()
@@ -518,7 +526,7 @@ func Open() {
 		} else {
 			remote.resetAutoOpenOnForeground()
 		}
-		remote.handleForegroundHostsAndReconnect(remote.dial)
+		remote.shares.foreground = true
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
@@ -530,6 +538,7 @@ func Open() {
 	mygo.App.OnQuit(func() {
 		close(remote.ime.updates)
 		remote.ime.updates = nil
+		offShares()
 		offBackground()
 		offLAN()
 		offComputeProxy()
@@ -637,6 +646,9 @@ func (remote *app) openDesktopFromLiveActivity() {
 }
 
 func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
+	if remote.shareURL(raw) {
+		return
+	}
 	switch parseRemoteActionURL(raw) {
 	case "live/stop-mic":
 		if callNative != nil {
@@ -985,6 +997,10 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string, localIPs []strin
 }
 
 func (remote *app) disconnect() {
+	if j := remote.share(); j.active() {
+		j.ownDial = false
+		remote.interruptShare()
+	}
 	remote.cancelLANPairRequest()
 	remote.cancelStandbyMic(true)
 	remote.generation++
@@ -1007,6 +1023,7 @@ func (remote *app) disconnect() {
 }
 
 func (remote *app) resetPeer() {
+	remote.shares.remoteState = false
 	remote.cancelStandbyMic(true)
 	if remote.peer != nil {
 		remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
@@ -1356,7 +1373,7 @@ func (remote *app) dial() {
 				post(func() {
 					remote.receive(message)
 				})
-			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result", "touchbar-state", "input-mirror-state", "clipboard-sync", "clipboard-history":
+			case "share-channel", "share-result", "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result", "touchbar-state", "input-mirror-state", "clipboard-sync", "clipboard-history":
 				post(func() {
 					remote.receive(message)
 					if message.Type == "control-state" || message.Type == "host-info" {
@@ -1388,6 +1405,8 @@ func (remote *app) dial() {
 				remote.packRefresh(false)
 				remote.resetBackoff()
 				remote.reconnecting, remote.status = false, ""
+				remote.advanceShare()
+				remote.refresh()
 				remote.lastActivity = remote.now()
 				remote.syncStandbyMicTimer()
 				remote.syncPower()
@@ -1402,6 +1421,7 @@ func (remote *app) dial() {
 }
 
 func (remote *app) receive(message event) {
+	defer remote.advanceShare()
 	switch message.Type {
 	case "screen-cursor":
 		if message.Cursor != nil {
@@ -1439,7 +1459,7 @@ func (remote *app) receive(message event) {
 			remote.desktop.state = prevState
 		}
 		remote.updateControl(message, remote.now())
-		if message.IsController {
+		if message.IsController && !remote.shareVisible() {
 			remote.maybeAutoOpenScreen()
 		}
 	case "caption":
@@ -1484,7 +1504,10 @@ func (remote *app) receive(message event) {
 		}
 	case "mute":
 		remote.setMuted(message.Muted)
+	case "share-result":
+		remote.shareResult(message)
 	case "file-result":
+		remote.shareResult(message)
 		if message.ID != "" && message.ID == remote.transferID {
 			if message.OK {
 				remote.finishTransferWithVisual("已发送到电脑", message.AttachedVisual)
@@ -1510,6 +1533,7 @@ func (remote *app) receive(message event) {
 		}
 	case "cluster-state":
 		if remote.cluster.ActiveHostID != "" && remote.cluster.ActiveHostID != message.ActiveHostID {
+			remote.interruptShare()
 			remote.dismissKeyboard()
 			remote.clearModifiers()
 			remote.closeScreen()
@@ -1530,6 +1554,10 @@ func (remote *app) receive(message event) {
 			remote.lock()
 		}
 	case "cluster-switch":
+		if remote.share() != nil {
+			remote.interruptShare()
+			return
+		}
 		remote.dismissKeyboard()
 		remote.clearModifiers()
 		remote.closeScreen()
@@ -1568,6 +1596,7 @@ func (remote *app) receive(message event) {
 			remote.pad.apps = message.Items
 		}
 	case "remote-state":
+		remote.shares.remoteState = true
 		remote.remoteEnabled = message.Enabled
 		remote.remoteAccessibility = message.Accessibility
 		threeFingerDrag := true
@@ -1727,6 +1756,9 @@ func (remote *app) toggleMotion() {
 }
 
 func (remote *app) switchHost(id, reason string) {
+	if remote.share() != nil {
+		return
+	}
 	if id != "" && id != remote.cluster.ActiveHostID {
 		remote.dismissKeyboard()
 		remote.releaseModifiers()
@@ -1739,6 +1771,9 @@ func (remote *app) switchHost(id, reason string) {
 }
 
 func (remote *app) closeCamera() {
+	if j := remote.share(); j != nil {
+		j.scanning = false
+	}
 	if remote.scanner != nil {
 		remote.scanner.Destroy()
 		remote.scanner = nil
@@ -1782,6 +1817,9 @@ func (remote *app) showCamera(authorized bool) {
 			return
 		}
 	}
+	if j := remote.share(); j != nil {
+		j.scanning = false
+	}
 	remote.status = "相机不可用，请粘贴链接或房间码"
 	remote.refresh()
 }
@@ -1800,6 +1838,9 @@ func (remote *app) voiceControls() voiceView {
 }
 
 func (remote *app) startVoice() {
+	if remote.shareVisible() {
+		return
+	}
 	if state := remote.voiceControls(); state.recording || state.busy {
 		return
 	}

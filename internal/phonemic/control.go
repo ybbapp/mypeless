@@ -81,7 +81,12 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 		if s.recording != nil && (next == nil || old.deviceID == "" || old.deviceID != next.deviceID) {
 			s.recording.disconnect()
 		}
-		old.fileRx.close()
+		if rx := old.fileRx; rx != nil {
+			rx.abortFile()
+			// Share injection rechecks ownership under s.mu. Release the old
+			// focus outside this lock, without affecting a later control grant.
+			go rx.share.releaseEpoch(old.controlEpoch)
+		}
 		s.computeProxy.cancelForPeer(old)
 		s.silenceLocked()
 	}

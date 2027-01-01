@@ -84,6 +84,15 @@ func (remote *app) view() {
 			remote.dismissKeyboard()
 		}
 	})
+	watch(remote, remote.shareVisible, func() {
+		if remote.shareVisible() {
+			remote.sharePanel()
+			return
+		}
+		remote.mainView(context)
+	})
+}
+func (remote *app) mainView(context *ui.Context) {
 	watch(remote, func() bool { return remote.handset != nil }, func() {
 		if remote.handset != nil {
 			remote.handset.sheet()

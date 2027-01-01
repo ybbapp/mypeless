@@ -152,7 +152,8 @@ func TestFileDropIncomingImageHandler(t *testing.T) {
 	dropDir := t.TempDir()
 	loop := newLoopbackWithKeepalive(t, 25*time.Second, WithDropDir(dropDir))
 	desk := &fakeRemote{calls: make(chan string, 16), resume: make(chan struct{})}
-	loop.svc.SetRemote(desk, nil)
+	focus := &focusRecorder{fakeRemote: desk, inputs: make(chan string, 4)}
+	loop.svc.SetRemote(focus, nil)
 	loop.svc.SetRemoteState(true, true)
 
 	sender := newSender(t)
@@ -183,9 +184,17 @@ func TestFileDropIncomingImageHandler(t *testing.T) {
 	}
 
 	sendFile := func(id, name, mime string, data []byte) fileResultMessage {
-		startJSON, _ := json.Marshal(fileControlMessage{
+		start := fileControlMessage{
 			Type: "file-start", ID: id, Name: name, MIME: mime, Size: int64(len(data)),
-		})
+		}
+		if id == "focus" {
+			start.Purpose = "focus"
+			start.BatchID = testShareBatch
+			start.Count = 1
+			sum := sha256.Sum256(data)
+			start.SHA256 = hex.EncodeToString(sum[:])
+		}
+		startJSON, _ := json.Marshal(start)
 		if err := fileCh.SendText(string(startJSON)); err != nil {
 			t.Fatal(err)
 		}
@@ -214,6 +223,10 @@ func TestFileDropIncomingImageHandler(t *testing.T) {
 
 	// 1. Recording active: handler consumes image -> attachedVisual: true, PasteFile skipped, staged file removed.
 	gotAttached.Store(true)
+	strict := sendFile("focus", "camera.jpg", "image/jpeg", []byte("FAKEJPEG"))
+	if !strict.OK || strict.AttachedVisual || handlerCalls.Load() != 0 || !strings.HasSuffix(receive(t, loop.ctx, focus.inputs), "camera.jpg") {
+		t.Fatal(strict, handlerCalls.Load())
+	}
 	res := sendFile("img-1", "camera.jpg", "image/jpeg", []byte("FAKEJPEG"))
 	if !res.OK || !res.AttachedVisual {
 		t.Fatalf("expected attachedVisual=true result, got %+v", res)

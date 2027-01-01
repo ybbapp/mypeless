@@ -165,6 +165,9 @@ func (remote *app) restoreAutoHostSelection() {
 // interrupts a healthy connected session, settings, camera scan, LAN browser,
 // or an explicit user disconnect without an active host menu / auto-connect need.
 func (remote *app) maybeAutoSwitchHost(found map[string]hostRoute) {
+	if remote.share() != nil || remote.shares.startup != nil {
+		return
+	}
 	if remote.settings || remote.backgrounded || remote.scanner != nil || remote.lan.open {
 		return
 	}

@@ -161,6 +161,7 @@ type remoteSession struct {
 	touchBar               touchBarCoordinator
 	clipSync               clipboardCoordinator
 	mu                     sync.Mutex
+	shareBackend           atomic.Pointer[shareBackend]
 	desktop                domain.RemoteDesktop
 	dictate                func(context.Context, domain.RemoteDictationAction) error
 	control                *webrtc.DataChannel
@@ -191,6 +192,7 @@ func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.C
 	defer remote.mu.Unlock()
 	remote.reset()
 	remote.desktop, remote.dictate = desktop, dictate
+	remote.updateShareBackend()
 	remote.appSwitch.setBackend(desktop)
 	remote.inputMirror.SetBackend(desktop)
 	remote.inputMirror.SetEnabled(remote.enabled, remote.accessibility)
@@ -213,6 +215,7 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 		remote.release()
 	}
 	remote.enabled, remote.accessibility = enabled, accessibility
+	remote.updateShareBackend()
 	remote.inputMirror.SetEnabled(enabled, accessibility)
 	if !enabled || !accessibility {
 		remote.mirrorControl = nil
@@ -697,6 +700,8 @@ func (limit *inputLimit) allow(now time.Time, maximum int) bool {
 }
 
 type remoteCommand struct {
+	ShareID, BatchID            string
+	Index                       int
 	Stats                       domain.ScreenClientStats
 	Type                        string
 	Muted                       bool
@@ -754,6 +759,12 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	}
 	valid := false
 	switch msg.Type {
+	case "share-text":
+		valid = values.take("id", &msg.ShareID) && len(msg.ShareID) > 0 && len(msg.ShareID) <= 64 &&
+			values.take("batchId", &msg.BatchID) && domain.ValidShareID(msg.BatchID) &&
+			values.take("index", &msg.Index) && values.take("count", &msg.Count) &&
+			msg.Index >= 0 && msg.Index < msg.Count && msg.Count <= 128 &&
+			values.take("text", &msg.Text) && domain.ValidRemoteText(msg.Text)
 	case "request-control", "cancel-control-request", "yield-control":
 		valid = true
 	case "screen":
@@ -1087,6 +1098,10 @@ func (s *Service) receiveInput(room *pairing, sender *peer, dc *webrtc.DataChann
 }
 
 func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataChannel, msg remoteCommand) {
+	if msg.Type == "share-text" {
+		s.receiveShareText(room, sender, dc, msg)
+		return
+	}
 	remote := &s.remote
 	remote.mu.Lock()
 	defer remote.mu.Unlock()

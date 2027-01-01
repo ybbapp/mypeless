@@ -312,7 +312,8 @@ func (remote *app) watchHostsKey() string {
 	if remote.routesRefresh != nil {
 		refresh = remote.routesRefresh.Get()
 	}
-	if remote.settings || remote.backgrounded || remote.scanner != nil || (remote.connected && !remote.hostMenuOpen) || len(remote.recent) == 0 {
+	hidden := remote.settings || (remote.connected && !remote.hostMenuOpen)
+	if remote.backgrounded || remote.scanner != nil || (hidden && !remote.shareVisible()) || len(remote.recent) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -348,6 +349,9 @@ func (remote *app) triggerHostProbe() {
 }
 
 func (remote *app) shouldReconnectOnForeground() bool {
+	if remote.share() != nil || remote.shares.startup != nil {
+		return false
+	}
 	if remote.reconnecting {
 		return true
 	}

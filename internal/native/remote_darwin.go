@@ -878,6 +878,11 @@ func (b *bridge) filePasteDesktop(ctx context.Context) (fileClipboardDesktop, er
 }
 
 func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
+	b.inject.Lock()
+	defer b.inject.Unlock()
+	return b.pasteFileLocked(ctx, path, mime, nil)
+}
+func (b *bridge) pasteFileLocked(ctx context.Context, path, mime string, check func() bool) (err error) {
 	if path == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
 		return errRemote
 	}
@@ -886,9 +891,6 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	if statErr != nil || !info.Mode().IsRegular() {
 		return errRemote
 	}
-
-	b.inject.Lock()
-	defer b.inject.Unlock()
 
 	desk, err := b.filePasteDesktop(ctx)
 	if err != nil {
@@ -915,6 +917,9 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 		}
 	}
 
+	if check != nil && !check() {
+		return errRemote
+	}
 	snapshot, err := desk.clipboardSnapshot()
 	if err != nil {
 		return err
@@ -947,6 +952,9 @@ func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if check != nil && (!check() || change == nil || desk.clipboardChange() != *change) {
+		return errRemote
 	}
 	if err := desk.paste(0); err != nil {
 		return err

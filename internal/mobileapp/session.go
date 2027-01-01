@@ -348,6 +348,10 @@ func (remote *app) resetBackoff() {
 }
 
 func (remote *app) failed(err error) {
+	if j := remote.share(); j.active() {
+		remote.disconnect()
+		return
+	}
 	if errors.Is(err, errPending) || errors.Is(err, errDenied) {
 		logConn("session stopped: %v", err)
 		remote.disconnect()
@@ -372,7 +376,7 @@ func (remote *app) failed(err error) {
 	if remote.window != nil {
 		remote.retry = time.AfterFunc(delay, func() {
 			remote.window.Update(func() {
-				if generation == remote.generation {
+				if generation == remote.generation && remote.share()==nil {
 					remote.dial()
 				}
 			})
