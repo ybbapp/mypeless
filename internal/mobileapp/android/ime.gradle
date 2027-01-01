@@ -22,6 +22,51 @@ if (manifestPath && resourcePath && System.getenv('MYPELESS_IME_XML')) {
     }
 }
 
+if (manifestPath) {
+    def manifestFile = new File(manifestPath)
+    def factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+    factory.namespaceAware = true
+    factory.setFeature('http://apache.org/xml/features/disallow-doctype-decl', true)
+    def doc = factory.newDocumentBuilder().parse(manifestFile)
+    def ns = 'http://schemas.android.com/apk/res/android'
+    def children = { parent, tag ->
+        def nodes = parent.getElementsByTagNameNS(null, tag)
+        (0..<nodes.length).collect { nodes.item(it) }.findAll { it.parentNode == parent }
+    }
+    def matches = children(doc.documentElement, 'application').collectMany { children(it, 'activity') }
+        .findAll { it.getAttributeNS(ns, 'name') == 'dev.mygo.MyGoActivity' }
+    if (matches.size() != 1 || matches[0].getAttributeNS(ns, 'exported') != 'true' ||
+            matches[0].getAttributeNS(ns, 'launchMode') != 'singleTask') {
+        throw new GradleException('Expected one exported singleTask dev.mygo.MyGoActivity')
+    }
+    def activity = matches.first()
+    def changed = false
+    ['android.intent.action.SEND', 'android.intent.action.SEND_MULTIPLE'].each { action ->
+        def spec = [action: [action], category: ['android.intent.category.DEFAULT'],
+                    data: ['image/*', 'video/*', 'application/*', 'text/plain', '*/*']]
+        def present = children(activity, 'intent-filter').any { filter ->
+            spec.every { tag, values ->
+                def attr = tag == 'data' ? 'mimeType' : 'name'
+                children(filter, tag).collect { it.getAttributeNS(ns, attr) }.toSet() == values.toSet()
+            }
+        }
+        if (!present) {
+            def filter = activity.appendChild(doc.createElement('intent-filter'))
+            spec.each { tag, values ->
+                values.each { value ->
+                    def node = filter.appendChild(doc.createElement(tag))
+                    node.setAttributeNS(ns, tag == 'data' ? 'android:mimeType' : 'android:name', value)
+                }
+            }
+            changed = true
+        }
+    }
+    if (changed) {
+        javax.xml.transform.TransformerFactory.newInstance().newTransformer().transform(
+            new javax.xml.transform.dom.DOMSource(doc), new javax.xml.transform.stream.StreamResult(manifestFile))
+    }
+}
+
 // MyGo regenerates the app project. Register a separate generated assets root
 // so builds without a dictionary cannot pick up a previous build's output.
 def cache = System.getProperty('os.name').startsWith('Mac') ?
