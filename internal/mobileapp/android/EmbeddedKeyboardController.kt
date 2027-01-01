@@ -8,7 +8,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -104,8 +103,9 @@ internal class EmbeddedKeyboardController(
     private var imeInsets = ImeInsets(0, 0, 0)
     private var lastReportedHeightDp = -1.0
     private val touchScreenLoc = IntArray(2)
-    private var touchXs = FloatArray(4)
-    private var touchYs = FloatArray(4)
+    private val activeKeyboardPointers: MutableSet<Int> = mutableSetOf()
+    private val keyboardPointers = PointerPartition(activeKeyboardPointers)
+    private val splitter = TouchSplitter()
 
     private val decodeLock = Any()
     private data class DecodeJob(
@@ -192,47 +192,43 @@ internal class EmbeddedKeyboardController(
         )
     }
 
-    fun ownsTouch(event: MotionEvent): Boolean {
-        val view = wrapper ?: return false
-        if (!visible || view.visibility != View.VISIBLE || !view.isShown) return false
-        val w = view.width
-        val h = view.height
-        if (w <= 0 || h <= 0) return false
-        val count = event.pointerCount
-        if (count <= 0) return false
-        view.getLocationOnScreen(touchScreenLoc)
-        val left = touchScreenLoc[0].toFloat()
-        val top = touchScreenLoc[1].toFloat()
-        val right = left + w.toFloat()
-        val bottom = top + h.toFloat()
-        if (touchXs.size < count) {
-            touchXs = FloatArray(count)
-            touchYs = FloatArray(count)
-        }
-        val useApi29Raw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-        val rawX0 = if (useApi29Raw) 0f else event.rawX
-        val rawY0 = if (useApi29Raw) 0f else event.rawY
-        val localX0 = if (useApi29Raw) 0f else event.x
-        val localY0 = if (useApi29Raw) 0f else event.y
-        for (i in 0 until count) {
-            if (useApi29Raw) {
-                touchXs[i] = event.getRawX(i)
-                touchYs[i] = event.getRawY(i)
-            } else {
-                touchXs[i] = IMELayoutSpec.computeRawPointerCoord(rawX0, localX0, event.getX(i))
-                touchYs[i] = IMELayoutSpec.computeRawPointerCoord(rawY0, localY0, event.getY(i))
+    fun dispatchPointers(event: MotionEvent, remote: (MotionEvent) -> Boolean): Boolean {
+        val view = wrapper
+        val index = event.actionIndex
+        val id = event.getPointerId(index)
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) keyboardPointers.clear()
+        val down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+        if (view != null && visible && view.isShown && (down || activeKeyboardPointers.isNotEmpty())) {
+            view.getLocationOnScreen(touchScreenLoc)
+            if (down) {
+                val x = IMELayoutSpec.computeRawPointerCoord(event.rawX, event.x, event.getX(index)) - touchScreenLoc[0]
+                val y = IMELayoutSpec.computeRawPointerCoord(event.rawY, event.y, event.getY(index)) - touchScreenLoc[1]
+                keyboardPointers.begin(id, x >= 0 && x < view.width && y >= 0 && y < view.height)
             }
         }
-        return IMELayoutSpec.containsAnyPointer(
-            rectLeft = left,
-            rectTop = top,
-            rectRight = right,
-            rectBottom = bottom,
-            actionIndex = event.actionIndex,
-            pointerXs = touchXs,
-            pointerYs = touchYs,
-            pointerCount = count
-        )
+        if (activeKeyboardPointers.isEmpty()) return remote(event)
+        try {
+            splitter.dispatch(event, keyboardPointers, true) { part ->
+                if (view != null && view.isShown) {
+                    val dx = part.rawX - part.x - touchScreenLoc[0]
+                    val dy = part.rawY - part.y - touchScreenLoc[1]
+                    part.offsetLocation(dx, dy)
+                    try {
+                        view.dispatchTouchEvent(part)
+                    } finally {
+                        part.offsetLocation(-dx, -dy)
+                    }
+                }
+            }
+            splitter.dispatch(event, keyboardPointers, false) { remote(it) }
+            return true
+        } finally {
+            when (action) {
+                MotionEvent.ACTION_POINTER_UP -> keyboardPointers.end(id)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> keyboardPointers.clear()
+            }
+        }
     }
 
     fun show(args: JSONObject) {
@@ -302,6 +298,7 @@ internal class EmbeddedKeyboardController(
                         swipeStartX = ev.x
                         swipeStartY = ev.y
                     }
+                    MotionEvent.ACTION_POINTER_DOWN -> swipeTracking = false
                     MotionEvent.ACTION_MOVE -> {
                         if (swipeTracking && ev.pointerCount == 1) {
                             val dy = ev.y - swipeStartY
@@ -1194,5 +1191,56 @@ internal class EmbeddedKeyboardController(
             syncedClipLabel = null,
             canPolish = false
         )
+    }
+}
+
+// Android hides MotionEvent.split. Reindex the action for each independent stream,
+// preserving the raw-to-window offset for the remote cursor and nested views.
+internal class TouchSplitter {
+    private val properties = Array(32) { MotionEvent.PointerProperties() }
+    private val coords = Array(32) { MotionEvent.PointerCoords() }
+
+    inline fun dispatch(
+        event: MotionEvent, pointers: PointerPartition, keyboard: Boolean,
+        snap: Set<Int>? = null, maxY: Float = 0f, deliver: (MotionEvent) -> Unit
+    ) {
+        val action = event.actionMasked
+        val down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+        val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+        val changed = if (down || up) event.actionIndex else -1
+        pointers.route(event.pointerCount, changed, keyboard, event::getPointerId) { count, index ->
+            if (count == event.pointerCount && snap.isNullOrEmpty()) {
+                deliver(event)
+                return
+            }
+            val dx = event.rawX - event.x
+            val dy = event.rawY - event.y
+            var out = 0
+            for (i in 0 until event.pointerCount) {
+                val id = event.getPointerId(i)
+                if (!pointers.includes(id, keyboard)) continue
+                event.getPointerProperties(i, properties[out])
+                val point = coords[out++]
+                event.getPointerCoords(i, point)
+                if (snap?.contains(id) == true) point.y = minOf(point.y, maxY)
+                point.x += dx
+                point.y += dy
+            }
+            val mapped = when {
+                down && count == 1 -> MotionEvent.ACTION_DOWN
+                up && count == 1 -> MotionEvent.ACTION_UP
+                down || up -> action or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                else -> action
+            }
+            val part = MotionEvent.obtain(event.downTime, event.eventTime, mapped, count, properties, coords,
+                event.metaState, event.buttonState, event.xPrecision, event.yPrecision, event.deviceId,
+                event.edgeFlags, event.source, event.flags)
+            try {
+                part.offsetLocation(-dx, -dy)
+                deliver(part)
+            } finally {
+                part.recycle()
+            }
+        }
     }
 }
