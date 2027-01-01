@@ -46,23 +46,32 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
+import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.core.content.FileProvider
+import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
     companion object {
         private const val SERVICE_APPLY_WAIT_MS = 300L
+        private val shareQueue = Executors.newSingleThreadExecutor()
+        private val providerQueue = Executors.newSingleThreadExecutor()
+        private val seenShares = java.util.WeakHashMap<Intent, Boolean>()
         private val MIC_RECOVERY_BACKOFF_MS = longArrayOf(250L, 750L, 1500L)
     }
 
@@ -105,6 +114,7 @@ class RemoteInput : MyGoPlugin {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
         override fun onActivityStarted(activity: Activity) = Unit
         override fun onActivityResumed(activity: Activity) {
+            if (activity === PluginHost.activity) observeShares()
             startOrientationMonitoring()
             maybeRecoverMicOnForeground("activityResumed")
             appUpdater.onActivityResumed()
@@ -115,7 +125,171 @@ class RemoteInput : MyGoPlugin {
         }
         override fun onActivityStopped(activity: Activity) = Unit
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-        override fun onActivityDestroyed(activity: Activity) = Unit
+        override fun onActivityDestroyed(activity: Activity) {
+            if (activity === shareActivity) {
+                shareActivity?.removeOnNewIntentListener(shareListener)
+                shareActivity = null
+            }
+        }
+    }
+
+    private val inbox by lazy {
+        ShareInbox(PluginHost.context.applicationContext.cacheDir,
+            singleLink = { Os.lstat(it.absolutePath).st_nlink == 1L }, report = ::shareError)
+    }
+    private var shareActivity: ComponentActivity? = null
+    private val shareListener = Consumer<Intent> { receiveShare(it) }
+
+    private fun observeShares(scan: Boolean = true) = runOnMain {
+        registerMicLifecycleOnce()
+        val activity = PluginHost.activity as? ComponentActivity ?: return@runOnMain
+        if (shareActivity !== activity) {
+            shareActivity?.removeOnNewIntentListener(shareListener)
+            shareActivity = activity
+            activity.addOnNewIntentListener(shareListener)
+        }
+        activity.intent?.let(::receiveShare)
+        if (scan) shareQueue.execute { runCatching { inbox.consumePendingShare() } }
+    }
+
+    private fun shareError(id: String, code: String) {
+        val message = when (code) {
+            "too_large" -> "分享内容过大"
+            "too_many" -> "分享文件或待处理批次过多"
+            "no_space" -> "存储空间不足"
+            "expired" -> "分享内容已过期"
+            "mixed_content" -> "请将文件与正文分开分享"
+            else -> "无法读取分享内容，请重新分享"
+        }
+        runOnMain { Toast.makeText(PluginHost.context, message, Toast.LENGTH_LONG).show() }
+        PluginHost.emit("remoteinput", "system-share-error", JSONObject().put("batchId", id).put("code", code))
+    }
+
+    private fun shareCode(error: Exception): String = when {
+        error is ShareError -> error.code
+        generateSequence<Throwable>(error) { it.cause }.any {
+            it is android.system.ErrnoException && it.errno == android.system.OsConstants.ENOSPC
+        } -> "no_space"
+        else -> "unreadable"
+    }
+
+    // Keep a stalled provider off the inbox writer so pull and finish can still run.
+    private fun <T> providerCall(block: () -> T): T {
+        val task = providerQueue.submit<T> { block() }
+        return try {
+            task.get(30, TimeUnit.SECONDS)
+        } catch (_: TimeoutException) {
+            task.cancel(true)
+            throw ShareError("unreadable")
+        } catch (error: java.util.concurrent.ExecutionException) {
+            throw error.cause as? Exception ?: ShareError("unreadable")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun shareSource(uri: Uri, hint: String?): ShareSource {
+        val context = PluginHost.context.applicationContext
+        val authority = uri.authority?.substringAfterLast('@') ?: throw ShareError("invalid")
+        if (uri.scheme != "content" || authority.isBlank() || authority.startsWith(context.packageName + ".") ||
+            context.packageManager.resolveContentProvider(authority, 0)?.applicationInfo?.uid == android.os.Process.myUid()) {
+            throw ShareError("invalid")
+        }
+        if (context.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) throw ShareError("unreadable")
+        val resolver = context.contentResolver
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val name = providerCall {
+            runCatching {
+                resolver.query(uri, columns, null, null, null)?.use { cursor ->
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
+                }
+            }.getOrNull()
+        }
+        val mime = providerCall { runCatching { resolver.getType(uri) }.getOrNull() } ?: hint.orEmpty()
+        return ShareSource(name.orEmpty(), mime) {
+            object : InputStream() {
+                // Open lazily so even a late open after timeout is followed by close on the same queue.
+                private val stream = lazy { resolver.openInputStream(uri) ?: throw ShareError("unreadable") }
+                override fun read() = providerCall { stream.value.read() }
+                override fun read(buffer: ByteArray, offset: Int, length: Int) = providerCall {
+                    stream.value.read(buffer, offset, length)
+                }
+                override fun close() {
+                    if (stream.isInitialized()) stream.value.close()
+                    else providerQueue.execute { if (stream.isInitialized()) runCatching { stream.value.close() } }
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun receiveShare(intent: Intent) {
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        if (seenShares.put(intent, true) != null) return
+        val id = UUID.randomUUID().toString()
+        val hint = intent.type
+        val uris = linkedSetOf<Uri>()
+        val texts = mutableListOf<String>()
+        fun addUri(value: Any?) {
+            uris.add(value as? Uri ?: throw ShareError("invalid"))
+            if (uris.size > 9) throw ShareError("too_many")
+        }
+        try {
+            if (intent.hasExtra(Intent.EXTRA_STREAM)) {
+                if (action == Intent.ACTION_SEND_MULTIPLE) {
+                    val streams: List<*>? = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                    if (streams.isNullOrEmpty()) throw ShareError("invalid")
+                    streams.forEach(::addUri)
+                } else {
+                    addUri(if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                        else intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+                }
+            }
+            if (intent.hasExtra(Intent.EXTRA_TEXT)) {
+                when (val extra = intent.extras?.get(Intent.EXTRA_TEXT)) {
+                    is CharSequence -> texts.add(extra.toString())
+                    is List<*> -> extra.forEach { texts.add((it as? CharSequence ?: throw ShareError("invalid")).toString()) }
+                    else -> throw ShareError("invalid")
+                }
+            }
+            val mirrors = texts.toMutableList()
+            intent.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    val item = clip.getItemAt(i)
+                    item.uri?.let(::addUri)
+                    item.text?.toString()?.let { if (!mirrors.remove(it)) texts.add(it) }
+                    if (item.uri == null && item.text == null) throw ShareError("invalid")
+                }
+            }
+            val body = texts.filterNot { text -> uris.any { it.toString() == text } }.joinToString("\n")
+            fun enqueue() = shareQueue.execute {
+                val payload = try {
+                    inbox.stage(id, body.takeIf { uris.isEmpty() }, uris.map { shareSource(it, hint) })
+                } catch (error: Exception) {
+                    shareError(id, shareCode(error))
+                    return@execute
+                }
+                PluginHost.emit("remoteinput", "system-share", payload)
+            }
+            if (uris.isNotEmpty() && body.isNotBlank()) {
+                val activity = shareActivity ?: throw ShareError("mixed_content")
+                try {
+                    AlertDialog.Builder(activity).setMessage("仅分享文件，正文未包含")
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(android.R.string.ok) { _, _ -> enqueue() }.show()
+                } catch (_: Exception) { throw ShareError("mixed_content") }
+            } else enqueue()
+        } catch (error: Exception) {
+            shareError(id, (error as? ShareError)?.code ?: "invalid")
+        } finally {
+            intent.action = null
+            intent.clipData = null
+            intent.replaceExtras(null as Bundle?)
+        }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -539,6 +713,23 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
+                "consumePendingShare", "markShareAttempt", "finishPendingShare" -> return runOnMain {
+                    if (method == "consumePendingShare") observeShares(scan = false)
+                    shareQueue.execute {
+                        val result = try {
+                            if (method == "consumePendingShare") inbox.consumePendingShare() else {
+                                val id = args.optString("batchId")
+                                if (method == "markShareAttempt") inbox.markShareAttempt(id)
+                                else inbox.finishPendingShare(id, args.optString("outcome"))
+                                JSONObject().put("ok", true)
+                            }
+                        } catch (error: Exception) {
+                            reply.failure(PluginFailure(shareCode(error)))
+                            return@execute
+                        }
+                        reply.success(result)
+                    }
+                }
                 "screenVideoCapabilities" -> {
                     val caps = ScreenStream.capabilities()
                     val longEdge = screenPixelLongEdge()
@@ -783,7 +974,7 @@ class RemoteInput : MyGoPlugin {
                 "openAppSettings" -> openAppSettings(args.optBoolean("picker"))
                 "micModeStatus", "showMicModes" -> return reply.success(JSONObject().put("supported", false))
                 "observe" -> {
-                    registerMicLifecycleOnce()
+                    observeShares()
                     startOrientationMonitoring()
                     PluginHost.activity?.let { activity ->
                         val window = activity.window
