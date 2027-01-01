@@ -26,23 +26,27 @@ type TrayActions struct {
 	UpdateFeed       *UpdateFeed
 	OnOpenMainWindow func()
 	OnHideMainWindow func()
-	OnOpenHistory    func()
-	OnOpenSettings   func()
-	OnQuit           func()
+	OnOpenHistory     func()
+	OnOpenSettings    func()
+	OnOpenDisplays    func()
+	OnRestoreDisplays func()
+	OnQuit            func()
 }
 
 type traySnapshotView struct {
-	StatusLabel  string
-	RecordLabel  string
-	RecordStop   bool
-	RecordEnable bool
-	OpenLabel    string
-	HideLabel    string
-	HistoryLabel string
-	PrefLabel    string
-	QuitLabel    string
-	Tooltip      string
-	Hidden       bool
+	StatusLabel          string
+	RecordLabel          string
+	RecordStop           bool
+	RecordEnable         bool
+	OpenLabel            string
+	HideLabel            string
+	HistoryLabel         string
+	PrefLabel            string
+	DisplaysLabel        string
+	RestoreDisplaysLabel string
+	QuitLabel            string
+	Tooltip              string
+	Hidden               bool
 }
 
 func computeTrayView(tr *i18n.Translator, snap domain.AppSnapshot) traySnapshotView {
@@ -69,9 +73,11 @@ func computeTrayView(tr *i18n.Translator, snap domain.AppSnapshot) traySnapshotV
 		RecordEnable: recordEnabled,
 		OpenLabel:    t(tr, lang, "tray.open"),
 		HideLabel:    t(tr, lang, "tray.hideWindow"),
-		HistoryLabel: t(tr, lang, "tray.history"),
-		PrefLabel:    t(tr, lang, "tray.settings"),
-		QuitLabel:    t(tr, lang, "tray.quit"),
+		HistoryLabel:         t(tr, lang, "tray.history"),
+		PrefLabel:            t(tr, lang, "tray.settings"),
+		DisplaysLabel:        t(tr, lang, "displayCtrl.tray.open"),
+		RestoreDisplaysLabel: t(tr, lang, "displayCtrl.tray.restoreAll"),
+		QuitLabel:            t(tr, lang, "tray.quit"),
 		Tooltip:      t(tr, lang, "app.name") + " — " + status,
 		Hidden:       snap.Settings.HideTrayIcon,
 	}
@@ -164,6 +170,26 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 			}
 		},
 	}
+	displaysItem := &mygo.MenuItem{
+		ID:     "displays",
+		Label:  view.DisplaysLabel,
+		Hidden: actions.OnOpenDisplays == nil,
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			if actions.OnOpenDisplays != nil {
+				actions.OnOpenDisplays()
+			}
+		},
+	}
+	restoreDisplaysItem := &mygo.MenuItem{
+		ID:     "restore_displays",
+		Label:  view.RestoreDisplaysLabel,
+		Hidden: actions.OnRestoreDisplays == nil,
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			if actions.OnRestoreDisplays != nil {
+				actions.OnRestoreDisplays()
+			}
+		},
+	}
 	updateItem := &mygo.MenuItem{
 		ID:     "update",
 		Label:  TrayUpdateLabel(actions.UpdateFeed.Snapshot(), string(initial.Settings.Language)),
@@ -200,6 +226,8 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		recordItem,
 		historyItem,
 		settingsItem,
+		displaysItem,
+		restoreDisplaysItem,
 		updateItem,
 		mygo.Separator(),
 		quitItem,
@@ -283,6 +311,8 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					recordItem.SetEnabled(next.RecordEnable)
 					historyItem.SetLabel(next.HistoryLabel)
 					settingsItem.SetLabel(next.PrefLabel)
+					displaysItem.SetLabel(next.DisplaysLabel)
+					restoreDisplaysItem.SetLabel(next.RestoreDisplaysLabel)
 					quitItem.SetLabel(next.QuitLabel)
 
 					if next.Hidden {
