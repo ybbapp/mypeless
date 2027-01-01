@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -135,16 +136,48 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 	if j.Authorize(true) != nil || !p.EarliestExpiry.After(j.Now()) {
 		return empty, ErrDenied
 	}
-	if _, e = run(ctx, xcrun, "devicectl", "device", "install", "app", "--device", d.Transport, root); e != nil {
+	if e = installAndVerifyIOS(ctx, j, a, root, id); e != nil {
 		return empty, e
 	}
-	version, build, e = installedIOS(ctx, j, id)
-	if e != nil || version != a.Version || build != a.Build {
-		return empty, ErrCommand
-	}
-	r := Receipt{ProfileUUIDs: p.UUIDs, Storage: p.Binding.Storage, AppID: id, Version: a.Version, Build: build, SHA256: a.SHA256, VerifiedAt: j.Now(), ProfileExpiry: p.ProfileExpiry, EffectiveExpiry: p.EarliestExpiry, Components: map[string]time.Time{}}
+	r := Receipt{ProfileUUIDs: p.UUIDs, Storage: p.Binding.Storage, AppID: id, Version: a.Version, Build: a.Build, SHA256: a.SHA256, VerifiedAt: j.Now(), ProfileExpiry: p.ProfileExpiry, EffectiveExpiry: p.EarliestExpiry, Components: map[string]time.Time{}}
 	for name, part := range p.parts {
 		r.Components[name] = part.Expires
 	}
 	return r, refreshErr
+}
+
+func installAndVerifyIOS(ctx context.Context, j Job, a Artifact, root, id string) error {
+	var installData struct {
+		Result struct {
+			InstalledApplications []struct {
+				BundleID               string
+				BundleVersion, Version *string
+			}
+		}
+	}
+	if e := deviceJSON(ctx, &installData, "device", "install", "app", "--device", j.Device.Transport, root); e != nil {
+		return e
+	}
+	version, build, e := installedIOS(ctx, j, id)
+	if e != nil {
+		return ErrCommand
+	}
+	if version == a.Version && build == a.Build {
+		return nil
+	}
+	if version == "" && build == 0 {
+		for _, app := range installData.Result.InstalledApplications {
+			if app.BundleID != id || app.Version != nil && *app.Version != a.Version {
+				continue
+			}
+			if app.BundleVersion != nil {
+				confirmed, err := strconv.Atoi(*app.BundleVersion)
+				if err != nil || confirmed != a.Build {
+					continue
+				}
+			}
+			return nil
+		}
+	}
+	return ErrCommand
 }

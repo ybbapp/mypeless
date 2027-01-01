@@ -11,8 +11,6 @@ import (
 	"strings"
 )
 
-const xcrun = "/usr/bin/xcrun"
-
 func deviceJSON(ctx context.Context, dest any, args ...string) error {
 	args = append([]string{"devicectl"}, args...)
 	dir, e := os.MkdirTemp("", "devices-")
@@ -68,7 +66,8 @@ func iosDevices(ctx context.Context) ([]Device, error) {
 		} else if !strings.EqualFold(h.Platform, "iOS") {
 			continue
 		}
-		devices = append(devices, Device{Platform: IOS, Role: role, ID: h.UDID, Name: props.Name, Transport: d.Identifier, OSVersion: props.OSVersionNumber, PairedPhoneID: props.CompanionIdentifier, Online: conn.PairingState == "paired" && conn.TunnelState == "connected"})
+		online := conn.PairingState == "paired" && (conn.TunnelState == "connected" || conn.TunnelState == "disconnected")
+		devices = append(devices, Device{Platform: IOS, Role: role, ID: h.UDID, Name: props.Name, Transport: d.Identifier, OSVersion: props.OSVersionNumber, PairedPhoneID: props.CompanionIdentifier, Online: online})
 	}
 	return devices, nil
 }
