@@ -1961,6 +1961,148 @@ func TestPortraitDesktopRightEdgeScrollUI(t *testing.T) {
 	}
 }
 
+func TestIPadLandscapeDesktopRightEdgeScrollUI(t *testing.T) {
+	countEvents := func(msgs []command) (scrollCount, moveCount int) {
+		for _, msg := range msgs {
+			switch msg.Type {
+			case "s":
+				scrollCount++
+			case "m":
+				moveCount++
+			}
+		}
+		return scrollCount, moveCount
+	}
+
+	// 1. iPad landscape (1133x744, side-rail layout): vertical drag along the right edge
+	// of "桌面画面" (immediately left of "侧边控轨") engages edgeScrolling, emits only "s",
+	// and never activates the virtual trackpad.
+	v := render(t, func(remote *app) {
+		remote.desktop.tabletKnown = true
+		remote.desktop.tablet = true
+	})
+	v.Resize(1133, 744)
+	v.SetInsets(24, 0, 20, 0)
+	v.Frame()
+	v.message(availableScreen)
+	v.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":1,"follow":false}`)
+	v.Frame()
+
+	stage := v.bounds("桌面画面")
+	rail := v.bounds("侧边控轨")
+	if rail.W <= 0 || rail.X < stage.X+stage.W-0.5 {
+		t.Fatalf("expected iPad landscape side rail on the right of stage, stage=%+v rail=%+v", stage, rail)
+	}
+
+	v.messages = nil
+	rightX := stage.X + stage.W - 14
+	startY := stage.Y + stage.H*0.35
+	v.FingerDown(ui.Point{X: rightX, Y: startY})
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 24})
+	v.Advance(16 * time.Millisecond)
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 56})
+	v.Advance(16 * time.Millisecond)
+	if !v.remote.pad.edgeScrolling() {
+		t.Fatal("expected iPad landscape right-edge drag to engage edgeScrolling")
+	}
+	if v.remote.desktop.vpad.phase != vpadIdle || v.remote.desktop.vpad.alpha != 0 {
+		t.Fatalf("iPad landscape right-edge scroll must not activate vpad: phase=%v alpha=%v",
+			v.remote.desktop.vpad.phase, v.remote.desktop.vpad.alpha)
+	}
+	v.FingerUp(ui.Point{X: rightX, Y: startY + 56})
+	v.Frame()
+
+	scrollCount, moveCount := countEvents(v.messages)
+	if scrollCount == 0 || moveCount != 0 {
+		t.Fatalf("iPad landscape right-edge scroll expected only 's' commands, got scroll=%d move=%d msgs=%+v", scrollCount, moveCount, v.messages)
+	}
+
+	// 2. iPad landscape zoomed state (viewScale = 2.2): right-edge vertical drag still
+	// reliably emits remote "s" commands instead of deadlocking scroll.
+	v.remote.desktop.viewScale = 2.2
+	v.remote.refresh()
+	v.Frame()
+	v.messages = nil
+	v.FingerDown(ui.Point{X: rightX, Y: startY})
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 24})
+	v.Advance(16 * time.Millisecond)
+	v.FingerMove(ui.Point{X: rightX, Y: startY + 56})
+	v.Advance(16 * time.Millisecond)
+	if !v.remote.pad.edgeScrolling() {
+		t.Fatal("expected zoomed iPad landscape right-edge drag to engage edgeScrolling")
+	}
+	v.FingerUp(ui.Point{X: rightX, Y: startY + 56})
+	v.Frame()
+
+	scrollCount, moveCount = countEvents(v.messages)
+	if scrollCount == 0 || moveCount != 0 {
+		t.Fatalf("zoomed iPad landscape right-edge scroll expected only 's' commands, got scroll=%d move=%d msgs=%+v", scrollCount, moveCount, v.messages)
+	}
+
+	// 3. iPad landscape with left-handed mirror enabled: side rail moves to the left and
+	// the left edge of "桌面画面" triggers edge scrolling.
+	v.remote.desktop.viewScale = 1
+	v.remote.prefs.FullscreenMirrorHand = true
+	v.remote.refresh()
+	v.Frame()
+
+	stage = v.bounds("桌面画面")
+	rail = v.bounds("侧边控轨")
+	if rail.W <= 0 || rail.X+rail.W > stage.X+0.5 {
+		t.Fatalf("expected mirrored iPad landscape side rail on the left of stage, stage=%+v rail=%+v", stage, rail)
+	}
+
+	v.messages = nil
+	leftX := stage.X + 14
+	v.FingerDown(ui.Point{X: leftX, Y: startY})
+	v.FingerMove(ui.Point{X: leftX, Y: startY + 24})
+	v.Advance(16 * time.Millisecond)
+	v.FingerMove(ui.Point{X: leftX, Y: startY + 56})
+	v.Advance(16 * time.Millisecond)
+	if !v.remote.pad.edgeScrolling() {
+		t.Fatal("expected mirrored iPad landscape left-edge drag to engage edgeScrolling")
+	}
+	v.FingerUp(ui.Point{X: leftX, Y: startY + 56})
+	v.Frame()
+
+	scrollCount, moveCount = countEvents(v.messages)
+	if scrollCount == 0 || moveCount != 0 {
+		t.Fatalf("mirrored iPad landscape left-edge scroll expected only 's' commands, got scroll=%d move=%d msgs=%+v", scrollCount, moveCount, v.messages)
+	}
+
+	// 4. iPhone landscape (874x402, non-tablet): edge scroll stays disabled (no regression).
+	phone := render(t, func(remote *app) {
+		remote.desktop.tabletKnown = true
+		remote.desktop.tablet = false
+	})
+	phone.Resize(874, 402)
+	phone.SetInsets(0, 59, 21, 59)
+	phone.Frame()
+	phone.message(availableScreen)
+	phone.message(`{"type":"screen-state","available":true,"permission":true,"active":true,"width":1920,"height":1200,"fps":60,"tier":3,"codec":"hevc","zoom":1,"follow":false}`)
+	phone.Frame()
+
+	phoneStage := phone.bounds("桌面画面")
+	phone.messages = nil
+	pRightX := phoneStage.X + phoneStage.W - 14
+	pStartY := phoneStage.Y + phoneStage.H*0.35
+	phone.FingerDown(ui.Point{X: pRightX, Y: pStartY})
+	phone.FingerMove(ui.Point{X: pRightX, Y: pStartY + 24})
+	phone.Advance(16 * time.Millisecond)
+	phone.FingerMove(ui.Point{X: pRightX, Y: pStartY + 56})
+	phone.Advance(16 * time.Millisecond)
+	if phone.remote.pad.edgeScrolling() {
+		t.Fatal("expected iPhone landscape desktop mode to keep edge scrolling disabled")
+	}
+	phone.FingerUp(ui.Point{X: pRightX, Y: pStartY + 56})
+	phone.Frame()
+
+	scrollCount, moveCount = countEvents(phone.messages)
+	if scrollCount != 0 || moveCount == 0 {
+		t.Fatalf("iPhone landscape right-edge drag expected cursor moves only (no edge scroll), got scroll=%d move=%d msgs=%+v", scrollCount, moveCount, phone.messages)
+	}
+}
+
 func TestPortraitDesktopEdgeScrollParityAndVpadIsolationUI(t *testing.T) {
 	sumScroll := func(msgs []command) (total float64, moveCount int) {
 		for _, m := range msgs {

@@ -3471,7 +3471,7 @@ func (a *app) fullscreenPad(area ui.Element) {
 				pad.size = point{float64(bounds.W), float64(bounds.H)}
 			}
 			pad.fullscreenCanvas = true
-			pad.fullscreenEdgeScroll = a.isPortraitDesktopEdgeScrollEnabled(bounds)
+			pad.fullscreenEdgeScroll = a.isDesktopEdgeScrollEnabled(bounds)
 			if lens := a.desktop.activeLoupe(); lens != nil {
 				stage := ui.Rect{W: bounds.W, H: bounds.H}
 				if precise := a.loupePointerDelta(stage, pos, lens); precise != nil {
