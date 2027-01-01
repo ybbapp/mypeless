@@ -88,6 +88,10 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        self.isMultipleTouchEnabled = true
+        self.isExclusiveTouch = false
+        bodyContainer.isMultipleTouchEnabled = true
+        bodyContainer.isExclusiveTouch = false
         clipsToBounds = false
         backgroundColor = .clear
 
@@ -102,6 +106,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         topHairline.isUserInteractionEnabled = false
         addSubview(topHairline)
 
+        contentStack.isMultipleTouchEnabled = true
+        contentStack.isExclusiveTouch = false
         contentStack.backgroundColor = .clear
         contentStack.clipsToBounds = false
         addSubview(contentStack)
@@ -222,6 +228,8 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         let dismissSwipe = UIPanGestureRecognizer(target: self, action: #selector(handleTopEdgeDismissPan(_:)))
         dismissSwipe.maximumNumberOfTouches = 1
         dismissSwipe.cancelsTouchesInView = false
+        dismissSwipe.delaysTouchesBegan = false
+        dismissSwipe.delaysTouchesEnded = false
         dismissSwipe.delegate = self
         addGestureRecognizer(dismissSwipe)
 
@@ -821,6 +829,12 @@ final class EmbeddedKeyboardHostView: UIView, UIGestureRecognizerDelegate {
         let isPadLandscape = Self.isPadLandscapeContainer(containerSize)
         let isCompact = !isPadLandscape && containerSize.width > containerSize.height && containerSize.height < 500
         return heightPreset.metrics(isCompactHeight: isCompact, isSecure: secureField, isPadLandscape: isPadLandscape).totalHeight
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer is UIPanGestureRecognizer else { return true }
+        if let view = touch.view, view === keyboardGrid || view.isDescendant(of: keyboardGrid) { return false }
+        return (0...topEdgeSwipeZoneHeight).contains(touch.location(in: self).y)
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

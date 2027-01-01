@@ -1,44 +1,5 @@
 import UIKit
 
-private enum KeyPage: Equatable {
-    case letters
-    case numbers
-    case symbols
-    case numpad(InputFieldProfile.NumpadAccessory)
-
-    func rows(chinese: Bool) -> [[String]] {
-        switch self {
-        case .letters: return KeyboardLayoutSpec.letterRows
-        case .numbers: return KeyboardLayoutSpec.numberRows(chinese: chinese)
-        case .symbols: return KeyboardLayoutSpec.symbolRows(chinese: chinese)
-        case .numpad: return KeyboardLayoutSpec.numpadRows
-        }
-    }
-
-    var isNumpad: Bool {
-        if case .numpad = self { return true }
-        return false
-    }
-}
-
-private enum KeyStroke: Equatable {
-    case type(String), compoundPunctuation, shift, page(KeyPage), phoneSymbols, delete, globe, language, space, enter
-
-    var showsPopup: Bool {
-        switch self {
-        case .type, .compoundPunctuation: return true
-        default: return false
-        }
-    }
-
-    var isRolloverEligible: Bool {
-        switch self {
-        case .type, .compoundPunctuation, .space, .shift: return true
-        default: return false
-        }
-    }
-}
-
 // Pure drawing cell (non-interactive; touches are handled by KeyboardGrid's multi-touch engine).
 private final class KeyCellView: UIView {
     var stroke: KeyStroke = .space
@@ -56,7 +17,14 @@ private final class KeyCellView: UIView {
     var pressedFill: UIColor = .clear { didSet { updateFill(animated: false) } }
     var isLetterCap = false { didSet { if oldValue != isLetterCap { updateSurfaceDetails() } } }
     var isNumpadCap = false
-    var isPressed = false { didSet { if oldValue != isPressed { updatePressedVisual(pressed: isPressed) } } }
+    private var pressedCount = KeyPressCount()
+    func setPressed(_ pressed: Bool) {
+        pressedCount.change(pressed)
+        isPressed = pressedCount.count > 0
+        if !isPressed { isCompoundSwipedUp = false }
+    }
+
+    private(set) var isPressed = false { didSet { if oldValue != isPressed { updatePressedVisual(pressed: isPressed) } } }
     var isEnabledCell = true { didSet { updateFill(animated: false); alpha = isEnabledCell ? 1 : 0.45 } }
     var normalIcon: UIImage? { didSet { updateIcon() } }
     var pressedIcon: UIImage? { didSet { updateIcon() } }
@@ -118,7 +86,6 @@ private final class KeyCellView: UIView {
     func resetContent() {
         releaseGeneration &+= 1
         resetVisualTransformAndAnimations()
-        isPressed = false
         isLetterCap = false
         isNumpadCap = false
         isEnabledCell = true
@@ -180,12 +147,8 @@ private final class KeyCellView: UIView {
             spaceIndicator.transform = .identity
 
             let compact = bounds.height < 51
-            let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-            let dy: CGFloat = compact
-                ? max(2.4, min(3.6, bounds.height * 0.07))
-                : max(4.2, min(6.2, bounds.height / 11.8))
             let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
-            face.frame = bounds.insetBy(dx: dx, dy: dy)
+            face.frame = KeyPage.face(in: bounds)
             face.layer.cornerRadius = radius
             face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
 
@@ -478,10 +441,11 @@ final class KeyboardGrid: UIView {
     private var chinese = true
     private var secure = false
     private var composing = false
-    private var composingInput = ""
+    private var nextPinyinMask: UInt32 = 0
+    private var regions = [[KeyRegion]]()
+    private var layoutVersion: UInt64 = 0
     private var page = KeyPage.letters
-    private enum Shift { case off, once, locked }
-    private var shift = Shift.off
+    private var shift = KeyboardShift.off
     private var autoShiftActive = false
     private var lastShift: TimeInterval = 0
     private var lastEnglishSpaceTime: TimeInterval = 0
@@ -496,41 +460,84 @@ final class KeyboardGrid: UIView {
 
     // Multi-touch tracking state
     private final class TouchTrack {
-        let id: ObjectIdentifier
-        let seq: UInt64
-        let initialCell: KeyCellView
-        let initialStroke: KeyStroke
+        var id: ObjectIdentifier
+        var state: KeyPressState
+        var downSeq: UInt64 { state.downSeq }
+        var initialCell: KeyCellView
+        var initialStroke: KeyStroke { snapshot.frozenKey }
+        var snapshot: KeyDownSnapshot { state.snapshot }
+        var initialFrame = CGRect.zero
         var cell: KeyCellView?
-        var stroke: KeyStroke
-        let startPoint: CGPoint
-        var committed = false
+        var stroke: KeyStroke { state.replacement ?? initialStroke }
+        var startPoint = CGPoint.zero
+        var committed: Bool { state.committed }
         var cancelledByDragOut = false
         var isTrackpad = false
         var compoundSwipedUp = false
-        var deleteHoldTimer: Timer?
-        var deleteRepeatTimer: Timer?
         var deleteCount = 0
-        var deleteFiredDuringHold = false
-        var spaceHoldTimer: Timer?
+        private var holdTimer: Timer?
+        private(set) var holdArmed = false
 
-        init(id: ObjectIdentifier, seq: UInt64, cell: KeyCellView, stroke: KeyStroke, startPoint: CGPoint) {
+        // One timer per pooled finger, parked between holds. Never create a timer per repeat.
+        func prepareTimer(in grid: KeyboardGrid) {
+            let timer = Timer(fire: .distantFuture, interval: 86400, repeats: true) { [weak grid, weak self] _ in
+                guard let grid, let self, self.holdArmed, grid.window != nil,
+                      grid.activeTouches[self.id] === self else { return }
+                if self.initialStroke == .delete {
+                    grid.fireDeleteRepeat(for: self)
+                } else if self.initialStroke == .space && !self.committed {
+                    grid.beginTrackpad(for: self)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .default)
+            holdTimer = timer
+        }
+
+        func armHold(after interval: TimeInterval) {
+            holdArmed = true
+            holdTimer?.fireDate = Date(timeIntervalSinceNow: interval)
+        }
+
+        deinit { holdTimer?.invalidate() }
+
+        init(id: ObjectIdentifier, cell: KeyCellView, snapshot: KeyDownSnapshot) {
             self.id = id
-            self.seq = seq
-            self.initialCell = cell
-            self.initialStroke = stroke
-            self.cell = cell
-            self.stroke = stroke
-            self.startPoint = startPoint
+            initialCell = cell
+            state = KeyPressState(seq: 0, snapshot: snapshot)
+        }
+
+        func begin(id: ObjectIdentifier, seq: UInt64, target: KeyCellView, down: KeyDownSnapshot, point: CGPoint) {
+            self.id = id
+            state = KeyPressState(seq: seq, snapshot: down)
+            initialCell = target
+            initialFrame = target.frame
+            cell = target
+            startPoint = point
+            cancelledByDragOut = false
+            isTrackpad = false
+            compoundSwipedUp = false
+            deleteCount = 0
+            target.setPressed(true)
+        }
+
+        func releaseCell() {
+            cell?.setPressed(false)
+            cell = nil
         }
 
         func cancelTimers() {
-            deleteHoldTimer?.invalidate(); deleteHoldTimer = nil
-            deleteRepeatTimer?.invalidate(); deleteRepeatTimer = nil
-            spaceHoldTimer?.invalidate(); spaceHoldTimer = nil
+            guard holdArmed else { return }
+            holdArmed = false
+            holdTimer?.fireDate = .distantFuture
         }
     }
 
+    private static let touchCapacity = 12
     private var activeTouches = [ObjectIdentifier: TouchTrack]()
+    private var spareTracks = [TouchTrack]()
+    private var beganScratch = [UITouch]()
+    private var rolloverScratch = [TouchTrack]()
+    private var endedScratch = [(UITouch, TouchTrack)]()
     private var nextTouchSeq: UInt64 = 0
 
     // Trackpad state
@@ -587,6 +594,11 @@ final class KeyboardGrid: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
+        activeTouches.reserveCapacity(Self.touchCapacity)
+        beganScratch.reserveCapacity(Self.touchCapacity)
+        endedScratch.reserveCapacity(Self.touchCapacity)
+        rolloverScratch.reserveCapacity(Self.touchCapacity)
+        spareTracks.reserveCapacity(Self.touchCapacity)
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
         globeButton.fill = Self.modifier
@@ -615,7 +627,7 @@ final class KeyboardGrid: UIView {
         chinese = session.enabled
         secure = session.secure
         composing = session.composing
-        composingInput = session.raw
+        nextPinyinMask = chinese && !secure ? PinyinHitBiasSpec.continuationMask(for: session.raw) : 0
         if changed {
             shift = .off
             autoShiftActive = false
@@ -760,9 +772,8 @@ final class KeyboardGrid: UIView {
     }
 
     func stopDeleting() {
-        for track in activeTouches.values {
-            track.deleteHoldTimer?.invalidate(); track.deleteHoldTimer = nil
-            track.deleteRepeatTimer?.invalidate(); track.deleteRepeatTimer = nil
+        for track in activeTouches.values where track.initialStroke == .delete {
+            track.cancelTimers()
         }
     }
 
@@ -780,37 +791,17 @@ final class KeyboardGrid: UIView {
         return cell
     }
 
+    private func makeTrack(id: ObjectIdentifier, cell: KeyCellView, snapshot: KeyDownSnapshot) -> TouchTrack {
+        let track = TouchTrack(id: id, cell: cell, snapshot: snapshot)
+        track.prepareTimer(in: self)
+        return track
+    }
+
     private func configureLayout() {
         stopDeleting()
-        var layout = page.rows(chinese: chinese).map { $0.map { KeyStroke.type($0) } }
-        switch page {
-        case .numpad(let accessory):
-            var bottom = [KeyStroke]()
-            if globe { bottom.append(.globe) }
-            bottom.append(.page(.letters))
-            switch accessory {
-            case .letters: break
-            case .decimal: bottom.append(.type("."))
-            case .phoneSymbols: bottom.append(.phoneSymbols)
-            }
-            bottom += [.type("0"), .delete, .enter]
-            layout.append(bottom)
-        case .letters, .numbers, .symbols:
-            let row2Left: KeyStroke
-            if page == .letters {
-                // Keep clean Shift key in Chinese idle mode; only switch to "'" separator while composing pinyin.
-                row2Left = (chinese && composing) ? .type("'") : .shift
-            } else {
-                row2Left = .page(page == .numbers ? .symbols : .numbers)
-            }
-            layout[2].insert(row2Left, at: 0)
-            layout[2].append(.delete)
-            var bottom: [KeyStroke] = [.page(page == .letters ? .numbers : .letters)]
-            if globe { bottom.append(.globe) }
-            bottom += [.compoundPunctuation, .space, .language, .enter]
-            layout.append(bottom)
-        }
-
+        layoutVersion &+= 1
+        regions.removeAll(keepingCapacity: true)
+        let layout = page.strokes(chinese: chinese, composing: composing, secure: secure, globe: globe)
         var poolIndex = 0
         rows = layout.map { rowStrokes in
             rowStrokes.map { stroke in
@@ -820,9 +811,15 @@ final class KeyboardGrid: UIView {
                 return cell
             }
         }
+        if spareTracks.isEmpty && activeTouches.isEmpty, let first = cellPool.first {
+            let seed = KeyDownSnapshot(layoutVersion: layoutVersion, page: page, frozenKey: first.stroke,
+                uppercase: false, chinese: chinese, mask: 0, gap: false)
+            for _ in 0..<Self.touchCapacity {
+                spareTracks.append(makeTrack(id: ObjectIdentifier(first), cell: first, snapshot: seed))
+            }
+        }
         for i in poolIndex..<cellPool.count {
             cellPool[i].isHidden = true
-            cellPool[i].isPressed = false
         }
         globeButton.isHidden = !globe
         updateCase()
@@ -834,6 +831,8 @@ final class KeyboardGrid: UIView {
         guard page == .letters, rows.count >= 3, let cell = rows[2].first else { return }
         let target: KeyStroke = (chinese && composing) ? .type("'") : .shift
         guard cell.stroke != target else { return }
+        layoutVersion &+= 1
+        if !regions.isEmpty { regions[2][0].key = target }
         cell.resetContent()
         configureCell(cell, stroke: target)
         // Update only this single bottom-left key; never call full-keyboard updateCase().
@@ -922,7 +921,6 @@ final class KeyboardGrid: UIView {
             cell.isLetterCap = false
             cell.titleLabel.attributedText = Self.languageTitle(chinese: chinese)
             cell.accessibilityLabel = chinese ? "切换英文" : "切换中文"
-            cell.isEnabledCell = !secure
         case .space:
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
@@ -943,6 +941,7 @@ final class KeyboardGrid: UIView {
     }
 
     private func updateCase() {
+        layoutVersion &+= 1
         guard page == .letters else { return }
         let compact = bounds.height > 0 && bounds.height < 205
         let extraTall = bounds.height >= 275
@@ -1021,125 +1020,27 @@ final class KeyboardGrid: UIView {
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
 
-            let rowH = height / 4
-            if case .numpad = page {
-                layoutNumpad(width: width, height: height, rowH: rowH)
-                return
-            }
-
             let compact = height < 205
-            let extraTall = height >= 275
-            let letterFont = Self.letterFont(compact: compact, extraTall: extraTall, uppercase: shift != .off)
-            let symFont = UIFont.systemFont(ofSize: compact ? 18 : (extraTall ? 21 : 20), weight: .medium)
-
+            let tall = height >= 275
+            let letters = Self.letterFont(compact: compact, extraTall: tall, uppercase: shift != .off)
+            let symbols = UIFont.systemFont(ofSize: compact ? 18 : (tall ? 21 : 20), weight: .medium)
+            let digits = UIFont.systemFont(ofSize: compact ? 21 : (tall ? 26.5 : 25), weight: .medium)
+            let dot = UIFont.systemFont(ofSize: compact ? 22 : (tall ? 27 : 26), weight: .semibold)
+            regions = page.geometry(rows.map { $0.map { $0.stroke } }, size: bounds.size, globe: globe, secure: secure)
             for (index, row) in rows.enumerated() {
-                let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
-                var x = inset
                 for (col, cell) in row.enumerated() {
-                    let w: CGFloat
-                    switch cell.stroke {
-                    case .enter: w = width * (globe ? 0.21 : 0.22)
-                    case .language: w = width * 0.11
-                    case .compoundPunctuation: w = width * (globe ? 0.095 : 0.10)
-                    case .space: w = width * (globe ? 0.355 : 0.42)
-                    case .type("'") where page == .letters: w = width * 0.15
-                    case .globe: w = width * 0.105
-                    case .page where index == 3: w = width * (globe ? 0.125 : 0.15)
-                    case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
-                    default:
-                        w = index == 2
-                            ? width * 0.7 / CGFloat(max(1, row.count - 2))
-                            : (width - 2 * inset) / CGFloat(max(1, row.count))
+                    cell.frame = regions[index][col].frame
+                    if case .type(let text) = cell.stroke {
+                        if page.isNumpad {
+                            cell.titleLabel.font = text == "." ? dot : digits
+                        } else if page != .letters || text != "'" {
+                            cell.titleLabel.font = page == .letters ? letters : symbols
+                        }
                     }
-                    let finalW = (col == row.count - 1 && inset == 0) ? max(0, width - x) : w
-                    let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: finalW, height: rowH)
-                    cell.frame = frame
-                    if case .type(let t) = cell.stroke, !(t == "'" && page == .letters) {
-                        cell.titleLabel.font = page == .letters ? letterFont : symFont
-                    }
-                    if cell.stroke == .globe {
-                        globeButton.frame = frame
-                    }
-                    x += finalW
+                    if cell.stroke == .globe { globeButton.frame = cell.frame }
                 }
             }
         }
-    }
-
-    private func layoutNumpad(width: CGFloat, height: CGFloat, rowH: CGFloat) {
-        let colW = width / 3
-        let compact = height < 205
-        let extraTall = height >= 275
-        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : (extraTall ? 26.5 : 25), weight: .medium)
-        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : (extraTall ? 27 : 26), weight: .semibold)
-
-        for index in 0..<min(3, rows.count) {
-            let row = rows[index]
-            let y = CGFloat(index) * rowH
-            for (col, cell) in row.enumerated() {
-                let x = CGFloat(col) * colW
-                let w = (col == row.count - 1) ? max(0, width - x) : colW
-                cell.frame = CGRect(x: x, y: y, width: w, height: rowH)
-                cell.titleLabel.font = digitFont
-            }
-        }
-
-        guard rows.count >= 4 else { return }
-        let bottom = rows[3]
-        let y = 3 * rowH
-        guard let zeroIdx = bottom.firstIndex(where: { $0.stroke == .type("0") }) else { return }
-        let leftCells = Array(bottom[..<zeroIdx])
-        let zeroCell = bottom[zeroIdx]
-        let rightCells = Array(bottom[(zeroIdx + 1)...])
-
-        var x: CGFloat = 0
-        if leftCells.count == 1 {
-            leftCells[0].frame = CGRect(x: 0, y: y, width: colW, height: rowH)
-        } else if leftCells.count == 2 {
-            let firstW: CGFloat = leftCells[0].stroke == .globe ? colW * 0.44 : colW * 0.47
-            leftCells[0].frame = CGRect(x: 0, y: y, width: firstW, height: rowH)
-            leftCells[1].frame = CGRect(x: firstW, y: y, width: colW - firstW, height: rowH)
-        } else if leftCells.count >= 3 {
-            let eachW = colW / CGFloat(leftCells.count)
-            for (i, cell) in leftCells.enumerated() {
-                let w = (i == leftCells.count - 1) ? (colW - x) : eachW
-                cell.frame = CGRect(x: x, y: y, width: w, height: rowH)
-                x += w
-            }
-        }
-        for cell in leftCells {
-            if cell.stroke == .globe {
-                globeButton.frame = cell.frame
-            } else if cell.stroke == .type(".") {
-                cell.titleLabel.font = dotFont
-            }
-        }
-
-        zeroCell.frame = CGRect(x: colW, y: y, width: colW, height: rowH)
-        zeroCell.titleLabel.font = digitFont
-
-        let rightStart = colW * 2
-        let rightTotal = max(0, width - rightStart)
-        if rightCells.count == 2 {
-            let delW = rightTotal * 0.46
-            rightCells[0].frame = CGRect(x: rightStart, y: y, width: delW, height: rowH)
-            rightCells[1].frame = CGRect(x: rightStart + delW, y: y, width: max(0, rightTotal - delW), height: rowH)
-        } else if let only = rightCells.first {
-            only.frame = CGRect(x: rightStart, y: y, width: rightTotal, height: rowH)
-        }
-    }
-
-    // MARK: - Zero Dead-Zone Hit Testing
-
-    private func faceFrameInGrid(for cell: KeyCellView) -> CGRect {
-        let fb = cell.face.bounds
-        guard fb.width > 0, fb.height > 0 else { return cell.frame }
-        return CGRect(
-            x: cell.frame.midX - fb.width / 2,
-            y: cell.frame.midY - fb.height / 2,
-            width: fb.width,
-            height: fb.height
-        )
     }
 
     func edgeSnapHitTest(_ point: CGPoint, allowTop: Bool) -> UIView? {
@@ -1161,6 +1062,7 @@ final class KeyboardGrid: UIView {
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        if regions.isEmpty && !rows.isEmpty { layoutIfNeeded() }
         if !globeButton.isHidden && globeButton.frame.contains(point) {
             return globeButton
         }
@@ -1173,144 +1075,16 @@ final class KeyboardGrid: UIView {
 
     private func cell(at point: CGPoint) -> KeyCellView? {
         guard !rows.isEmpty, bounds.height > 0, bounds.width > 0 else { return nil }
-        let rowH = bounds.height / 4
-        let clampedX = min(max(0, point.x), bounds.width)
-        let clampedY = min(max(0, point.y), bounds.height - 0.5)
-        let rowIndex = min(rows.count - 1, max(0, Int(clampedY / rowH)))
-        let row = rows[rowIndex]
-        guard !row.isEmpty else { return nil }
-
-        // 1. Direct visual keycap face hit always wins 100% deterministically
-        //    (no thumb Y-offset, no pinyin bias, no steal from neighbor key caps).
-        if page == .letters {
-            for r in rows {
-                for candidate in r where !candidate.isHidden {
-                    let faceRect = faceFrameInGrid(for: candidate)
-                    if faceRect.contains(CGPoint(x: clampedX, y: clampedY)) {
-                        if candidate.stroke == .globe { return nil }
-                        return candidate.isEnabledCell ? candidate : nil
-                    }
-                }
-            }
-
-            // 2. Touch landed in a visual gap on the letters page.
-            // Preserve Row 1 side-indent ownership for `a` and `l`.
-            if rowIndex == 1 {
-                if let first = row.first, clampedX < first.frame.minX, first.isEnabledCell { return first }
-                if let last = row.last, clampedX >= last.frame.maxX, last.isEnabledCell { return last }
-            }
-
-            // Row 2 left/right 3pt steal only when leftMod is NOT the pinyin separator `'`.
-            var inApostropheZGap = false
-            if rowIndex == 2 && row.count >= 4 {
-                let leftMod = row[0]
-                let firstLetter = row[1]
-                let leftIsApostrophe: Bool
-                if case .type("'") = leftMod.stroke {
-                    leftIsApostrophe = true
-                } else {
-                    leftIsApostrophe = false
-                }
-                if leftIsApostrophe {
-                    if clampedX >= leftMod.frame.minX && clampedX <= firstLetter.frame.midX {
-                        inApostropheZGap = true
-                        if clampedX < leftMod.frame.maxX {
-                            return leftMod.isEnabledCell ? leftMod : nil
-                        }
-                        return firstLetter.isEnabledCell ? firstLetter : nil
-                    }
-                } else if case .type(let s) = firstLetter.stroke, s != "'",
-                          clampedX >= leftMod.frame.maxX - 3 && clampedX < firstLetter.frame.maxX {
-                    return firstLetter.isEnabledCell ? firstLetter : nil
-                }
-
-                let lastLetter = row[row.count - 2]
-                let rightMod = row[row.count - 1]
-                if case .type = lastLetter.stroke,
-                   clampedX >= lastLetter.frame.minX && clampedX <= rightMod.frame.minX + 3 {
-                    return lastLetter.isEnabledCell ? lastLetter : nil
-                }
-            }
-
-            // 3. 2D visual-gap snap with -2.0pt thumb Y-offset calibration and optional
-            //    Mandarin pinyin legal-continuation bias strictly inside letter-row gaps.
-            let adjustedPoint = CGPoint(x: clampedX, y: max(0, clampedY + PinyinHitBiasSpec.thumbYOffset))
-            let inLetterGapArea = rows.count >= 4 ? (clampedY < rows[3][0].frame.minY) : true
-            let applyPinyinBias = chinese && !secure && inLetterGapArea && !inApostropheZGap
-            let contMask = applyPinyinBias ? PinyinHitBiasSpec.continuationMask(for: composingInput) : 0
-
-            let upperBoundRow = min(rows.count - 1, inLetterGapArea ? 2 : 3)
-            var bestCell: KeyCellView?
-            var bestScore = CGFloat.greatestFiniteMagnitude
-            var bestRawDist = CGFloat.greatestFiniteMagnitude
-
-            for rIdx in 0...upperBoundRow {
-                for candidate in rows[rIdx] where !candidate.isHidden && candidate.isEnabledCell {
-                    if candidate.stroke == .globe { continue }
-                    let faceRect = faceFrameInGrid(for: candidate)
-                    let keyText: String?
-                    let eligibleForBias: Bool
-                    if applyPinyinBias, rIdx <= 2, case .type(let s) = candidate.stroke, s != "'" {
-                        keyText = s
-                        eligibleForBias = true
-                    } else {
-                        keyText = nil
-                        eligibleForBias = false
-                    }
-                    let rawDist = PinyinHitBiasSpec.distance(from: adjustedPoint, to: faceRect)
-                    let score = PinyinHitBiasSpec.effectiveGapDistance(
-                        fromAdjustedPoint: adjustedPoint,
-                        toFaceFrame: faceRect,
-                        keyText: keyText,
-                        continuationMask: contMask,
-                        applyPinyinBias: eligibleForBias
-                    )
-                    if score < bestScore - 0.0001 || (abs(score - bestScore) <= 0.0001 && rawDist < bestRawDist) {
-                        bestScore = score
-                        bestRawDist = rawDist
-                        bestCell = candidate
-                    }
-                }
-            }
-            if let bestCell {
-                return bestCell
-            }
+        if regions.isEmpty { layoutIfNeeded() }
+        // The pressed transform shifts and shrinks the visible face. Resting rectangles
+        // come from the same geometry used in KeyCellView.layoutSubviews.
+        let hit = page.hit(point, in: regions, mask: nextPinyinMask) { row, col in
+            let cell = rows[row][col]
+            guard cell.isPressed else { return regions[row][col].face }
+            return cell.face.frame.offsetBy(dx: cell.frame.minX, dy: cell.frame.minY)
         }
-
-        // Non-letters pages (numbers / symbols / numpad) retain deterministic row-based hit testing.
-        if rowIndex == 2 && !page.isNumpad && row.count >= 4 {
-            let leftMod = row[0]
-            let firstLetter = row[1]
-            let leftIsApostrophe: Bool
-            if case .type("'") = leftMod.stroke {
-                leftIsApostrophe = true
-            } else {
-                leftIsApostrophe = false
-            }
-            if !leftIsApostrophe,
-               case .type(let s) = firstLetter.stroke, s != "'",
-               clampedX >= leftMod.frame.maxX - 3 && clampedX < firstLetter.frame.maxX {
-                return firstLetter
-            }
-            let lastLetter = row[row.count - 2]
-            let rightMod = row[row.count - 1]
-            if case .type = lastLetter.stroke,
-               clampedX >= lastLetter.frame.minX && clampedX <= rightMod.frame.minX + 3 {
-                return lastLetter
-            }
-        }
-
-        for cell in row {
-            if clampedX >= cell.frame.minX && clampedX <= cell.frame.maxX {
-                if cell.stroke == .globe { return nil }
-                return cell.isEnabledCell ? cell : nil
-            }
-        }
-        if let nearest = row.filter({ $0.stroke != .globe && $0.isEnabledCell })
-            .min(by: { abs($0.frame.midX - clampedX) < abs($1.frame.midX - clampedX) }) {
-            return nearest
-        }
-        return nil
+        guard let hit else { return nil }
+        return rows[hit.row][hit.col]
     }
 
     private func upperRow2LetterCell(nearX x: CGFloat) -> KeyCellView? {
@@ -1347,7 +1121,19 @@ final class KeyboardGrid: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isTrackpadActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        for touch in touches {
+        beganScratch.removeAll(keepingCapacity: true)
+        beganScratch.append(contentsOf: touches)
+        defer { beganScratch.removeAll(keepingCapacity: true) }
+        func order(_ touch: UITouch) -> KeyDownOrder {
+            let point = touch.location(in: self)
+            return KeyDownOrder(time: touch.timestamp, shift: cell(at: point)?.stroke == .shift, point: point)
+        }
+        orderTouches(&beganScratch) { order($0) < order($1) }
+        // Freeze the entire UIKit batch before any synchronous callback can reuse a cell.
+        var onceAvailable = shift == .once && !activeTouches.values.contains {
+            !$0.committed && $0.cell != nil && $0.stroke.showsPopup
+        }
+        for touch in beganScratch {
             let point = touch.location(in: self)
             guard var target = cell(at: point) else { continue }
 
@@ -1368,50 +1154,82 @@ final class KeyboardGrid: UIView {
             }
 
             let id = ObjectIdentifier(touch)
-
-            // Rollover: snapshot & commit pending eligible touches in press order (seq) so
-            // multi-thumb rapid typing and chorded Shift+letter never drop or reorder keys.
-            let rolloverTracks = activeTouches.values
-                .filter { !$0.committed && !$0.cancelledByDragOut && !$0.isTrackpad && $0.stroke.isRolloverEligible }
-                .sorted { $0.seq < $1.seq }
-            for other in rolloverTracks {
-                guard activeTouches[other.id] === other, !other.committed, !other.cancelledByDragOut, !other.isTrackpad,
-                      let otherCell = other.cell else { continue }
-                other.cancelTimers()
-                other.committed = true
-                otherCell.isPressed = false
-                otherCell.isCompoundSwipedUp = false
-                popupOverlay?.dismiss(for: other.id, dwell: false, rollover: other.stroke.showsPopup)
-                commit(other.stroke, compoundSwipedUp: other.compoundSwipedUp)
+            let key = target.stroke
+            var chord = false
+            for held in activeTouches.values where held.cell != nil {
+                if held.state.holdShift(for: key, on: page) { chord = true }
             }
-
+            let down = KeyDownSnapshot(layoutVersion: layoutVersion, page: page, frozenKey: key,
+                uppercase: chord || shift == .locked || onceAvailable, chinese: chinese, mask: nextPinyinMask,
+                gap: !target.face.frame.contains(convert(point, to: target)))
+            if key.showsPopup { onceAvailable = false }
             nextTouchSeq &+= 1
-            let track = TouchTrack(id: id, seq: nextTouchSeq, cell: target, stroke: target.stroke, startPoint: point)
+            let track = spareTracks.popLast() ?? makeTrack(id: id, cell: target, snapshot: down)
+            track.begin(id: id, seq: nextTouchSeq, target: target, down: down, point: point)
             activeTouches[id] = track
-
-            playKeyFeedback(for: target.stroke)
-            target.isPressed = true
-            if target.stroke == .compoundPunctuation {
-                showPopupIfNeeded(for: id, cell: target, overrideText: KeyboardLayoutSpec.compoundPrimary(chinese: chinese))
-            } else {
-                showPopupIfNeeded(for: id, cell: target)
+            if case .type(let text) = track.state.frozenStroke {
+                showPopupIfNeeded(for: id, cell: target, overrideText: text)
             }
+            playKeyFeedback(for: key)
+        }
 
-            if target.stroke == .delete {
-                // Delete immediately on touchDown (after rollover commits any held char)
-                // so rapid backspace taps have zero lift latency while still allowing drag-out repeat cancel.
-                track.committed = true
-                track.deleteFiredDuringHold = true
-                commit(.delete)
-                armDeleteRepeat(for: track)
-            } else if target.stroke == .space {
-                armSpaceTrackpad(for: track)
+        for touch in beganScratch {
+            let id = ObjectIdentifier(touch)
+            guard let track = activeTouches[id] else { continue }
+            if track.snapshot.stopsDelete { stopDeleting() }
+            rolloverScratch.removeAll(keepingCapacity: true)
+            for other in activeTouches.values where other.cell != nil && !other.isTrackpad &&
+                other.state.rollsOver(before: track.downSeq) {
+                rolloverScratch.append(other)
+            }
+            orderTouches(&rolloverScratch) { $0.downSeq < $1.downSeq }
+            for other in rolloverScratch where activeTouches[other.id] === other && !other.committed {
+                other.cancelTimers()
+                popupOverlay?.dismiss(for: other.id, dwell: false, rollover: other.stroke.showsPopup)
+                dispatch(other)
+            }
+            guard activeTouches[id] === track else { continue }
+            let down = track.snapshot
+            if down.shouldRecalibrate(page: page, mask: nextPinyinMask),
+               let next = cell(at: track.startPoint), next !== track.cell,
+               case .type(let text) = next.stroke, text != "'" {
+                retarget(track, to: next)
+            }
+            if track.stroke == .delete {
+                dispatch(track)
+                if activeTouches[id] === track { track.armHold(after: 0.38) }
+            } else if track.stroke == .space {
+                track.armHold(after: 0.34)
             }
         }
     }
 
+    private func retarget(_ track: TouchTrack, to next: KeyCellView) {
+        track.releaseCell()
+        track.cell = next
+        track.state.replacement = next.stroke
+        next.setPressed(true)
+        if case .type(let text) = track.snapshot.output(track.stroke) {
+            showPopupIfNeeded(for: track.id, cell: next, overrideText: text)
+        }
+    }
+
+    private func dispatch(_ track: TouchTrack) {
+        let stroke = track.state.settle(swiped: track.compoundSwipedUp)
+        if track.state.usedAsChord {
+            lastShift = 0
+            autoShiftActive = false
+            shift = shift.released(chord: true, doubleTap: false)
+            updateCase()
+            return
+        }
+        if let stroke { commit(stroke) }
+    }
+
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
+        collectActive(touches)
+        defer { endedScratch.removeAll(keepingCapacity: true) }
+        for (touch, _) in endedScratch {
             let id = ObjectIdentifier(touch)
             guard let track = activeTouches[id] else { continue }
             let point = touch.location(in: self)
@@ -1422,10 +1240,9 @@ final class KeyboardGrid: UIView {
             }
 
             if track.initialStroke == .delete {
-                if !track.cancelledByDragOut && (point.y < -24 || !track.initialCell.frame.insetBy(dx: -18, dy: -18).contains(point)) {
+                if !track.cancelledByDragOut && (point.y < -24 || !track.initialFrame.insetBy(dx: -18, dy: -18).contains(point)) {
                     track.cancelTimers()
-                    track.cell?.isPressed = false
-                    track.cell = nil
+                    track.releaseCell()
                     track.cancelledByDragOut = true
                 }
                 continue
@@ -1438,15 +1255,13 @@ final class KeyboardGrid: UIView {
                 let dy = point.y - track.startPoint.y
                 let dx = abs(point.x - track.startPoint.x)
                 if point.y < -58 || dx > max(56, compCell.bounds.width * 1.45) {
-                    compCell.isPressed = false
-                    compCell.isCompoundSwipedUp = false
-                    track.cell = nil
+                    track.releaseCell()
                     track.cancelledByDragOut = true
                     popupOverlay?.dismiss(for: id, dwell: false)
                     continue
                 }
                 let resolved = KeyboardLayoutSpec.resolveCompoundPunctuation(
-                    chinese: chinese,
+                    chinese: track.snapshot.chinese,
                     dy: dy,
                     currentlySwiped: track.compoundSwipedUp
                 )
@@ -1460,11 +1275,10 @@ final class KeyboardGrid: UIView {
                 continue
             }
 
-            if track.spaceHoldTimer != nil {
+            if track.initialStroke == .space && track.holdArmed {
                 let dist = hypot(point.x - track.startPoint.x, point.y - track.startPoint.y)
                 if dist > 12 {
-                    track.spaceHoldTimer?.invalidate()
-                    track.spaceHoldTimer = nil
+                    track.cancelTimers()
                 } else {
                     continue
                 }
@@ -1478,16 +1292,15 @@ final class KeyboardGrid: UIView {
                 if TypingMistouchSpec.shouldCancelCharacterByDragOut(
                     startPoint: track.startPoint,
                     currentPoint: point,
-                    keyWidth: track.initialCell.bounds.width,
+                    keyWidth: track.initialFrame.width,
                     gridBounds: bounds
                 ) {
-                    track.cell?.isPressed = false
-                    track.cell = nil
+                    track.releaseCell()
                     track.cancelledByDragOut = true
                     popupOverlay?.dismiss(for: id, dwell: false)
                     continue
                 }
-                if let nextCell = cell(at: point), Self.isCharacterStroke(nextCell.stroke) {
+                if track.snapshot.layoutVersion == layoutVersion, let nextCell = cell(at: point), Self.isCharacterStroke(nextCell.stroke) {
                     if let currentCell = track.cell, nextCell !== currentCell {
                         let curCenter = CGPoint(x: currentCell.frame.midX, y: currentCell.frame.midY)
                         let nextCenter = CGPoint(x: nextCell.frame.midX, y: nextCell.frame.midY)
@@ -1496,14 +1309,10 @@ final class KeyboardGrid: UIView {
                             currentPoint: point,
                             currentKeyCenter: curCenter,
                             candidateKeyCenter: nextCenter,
-                            keyWidth: track.initialCell.bounds.width,
+                            keyWidth: track.initialFrame.width,
                             isOnInitialKey: currentCell === track.initialCell
                         ) {
-                            currentCell.isPressed = false
-                            track.cell = nextCell
-                            track.stroke = nextCell.stroke
-                            nextCell.isPressed = true
-                            showPopupIfNeeded(for: id, cell: nextCell)
+                            retarget(track, to: nextCell)
                         }
                     }
                 }
@@ -1511,72 +1320,60 @@ final class KeyboardGrid: UIView {
             }
 
             // Non-character keys (中/英, 123, Space, Shift, Enter): dragging outside the key cancels it cleanly.
-            let slopRect = track.initialCell.frame.insetBy(dx: -14, dy: -14)
+            let slopRect = track.initialFrame.insetBy(dx: -20, dy: -20)
             let inside = point.y >= -24 && slopRect.contains(point)
             if inside {
                 if track.cell !== track.initialCell {
                     track.cell = track.initialCell
-                    track.stroke = track.initialStroke
-                    track.initialCell.isPressed = true
+                    track.initialCell.setPressed(true)
                 }
             } else {
-                track.cell?.isPressed = false
-                track.cell = nil
+                track.releaseCell()
                 popupOverlay?.dismiss(for: id, dwell: false)
             }
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            let id = ObjectIdentifier(touch)
-            guard let track = activeTouches.removeValue(forKey: id) else { continue }
-            track.cancelTimers()
-
-            if track.isTrackpad && trackpadTouchID == id {
-                endTrackpad()
-                continue
-            }
-
-            let finalCell = track.cell
-            finalCell?.isPressed = false
-            finalCell?.isCompoundSwipedUp = false
-
-            if !track.committed && !track.cancelledByDragOut, let stroke = finalCell?.stroke {
-                if stroke == .delete && track.deleteFiredDuringHold {
-                    popupOverlay?.dismiss(for: id, dwell: false)
-                } else {
-                    commit(stroke, compoundSwipedUp: track.compoundSwipedUp)
-                    popupOverlay?.dismiss(for: id, dwell: stroke.showsPopup)
-                }
-            } else {
-                popupOverlay?.dismiss(for: id, dwell: false)
-            }
-        }
+        finish(touches, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finish(touches, cancelled: true)
+    }
+
+    private func collectActive(_ touches: Set<UITouch>) {
+        endedScratch.removeAll(keepingCapacity: true)
         for touch in touches {
-            let id = ObjectIdentifier(touch)
-            guard let track = activeTouches.removeValue(forKey: id) else { continue }
-            track.cancelTimers()
-            if track.isTrackpad && trackpadTouchID == id {
-                endTrackpad()
-            }
-            track.cell?.isPressed = false
-            track.cell?.isCompoundSwipedUp = false
-            popupOverlay?.dismiss(for: id, dwell: false)
+            if let track = activeTouches[ObjectIdentifier(touch)] { endedScratch.append((touch, track)) }
         }
+        orderTouches(&endedScratch) { $0.1.downSeq < $1.1.downSeq }
+    }
+
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
+        collectActive(touches)
+        for (_, track) in endedScratch {
+            let id = track.id
+            guard activeTouches.removeValue(forKey: id) === track else { continue }
+            track.cancelTimers()
+            let fire = !cancelled && !track.committed && !track.isTrackpad && track.cell != nil
+            track.releaseCell()
+            if track.isTrackpad && trackpadTouchID == id { endTrackpad() }
+            if fire { dispatch(track) }
+            popupOverlay?.dismiss(for: id, dwell: fire && track.stroke.showsPopup)
+            spareTracks.append(track)
+        }
+        endedScratch.removeAll(keepingCapacity: true)
     }
 
     private func cancelAllTouches() {
         if isTrackpadActive { endTrackpad() }
         for track in activeTouches.values {
             track.cancelTimers()
-            track.cell?.isPressed = false
-            track.cell?.isCompoundSwipedUp = false
+            track.releaseCell()
+            spareTracks.append(track)
         }
-        activeTouches.removeAll()
+        activeTouches.removeAll(keepingCapacity: true)
         popupOverlay?.dismissAll()
     }
 
@@ -1611,14 +1408,6 @@ final class KeyboardGrid: UIView {
 
     // MARK: - Two-Stage Backspace Repeat (380ms hold -> 85ms x8 -> 40ms)
 
-    private func armDeleteRepeat(for track: TouchTrack) {
-        track.deleteHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self, weak track] _ in
-            guard let self, let track, self.window != nil, self.activeTouches[track.id] === track else { return }
-            track.deleteFiredDuringHold = true
-            self.fireDeleteRepeat(for: track)
-        }
-    }
-
     private func fireDeleteRepeat(for track: TouchTrack) {
         guard window != nil, activeTouches[track.id] === track else { return }
         track.deleteCount += 1
@@ -1628,41 +1417,33 @@ final class KeyboardGrid: UIView {
         }
         commit(.delete)
         let interval: TimeInterval = track.deleteCount >= 9 ? 0.040 : 0.085
-        track.deleteRepeatTimer?.invalidate()
-        track.deleteRepeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self, weak track] _ in
-            guard let self, let track else { return }
-            self.fireDeleteRepeat(for: track)
-        }
+        if track.holdArmed && activeTouches[track.id] === track { track.armHold(after: interval) }
     }
 
     // MARK: - Spacebar Trackpad (340ms hold, idle or composing)
 
-    private func armSpaceTrackpad(for track: TouchTrack) {
-        track.spaceHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.34, repeats: false) { [weak self, weak track] _ in
-            guard let self, let track, self.window != nil,
-                  self.activeTouches[track.id] === track, !track.committed else { return }
-            self.beginTrackpad(for: track)
-        }
-    }
-
     private func beginTrackpad(for track: TouchTrack) {
-        track.spaceHoldTimer = nil
+        track.cancelTimers()
         track.isTrackpad = true
-        track.cell?.isPressed = false
+        track.releaseCell()
         lastEnglishSpaceTime = 0
         isTrackpadActive = true
         trackpadTouchID = track.id
         trackpadLastX = track.startPoint.x
         trackpadAccumulator = 0
-        trackpadVelocitySamples = [(ProcessInfo.processInfo.systemUptime, track.startPoint.x)]
+        trackpadVelocitySamples.removeAll(keepingCapacity: true)
+        trackpadVelocitySamples.append((ProcessInfo.processInfo.systemUptime, track.startPoint.x))
         trackpadEdgeDir = 0
         trackpadEdgeTimer?.invalidate()
         trackpadEdgeTimer = nil
 
-        for (otherID, other) in activeTouches where otherID != track.id {
+        rolloverScratch.removeAll(keepingCapacity: true)
+        for other in activeTouches.values where other !== track { rolloverScratch.append(other) }
+        for other in rolloverScratch {
+            let otherID = other.id
             other.cancelTimers()
-            other.cell?.isPressed = false
-            other.cell?.isCompoundSwipedUp = false
+            other.releaseCell()
+            spareTracks.append(other)
             popupOverlay?.dismiss(for: otherID, dwell: false)
             activeTouches.removeValue(forKey: otherID)
         }
@@ -1767,7 +1548,7 @@ final class KeyboardGrid: UIView {
 
     // MARK: - Key Commit
 
-    private func commit(_ stroke: KeyStroke, compoundSwipedUp: Bool = false) {
+    private func commit(_ stroke: KeyStroke) {
         guard proxy != nil || embeddedMode else { return }
         if stroke != .shift { lastShift = 0 }
         if stroke != .space { lastEnglishSpaceTime = 0 }
@@ -1775,7 +1556,7 @@ final class KeyboardGrid: UIView {
         switch stroke {
         case .shift:
             let now = ProcessInfo.processInfo.systemUptime
-            shift = shift == .once && !autoShiftActive && now - lastShift < 0.35 ? .locked : (shift == .off ? .once : .off)
+            shift = shift.released(chord: false, doubleTap: !autoShiftActive && now - lastShift < 0.35)
             autoShiftActive = false
             lastShift = now
             updateCase()
@@ -1795,21 +1576,14 @@ final class KeyboardGrid: UIView {
             page = .symbols
             configureLayout()
         case .compoundPunctuation:
-            onCharacterTyped?()
-            let text = compoundSwipedUp
-                ? KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
-                : KeyboardLayoutSpec.compoundPrimary(chinese: chinese)
-            send?(.type(text))
-            if shift == .once { shift = .off; autoShiftActive = false; updateCase() }
-            syncAutoCapitalization()
+            preconditionFailure("Compound punctuation is resolved from the DOWN snapshot")
         case .type(let text):
             onCharacterTyped?()
             let isLetter = page == .letters && text.count == 1 && text.first?.isLetter == true
             if isLetter {
                 lastLetterKeyTime = ProcessInfo.processInfo.systemUptime
             }
-            let out = (shift != .off && text.count == 1) ? text.uppercased() : text
-            send?(.type(out))
+            send?(.type(text))
             if shift == .once { shift = .off; autoShiftActive = false; updateCase() }
             // Avoid synchronous documentContextBeforeInput XPC after typing letters/digits
             // since mid-word characters never trigger sentence-start auto-capitalization.
