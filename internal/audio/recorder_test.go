@@ -230,17 +230,55 @@ func TestConcurrentStartReturnsBusyWhileOpening(t *testing.T) {
 	}
 }
 
+func TestRecorderOpensSelectedInputs(t *testing.T) {
+	builtin := domain.AudioDevice{ID: "builtin", Default: true}
+	iphone := domain.AudioDevice{ID: "iphone", Continuity: true}
+	for _, tc := range []struct {
+		name      string
+		devices   []domain.AudioDevice
+		requested string
+		want      []string
+	}{
+		{"skip non-default Continuity", []domain.AudioDevice{builtin, iphone}, "", []string{"builtin"}},
+		{"explicit Continuity", []domain.AudioDevice{builtin, iphone}, "iphone", []string{"iphone"}},
+		{"default Continuity", []domain.AudioDevice{{ID: "builtin"}, {ID: "iphone", Continuity: true, Default: true}}, "", []string{"iphone", "builtin"}},
+		{"local microphones", []domain.AudioDevice{builtin, {ID: "usb"}}, "", []string{"builtin", "usb"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opened []string
+			r := &recorder{
+				devices: func(context.Context) ([]domain.AudioDevice, error) {
+					return tc.devices, nil
+				},
+				open: func(_ context.Context, id string, accept func([]float32)) (capture, error) {
+					opened = append(opened, id)
+					return &fakeCapture{accept: accept}, nil
+				},
+			}
+			if err := r.Start(t.Context(), domain.RecordingOptions{DeviceID: tc.requested}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(opened, tc.want) {
+				t.Errorf("opened %q, want %q", opened, tc.want)
+			}
+			if _, err := r.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestRecorderCapturesMultipleLocalMicsAndSelectsHighestQuality(t *testing.T) {
 	mics := map[string]*fakeCapture{
 		"builtin": {},
-		"iphone":  {},
+		"usb":     {},
 	}
 	r := &recorder{
 		devices: func(context.Context) ([]domain.AudioDevice, error) {
 			return []domain.AudioDevice{
 				{ID: "eqMac", Name: "eqMac", Virtual: true},
 				{ID: "builtin", Name: "MacBook Mic", Default: true},
-				{ID: "iphone", Name: "iPhone Continuity Mic"},
+				{ID: "usb", Name: "USB Mic"},
 			}, nil
 		},
 		open: func(_ context.Context, id string, accept func([]float32)) (capture, error) {
@@ -256,24 +294,24 @@ func TestRecorderCapturesMultipleLocalMicsAndSelectsHighestQuality(t *testing.T)
 	if err := r.Start(t.Context(), domain.RecordingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if !mics["builtin"].running || !mics["iphone"].running {
-		t.Fatalf("expected both physical mics running, got builtin=%v iphone=%v", mics["builtin"].running, mics["iphone"].running)
+	if !mics["builtin"].running || !mics["usb"].running {
+		t.Fatalf("expected both physical mics running, got builtin=%v usb=%v", mics["builtin"].running, mics["usb"].running)
 	}
 
 	noisyFar := synthSpeechTrack(16000, 1.0, 0.03, 0.015, false)
 	cleanClose := synthSpeechTrack(16000, 1.0, 0.25, 0.002, false)
 	mics["builtin"].push(noisyFar)
-	mics["iphone"].push(cleanClose)
+	mics["usb"].push(cleanClose)
 
 	buf, err := r.Stop(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mics["builtin"].stops != 1 || mics["iphone"].stops != 1 {
-		t.Fatalf("expected both mics stopped, got stops=%d/%d", mics["builtin"].stops, mics["iphone"].stops)
+	if mics["builtin"].stops != 1 || mics["usb"].stops != 1 {
+		t.Fatalf("expected both mics stopped, got stops=%d/%d", mics["builtin"].stops, mics["usb"].stops)
 	}
 	if !slices.Equal(buf.Samples, cleanClose) {
-		t.Fatalf("expected recorder to pick higher-quality iPhone Continuity track")
+		t.Fatalf("expected recorder to pick higher-quality USB track")
 	}
 }
 

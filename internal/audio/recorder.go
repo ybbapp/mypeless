@@ -71,10 +71,10 @@ func (r *recorder) resolveTargets(ctx context.Context, requestedID string) []dom
 	}
 	var physical []domain.AudioDevice
 	seen := make(map[string]struct{}, len(devs))
-	// Put the system default physical input first, then all remaining physical inputs.
+	// Put the system default first. Waking a secondary Continuity mic can block Start for seconds.
 	for _, wantDefault := range []bool{true, false} {
 		for _, d := range devs {
-			if d.Virtual || d.Remote || d.ID == "" || d.Default != wantDefault {
+			if d.Virtual || d.Remote || (d.Continuity && !d.Default) || d.ID == "" || d.Default != wantDefault {
 				continue
 			}
 			if _, dup := seen[d.ID]; dup {
