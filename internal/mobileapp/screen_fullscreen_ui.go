@@ -179,9 +179,14 @@ func (a *app) fullscreenBackLabel(ctx *ui.Context) string {
 	return i18n.T(a.resolveLocale(ctx), "desktop.backToTrackpad")
 }
 
-func (a *app) isPortraitDesktopEdgeScrollEnabled(stage ui.Rect) bool {
+func (a *app) isDesktopEdgeScrollEnabled(stage ui.Rect) bool {
 	if !a.desktop.open || stage.W < fullscreenEdgeScrollMinW || stage.H < 80 {
 		return false
+	}
+	// Tablets (iPad / Android tablet) keep edge scroll available across
+	// portrait, landscape side-rail, landscape keyboard, and split-view.
+	if a.desktop.isTablet() {
+		return true
 	}
 	if a.desktop.viewportW > 0 && a.desktop.viewportH > 0 {
 		return a.desktop.viewportH >= a.desktop.viewportW
@@ -190,7 +195,7 @@ func (a *app) isPortraitDesktopEdgeScrollEnabled(stage ui.Rect) bool {
 }
 
 func (a *app) drawFullscreenEdgeScrollIndicator(p *ui.Painter, ctx *ui.Context, r ui.Rect) {
-	if !a.isPortraitDesktopEdgeScrollEnabled(r) {
+	if !a.isDesktopEdgeScrollEnabled(r) {
 		return
 	}
 	pad := &a.pad
@@ -205,13 +210,21 @@ func (a *app) drawFullscreenEdgeScrollIndicator(p *ui.Painter, ctx *ui.Context, 
 		// subtle dark halo + crisp hairline pill so it remains legible over both
 		// light and dark Mac desktops without obstructing content.
 		barH := min(float32(68), max(float32(24), r.H*0.16))
+		barW := float32(2.5)
+		barAlpha := float32(0.30)
+		if a.desktop.isTablet() && r.W >= 680 {
+			barH = min(float32(92), max(float32(32), r.H*0.18))
+			barW = 3.0
+			barAlpha = 0.38
+		}
 		barY := r.Y + (r.H-barH)/2
-		barX := r.X + r.W - 9
+		barX := r.X + r.W - 6.5 - barW
 		if edgeLeft {
 			barX = r.X + 6.5
 		}
-		p.Fill(ui.Rect{X: barX - 1.25, Y: barY - 2, W: 5, H: barH + 4}, s.Hex("#050810").Alpha(0.36), 2.5)
-		p.Fill(ui.Rect{X: barX, Y: barY, W: 2.5, H: barH}, s.Hex("#F8FAFC").Alpha(0.30), 1.25)
+		haloW := barW + 2.5
+		p.Fill(ui.Rect{X: barX - 1.25, Y: barY - 2, W: haloW, H: barH + 4}, s.Hex("#050810").Alpha(0.36), haloW/2)
+		p.Fill(ui.Rect{X: barX, Y: barY, W: barW, H: barH}, s.Hex("#F8FAFC").Alpha(barAlpha), barW/2)
 		return
 	}
 

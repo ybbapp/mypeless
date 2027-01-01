@@ -2166,7 +2166,7 @@
   "screen.edgeScroll.hud": "Edge Scroll",
   "screen.edgeScroll.hudLeft": "Left Edge Scroll",
   "screen.mirrorHand": "Left-handed Desktop Controls",
-  "screen.mirrorHand.hint": "Mirrors Desktop Mode side controls and portrait edge scroll for left-handed comfort.",
+  "screen.mirrorHand.hint": "Mirrors Desktop Mode side controls and edge scroll for left-handed comfort.",
   "screen.toggle.on": "On",
   "screen.toggle.off": "Off",
   "screen.transport": "Desktop Transport",

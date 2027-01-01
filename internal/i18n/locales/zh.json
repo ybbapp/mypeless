@@ -2166,7 +2166,7 @@
   "screen.edgeScroll.hud": "右缘滚动",
   "screen.edgeScroll.hudLeft": "左缘滚动",
   "screen.mirrorHand": "桌面左手模式",
-  "screen.mirrorHand.hint": "开启后将桌面模式侧栏、双翼与竖屏边缘滚动左右镜像，方便左手操作。",
+  "screen.mirrorHand.hint": "开启后将桌面模式侧栏、双翼与边缘滚动左右镜像，方便左手操作。",
   "screen.toggle.on": "开",
   "screen.toggle.off": "关",
   "screen.transport": "桌面传输",
