@@ -99,7 +99,7 @@ func TestDiscoverPersonalProfiles(t *testing.T) {
 				t.Fatalf("expected historical pair then unrelated fallback: %+v", got)
 			}
 			got = discoverCandidates(nil, nil, certs[:1], d, channel, now)
-			if len(got) != 1 || got[0].Binding != (IOSBinding{discoveryTeam, id, discoveryTeam, fallback, "auto"}) || !got[0].EarliestExpiry.IsZero() || !got[0].ProfileExpiry.IsZero() {
+			if len(got) != 1 || got[0].Binding != (IOSBinding{TeamID: discoveryTeam, CertSHA1: id, Prefix: discoveryTeam, BaseBundleID: fallback, Storage: "auto"}) || !got[0].EarliestExpiry.IsZero() || !got[0].ProfileExpiry.IsZero() {
 				t.Fatalf("zero profile fallback = %+v", got)
 			}
 		})

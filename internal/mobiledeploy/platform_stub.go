@@ -1,5 +1,5 @@
-//go:build !darwin || ios
+//go:build (!darwin && !windows) || ios
 
 package mobiledeploy
 
-func platform(string) (Backend, func(), error) { return nil, nil, ErrUnsupported }
+func platform(string, *headlessBackend) (Backend, func(), error) { return nil, nil, ErrUnsupported }

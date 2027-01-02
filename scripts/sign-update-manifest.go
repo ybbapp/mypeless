@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/mobiledeploy"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -38,6 +39,8 @@ func main() {
 
 	var (
 		iosMode        = flag.Bool("ios-unsigned", false, "sign a verified iOS template")
+		helperMode     = flag.Bool("ios-helper", false, "sign update-ios-helper.json for the three platform archives")
+		helperAssets   = flag.String("helper-assets", ".", "directory containing the three iOS helper release archives")
 		ipa            = flag.String("ipa", "", "unsigned IPA")
 		metadata       = flag.String("template-meta", "", "verified template metadata")
 		build          = flag.String("build", "", "iOS build number")
@@ -56,6 +59,17 @@ func main() {
 		attachManifest = flag.String("attach-manifest", "", "optional existing desktop manifest JSON to embed android metadata into")
 	)
 	flag.Parse()
+	if *helperMode {
+		output := *manifestPath
+		if output == "" {
+			output = filepath.Join(*helperAssets, "update-ios-helper.json")
+		}
+		if err := signIOSHelper(*helperAssets, *versionFlag, *tag, output, *configPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *iosMode {
 		if err := signIOS(*ipa, *metadata, *manifestPath, *configPath, *versionFlag, *build, *channel, *tag, *downloadURL); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -75,6 +89,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func signIOSHelper(assets, version, tag, output, config string) error {
+	if version == "" || tag != "" && tag != "ios-helper-v"+version {
+		return fmt.Errorf("-ios-helper requires -version and an optional matching -tag")
+	}
+	private, public, err := loadKeyPair(config)
+	if err != nil {
+		return err
+	}
+	defer clear(private)
+	data, err := mobiledeploy.BuildIOSHelperManifest(assets, version, private, public)
+	if err != nil {
+		return err
+	}
+	return writeJSON(output, json.RawMessage(data))
 }
 
 type iosPayload struct {

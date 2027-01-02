@@ -56,7 +56,7 @@ func (p plan) entitlements(name string) dict {
 	id := b.Prefix + "." + b.BaseBundleID + suffix[name]
 	ent := dict{"application-identifier": id, teamKey: b.TeamID, "get-task-allow": true}
 	if name == "host" || name == "keyboard" {
-		ent[chainKey] = []any{id, b.Prefix + "." + shared(b.BaseBundleID)}
+		ent[chainKey] = []any{id, b.sharedKeychainGroup()}
 		if p.group != "" {
 			ent[groupKey] = []any{p.group}
 		}

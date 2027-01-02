@@ -47,23 +47,12 @@ func adbList(ctx context.Context, adb string) ([]Device, error) {
 }
 
 func installAndroid(ctx context.Context, j Job, a Artifact) (Receipt, error) {
-	var empty Receipt
-	pkg := j.Channel.packageID()
-	out, e := run(ctx, tool("aapt2"), "dump", "badging", a.Path)
-	if e != nil {
-		return empty, ErrUnsupported
-	}
-	min, e := checkAPK(string(out), pkg, a.Build)
-	if e != nil {
-		return empty, e
-	}
-	adb := findADB(ctx)
-	target := adbTarget{j, func(args ...string) ([]byte, error) { return run(ctx, adb, args...) }}
-	return target.install(a, min, func() bool {
-		devices, e := adbList(ctx, adb)
-		if e != nil || !slices.ContainsFunc(devices, func(d Device) bool { return d.ID == j.Device.ID && d.Transport == j.Device.Transport && d.Online }) {
-			return false
+	var adb string
+	var found bool
+	return installAndroidWith(j, a, func(args ...string) ([]byte, error) {
+		if !found {
+			adb, found = findADB(ctx), true
 		}
-		return true
-	})
+		return run(ctx, adb, args...)
+	}, func(args ...string) ([]byte, error) { return run(ctx, tool("aapt2"), args...) })
 }

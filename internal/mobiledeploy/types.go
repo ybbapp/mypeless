@@ -5,11 +5,13 @@ import "time"
 type Channel string
 
 const (
-	Release  Channel = "release"
-	Dev      Channel = "dev"
-	IOS              = "ios"
-	Android          = "android"
-	official         = "com.ybbapp.mypeless.remote"
+	Release         Channel = "release"
+	Dev             Channel = "dev"
+	IOS                     = "ios"
+	Android                 = "android"
+	official                = "com.ybbapp.mypeless.remote"
+	IOSModeXcode            = "xcode"
+	IOSModeHeadless         = "headless"
 )
 
 func (c Channel) packageID() string {
@@ -34,6 +36,62 @@ type IOSBinding struct {
 	Prefix       string `json:"prefix"`
 	BaseBundleID string `json:"baseBundleID"`
 	Storage      string `json:"storage"`
+	Mode         string `json:"mode,omitempty"`
+	AccountID    string `json:"accountID,omitempty"`
+}
+
+func (b IOSBinding) EffectiveMode() string {
+	if b.Mode == IOSModeHeadless {
+		return IOSModeHeadless
+	}
+	return IOSModeXcode
+}
+
+type HeadlessAccountInfo struct {
+	Email        string    `json:"email"`
+	TeamID       string    `json:"teamID"`
+	TeamName     string    `json:"teamName,omitempty"`
+	CertSHA1     string    `json:"certSHA1,omitempty"`
+	CertNotAfter time.Time `json:"certNotAfter,omitempty"`
+	SignedInAt   time.Time `json:"signedInAt"`
+	NeedsReauth  bool      `json:"needsReauth,omitempty"`
+}
+
+type TwoFactorTrustedNumber struct {
+	ID                 uint32 `json:"id"`
+	NumberWithDialCode string `json:"numberWithDialCode"`
+	LastTwoDigits      string `json:"lastTwoDigits"`
+	PushMode           string `json:"pushMode"`
+}
+
+type TwoFactorChallenge struct {
+	Method           string                   `json:"method"`
+	Unknown          bool                     `json:"unknown,omitempty"`
+	SelectedNumberID *uint32                  `json:"selectedNumberID,omitempty"`
+	Numbers          []TwoFactorTrustedNumber `json:"numbers,omitempty"`
+	LastError        string                   `json:"lastError,omitempty"`
+}
+
+type HelperStatus struct {
+	State    string `json:"state"`
+	Version  string `json:"version,omitempty"`
+	Progress int    `json:"progress,omitempty"`
+	ErrorKey string `json:"errorKey,omitempty"`
+}
+
+type USBMuxStatus struct {
+	Checked   bool   `json:"checked"`
+	Available bool   `json:"available"`
+	Endpoint  string `json:"endpoint,omitempty"`
+}
+
+type HeadlessState struct {
+	Account         *HeadlessAccountInfo `json:"account,omitempty"`
+	AnisetteURL     string               `json:"anisetteURL,omitempty"`
+	SaveCredentials bool                 `json:"saveCredentials,omitempty"`
+	Helper          HelperStatus         `json:"helper,omitzero"`
+	USBMux          USBMuxStatus         `json:"usbmux,omitzero"`
+	Pending2FA      *TwoFactorChallenge  `json:"pending2FA,omitempty"`
 }
 
 type Receipt struct {
@@ -76,6 +134,7 @@ type Snapshot struct {
 	Attempts map[string]time.Time `json:"attempts"`
 	Busy     bool                 `json:"busy"`
 	ErrorKey string               `json:"errorKey"`
+	Headless HeadlessState        `json:"headless,omitzero"`
 }
 
 func (d Device) key() string { return d.Platform + ":" + d.ID }

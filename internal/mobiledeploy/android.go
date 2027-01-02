@@ -1,11 +1,44 @@
 package mobiledeploy
 
 import (
+	"bytes"
+	"context"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+type androidToolOutput struct{ bytes.Buffer }
+
+func (b *androidToolOutput) Write(p []byte) (int, error) {
+	if b.Len()+len(p) > 8<<20 {
+		return 0, ErrCommand
+	}
+	return b.Buffer.Write(p)
+}
+
+func fetchAndroid(ctx context.Context, j Job) (Artifact, error) {
+	if !j.Device.Managed || !j.Device.Online || !validDevice(Android, j.Device.ID) || j.Authorize(true) != nil {
+		return Artifact{}, ErrDenied
+	}
+	return j.Source.Fetch(ctx, Android, j.Channel, j.Device.Installed)
+}
+
+func installAndroidWith(j Job, a Artifact, adb, aapt func(...string) ([]byte, error)) (Receipt, error) {
+	out, err := aapt("dump", "badging", a.Path)
+	if err != nil {
+		return Receipt{}, ErrUnsupported
+	}
+	minAPI, err := checkAPK(string(out), j.Channel.packageID(), a.Build)
+	if err != nil {
+		return Receipt{}, err
+	}
+	return (adbTarget{j, adb}).install(a, minAPI, func() bool {
+		out, err := adb("devices", "-l")
+		return err == nil && slices.ContainsFunc(adbDevices(string(out)), func(d Device) bool { return d.ID == j.Device.ID && d.Transport == j.Device.Transport && d.Online })
+	})
+}
 
 func adbDevices(output string) []Device {
 	var devices []Device

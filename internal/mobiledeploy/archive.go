@@ -5,12 +5,32 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
+
+func extractedIOSRoot(dir string, a Artifact, c Channel, p plan) (string, error) {
+	if err := extract(a.Path, dir); err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "Payload"))
+	expected := "Mypeless Remote.app"
+	if c == Dev {
+		expected = "Mypeless Remote Beta.app"
+	}
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != expected {
+		return "", ErrArtifact
+	}
+	root := filepath.Join(dir, "Payload", expected)
+	if err := p.prune(root, a.Components); err != nil {
+		return "", err
+	}
+	return root, nil
+}
 
 // Extract only into a new private tree. Account for implicit directories too.
 func extract(file, dir string) error {
@@ -28,12 +48,15 @@ func extract(file, dir string) error {
 	fold := cases.Fold()
 	for _, f := range z.File {
 		n := strings.TrimSuffix(f.Name, "/")
-		if !fs.ValidPath(n) || strings.ContainsAny(n, "\\:\x00") || !strings.HasPrefix(n+"/", "Payload/") || (!f.Mode().IsRegular() && !f.Mode().IsDir()) || seen[n] || f.UncompressedSize64 > remaining {
+		if !fs.ValidPath(n) || !filepath.IsLocal(filepath.FromSlash(n)) || strings.ContainsAny(n, "\\:\x00") || !strings.HasPrefix(n+"/", "Payload/") || (!f.Mode().IsRegular() && !f.Mode().IsDir()) || seen[n] || f.UncompressedSize64 > remaining {
 			return ErrArtifact
 		}
 		seen[n] = true
 		remaining -= f.UncompressedSize64
-		for part := n; part != "."; part = filepath.Dir(part) {
+		for part := n; part != "."; part = path.Dir(part) {
+			if strings.TrimRight(path.Base(part), " .") != path.Base(part) {
+				return ErrArtifact
+			}
 			key := fold.String(norm.NFC.String(part))
 			if prev := names[key]; prev != "" && prev != part {
 				return ErrArtifact

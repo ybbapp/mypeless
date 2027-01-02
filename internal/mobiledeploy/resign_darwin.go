@@ -29,19 +29,8 @@ func sign(ctx context.Context, path, sha, ent string) error {
 }
 
 func resign(ctx context.Context, dir string, a Artifact, c Channel, p plan) (string, error) {
-	if e := extract(a.Path, dir); e != nil {
-		return "", e
-	}
-	entries, e := os.ReadDir(filepath.Join(dir, "Payload"))
-	expected := "Mypeless Remote.app"
-	if c == Dev {
-		expected = "Mypeless Remote Beta.app"
-	}
-	if e != nil || len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != expected {
-		return "", ErrArtifact
-	}
-	root := filepath.Join(dir, "Payload", entries[0].Name())
-	if e = p.prune(root, a.Components); e != nil {
+	root, e := extractedIOSRoot(dir, a, c, p)
+	if e != nil {
 		return "", e
 	}
 	var libs []string
@@ -71,7 +60,7 @@ func resign(ctx context.Context, dir string, a Artifact, c Channel, p plan) (str
 		}
 		bundle := filepath.Join(root, paths[name])
 		info := filepath.Join(bundle, "Info.plist")
-		data, e := run(ctx, "/usr/bin/plutil", "-convert", "xml1", "-o", "-", info)
+		data, e := os.ReadFile(info)
 		if e != nil {
 			return "", e
 		}

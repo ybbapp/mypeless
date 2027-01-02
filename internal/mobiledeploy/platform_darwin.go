@@ -12,8 +12,9 @@ import (
 )
 
 type macBackend struct{}
+type darwinADB struct{}
 
-func platform(path string) (Backend, func(), error) {
+func platform(path string, h *headlessBackend) (Backend, func(), error) {
 	f, e := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		return nil, nil, e
@@ -22,7 +23,14 @@ func platform(path string) (Backend, func(), error) {
 		f.Close()
 		return nil, nil, ErrBusy
 	}
-	return macBackend{}, func() { f.Close() }, nil
+	backend := compositeBackend{pro: macBackend{}, adb: darwinADB{}}
+	if h != nil && h.s.opts.Secrets != nil {
+		backend.headless, backend.state = h, h.s.Snapshot
+		if h.s.opts.USBMuxProbe != nil {
+			backend.usbMux = func(ctx context.Context) bool { return h.s.probeUSBMux(ctx, nil) }
+		}
+	}
+	return backend, func() { f.Close() }, nil
 }
 
 func (macBackend) Discover(ctx context.Context, c Channel) ([]Device, error) {
@@ -36,12 +44,7 @@ func (macBackend) Discover(ctx context.Context, c Channel) ([]Device, error) {
 			}
 		}
 	}
-	adb := findADB(ctx)
-	android, err := adbList(ctx, adb)
-	if iosErr != nil && err != nil {
-		return nil, ErrUnsupported
-	}
-	return append(devices, android...), nil
+	return devices, iosErr
 }
 
 func (macBackend) Deploy(ctx context.Context, j Job) (Receipt, error) {
@@ -52,11 +55,20 @@ func (macBackend) Deploy(ctx context.Context, j Job) (Receipt, error) {
 	if e != nil {
 		return Receipt{}, e
 	}
-	if j.Device.Platform == Android {
-		return installAndroid(ctx, j, a)
-	}
 	if j.SessionState == nil {
 		j.SessionState = native.SessionState
 	}
 	return installIOS(ctx, j, a)
+}
+
+func (darwinADB) Discover(ctx context.Context, c Channel) ([]Device, error) {
+	return adbList(ctx, findADB(ctx))
+}
+
+func (darwinADB) Deploy(ctx context.Context, j Job) (Receipt, error) {
+	a, err := fetchAndroid(ctx, j)
+	if err != nil {
+		return Receipt{}, err
+	}
+	return installAndroid(ctx, j, a)
 }
