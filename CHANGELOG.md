@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.3.230] - 2027-01-02
+
+- 桌面端手机自动更新新增免 Xcode 无头 iOS 自签引擎（保留既有 Xcode Pro 路径零破坏）：通过按需下载并经 Ed25519 验签的轻量 Rust Sidecar（`mypeless-ios-helper`，独立通道 `ios-helper-v1`）支持在未安装 Xcode 的 macOS 与 Windows 上直接登录 Apple ID（含 2FA）、自动裁剪为宿主与键盘组件并保留共享钥匙串配置，实现 USB / Wi-Fi 自动重签与 7 天续期。
+- Windows 主机端新增手机自动更新与免 Xcode 绑定卡片，支持检测 Apple 设备连接服务并在缺失时一键引导安装。
+- 桌面端内置纯 Go 二进制 plist 与 CMS 描述文件解析，移除免 Xcode 路径对 `plutil` / `security` 等外部系统工具的依赖。
+
 ## [0.3.229] - 2027-01-02
 
 - 修复桌面端手机自动更新在 7 天免费签名过期或没有可用描述文件时卡在候选发现的问题；兼容历史 `personal.<hex>` 个人安装 Bundle ID，避免额外占用免费账号的 3 个 App ID 名额。
