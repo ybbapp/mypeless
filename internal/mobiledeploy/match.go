@@ -20,7 +20,16 @@ var certRE = regexp.MustCompile(`^[A-F0-9]{40}$`)
 var legacyPersonalRE = regexp.MustCompile(`^com\.ybbapp\.mypeless\.remote\.personal\.[a-f0-9]{6,16}$`)
 
 func (b IOSBinding) valid(c Channel) bool {
-	return teamRE.MatchString(b.TeamID) && teamRE.MatchString(b.Prefix) && certRE.MatchString(b.CertSHA1) && bundleRE.MatchString(b.BaseBundleID) && strings.HasSuffix(b.BaseBundleID, ".beta") == (c == Dev) && slices.Contains([]string{"", "auto", "group", "keychain"}, b.Storage)
+	if !teamRE.MatchString(b.TeamID) || !teamRE.MatchString(b.Prefix) || !bundleRE.MatchString(b.BaseBundleID) || strings.HasSuffix(b.BaseBundleID, ".beta") != (c == Dev) {
+		return false
+	}
+	switch b.Mode {
+	case IOSModeHeadless:
+		return validHeadlessEmail(b.AccountID) && (b.CertSHA1 == "" || certRE.MatchString(b.CertSHA1)) && (b.Storage == "" || b.Storage == "keychain")
+	case "", IOSModeXcode:
+		return b.AccountID == "" && certRE.MatchString(b.CertSHA1) && slices.Contains([]string{"", "auto", "group", "keychain"}, b.Storage)
+	}
+	return false
 }
 
 func shared(base string) string {
@@ -31,6 +40,13 @@ func shared(base string) string {
 		return "com.ybbapp.mypeless.ime.config.beta"
 	}
 	return base + ".ime.config"
+}
+
+func (b IOSBinding) sharedKeychainGroup() string {
+	if b.EffectiveMode() == IOSModeHeadless {
+		return b.Prefix + "." + b.BaseBundleID + ".ime.config"
+	}
+	return b.Prefix + "." + shared(b.BaseBundleID)
 }
 
 func permits(pattern, id string) bool {
@@ -87,7 +103,7 @@ func match(ps []profile, b IOSBinding, d Device, c Channel, components []string,
 			if !strings.HasPrefix(p.App, b.Prefix+".") || p.Team != b.TeamID || p.Cert != b.CertSHA1 || p.Prefix != b.Prefix || !has(p.Devices, d.ID) || !has(p.Platforms, "iOS") || !p.Expires.After(now) || !p.CertExpiry.After(now) || !permits(p.App, id) {
 				continue
 			}
-			if required && (!chainAllowed(p, id) || !chainAllowed(p, b.Prefix+"."+shared(b.BaseBundleID)) || b.Storage == "group" && !has(p.Ent[groupKey], group)) {
+			if required && (!chainAllowed(p, id) || !chainAllowed(p, b.sharedKeychainGroup()) || b.Storage == "group" && !has(p.Ent[groupKey], group)) {
 				continue
 			}
 			if best.UUID == "" || better(p, best, id) {
@@ -119,7 +135,7 @@ func match(ps []profile, b IOSBinding, d Device, c Channel, components []string,
 		}
 	}
 	r.Binding.Storage = "keychain"
-	if b.Storage != "keychain" && has(r.parts["host"].Ent[groupKey], group) && has(r.parts["keyboard"].Ent[groupKey], group) {
+	if b.EffectiveMode() != IOSModeHeadless && b.Storage != "keychain" && has(r.parts["host"].Ent[groupKey], group) && has(r.parts["keyboard"].Ent[groupKey], group) {
 		r.group = group
 		r.Binding.Storage = "group"
 	}
@@ -155,7 +171,7 @@ func legacyPersonal(base string, c Channel) bool {
 func profileBinding(p profile, c Channel) (IOSBinding, bool) {
 	app, ok := strings.CutPrefix(p.App, p.Prefix+".")
 	base := strings.TrimSuffix(app, suffix["keyboard"])
-	b := IOSBinding{p.Team, p.Cert, p.Prefix, base, "auto"}
+	b := IOSBinding{TeamID: p.Team, CertSHA1: p.Cert, Prefix: p.Prefix, BaseBundleID: base, Storage: "auto"}
 	return b, ok && b.valid(c) && (base == c.packageID() || base == teamBundleID(p.Team, c) || legacyPersonal(base, c))
 }
 
@@ -257,7 +273,7 @@ func discoverCandidates(active, historical []profile, certs []signingCert, d Dev
 	sort.SliceStable(renewable, func(i, j int) bool { return renewable[i].ProfileExpiry.After(renewable[j].ProfileExpiry) })
 	out = append(out, renewable...)
 	for _, cert := range certs {
-		b := IOSBinding{cert.TeamID, cert.CertSHA1, cert.Prefix, teamBundleID(cert.TeamID, c), "auto"}
+		b := IOSBinding{TeamID: cert.TeamID, CertSHA1: cert.CertSHA1, Prefix: cert.Prefix, BaseBundleID: teamBundleID(cert.TeamID, c), Storage: "auto"}
 		if !cert.NotAfter.After(now) || !b.valid(c) || covered[identity{b.TeamID, b.CertSHA1}] {
 			continue
 		}

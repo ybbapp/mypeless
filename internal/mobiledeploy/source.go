@@ -50,7 +50,7 @@ func (s *githubSource) Fetch(ctx context.Context, p string, c Channel, old Recei
 		return a, e
 	}
 	info, e := os.Lstat(s.dir)
-	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if e != nil || !info.IsDir() || !privateMode(info) {
 		return a, ErrStore
 	}
 	pub, e := updater.ParsePublicKey(updater.DefaultPublicKey)
