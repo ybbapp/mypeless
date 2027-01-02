@@ -27,6 +27,7 @@ pub struct Params {
     anisette_urls: Vec<String>,
     #[serde(default)]
     anisette_state_base64: Zeroizing<String>,
+    #[serde(rename = "allowInteractive2FA")]
     pub allow_interactive_2fa: bool,
 }
 
@@ -294,6 +295,15 @@ mod tests {
             Err(reqwest_middleware::Error::Middleware(_))
         ));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn params_deserialize_allow_interactive_2fa() {
+        let raw = r#"{"email":"alt@example.com","password":"secret","anisetteUrls":["https://ani.iloader.app"],"allowInteractive2FA":true}"#;
+        let params: Params = serde_json::from_str(raw).unwrap();
+        assert_eq!(params.email, "alt@example.com");
+        assert!(params.allow_interactive_2fa);
+        assert_eq!(params.anisette_urls, vec!["https://ani.iloader.app"]);
     }
 
     #[test]

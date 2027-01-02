@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -1830,6 +1831,8 @@ func deployExpiry(msg deployMessage, expiry time.Time) string {
 	}
 }
 
+const appleDevicesStoreURL = "ms-windows-store://pdp/?productid=9NP83LWLPZ9K"
+
 func deploySummary(msg deployMessage, devices []mobiledeploy.Device) string {
 	var expiry time.Time
 	needsLogin := false
@@ -1837,8 +1840,15 @@ func deploySummary(msg deployMessage, devices []mobiledeploy.Device) string {
 		if d.Platform != mobiledeploy.IOS || d.Role == "watch" || !d.Online {
 			continue
 		}
+		if d.Binding != nil && d.Binding.EffectiveMode() == mobiledeploy.IOSModeHeadless && !d.Installed.EffectiveExpiry.IsZero() {
+			if expiry.IsZero() || d.Installed.EffectiveExpiry.Before(expiry) {
+				expiry = d.Installed.EffectiveExpiry
+			}
+		}
 		if len(d.Candidates) == 0 {
-			needsLogin = true
+			if d.Binding == nil {
+				needsLogin = true
+			}
 			continue
 		}
 		if d.Binding == nil && len(d.Candidates) > 1 {
@@ -1848,7 +1858,7 @@ func deploySummary(msg deployMessage, devices []mobiledeploy.Device) string {
 			if d.Binding != nil && c.Binding != *d.Binding {
 				continue
 			}
-			if expiry.IsZero() || c.EarliestExpiry.Before(expiry) {
+			if !c.EarliestExpiry.IsZero() && (expiry.IsZero() || c.EarliestExpiry.Before(expiry)) {
 				expiry = c.EarliestExpiry
 			}
 		}
@@ -1869,7 +1879,29 @@ func renderMobileDeployPanel(s *appState, lang domain.Language) {
 	}
 	expanded := mygoui.NewSignal(false)
 	pending := mygoui.NewSignal(false)
-	busy := func() bool { return pending.Get() || s.deployState.Get().Busy }
+	loginRunning := mygoui.NewSignal(false)
+	twoFABusy := mygoui.NewSignal(false)
+	altIDConfirmed := mygoui.NewSignal(false)
+	emailSig := mygoui.NewSignal("")
+	passwordSig := mygoui.NewSignal("")
+	saveCredsSig := mygoui.NewSignal(false)
+	savePwdMode := mygoui.NewSignal(false)
+	savePwdSig := mygoui.NewSignal("")
+	showAdvanced := mygoui.NewSignal(false)
+	anisetteURLSig := mygoui.NewSignal(s.deployState.Peek().Headless.AnisetteURL)
+	twoFACodeSig := mygoui.NewSignal("")
+
+	busy := func() bool { return pending.Get() || loginRunning.Get() || s.deployState.Get().Busy }
+	toastDeployErr := func(err error) {
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		key := err.Error()
+		if !strings.HasPrefix(key, "mobileDeploy.") {
+			key = "failed"
+		}
+		s.toastError(msg(key))
+	}
 	perform := func(action func() error) {
 		if pending.Peek() {
 			return
@@ -1880,13 +1912,7 @@ func renderMobileDeployPanel(s *appState, lang domain.Language) {
 			s.post(func() {
 				pending.Set(false)
 				s.refreshMobileDeploy()
-				if err != nil {
-					key := err.Error()
-					if !strings.HasPrefix(key, "mobileDeploy.") {
-						key = "failed"
-					}
-					s.toastError(msg(key))
-				}
+				toastDeployErr(err)
 			})
 		}()
 	}
@@ -1910,6 +1936,22 @@ func renderMobileDeployPanel(s *appState, lang domain.Language) {
 		mygoui.Show(func() bool { return s.deployState.Get().ErrorKey != "" }, func() {
 			mygoui.Text(func() string { return msg(s.deployState.Get().ErrorKey) })
 		})
+		mygoui.Show(func() bool {
+			mux := s.deployState.Get().Headless.USBMux
+			return mux.Checked && !mux.Available
+		}, func() {
+			mygoui.Column().Style(warningBox(10, 12), style.Gap(6)).Children(func() {
+				mygoui.Text(msg("headless.usbmuxTitle")).Style(style.FontSize(12.5), style.FontWeight(style.Semibold))
+				mygoui.Text(msg("headless.usbmuxHint")).Style(mutedTextStyle)
+				mygoui.PrimaryButton(msg("headless.usbmuxInstall")).
+					Label(msg("headless.usbmuxInstall")).
+					OnClick(func() {
+						if s.opts.OpenExternalURL != nil {
+							s.opts.OpenExternalURL(appleDevicesStoreURL)
+						}
+					})
+			})
+		})
 		mygoui.Show(expanded.Get, func() {
 			mygoui.DynamicOn(s.deployState.Get, func(snapshot *mobiledeploy.Snapshot) {
 				if len(snapshot.Devices) == 0 {
@@ -1919,6 +1961,13 @@ func renderMobileDeployPanel(s *appState, lang domain.Language) {
 					renderDeployDevice(svc, msg, device, pending, perform)
 				}
 			})
+			renderHeadlessDeploySection(
+				s, svc, msg, jobCtx,
+				busy, pending, loginRunning, twoFABusy,
+				altIDConfirmed, emailSig, passwordSig, saveCredsSig,
+				savePwdMode, savePwdSig, showAdvanced, anisetteURLSig, twoFACodeSig,
+				perform, toastDeployErr,
+			)
 			mygoui.DynamicOn(func() mobiledeploy.ScheduleConfig { return s.deployState.Get().Schedule }, func(cfg mobiledeploy.ScheduleConfig) {
 				renderDeploySchedule(svc, msg, cfg, pending, perform)
 			})
@@ -1936,6 +1985,325 @@ func renderMobileDeployPanel(s *appState, lang domain.Language) {
 				perform(func() error { return svc.RunNow(jobCtx, ids) })
 			})
 			mygoui.Show(busy, func() { mygoui.Text(msg("busy")).Style(mutedTextStyle) })
+		})
+	})
+}
+
+func renderHeadlessDeploySection(
+	s *appState,
+	svc mobiledeploy.Service,
+	msg deployMessage,
+	jobCtx context.Context,
+	busy func() bool,
+	pending, loginRunning, twoFABusy *mygoui.Signal[bool],
+	altIDConfirmed *mygoui.Signal[bool],
+	emailSig, passwordSig *mygoui.Signal[string],
+	saveCredsSig, savePwdMode *mygoui.Signal[bool],
+	savePwdSig *mygoui.Signal[string],
+	showAdvanced *mygoui.Signal[bool],
+	anisetteURLSig, twoFACodeSig *mygoui.Signal[string],
+	perform func(func() error),
+	toastDeployErr func(error),
+) {
+	mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
+		// Section header with mode badge and sign-out action when signed in
+		mygoui.DynamicOn(func() string {
+			h := s.deployState.Get().Headless
+			if h.Account == nil {
+				return "out"
+			}
+			return fmt.Sprintf("in|%s|%s|%t", h.Account.Email, h.Account.TeamID, h.Account.NeedsReauth)
+		}, func(string) {
+			acc := s.deployState.Peek().Headless.Account
+			mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+					mygoui.Text(msg("headless.title")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+					if acc == nil {
+						statusBadge(msg("modeHeadless"), toneAccent)
+					} else if acc.NeedsReauth {
+						statusBadge(msg("headless.reauthNeeded"), toneWarning)
+					} else {
+						statusBadge(msg("headless.signedIn"), toneSuccess)
+					}
+				})
+				if acc != nil {
+					mygoui.Button(msg("headless.signOut")).
+						Label(msg("headless.signOut")).
+						Style(quietDangerButtonStyle).
+						Disabled(busy).
+						OnClick(func() {
+							savePwdMode.Set(false)
+							savePwdSig.Set("")
+							perform(func() error { return svc.LogoutHeadless(jobCtx) })
+						})
+				}
+			})
+		})
+
+		// Helper on-demand download / verification progress & error feedback
+		mygoui.DynamicOn(func() mobiledeploy.HelperStatus { return s.deployState.Get().Headless.Helper }, func(h mobiledeploy.HelperStatus) {
+			switch h.State {
+			case "downloading":
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+					mygoui.Text(msg("headless.helperDownloading", h.Progress)).Style(mutedTextStyle)
+					mygoui.ProgressBar(float64(h.Progress) / 100.0)
+				})
+			case "verifying":
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+					mygoui.Text(msg("headless.helperVerifying")).Style(mutedTextStyle)
+					mygoui.ProgressBar(-1.0)
+				})
+			case "error":
+				mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.Wrap(true)).Children(func() {
+					errText := msg("headless.helperError")
+					if h.ErrorKey != "" {
+						errText = msg(h.ErrorKey)
+					}
+					mygoui.Text(errText).Style(style.FontSize(12), style.TextColor(style.Palette.Danger), style.Grow(1))
+					mygoui.Button(msg("headless.helperRetry")).
+						Label(msg("headless.helperRetry")).
+						Disabled(busy).
+						OnClick(func() { perform(func() error { return svc.EnsureHelper(jobCtx) }) })
+				})
+			case "ready":
+				if h.Version != "" {
+					mygoui.Text(msg("headless.helperReady", h.Version)).Style(mutedTextStyle)
+				}
+			}
+		})
+
+		// Inline 2FA challenge (interactive even while Busy == true during login)
+		mygoui.DynamicOn(func() string {
+			ch := s.deployState.Get().Headless.Pending2FA
+			if ch == nil {
+				return ""
+			}
+			var sel uint32
+			if ch.SelectedNumberID != nil {
+				sel = *ch.SelectedNumberID
+			}
+			return fmt.Sprintf("%s|%s|%d|%d", ch.Method, ch.LastError, len(ch.Numbers), sel)
+		}, func(key string) {
+			if key == "" {
+				return
+			}
+			ch := s.deployState.Peek().Headless.Pending2FA
+			if ch == nil {
+				return
+			}
+			submit2FA := func(sub mobiledeploy.TwoFactorSubmission) {
+				if twoFABusy.Peek() {
+					return
+				}
+				twoFABusy.Set(true)
+				go func() {
+					err := svc.SubmitHeadless2FA(jobCtx, sub)
+					if sub.Action == "abort" {
+						_ = svc.CancelHeadlessLogin()
+					}
+					s.post(func() {
+						twoFABusy.Set(false)
+						s.refreshMobileDeploy()
+						if sub.Action == "submit_code" && err == nil {
+							twoFACodeSig.Set("")
+						}
+						toastDeployErr(err)
+					})
+				}()
+			}
+			hintKey := "headless.twoFAHintDevice"
+			switch ch.Method {
+			case "sms":
+				hintKey = "headless.twoFAHintSMS"
+			case "unknown":
+				hintKey = "headless.twoFAHintUnknown"
+			}
+			mygoui.Column().Style(infoBox(10, 12), style.Gap(8)).Children(func() {
+				mygoui.Text(msg("headless.twoFATitle")).Style(style.FontSize(12.5), style.FontWeight(style.Semibold))
+				mygoui.Text(msg(hintKey)).Style(mutedTextStyle)
+				if ch.LastError != "" {
+					mygoui.Text(msg(ch.LastError)).Style(style.FontSize(12), style.TextColor(style.Palette.Danger))
+				}
+				mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+					mygoui.TextInput(twoFACodeSig).
+						Placeholder(msg("headless.twoFACodePlaceholder")).
+						Label(msg("headless.twoFACode")).
+						Style(style.Grow(1)).
+						Disabled(twoFABusy.Get)
+					mygoui.PrimaryButton(msg("headless.twoFASubmit")).
+						Label(msg("headless.twoFASubmit")).
+						Disabled(func() bool { return twoFABusy.Get() || len(strings.TrimSpace(twoFACodeSig.Get())) != 6 }).
+						OnClick(func() {
+							submit2FA(mobiledeploy.TwoFactorSubmission{
+								Action: "submit_code",
+								Code:   strings.TrimSpace(twoFACodeSig.Peek()),
+							})
+						})
+				})
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					for _, num := range ch.Numbers {
+						n := num
+						display := n.NumberWithDialCode
+						if display == "" && n.LastTwoDigits != "" {
+							display = "••" + n.LastTwoDigits
+						}
+						label := msg("headless.twoFASendSMS", display)
+						mygoui.Button(label).Label(label).Disabled(twoFABusy.Get).OnClick(func() {
+							submit2FA(mobiledeploy.TwoFactorSubmission{Action: "send_sms", NumberID: n.ID})
+						})
+					}
+					if ch.Method != "trusted_device" {
+						mygoui.Button(msg("headless.twoFASendDevice")).
+							Label(msg("headless.twoFASendDevice")).
+							Disabled(twoFABusy.Get).
+							OnClick(func() { submit2FA(mobiledeploy.TwoFactorSubmission{Action: "send_to_devices"}) })
+					}
+					mygoui.Button(msg("headless.twoFAResend")).
+						Label(msg("headless.twoFAResend")).
+						Disabled(twoFABusy.Get).
+						OnClick(func() { submit2FA(mobiledeploy.TwoFactorSubmission{Action: "resend_code"}) })
+					mygoui.Button(msg("headless.twoFACancel")).
+						Label(msg("headless.twoFACancel")).
+						Disabled(twoFABusy.Get).
+						OnClick(func() { submit2FA(mobiledeploy.TwoFactorSubmission{Action: "abort"}) })
+				})
+			})
+		})
+
+		// Account state: signed-in summary OR sign-in form
+		mygoui.DynamicOn(func() string {
+			h := s.deployState.Get().Headless
+			if h.Account == nil {
+				return "out"
+			}
+			return fmt.Sprintf("in|%s|%s|%t|%t", h.Account.Email, h.Account.TeamID, h.Account.NeedsReauth, h.SaveCredentials)
+		}, func(string) {
+			h := s.deployState.Peek().Headless
+			if h.Account != nil && !h.Account.NeedsReauth {
+				team := h.Account.TeamID
+				if h.Account.TeamName != "" {
+					team = h.Account.TeamName + " (" + h.Account.TeamID + ")"
+				}
+				mygoui.Text(msg("headless.accountInfo", h.Account.Email, team)).Style(mutedTextStyle)
+				deploySwitch(msg("headless.saveCredentials"), h.SaveCredentials, busy, func(on bool) {
+					if !on {
+						savePwdMode.Set(false)
+						savePwdSig.Set("")
+						perform(func() error { return svc.SetSaveHeadlessCredentials(jobCtx, false, "") })
+						return
+					}
+					savePwdMode.Set(true)
+				})
+				mygoui.Show(savePwdMode.Get, func() {
+					mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+						mygoui.TextInput(savePwdSig).
+							Password(true).
+							Placeholder(msg("headless.saveCredentialsPassword")).
+							Label(msg("headless.saveCredentialsPassword")).
+							Style(style.Grow(1)).
+							Disabled(busy)
+						mygoui.PrimaryButton(msg("headless.saveCredentialsConfirm")).
+							Label(msg("headless.saveCredentialsConfirm")).
+							Disabled(func() bool { return busy() || savePwdSig.Get() == "" }).
+							OnClick(func() {
+								pwd := savePwdSig.Peek()
+								savePwdSig.Set("")
+								savePwdMode.Set(false)
+								perform(func() error { return svc.SetSaveHeadlessCredentials(jobCtx, true, pwd) })
+							})
+						mygoui.Button(msg("headless.cancel")).
+							Label(msg("headless.cancel")).
+							OnClick(func() {
+								savePwdSig.Set("")
+								savePwdMode.Set(false)
+								s.refreshMobileDeploy()
+							})
+					})
+				})
+				return
+			}
+
+			// Signed-out or needs re-auth: show alt-ID risk gate + credentials form
+			mygoui.Checkbox(altIDConfirmed, msg("headless.altIDRisk")).
+				Label(msg("headless.altIDRisk")).
+				Disabled(busy)
+			mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.TextInput(emailSig).
+					Placeholder(msg("headless.emailPlaceholder")).
+					Label(msg("headless.email")).
+					Style(style.Grow(1), style.MinWidth(180)).
+					Disabled(busy)
+				mygoui.TextInput(passwordSig).
+					Password(true).
+					Placeholder(msg("headless.passwordPlaceholder")).
+					Label(msg("headless.password")).
+					Style(style.Grow(1), style.MinWidth(160)).
+					Disabled(busy)
+			})
+			mygoui.Switch(saveCredsSig, msg("headless.saveCredentials")).
+				Label(msg("headless.saveCredentials")).
+				Disabled(busy)
+			mygoui.PrimaryButton(func() string {
+				if loginRunning.Get() {
+					return msg("headless.signingIn")
+				}
+				return msg("headless.signIn")
+			}).
+				Label(msg("headless.signIn")).
+				Disabled(func() bool {
+					return !altIDConfirmed.Get() || busy() || strings.TrimSpace(emailSig.Get()) == "" || passwordSig.Get() == ""
+				}).
+				OnClick(func() {
+					if loginRunning.Peek() {
+						return
+					}
+					req := mobiledeploy.HeadlessLoginRequest{
+						Email:                 strings.TrimSpace(emailSig.Peek()),
+						Password:              passwordSig.Peek(),
+						AnisetteURL:           strings.TrimSpace(anisetteURLSig.Peek()),
+						SaveCredentials:       saveCredsSig.Peek(),
+						AcknowledgedAltIDRisk: altIDConfirmed.Peek(),
+					}
+					loginRunning.Set(true)
+					go func() {
+						err := svc.StartHeadlessLogin(jobCtx, req)
+						req.Password = ""
+						s.post(func() {
+							loginRunning.Set(false)
+							passwordSig.Set("")
+							s.refreshMobileDeploy()
+							toastDeployErr(err)
+						})
+					}()
+				})
+		})
+
+		// Collapsible Advanced settings: custom signing server URL (Anisette v3)
+		mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+			mygoui.Button(func() string {
+				if showAdvanced.Get() {
+					return msg("headless.advancedHide")
+				}
+				return msg("headless.advancedShow")
+			}).
+				Label(msg("headless.advancedShow")).
+				OnClick(func() { showAdvanced.Set(!showAdvanced.Peek()) })
+		})
+		mygoui.Show(showAdvanced.Get, func() {
+			mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+				mygoui.TextInput(anisetteURLSig).
+					Placeholder(msg("headless.anisettePlaceholder")).
+					Label(msg("headless.anisetteURL")).
+					Style(style.Grow(1)).
+					Disabled(busy)
+				mygoui.Button(msg("headless.saveURL")).
+					Label(msg("headless.saveURL")).
+					Disabled(busy).
+					OnClick(func() {
+						url := strings.TrimSpace(anisetteURLSig.Peek())
+						perform(func() error { return svc.SetAnisetteURL(url) })
+					})
+			})
 		})
 	})
 }
@@ -1970,7 +2338,16 @@ func renderDeployDevice(svc mobiledeploy.Service, msg deployMessage, d mobiledep
 	}
 	mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
 		mygoui.Column().Style(style.Grow(1)).Children(func() {
-			mygoui.Text(d.Name)
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+				mygoui.Text(d.Name)
+				if d.Platform == mobiledeploy.IOS && d.Binding != nil {
+					if d.Binding.EffectiveMode() == mobiledeploy.IOSModeHeadless {
+						statusBadge(msg("modeHeadless"), toneAccent)
+					} else {
+						statusBadge(msg("modeXcode"), toneInfo)
+					}
+				}
+			})
 			mygoui.Text(msg("details", msg(d.Platform), id, msg(state), version)).Style(mutedTextStyle)
 			if expiry := d.Installed.EffectiveExpiry; !expiry.IsZero() {
 				mygoui.Text(msg("installedExpiry", deployExpiry(msg, expiry))).Style(mutedTextStyle)
@@ -1988,7 +2365,7 @@ func renderDeployDevice(svc mobiledeploy.Service, msg deployMessage, d mobiledep
 		})
 	})
 	if d.Platform == mobiledeploy.IOS && d.Role != "watch" && d.Online {
-		if len(d.Candidates) == 0 {
+		if len(d.Candidates) == 0 && d.Binding == nil {
 			mygoui.Text(msg("login")).Style(mutedTextStyle)
 		}
 		for _, c := range d.Candidates {
@@ -1996,7 +2373,12 @@ func renderDeployDevice(svc mobiledeploy.Service, msg deployMessage, d mobiledep
 			if d.Binding != nil && *d.Binding == b || d.Binding == nil && len(d.Candidates) == 1 && !d.Managed {
 				continue
 			}
-			label := msg("bind", b.TeamID, b.CertSHA1[max(0, len(b.CertSHA1)-4):], b.BaseBundleID)
+			var label string
+			if b.EffectiveMode() == mobiledeploy.IOSModeHeadless {
+				label = msg("bindHeadless", b.TeamID, b.AccountID)
+			} else {
+				label = msg("bind", b.TeamID, b.CertSHA1[max(0, len(b.CertSHA1)-4):], b.BaseBundleID)
+			}
 			mygoui.Button(label).Disabled(pending.Get).OnClick(func() {
 				perform(func() error { return svc.BindIdentity(d.Platform, d.ID, &b) })
 			})

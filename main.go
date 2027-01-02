@@ -337,7 +337,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 	})
 	updateMgr.Start(ctx)
-	mobileDeploy, deployErr := newMobileDeploy()
+	mobileDeploy, deployErr := newMobileDeploy(secrets)
 	if deployErr != nil {
 		log.Printf("mobile updates unavailable: %v", deployErr)
 	} else if mobileDeploy != nil {

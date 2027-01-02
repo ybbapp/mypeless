@@ -40,7 +40,7 @@ done
 
 manifest="$scratch/update-ios-helper.json"
 CGO_ENABLED=0 go run scripts/sign-update-manifest.go -ios-helper \
-    -version "$version" -tag "$tag" -assets-dir "$scratch" -manifest "$manifest" -config mygo.json
+    -version "$version" -tag "$tag" -helper-assets "$scratch" -manifest "$manifest" -config mygo.json
 [[ -s "$manifest" ]] || { echo 'Helper manifest was not generated' >&2; exit 1; }
 
 gh release create "$tag" "${archives[@]}" --repo "$repo" --target "$commit" \

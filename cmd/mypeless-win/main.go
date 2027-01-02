@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/mobiledeploy"
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	appUI "github.com/ybbapp/mypeless/internal/ui"
@@ -118,6 +119,13 @@ func start(app *mygo.Application, dir, ver string) {
 		},
 	})
 
+	mobileDeploy, deployErr := mobiledeploy.New(mobiledeploy.Options{Secrets: secrets})
+	if deployErr != nil {
+		log.Printf("mobile updates unavailable: %v", deployErr)
+	} else if mobileDeploy != nil {
+		mobileDeploy.Start(ctx)
+	}
+
 	window := mygo.NewWindow(mygo.WindowOptions{
 		Title:          windowTitle,
 		Width:          480,
@@ -125,7 +133,7 @@ func start(app *mygo.Application, dir, ver string) {
 		MinWidth:       400,
 		MinHeight:      460,
 		UseContentSize: true,
-		Content:        ui.View(func() { hostView(service, host, updateMgr, updateFeed, ver) }),
+		Content:        ui.View(func() { hostView(service, host, mobileDeploy, updateMgr, updateFeed, ver) }),
 	})
 
 	updateItem = &mygo.MenuItem{
@@ -177,6 +185,9 @@ func start(app *mygo.Application, dir, ver string) {
 	quitting := false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; cancel() })
 	app.OnWillQuit(func(*mygo.QuitEvent) {
+		if mobileDeploy != nil {
+			mobileDeploy.Close()
+		}
 		service.Close()
 		host.close()
 		_ = desktop.ReleaseMouseButtons(context.Background())
@@ -291,7 +302,7 @@ func status(state domain.PhoneMicState) string {
 	}
 }
 
-func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
+func hostView(service *phonemic.Service, host *computeHost, mobileDeploy mobiledeploy.Service, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(func() {
 		cancel()
@@ -383,6 +394,9 @@ func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.M
 					ui.Button("换码 / New code").OnClick(func() { run(service.Rotate) })
 				})
 				discoveryPanel(service, discoveryActive, nearbyDevices)
+				if mobileDeploy != nil {
+					mobileDeployPanel(ctx, mobileDeploy)
+				}
 				ui.Text(func() string { return actionError.Get() })
 				ui.DynamicOn(func() phonemic.Device {
 					_ = state.Get()
