@@ -28,9 +28,12 @@ func platform(path string) (Backend, func(), error) {
 func (macBackend) Discover(ctx context.Context, c Channel) ([]Device, error) {
 	devices, iosErr := iosDevices(ctx)
 	if len(devices) > 0 {
-		ps, _ := scanProfiles(ctx)
+		now := time.Now()
+		active, historical, certs := scanDiscoveryProfiles(ctx, now)
 		for i, d := range devices {
-			devices[i].Candidates = candidates(ps, d, c, time.Now())
+			if d.Role != "watch" {
+				devices[i].Candidates = discoverCandidates(active, historical, certs, d, c, now)
+			}
 		}
 	}
 	adb := findADB(ctx)

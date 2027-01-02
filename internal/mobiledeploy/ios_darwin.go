@@ -11,7 +11,20 @@ import (
 	"time"
 )
 
+type iosInstallOps struct {
+	installed func(context.Context, Job, string) (string, int, error)
+	scan      func(context.Context) ([]profile, error)
+	refresh   func(context.Context, Job, string) error
+	resign    func(context.Context, string, Artifact, Channel, plan) (string, error)
+	devices   func(context.Context) ([]Device, error)
+	verify    func(context.Context, Job, Artifact, string, string) error
+}
+
 func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
+	return (iosInstallOps{installedIOS, scanProfiles, refresh, resign, iosDevices, installAndVerifyIOS}).install(ctx, j, a)
+}
+
+func (ops iosInstallOps) install(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 	var empty Receipt
 	d := j.Device
 	phone := d
@@ -31,7 +44,7 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 	if d.Role == "watch" {
 		id += suffix["watch"]
 	}
-	version, build, e := installedIOS(ctx, j, id)
+	version, build, e := ops.installed(ctx, j, id)
 	if e != nil {
 		return empty, e
 	}
@@ -47,7 +60,7 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 	if same && !renew && !old.EffectiveExpiry.IsZero() {
 		return empty, nil
 	}
-	ps, e := scanProfiles(ctx)
+	ps, e := ops.scan(ctx)
 	if e != nil {
 		return empty, e
 	}
@@ -58,11 +71,11 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 			if profile, ok := p.parts[name]; ok && profile.Expires.After(old.ProfileExpiry) && profile.Expires.After(j.Now().Add(48*time.Hour)) {
 				continue
 			}
-			refreshErr = refresh(ctx, j, name)
+			refreshErr = ops.refresh(ctx, j, name)
 			if refreshErr != nil {
 				break
 			}
-			ps, e = scanProfiles(ctx)
+			ps, e = ops.scan(ctx)
 			if e != nil {
 				return empty, e
 			}
@@ -115,11 +128,11 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 		return empty, e
 	}
 	defer os.RemoveAll(dir)
-	root, e := resign(ctx, dir, a, j.Channel, p)
+	root, e := ops.resign(ctx, dir, a, j.Channel, p)
 	if e != nil {
 		return empty, e
 	}
-	devices, e := iosDevices(ctx)
+	devices, e := ops.devices(ctx)
 	if e != nil || !slices.ContainsFunc(devices, func(v Device) bool { return v.ID == d.ID && v.Transport == d.Transport && v.Online }) {
 		return empty, ErrOffline
 	}
@@ -136,7 +149,7 @@ func installIOS(ctx context.Context, j Job, a Artifact) (Receipt, error) {
 	if j.Authorize(true) != nil || !p.EarliestExpiry.After(j.Now()) {
 		return empty, ErrDenied
 	}
-	if e = installAndVerifyIOS(ctx, j, a, root, id); e != nil {
+	if e = ops.verify(ctx, j, a, root, id); e != nil {
 		return empty, e
 	}
 	r := Receipt{ProfileUUIDs: p.UUIDs, Storage: p.Binding.Storage, AppID: id, Version: a.Version, Build: a.Build, SHA256: a.SHA256, VerifiedAt: j.Now(), ProfileExpiry: p.ProfileExpiry, EffectiveExpiry: p.EarliestExpiry, Components: map[string]time.Time{}}
