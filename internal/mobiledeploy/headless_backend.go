@@ -145,7 +145,9 @@ func (h *headlessBackend) Discover(ctx context.Context, c Channel) ([]Device, er
 	var devices []Device
 	positions := map[string]int{}
 	for _, entry := range response.Devices {
-		if !validDevice(IOS, entry.UDID) || !(entry.DeviceClass == "iPhone" || entry.DeviceClass == "iPad" || strings.HasPrefix(entry.ProductType, "iPhone") || strings.HasPrefix(entry.ProductType, "iPad")) {
+		isIOS := entry.DeviceClass == "iPhone" || entry.DeviceClass == "iPad" || strings.HasPrefix(entry.ProductType, "iPhone") || strings.HasPrefix(entry.ProductType, "iPad")
+		unpairedUnknown := !entry.Paired && entry.DeviceClass == "" && entry.ProductType == ""
+		if !validDevice(IOS, entry.UDID) || (!isIOS && !unpairedUnknown) {
 			continue
 		}
 		transport := entry.Transport
@@ -155,7 +157,11 @@ func (h *headlessBackend) Discover(ctx context.Context, c Channel) ([]Device, er
 		if transport != "usb" && transport != "wifi" {
 			continue
 		}
-		d := Device{Platform: IOS, ID: entry.UDID, Name: entry.Name, OSVersion: entry.OSVersion, Role: "phone", Transport: transport, Online: entry.Paired}
+		name := entry.Name
+		if name == "" {
+			name = "iPhone"
+		}
+		d := Device{Platform: IOS, ID: entry.UDID, Name: name, OSVersion: entry.OSVersion, Role: "phone", Transport: transport, Online: entry.Paired}
 		if !entry.Paired {
 			d.ErrorKey = errorKey(ErrDeviceUnpaired)
 			if entry.ErrorCode == "device_locked" {
@@ -240,9 +246,13 @@ func (h *headlessBackend) provision(ctx context.Context, d Device, b IOSBinding,
 		{"name": "host", "bundleId": b.BaseBundleID, "appName": "MypelessRemote"},
 		{"name": "keyboard", "bundleId": b.BaseBundleID + suffix["keyboard"], "appName": "MypelessKeyboard"},
 	}
+	deviceName := d.Name
+	if deviceName == "" {
+		deviceName = "iPhone"
+	}
 	params := map[string]any{
 		"email": b.AccountID, "teamId": b.TeamID, "machineName": "Mypeless", "anisetteUrls": anisetteURLs(state.AnisetteURL),
-		"anisetteStateBase64": anisetteState, "session": session.headlessSession, "device": map[string]string{"udid": d.ID, "name": d.Name},
+		"anisetteStateBase64": anisetteState, "session": session.headlessSession, "device": map[string]string{"udid": d.ID, "name": deviceName},
 		"components": components, "allowRevokeCert": false,
 	}
 	if identity.PrivateKey != "" {

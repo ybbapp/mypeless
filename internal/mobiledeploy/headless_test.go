@@ -138,6 +138,12 @@ func mockSidecar() int {
 		}
 		return ok(map[string]any{"email": email, "anisetteStateBase64": mockAnisette, "session": headlessSession{"mock-adsid", headlessToken{Token: mockToken}}, "teams": []accountTeam{{mockTeam, "Personal Team", "Individual", "active"}}})
 	case "devices":
+		if cfg.Mode == "unpaired" {
+			return ok(map[string]any{"devices": []helperDevice{
+				{UDID: mockDeviceID, Transport: "usb", Paired: false, ErrorCode: "device_unpaired"},
+				{UDID: "watch1234", DeviceClass: "Watch", Transport: "usb", Paired: true},
+			}})
+		}
 		return ok(map[string]any{"devices": []helperDevice{{UDID: mockDeviceID, Name: "iPhone", DeviceClass: "iPhone", Transport: "wifi", Paired: true}, {UDID: mockDeviceID, Name: "iPhone", DeviceClass: "iPhone", Transport: "usb", Paired: true}, {UDID: "watch1234", DeviceClass: "Watch", Transport: "usb", Paired: true}}})
 	case "lookup":
 		return ok(map[string]any{"udid": mockDeviceID, "apps": map[string]helperApp{}})
@@ -495,6 +501,35 @@ func TestHeadlessMockSidecar(t *testing.T) {
 	state := s.Snapshot()
 	if len(secrets.data) != 0 || state.Headless.Account != nil || state.Headless.SaveCredentials || state.Devices[0].Binding != nil || state.Devices[0].Managed {
 		t.Fatal("logout did not clear account, bindings and secrets")
+	}
+	configure("unpaired")
+	unpaired, err := s.headless.Discover(ctx, Release)
+	if err != nil || len(unpaired) != 1 || unpaired[0].ID != mockDeviceID || unpaired[0].Online || unpaired[0].Name != "iPhone" || unpaired[0].ErrorKey != errorKey(ErrDeviceUnpaired) {
+		t.Fatalf("expected unpaired iPhone with empty lockdown properties to remain visible: %+v, err=%v", unpaired, err)
+	}
+}
+
+func TestSafeChallengeMaskedPhoneNumbers(t *testing.T) {
+	ch := safeChallenge(TwoFactorChallenge{
+		Method:    "sms",
+		LastError: "raw upstream secret",
+		Numbers: []TwoFactorTrustedNumber{
+			{ID: 1, NumberWithDialCode: "+86\u00a0••••••••1234", LastTwoDigits: "34", PushMode: "sms"},
+			{ID: 2, NumberWithDialCode: "+1 (•••) •••-5678", LastTwoDigits: "78", PushMode: "voice"},
+			{ID: 3, NumberWithDialCode: "secret-leak-payload", LastTwoDigits: "bad", PushMode: "evil"},
+		},
+	})
+	if ch.LastError != "mobileDeploy.authInvalid" {
+		t.Fatalf("unexpected lastError: %q", ch.LastError)
+	}
+	if ch.Numbers[0].NumberWithDialCode != "+86 ••••••••1234" || ch.Numbers[0].LastTwoDigits != "34" || ch.Numbers[0].PushMode != "sms" {
+		t.Fatalf("unexpected normalized CN number: %+v", ch.Numbers[0])
+	}
+	if ch.Numbers[1].NumberWithDialCode != "+1 (•••) •••-5678" || ch.Numbers[1].LastTwoDigits != "78" || ch.Numbers[1].PushMode != "voice" {
+		t.Fatalf("unexpected US masked number: %+v", ch.Numbers[1])
+	}
+	if ch.Numbers[2].NumberWithDialCode != "" || ch.Numbers[2].LastTwoDigits != "" || ch.Numbers[2].PushMode != "" {
+		t.Fatalf("unsafe payload not stripped: %+v", ch.Numbers[2])
 	}
 }
 

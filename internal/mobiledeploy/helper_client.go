@@ -284,7 +284,7 @@ func safeChallenge(c TwoFactorChallenge) TwoFactorChallenge {
 		if !shortDigits.MatchString(number.LastTwoDigits) {
 			number.LastTwoDigits = ""
 		}
-		number.NumberWithDialCode = strings.TrimSpace(number.NumberWithDialCode)
+		number.NumberWithDialCode = strings.TrimSpace(strings.ReplaceAll(number.NumberWithDialCode, "\u00a0", " "))
 		if !maskedNumber.MatchString(number.NumberWithDialCode) {
 			number.NumberWithDialCode = ""
 		}

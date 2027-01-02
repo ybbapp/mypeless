@@ -14,7 +14,7 @@ import (
 
 var shortDigits = regexp.MustCompile(`^[0-9]{2}$`)
 var factorCode = regexp.MustCompile(`^[0-9]{6}$`)
-var maskedNumber = regexp.MustCompile(`^(\+[0-9]{1,4}[ -]?)?[•*●xX -]{2,24}[0-9]{0,4}$`)
+var maskedNumber = regexp.MustCompile(`^(\+[0-9]{1,4}[ -]?)?[•*●xX() -]{2,28}[0-9]{0,4}$`)
 
 func validHeadlessEmail(email string) bool {
 	if len(email) > 254 || email != strings.ToLower(email) || strings.ContainsFunc(email, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {

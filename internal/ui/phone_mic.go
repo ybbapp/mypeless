@@ -2185,7 +2185,19 @@ func renderHeadlessDeploySection(
 					team = h.Account.TeamName + " (" + h.Account.TeamID + ")"
 				}
 				mygoui.Text(msg("headless.accountInfo", h.Account.Email, team)).Style(mutedTextStyle)
-				deploySwitch(msg("headless.saveCredentials"), h.SaveCredentials, busy, func(on bool) {
+				savedSig := mygoui.NewSignal(h.SaveCredentials)
+				mygoui.Switch(savedSig, msg("headless.saveCredentials")).
+					Label(msg("headless.saveCredentials")).
+					Disabled(busy)
+				watchChange(busy, func(blocked bool) {
+					if !blocked && !savePwdMode.Peek() {
+						savedSig.Set(h.SaveCredentials)
+					}
+				})
+				watchChange(savedSig.Get, func(on bool) {
+					if on == h.SaveCredentials {
+						return
+					}
 					if !on {
 						savePwdMode.Set(false)
 						savePwdSig.Set("")
@@ -2216,7 +2228,7 @@ func renderHeadlessDeploySection(
 							OnClick(func() {
 								savePwdSig.Set("")
 								savePwdMode.Set(false)
-								s.refreshMobileDeploy()
+								savedSig.Set(false)
 							})
 					})
 				})

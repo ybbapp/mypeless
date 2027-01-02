@@ -164,7 +164,7 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 				style.BorderColor(style.Palette.Warning),
 			).Children(func() {
 				ui.Text("需先安装《Apple 设备》/ Install Apple Devices").Style(style.FontSize(12.5), style.FontWeight(style.Semibold))
-				ui.Text("Windows 连接 iPhone 需要系统安装 Microsoft Store 中的《Apple 设备 / Apple Devices》并保持服务运行。").
+				ui.Text("Windows 连接 iPhone 需先从 Microsoft Store 安装《Apple 设备 / Apple Devices》。").
 					Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
 				ui.PrimaryButton("安装《Apple 设备》/ Open Microsoft Store").
 					Label("安装《Apple 设备》/ Open Microsoft Store").
@@ -190,13 +190,13 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 				switch h.State {
 				case "downloading":
 					ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-						ui.Text(fmt.Sprintf("正在下载签名组件（%d%%）/ Downloading helper (%d%%)", h.Progress, h.Progress)).
+						ui.Text(fmt.Sprintf("正在下载签名组件（%d%%）/ Downloading signing component (%d%%)", h.Progress, h.Progress)).
 							Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
 						ui.ProgressBar(float64(h.Progress) / 100.0)
 					})
 				case "verifying":
 					ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-						ui.Text("正在校验签名组件… / Verifying helper…").
+						ui.Text("正在校验签名组件… / Verifying signing component…").
 							Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
 						ui.ProgressBar(-1.0)
 					})
@@ -204,10 +204,10 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
 						errText := winDeployErrorText(h.ErrorKey)
 						if errText == "" {
-							errText = "签名组件准备失败 / Helper setup failed"
+							errText = "签名组件下载或校验失败 / Signing component setup failed"
 						}
 						ui.Text(errText).Style(style.FontSize(11.5), style.TextColor(style.Palette.Danger), style.Grow(1))
-						ui.Button("重试 / Retry").Label("重试组件 / Retry helper").Disabled(busy).OnClick(func() {
+						ui.Button("重试 / Retry").Label("重试下载 / Retry download").Disabled(busy).OnClick(func() {
 							perform(func() error { return svc.EnsureHelper(jobCtx) })
 						})
 					})
@@ -366,6 +366,11 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 									savePwdMode.Set(false)
 									perform(func() error { return svc.SetSaveHeadlessCredentials(jobCtx, true, pwd) })
 								})
+								ui.Button("取消 / Cancel").Label("取消 / Cancel").OnClick(func() {
+									savePwd.Set("")
+									savePwdMode.Set(false)
+									savedSig.Set(false)
+								})
 							})
 						})
 					})
@@ -382,12 +387,12 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 						if h.Account != nil && h.Account.NeedsReauth {
 							ui.Text("会话已过期，请重新验证副账号 / Session expired, sign in again").Style(style.FontSize(11.5), style.TextColor(style.Palette.Warning))
 						}
-						ui.Checkbox(altIDConfirmed, "我已了解并确认使用专用副 Apple ID（勿用存放重要数据的主账号）/ Use a dedicated secondary Apple ID").
-							Label("我已了解并确认使用专用副 Apple ID / Confirm secondary Apple ID").
+						ui.Checkbox(altIDConfirmed, "我已了解风险，将使用专用副 Apple ID（勿用主账号）/ Use a dedicated secondary Apple ID").
+							Label("我已了解风险，将使用专用副 Apple ID / Confirm secondary Apple ID").
 							Disabled(busy)
 						ui.TextInput(email).Placeholder("secondary@example.com").Label("Apple ID 邮箱 / Email").Style(style.Width(style.Fill)).Disabled(busy)
 						ui.TextInput(password).Password(true).Placeholder("密码 / Password").Label("Apple ID 密码 / Password").Style(style.Width(style.Fill)).Disabled(busy)
-						ui.Switch(saveCreds, "将副账号凭据存入系统凭据库以启用 7 天自动续签 / Save credentials for 7-day auto renewal").
+						ui.Switch(saveCreds, "保存副账号凭据到系统凭据库，支持 7 天自动续签 / Save credentials for 7-day auto renewal").
 							Label("保存副账号凭据 / Save secondary credentials").
 							Disabled(busy)
 						ui.PrimaryButton("登录并绑定 / Sign in").
@@ -504,7 +509,7 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 								}
 							})
 						})
-						if d.Platform == mobiledeploy.IOS && d.Online {
+						if d.Platform == mobiledeploy.IOS && d.Role != "watch" && d.Online {
 							for _, cand := range d.Candidates {
 								b := cand.Binding
 								if d.Binding != nil && *d.Binding == b || d.Binding == nil && len(d.Candidates) == 1 && !d.Managed {
@@ -515,6 +520,14 @@ func mobileDeployPanel(ctx context.Context, svc mobiledeploy.Service) {
 									perform(func() error { return svc.BindIdentity(d.Platform, d.ID, &b) })
 								})
 							}
+						}
+						switch d.Status {
+						case "checking":
+							ui.Text("检查中 / Checking").Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+						case "verified", "installed":
+							ui.Text("已安装 / Installed").Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+						case "updatedWithoutRenewal":
+							ui.Text("已更新，但未能延长签名 / Installed without extending signature").Style(style.FontSize(11.5), style.TextColor(style.Palette.Warning))
 						}
 						if d.ErrorKey != "" {
 							ui.Text(winDeployErrorText(d.ErrorKey)).Style(style.FontSize(11.5), style.TextColor(style.Palette.Danger))

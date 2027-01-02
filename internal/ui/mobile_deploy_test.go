@@ -300,7 +300,7 @@ func TestMobileDeployHeadlessRiskGateAndLogin(t *testing.T) {
 	f.mu.Unlock()
 
 	// Check risk confirmation box; sign in becomes enabled and triggers StartHeadlessLogin.
-	if err := tt.Click("我已了解并建议使用专用副 Apple ID，勿使用存放重要个人数据的主账号"); err != nil {
+	if err := tt.Click("我已了解风险，将使用专用副 Apple ID（勿用主账号）"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "sign in enabled", func() bool {
@@ -394,7 +394,7 @@ func TestMobileDeployHeadless2FAFlowAndCancel(t *testing.T) {
 	tt := newMobileDeployTestView(f, nil)
 	expandMobileDeploy(t, tt)
 
-	if err := tt.Click("我已了解并建议使用专用副 Apple ID，勿使用存放重要个人数据的主账号"); err != nil {
+	if err := tt.Click("我已了解风险，将使用专用副 Apple ID（勿用主账号）"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Focus("副 Apple ID 邮箱"); err != nil {
@@ -504,10 +504,10 @@ func TestMobileDeployHeadlessSaveCredentialsAndAnisette(t *testing.T) {
 	})
 
 	// Enable save-credentials toggle before login and sign in.
-	if err := tt.Click("我已了解并建议使用专用副 Apple ID，勿使用存放重要个人数据的主账号"); err != nil {
+	if err := tt.Click("我已了解风险，将使用专用副 Apple ID（勿用主账号）"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("将此副账号凭据存入系统钥匙串，以启用 7 天后台全自动续签"); err != nil {
+	if err := tt.Click("保存副账号凭据到钥匙串，支持 7 天自动续签"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Focus("副 Apple ID 邮箱"); err != nil {
@@ -533,7 +533,7 @@ func TestMobileDeployHeadlessSaveCredentialsAndAnisette(t *testing.T) {
 	f.mu.Unlock()
 
 	// Toggle off save-credentials while signed in -> removes saved password immediately.
-	if err := tt.Click("将此副账号凭据存入系统钥匙串，以启用 7 天后台全自动续签"); err != nil {
+	if err := tt.Click("保存副账号凭据到钥匙串，支持 7 天自动续签"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "save credentials disabled", func() bool {
@@ -542,8 +542,18 @@ func TestMobileDeployHeadlessSaveCredentialsAndAnisette(t *testing.T) {
 		return len(f.saveCredsCalls) == 1 && !f.saveCredsCalls[0].enabled
 	})
 
-	// Toggle back on -> prompts for password confirmation before saving to Keychain.
-	if err := tt.Click("将此副账号凭据存入系统钥匙串，以启用 7 天后台全自动续签"); err != nil {
+	// Toggle back on then cancel -> closes password prompt and resets switch back off.
+	if err := tt.Click("保存副账号凭据到钥匙串，支持 7 天自动续签"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "save password prompt for cancel", func() bool { return tt.HasText("确认保存") })
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "save password prompt cancelled", func() bool { return !tt.HasText("确认保存") })
+
+	// Toggle back on again -> prompts for password confirmation before saving to Keychain.
+	if err := tt.Click("保存副账号凭据到钥匙串，支持 7 天自动续签"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "save password prompt", func() bool { return tt.HasText("确认保存") })
@@ -577,7 +587,7 @@ func TestMobileDeployHelperProgressErrorAndUSBMux(t *testing.T) {
 	expandMobileDeploy(t, tt)
 
 	waitFor(t, tt, "helper downloading and usbmux guide", func() bool {
-		return tt.HasText("正在按需下载签名组件（45%）") && tt.HasText("需先安装《Apple 设备》")
+		return tt.HasText("正在下载签名组件（45%）") && tt.HasText("需先安装《Apple 设备》")
 	})
 
 	if err := tt.Click("安装《Apple 设备》"); err != nil {
@@ -592,7 +602,7 @@ func TestMobileDeployHelperProgressErrorAndUSBMux(t *testing.T) {
 	f.state.Headless.Helper = mobiledeploy.HelperStatus{State: "verifying"}
 	f.mu.Unlock()
 	f.emit()
-	waitFor(t, tt, "helper verifying", func() bool { return tt.HasText("正在校验签名组件完整性…") })
+	waitFor(t, tt, "helper verifying", func() bool { return tt.HasText("正在校验签名组件…") })
 
 	// Switch helper to error state and trigger retry.
 	f.mu.Lock()
@@ -600,9 +610,9 @@ func TestMobileDeployHelperProgressErrorAndUSBMux(t *testing.T) {
 	f.mu.Unlock()
 	f.emit()
 	waitFor(t, tt, "helper error and retry", func() bool {
-		return tt.HasText("请检查网络并重新下载安装包") && tt.HasText("重试准备组件")
+		return tt.HasText("请检查网络并重新下载安装包") && tt.HasText("重试下载")
 	})
-	if err := tt.Click("重试准备组件"); err != nil {
+	if err := tt.Click("重试下载"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "helper ready after retry", func() bool {
