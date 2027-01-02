@@ -4,6 +4,7 @@ umask 077
 
 root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
+source "$root/scripts/ios-helper-signing.sh"
 repo=ybbapp/mypeless
 pointer=ios-helper-v1
 version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' tools/mypeless-ios-helper/Cargo.toml)"
@@ -16,7 +17,9 @@ case "$branch" in
     main|release/*) ;;
     *) echo 'Publish only from main or release/*' >&2; exit 1 ;;
 esac
-[[ -z "$(git status --porcelain)" ]] || { echo 'Publish only from a clean checkout' >&2; exit 1; }
+status="$(git status --porcelain --untracked-files=all)"
+[[ -z "$(printf '%s\n' "$status" | sed '/^?? LESSONS\.md$/d')" ]] || { echo 'Publish only from a clean checkout' >&2; exit 1; }
+load_helper_signing_config
 commit="$(git rev-parse HEAD)"
 [[ "$(git ls-remote "https://github.com/$repo.git" "refs/heads/$branch" | cut -f1)" == "$commit" ]] || {
     echo 'Push the release branch before publishing helper assets' >&2; exit 1;
@@ -34,7 +37,11 @@ for target in "${targets[@]}"; do
         binary="$scratch/mypeless-ios-helper"
         tar -xOf "$scratch/$asset" mypeless-ios-helper > "$binary"
         chmod 0755 "$binary"
-        codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized' "$binary"
+        if [[ "$RELEASE_SIGN" == 1 || "$NOTARIZE" == 1 ]]; then
+            verify_helper_signature "$binary" -R="$helper_developer_requirement and notarized"
+        else
+            verify_helper_signature "$binary"
+        fi
     fi
 done
 

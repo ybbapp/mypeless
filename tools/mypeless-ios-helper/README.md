@@ -19,20 +19,26 @@ IOS_HELPER_LOCAL_ONLY=1 scripts/build-ios-helper.sh darwin-arm64
 ## Release prerequisites
 
 The build script also accepts `darwin-x64` and `windows-amd64`. Install the
-matching Rust target and linker. The script must be able to execute that target
-for its version check: use the native OS/CPU, Rosetta for x86-64 macOS on ARM, or
-Wine (`IOS_HELPER_WINDOWS_RUNNER` can name a different executable) for Windows.
+matching Rust target and linker. On Homebrew Rust, missing cross-target standard
+libraries are built from Rust sources; install MinGW for Windows GNU builds.
+The script checks the binary architecture with `file` and runs `--version` using
+the native OS/CPU, Rosetta, or Wine (`IOS_HELPER_WINDOWS_RUNNER` can override it).
+Set `IOS_HELPER_SKIP_FOREIGN_EXEC=1` to skip only foreign execution.
 Windows defaults to `x86_64-pc-windows-gnu`; set `IOS_HELPER_WINDOWS_TARGET` to
 `x86_64-pc-windows-msvc` for MSVC. The build host needs Python 3 and `tar` or `zip`.
-For a distributable Mac build, supply `CODESIGN_IDENTITY` (Developer ID
-Application) and `NOTARY_PROFILE` (a notarytool Keychain profile). Local-only
-archives are not eligible for publication.
+Mac builds default to a real Apple Keychain signature without notarization.
+Signing variables come from the environment, `.codesign.local`, then
+`~/.config/mypeless/codesign.env`; the identity falls back to Keychain detection.
+`RELEASE_SIGN=1` requires Developer ID Application; `NOTARIZE=1` also requires a
+`NOTARY_PROFILE` and submits for notarization. Either flag on the publisher
+requires both Developer ID and notarization. Local-only archives are not eligible
+for publication.
 
 On a pushed `main` or `release/*` commit, pass the directory containing all
 three archives to `scripts/release-ios-helper-github.sh`. It requires the Wave
 1B Go manifest signer, installed `gh`, and authorization to publish releases.
-The signer CLI call is `-ios-helper -version <ver> -tag <tag> -assets-dir <dir>
--manifest <output> -config mygo.json`; `-assets-dir` is the directory containing
+The signer CLI call is `-ios-helper -version <ver> -tag <tag> -helper-assets <dir>
+-manifest <output> -config mygo.json`; `-helper-assets` is the directory containing
 the three files named in §3.1. Signing happens before any GitHub mutations. Only
 the `ios-helper-v1` manifest is replaced; versioned archives are not clobbered.
 
