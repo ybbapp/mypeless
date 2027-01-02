@@ -3,6 +3,8 @@ package mobiledeploy
 import (
 	"context"
 	"time"
+
+	appdomain "github.com/ybbapp/mypeless/internal/domain"
 )
 
 type Service interface {
@@ -16,6 +18,24 @@ type Service interface {
 	SetChannel(Channel) error
 	BindIdentity(platform, id string, binding *IOSBinding) error
 	RunNow(context.Context, []string) error
+	EnsureHelper(context.Context) error
+	StartHeadlessLogin(context.Context, HeadlessLoginRequest) error
+	SubmitHeadless2FA(context.Context, TwoFactorSubmission) error
+	CancelHeadlessLogin() error
+	LogoutHeadless(context.Context) error
+	SetAnisetteURL(string) error
+	SetSaveHeadlessCredentials(context.Context, bool, string) error
+}
+
+type HeadlessLoginRequest struct {
+	Email, Password, AnisetteURL           string
+	SaveCredentials, AcknowledgedAltIDRisk bool
+}
+
+type TwoFactorSubmission struct {
+	Action   string `json:"action"`
+	Code     string `json:"code,omitempty"`
+	NumberID uint32 `json:"numberId,omitempty"`
 }
 
 type Options struct {
@@ -24,6 +44,9 @@ type Options struct {
 	SessionState func() (bool, bool)
 	Backend      Backend
 	Source       Source
+	Secrets      appdomain.SecretStore
+	HelperSource HelperSource
+	USBMuxProbe  func(context.Context) USBMuxStatus
 }
 
 type Backend interface {

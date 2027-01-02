@@ -11,7 +11,7 @@ import (
 
 func TestTwoProfilesPruneAndEntitlements(t *testing.T) {
 	now := time.Now()
-	b := IOSBinding{"ABCDEFGHIJ", strings.Repeat("A", 40), "1234567890", "example.personal", "auto"}
+	b := IOSBinding{TeamID: "ABCDEFGHIJ", CertSHA1: strings.Repeat("A", 40), Prefix: "1234567890", BaseBundleID: "example.personal", Storage: "auto"}
 	d := Device{Role: "phone", ID: "phone", OSVersion: "17.0", Online: true, Managed: true}
 	names := []string{"host", "keyboard", "watch", "share", "liveactivity"}
 	var ps []profile

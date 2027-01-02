@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 type service struct {
@@ -22,6 +25,11 @@ type service struct {
 	wg              sync.WaitGroup
 	started, failed bool
 	once            sync.Once
+	helper          *helperManager
+	headless        *headlessBackend
+	loginCancel     context.CancelFunc
+	factor          chan TwoFactorSubmission
+	anisetteOwner   string
 }
 
 func New(options ...Options) (Service, error) {
@@ -53,26 +61,45 @@ func New(options ...Options) (Service, error) {
 	if e != nil || !info.IsDir() || os.Chmod(dir, 0700) != nil {
 		return nil, ErrStore
 	}
-	if f, e := os.Lstat(o.Path); e == nil && (!f.Mode().IsRegular() || f.Mode().Perm()&0077 != 0) {
+	if f, e := os.Lstat(o.Path); e == nil && (!f.Mode().IsRegular() || !privateMode(f)) {
 		return nil, ErrStore
 	}
-	release := func() {}
+	if o.Source == nil {
+		o.Source = &githubSource{dir: filepath.Join(dir, "mobile-cache")}
+	}
+	s := &service{opts: o, watch: map[chan struct{}]bool{}, release: func() {}, wake: make(chan struct{}, 1)}
+	if target := helperTarget(runtime.GOOS, runtime.GOARCH); target != "" || o.HelperSource != nil {
+		pub, err := updater.ParsePublicKey(updater.DefaultPublicKey)
+		if err != nil {
+			return nil, err
+		}
+		source := o.HelperSource
+		if source == nil {
+			source = githubHelperSource{}
+		}
+		s.helper = &helperManager{dir: filepath.Join(dir, "ios-helper"), target: target, public: pub, source: source}
+		s.headless = &headlessBackend{s: s, roots: appleProfileRoots}
+	}
 	if o.Backend == nil {
-		o.Backend, release, e = platform(o.Path)
+		s.opts.Backend, s.release, e = platform(o.Path, s.headless)
 		if e != nil {
 			return nil, e
 		}
 	}
 	state, e := readState(o.Path)
 	if e != nil {
-		release()
+		s.release()
 		return nil, e
 	}
-	if o.Source == nil {
-		o.Source = &githubSource{dir: filepath.Join(dir, "mobile-cache")}
+	s.state = state
+	if s.helper != nil && o.Secrets != nil {
+		s.state.Headless.Helper = HelperStatus{State: "not_installed"}
+		if path, pointer := s.helper.cached(); path != "" {
+			s.state.Headless.Helper = HelperStatus{State: "ready", Version: pointer.Version, Progress: 100}
+		}
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	return &service{opts: o, state: state, watch: map[chan struct{}]bool{}, ctx: ctx, stop: stop, release: release, wake: make(chan struct{}, 1)}, nil
+	s.ctx, s.stop = context.WithCancel(context.Background())
+	return s, nil
 }
 
 func (s *service) Start(ctx context.Context) {
@@ -155,6 +182,7 @@ func (s *service) save() error {
 	s.notify()
 	saved := s.state
 	saved.Busy = false
+	saved.Headless.Helper, saved.Headless.USBMux, saved.Headless.Pending2FA = HelperStatus{}, USBMuxStatus{}, nil
 	saved.Devices = slices.Clone(saved.Devices)
 	for i := range saved.Devices {
 		d := &saved.Devices[i]
@@ -231,6 +259,9 @@ func historyKey(d Device, c Channel) string {
 			return ""
 		}
 		id = d.Binding.BaseBundleID + ":" + d.Binding.TeamID + ":" + d.Binding.Prefix + ":" + d.Binding.CertSHA1 + ":" + d.Binding.Storage
+		if d.Binding.EffectiveMode() == IOSModeHeadless {
+			id += ":headless"
+		}
 	}
 	return d.key() + ":" + string(c) + ":" + id
 }
@@ -273,6 +304,14 @@ func (s *service) BindIdentity(p, id string, b *IOSBinding) error {
 		d := s.find(p, id)
 		if p != IOS || d == nil || b != nil && !b.valid(s.state.Channel) {
 			return ErrInvalid
+		}
+		if b != nil && b.EffectiveMode() == IOSModeHeadless {
+			if s.headless == nil || s.opts.Secrets == nil {
+				return ErrUnsupported
+			}
+			if account := s.state.Headless.Account; account == nil || account.Email != b.AccountID || account.TeamID != b.TeamID {
+				return ErrAuthRequired
+			}
 		}
 		if b == nil || d.Binding == nil || *d.Binding != *b {
 			s.remember(d)
@@ -358,7 +397,10 @@ func (s *service) execute(ctx context.Context, ids []string, manual, discover bo
 			s.state.Devices = append(s.state.Devices, d)
 		} else {
 			d.Managed, d.Binding, d.Installed = existing.Managed, existing.Binding, existing.Installed
-			d.Status, d.ErrorKey = existing.Status, existing.ErrorKey
+			d.Status = existing.Status
+			if d.ErrorKey == "" && d.Online {
+				d.ErrorKey = existing.ErrorKey
+			}
 			*existing = d
 		}
 	}

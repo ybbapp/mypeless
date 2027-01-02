@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -32,8 +33,11 @@ func atomicWrite(path string, b []byte) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if e = os.Rename(f.Name(), path); e != nil {
+	if e = replaceDeployFile(f.Name(), path); e != nil {
 		return e
+	}
+	if runtime.GOOS == "windows" {
+		return nil
 	}
 	d, e := os.Open(dir)
 	if e != nil {
@@ -42,6 +46,8 @@ func atomicWrite(path string, b []byte) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+func privateMode(f os.FileInfo) bool { return runtime.GOOS == "windows" || f.Mode().Perm()&0077 == 0 }
 
 func readState(path string) (Snapshot, error) {
 	var s Snapshot
@@ -65,5 +71,11 @@ func readState(path string) (Snapshot, error) {
 		s.Attempts = map[string]time.Time{}
 	}
 	s.Busy = false
+	s.Headless.Helper = HelperStatus{}
+	s.Headless.USBMux = USBMuxStatus{}
+	s.Headless.Pending2FA = nil
+	if !validAnisetteURL(s.Headless.AnisetteURL) || s.Headless.Account != nil && (!validHeadlessEmail(s.Headless.Account.Email) || !teamRE.MatchString(s.Headless.Account.TeamID)) {
+		return s, ErrStore
+	}
 	return s, nil
 }

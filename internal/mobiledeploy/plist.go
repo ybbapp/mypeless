@@ -19,6 +19,9 @@ type node struct {
 }
 
 func plist(b []byte) (dict, error) {
+	if bytes.HasPrefix(b, []byte("bplist00")) {
+		return binaryPlist(b)
+	}
 	var n node
 	if len(b) > 8<<20 || xml.Unmarshal(b, &n) != nil || n.XMLName.Local != "plist" || len(n.Children) != 1 {
 		return nil, ErrInvalid
@@ -110,7 +113,7 @@ func encodePlist(m dict) []byte {
 		case float64:
 			element("real", strconv.FormatFloat(v, 'g', -1, 64))
 		case time.Time:
-			element("date", v.UTC().Format(time.RFC3339))
+			element("date", v.UTC().Format(time.RFC3339Nano))
 		case []byte:
 			element("data", base64.StdEncoding.EncodeToString(v))
 		}
