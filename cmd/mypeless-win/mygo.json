@@ -2,7 +2,7 @@
   "name": "Mypeless",
   "identifier": "dev.ybbapp.mypeless",
   "slug": "mypeless",
-  "version": "0.3.228",
+  "version": "0.3.229",
   "out": "../../build",
   "icon": "../../icon/app.png",
   "updates": {
